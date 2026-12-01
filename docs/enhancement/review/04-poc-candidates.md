@@ -1,6 +1,6 @@
 # 技術検証候補
 
-優先度 P0 は共通設計を左右する候補、P1 は該当機能の方式選定前に必要な候補。公開契約と静的コードで分かることを前提に、受け入れる実機挙動を各項目で定義する。対応 Windows のビルドとアーキテクチャは検証開始時に記録し、比較に使う Explorer・Arke の設定と版を固定する。
+優先度 P0 は共通設計を左右する候補、P1 は該当機能の方式選定前に必要な候補。公開契約と静的コードで分かることを前提に、実機での成立条件を各項目で定義する。機能判断は採択済みで、方式選定・対応環境・閾値・未決の個別採否を検証する。対応 Windows のビルドとアーキテクチャは検証開始時に記録し、比較に使う Explorer・Arke の設定と版を固定する。 [開発者決定](07-developer-decisions.md)
 
 <a id="p-01"></a>
 
@@ -27,7 +27,7 @@
 - **優先度・目的** P0。選択された Shell 項目を精確に扱い、標準の衝突解決で復元結果・保全・取消を確認する。Epic 01–03、08、09 W08。 [REV-011](01-findings.md#rev-011) [REV-012](01-findings.md#rev-012)
 - **既知と不確実性** 一般の個別移動コールバックは結果と実際の作成項目を受け取る。バッチの HRESULT 成功だけでは中断を除外できない。消去 API はドライブまたは全ドライブを対象にできるが、項目別結果を返すインターフェースは文書化されていない。ごみ箱復元 verb がどの結果を返すかは未確認。 [PostMoveItem](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-postmoveitem) [GetAnyOperationsAborted](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-getanyoperationsaborted) [SHEmptyRecycleBinW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shemptyrecyclebinw)
 - **方法** 同じ元パス、別アプリ由来、複数ドライブ、親消失、容量超過・ごみ箱非対応、権限制限、元場所衝突、途中取消、表示後の項目増加、取り外しを組み合わせる。標準 UI・観測結果・一覧再照合を並べて確認する。
-- **合否・影響** 復元・削除範囲を確認でき、原本を無確認で破壊せず、項目ごとに確認済み結果か不明を返せること。undo は実体・退避経路を確認した場合だけ提示する。未承認項目の完全削除や誤った復元先は失敗。W08 の実行方式と非 undo 履歴の粒度に影響する。
+- **合否・影響** 復元・削除範囲を確認でき、原本を無確認で破壊せず、項目ごとに確認済み結果か不明を返せること。undo は実体・退避経路を確認した場合だけ提示する。確認表示前に固定した集合だけに作用すること。承認後の追加項目を巻き込む一括方式は不適合。ドライブ単位消去は要検証で、ごみ箱内部の直接操作は標準で成立しない場合のみ比較する。未承認項目の完全削除や誤った復元先は失敗。W08 の実行方式と非 undo 履歴の粒度に影響する。
 
 <a id="p-04"></a>
 
@@ -45,7 +45,7 @@
 - **優先度・目的** P0。USB/SMB で同一性、取消、結果不明、影響分離を確認する。Epic 01・02・04・06–09、Q02。 [REV-002](01-findings.md#rev-002) [REV-004](01-findings.md#rev-004)
 - **既知と不確実性** ファイル ID は再利用され得る。ボリューム GUID 名とマウント状態も別の属性。同期・非同期 I/O の取消は実際の完了と別。CopyFile2 の停止・取消は出力の残り方が異なり、全媒体での停止時刻は未確認。 [ファイル ID の範囲](https://learn.microsoft.com/en-us/windows/desktop/api/fileapi/ns-fileapi-by_handle_file_information) [ボリュームの名前](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-volume) [CancelIoEx](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex) [CancelSynchronousIo](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelsynchronousio) [CopyFile2 の callback](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ne-winbase-copyfile2_message_action) [CM_Request_Device_EjectW](https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_request_device_ejectw)
 - **方法** 同一 USB のレター変更、別 USB、再フォーマット、複数パーティション、他アプリのハンドル、SMB の別名／認証失効／応答停止を試す。転送中の取消、取り出し、終了、待機ジョブ、再接続時の表示と実結果を観測する。
-- **合否・影響** 同一性不明なら旧データを別媒体に適用しない。停止を確認するまで安全な取り出しや後続変更を許可せず、無関係な閲覧は継続し、予算が枯渇しても滞留資源が上限内。媒体対応範囲、変更ジョブの排他、障害隔離に影響する。
+- **合否・影響** 同一性不明なら旧データを別媒体に適用しない。停止を確認するまで安全な取り出しや後続変更を許可せず、無関係な閲覧は継続し、予算が枯渇しても滞留資源が上限内。D-02 の許容条件を操作・媒体別に記録し、条件を満たせない経路は不適合。D-04 の明示強制終了では復旧情報を可能な限り保全する。再起動後は残存する未解決記録を検出し、安全性が確立するまで関連変更を制限できること。
 
 <a id="p-06"></a>
 
@@ -53,8 +53,8 @@
 
 - **優先度・目的** P0。Neovim を中心に、タブ移動・別窓・表示射影を実現できる方式を比較する。Epic 01・03–08。 [REV-001](01-findings.md#rev-001) [REV-005](01-findings.md#rev-005) [REV-016](01-findings.md#rev-016)
 - **既知と不確実性** buffer update は changedtick 付き行差分を観測できる。複数の UI 接続は画面寸法を共有する。これらから複数窓の独立したモード・フォーカスや、射影からの構造編集の復元は保証されない。 [Neovim API](https://neovim.io/doc/user/api/) [UI protocol](https://neovim.io/doc/user/api-ui-events/)
-- **方法** エンジン共有／分離を最小構成で比較し、二窓で Visual Block、IME、Vim undo、タブ移動、プレビューのフォーカス復帰を試す。表示対象の絞り込み・祖先を含む編集・外部更新・不完全列挙を通した計画を確認する。
-- **合否・影響** 意図したバッファだけが変化し、Dirty・入力帰属・通常編集が保持され、非表示行の消失を差分化しないこと。不明な編集は安全に保留でき、遅延・プロセス資源を測定可能。Window/Pane 所有関係、編集モデル、操作エンジンの入力に影響する。
+- **方法** エンジン共有／分離と GUI 方式を最小構成で比較し、二窓と異なる DPI で Visual Block、Vim undo、タブ移動、フォーカス復帰、日本語 IME の未確定文字列・候補・確定を試す。Explorer と外部アプリ間で実ファイルのクリップボード・D&D を両方向に試す。表示対象の絞り込み・祖先を含む編集・外部更新・不完全列挙を通した計画を確認する。
+- **合否・影響** 意図したバッファだけが変化し、Dirty・入力帰属・通常編集が保持され、非表示行の消失を差分化しないこと。不明な編集は安全に保留でき、遅延・プロセス資源を測定可能。日本語入力が退行せず、実ファイルの受け渡しの操作効果と結果が一致すること。Window/Pane 所有関係、GUI、編集モデルの選定に影響する。
 
 <a id="p-07"></a>
 
@@ -72,4 +72,22 @@
 - **優先度・目的** P0。実出力の公開点と永続記録、展開先保証と部分成功を確認する。Epic 01・02・08・09。 [REV-013](01-findings.md#rev-013) [REV-014](01-findings.md#rev-014)
 - **既知と不確実性** 現行 ZIP 展開は項目名を検査し、出力を作ってストリームをコピーする。実行時の出力境界、取消・異常終了時の公開と記録の整合を新契約として検証する。 [現行 ZIP 展開](https://github.com/sg004baa/fyler.windows/blob/87e03841601cd998f047f9e70f42a2868a4653a0/crates/fyler-fsops/src/extract.rs#L56-L117) [書込み経路](https://github.com/sg004baa/fyler.windows/blob/87e03841601cd998f047f9e70f42a2868a4653a0/crates/fyler-fsops/src/extract.rs#L235-L270)
 - **方法** 宛先の変更、同じ出力名になる項目、安全でない経路、ZIP64・Unicode、巨大入力、容量不足を準備。上書き退避・公開・結果記録の前後で中断や切断を注入し、Explorer の展開可否と実データを確認する。
-- **合否・影響** 境界外への書込みゼロ、既存データの無断消失ゼロ。圧縮の未完成出力を公開せず、展開済み項目を正しく保持。副作用不明を通常再試行しない。共有ジャーナルの最小単位と対応 FS の選定に影響する。
+- **合否・影響** 境界外への書込みゼロ、既存データの無断消失ゼロ。圧縮の未完成出力を公開せず、展開済み項目を正しく保持。副作用不明を通常再試行しない。共有ジャーナルの最小単位と対応 FS の選定に影響する。\n
+
+<a id="p-09"></a>
+
+## P-09 管理主体・権限・永続資産の引き継ぎ
+
+- **優先度・目的** P0。D-06 の境界を保ったまま、IPC、単一起動、異常終了後の復旧所有権を扱えるか比較する。Epic 01・02・04・07。 [REV-009](01-findings.md#rev-009)
+- **既知と不確実性** Arke にユーザーとセッションを含む名前付きパイプの経路がある。fyler の権限検証、実効権限の異なる起動、セッション ID 再利用時の資産移譲、共有保存の整合は別に成立性を確認する。 [Arke の単一起動](https://github.com/Koimsurai/Arke/blob/8409e9567846860eb143341475ddbcae424f4e23/crates/app/src/instance.rs#L1-L29)
+- **方法** 同一ユーザーの別ログオン、通常・昇格、応答なし、再起動・再ログオン、異常終了からの同時再開を試す。受付先識別、アクセス拒否、管理権の競合、設定・ワークスペースの同時書込み、同じ履歴からの undo／復旧要求を観測する。
+- **合否・影響** セッション外の IPC と権限迂回を拒否し、既存主体の無応答時も独立した変更を開始しない。通常権限の管理主体を維持し、安全に所有を引き継いだ一主体だけが復旧・undo を実行する。共有保存の破損や無断上書きがない。管理権の移譲、権限・保存設計の選定に影響する。
+
+<a id="p-10"></a>
+
+## P-10 編集・操作の耐久性と配布時の保全
+
+- **優先度・目的** P0。D-01・D-04・D-08 のチェックポイント、変更の記録、障害時の資産分離と配布時の保全が成立するか比較する。Epic 01・02・04・07–09、Q03。 [REV-001](01-findings.md#rev-001) [REV-017](01-findings.md#rev-017)
+- **既知と不確実性** 現行 fyler の journal・アンインストーラーは比較基準。Arke の Shell 復元は失敗時にバックアップを残す経路を持つ。プロセス終了と電源断の保証範囲、検知可能な記録損傷、配布ごとの実行・復元順、容量確保は未検証。 [現行 journal](https://github.com/sg004baa/fyler.windows/blob/87e03841601cd998f047f9e70f42a2868a4653a0/crates/fyler-app/src/undo_journal.rs#L124-L165) [Arke の Shell 登録復元](https://github.com/Koimsurai/Arke/blob/8409e9567846860eb143341475ddbcae424f4e23/crates/core/src/folder_handler.rs#L609-L647)
+- **方法** 承認済み記録、変更、結果記録、退避の各境界でプロセス終了・書込み失敗・空き容量不足を注入する。電源断を模した永続性検証は環境と保証を区別する。更新・対話／サイレントアンインストール・ポータブル、Shell 登録復元失敗、全データ削除時の稼働中・停止未確認を検証する。
+- **合否・影響** 永続化済みチェックポイントを識別でき、結果不明と適用済みの再実行を防ぐ。破損原本と未解決の退避を保持し、記録不要の読取りは継続する。必要な容量を確保できない場合は変更を拒否する。サイレントアンインストールや登録復元失敗でも保全対象を保持し、停止未確認中の削除を禁止する。未達の保証は失敗条件を記録し、対応範囲・方式の選定へ戻す。
