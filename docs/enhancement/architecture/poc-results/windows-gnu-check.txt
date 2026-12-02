@@ -1,0 +1,22 @@
+Windows 11 Home 10.0.26300 x64, MinGW GCC 13.2.0, Rust 1.100.0
+CARGO_TARGET_DIR located under ASCII-only local temporary directory.
+
+cargo +1.100.0-x86_64-pc-windows-gnu check --manifest-path poc/phase0/gui/Cargo.toml --locked --offline --workspace
+    Checking phase0-egui v0.1.0
+    Checking phase0-gpui v0.1.0
+    Finished dev profile
+warning: future-incompatible dependency proc-macro-error2 v2.0.1
+
+cargo +1.100.0-x86_64-pc-windows-gnu test --manifest-path poc/phase0/gui/Cargo.toml --locked --offline -p phase0-grid -- --include-ignored --nocapture
+    running 2 tests
+    test tests::grid_updates_include_repetition_and_signed_scroll ... ok
+    nvim_spawn,19120,7.4306
+    flush,1,114.946,0,0
+    input,1,115.142,"<F5>"
+    flush,2,115.306,0,0
+    flush,3,116.312,0,7
+    input,2,116.417,"uG"
+    flush,4,117.866,0,0
+    flush,5,118.612,11,0
+    test tests::real_neovim_flush_uses_fixture_and_routes_input ... ok
+    test result: ok. 2 passed; 0 failed; 0 ignored

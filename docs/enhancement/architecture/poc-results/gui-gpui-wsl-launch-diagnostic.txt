@@ -1,0 +1,13 @@
+Failed to launch
+OK
+Error creating DirectWriteTextSystem
+MSCTFIME UI
+Default IME
+
+
+thread 'main' (10220) panicked at /tmp/fyler-phase0.vKKiw0/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-0.2.2/src/platform.rs:159:14:
+called `Result::unwrap()` on an `Err` value: Error creating DirectWriteTextSystem
+
+Caused by:
+    指定されたパスが見つかりません。 (os error 3)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

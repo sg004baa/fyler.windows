@@ -1,0 +1,9 @@
+[package]
+name = "phase0-egui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+phase0-grid = { path = "../shared" }
+eframe = { version = "=0.35.0", default-features = false, features = ["default_fonts", "wgpu"] }

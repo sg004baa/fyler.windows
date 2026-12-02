@@ -1,0 +1,10 @@
+[package]
+name = "phase0-gpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+async-channel = "=2.5.0"
+phase0-grid = { path = "../shared" }
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }

@@ -1,0 +1,21 @@
+{"event":"environment","version":{"minor":12,"build":"v0.12.6","patch":6,"major":0,"api_level":14,"api_prerelease":false,"api_compatible":0},"executable":"nvim.exe","os":{"machine":"x86_64","version":"Windows 11 Home","release":"10.0.26300","sysname":"Windows_NT"}}
+{"event":"startup","candidate":"tab","engines":[{"first_edit_ms":204.5818,"spawn_ms":15.3026,"pid":22632,"rpc_ms":132.9179}]}
+{"cross_pane":true,"candidate":"tab","event":"macro"}
+{"event":"operator_switch","candidate":"tab","wrong_buffer":true,"observed":{"mode_a":"n","mode_b":"n","a":["first","second","third"],"b":["","second","third"]}}
+{"event":"guarded_switch","candidate":"tab","deferred":true}
+{"routed_edit":true,"undo":true,"register_shared":true,"cmdline":true,"sibling_survived":false,"restart_started":true,"event":"contracts","candidate":"tab","visual_block":true}
+{"event":"lifecycle","candidate":"tab","lazily_launched":true,"clean_retained_for_undo":true,"clean_recreated":true,"dirty_retained":true,"snapshot":{"dirty":false,"mode":"n","lines":["first","second","third"],"view":{"skipcol":0,"curswant":2,"leftcol":0,"topfill":0,"lnum":2,"col":2,"coladd":0,"topline":1},"register":"preserve","undo":0}}
+{"event":"save_gate","target_untouched_while_waiting":true,"sibling_edit":true,"candidate":"tab"}
+{"unrelated_ms":1.2304,"candidate":"tab","event":"stalled_rpc","stalled_ms":763.2028}
+{"event":"startup","candidate":"pane","engines":[{"first_edit_ms":230.7617,"spawn_ms":9.149100000000001,"pid":6488,"rpc_ms":153.17},{"first_edit_ms":222.2453,"spawn_ms":9.1547,"pid":16504,"rpc_ms":153.9167}]}
+{"cross_pane":false,"candidate":"pane","event":"macro"}
+{"event":"operator_switch","candidate":"pane","wrong_buffer":false,"observed":{"mode_a":"no","mode_b":"n","a":["first","second","third"],"b":["first","second","third"]}}
+{"event":"guarded_switch","candidate":"pane","deferred":false}
+{"routed_edit":true,"undo":true,"register_shared":false,"cmdline":true,"sibling_survived":true,"restart_started":true,"event":"contracts","candidate":"pane","visual_block":true}
+{"event":"lifecycle","candidate":"pane","lazily_launched":true,"clean_retained_for_undo":true,"clean_recreated":true,"dirty_retained":true,"snapshot":{"dirty":false,"mode":"n","lines":["first","second","third"],"view":{"skipcol":0,"curswant":2,"coladd":0,"topline":1,"lnum":2,"col":2,"leftcol":0,"topfill":0},"register":"preserve","undo":0}}
+{"event":"save_gate","target_untouched_while_waiting":true,"sibling_edit":true,"candidate":"pane"}
+{"unrelated_ms":0.9866,"candidate":"pane","event":"stalled_rpc","stalled_ms":765.8902}
+{"tabs":1,"candidate":"tab","processes":1,"elapsed_ms":191.6531,"attempt":1,"event":"scale","engines":[{"first_edit_ms":185.9606,"spawn_ms":5.6822,"pid":11696,"rpc_ms":124.8074}],"split_tabs":1}
+{"tabs":1,"candidate":"pane","processes":2,"elapsed_ms":442.8568,"attempt":1,"event":"scale","engines":[{"first_edit_ms":219.0121,"spawn_ms":11.0394,"pid":12896,"rpc_ms":149.8957},{"first_edit_ms":223.8278,"spawn_ms":9.1081,"pid":22192,"rpc_ms":152.1432}],"split_tabs":1}
+{"tabs":3,"candidate":"tab","processes":3,"elapsed_ms":578.1555,"attempt":1,"event":"scale","engines":[{"first_edit_ms":192.1745,"spawn_ms":6.7345,"pid":14980,"rpc_ms":127.4531},{"first_edit_ms":203.333,"spawn_ms":7.3594,"pid":8864,"rpc_ms":141.2759},{"first_edit_ms":167.7033,"spawn_ms":6.8055,"pid":27760,"rpc_ms":115.84}],"split_tabs":3}
+{"tabs":3,"candidate":"pane","processes":6,"elapsed_ms":2644.5759,"attempt":1,"event":"scale","engines":[{"first_edit_ms":193.5368,"spawn_ms":8.2057,"pid":23772,"rpc_ms":133.0693},{"first_edit_ms":185.5201,"spawn_ms":6.8678,"pid":13320,"rpc_ms":129.3433},{"first_edit_ms":587.8388,"spawn_ms":6.8543,"pid":20796,"rpc_ms":362.7349},{"first_edit_ms":582.1601000000001,"spawn_ms":27.2518,"pid":14412,"rpc_ms":426.3383},{"first_edit_ms":503.2696,"spawn_ms":17.4198,"pid":23488,"rpc_ms":325.6821},{"first_edit_ms":592.1955,"spawn_ms":18.9112,"pid":15588,"rpc_ms":378.2576}],"split_tabs":3}
