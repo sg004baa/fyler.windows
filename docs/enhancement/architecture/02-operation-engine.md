@@ -11,6 +11,8 @@
 
 [Microsoft IFileOperation](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifileoperation)・[進捗 sink](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifileoperationprogresssink)・[Arke の標準経路と独自経路](../../research/arke/03-windows-integration.md)・[現行 apply](../../../crates/fyler-fsops/src/apply.rs)。独自部分は fyler の許諾で実装し、Windows 組込み COM を呼ぶ。windows-rs は MIT / Apache-2.0。OS の Shell DLL を同梱する必要はない。[配布調査](../../research/arke/10-license.md)
 
+操作別併用を PoC の第一候補とする。AD-03 では A と C が同じ実行・照合ロジックを使い、委譲先の実停止まで所有権を保持する。[管理主体の境界](04-system-architecture.md)
+
 ## 実変更の契約
 
 計画に入力 ID、親・宛先、再帰範囲、上書き方針、退避可否、承認世代を持たせる。承認後、必要な退避・journal の容量を確保し、項目単位で直前検証する。衝突は標準 UI を優先し、名前変更・スキップの実宛先を記録。上書き対象の置換・破壊性の増加など承認を超える選択は再計画・差分承認へ戻す。通常フォルダーは承認した範囲の実行時配下を扱う。項目の実順序を観測できない一括呼出しは分割し、観測不能の副作用は不明として隔離する。

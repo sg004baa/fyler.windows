@@ -14,11 +14,13 @@ Arke は gpui-pre と gpui-pre-windows 0.3.11 をローカルパッチしてい�
 
 ## 所有と入力
 
-GPUI 比較の対照版には Arke が指す Zed f816e1f を使う。Windows パッチには仮想ファイルのドロップ取得があり、単一行 IME には上流例を変更した Arke 側の実装がある。どちらも素の上流での実ファイル双方向転送や Neovim grid の IME の成立証拠にはならない。[Arke の依存宣言](https://github.com/Koimsurai/Arke/blob/8409e9567846860eb143341475ddbcae424f4e23/Cargo.toml#L36-L43)・[IME 実装の由来](https://github.com/Koimsurai/Arke/blob/8409e9567846860eb143341475ddbcae424f4e23/THIRD_PARTY_NOTICES.md#L7-L17)
+AD-01=B。egui と未改変の上流 GPUI を同一の Neovim、入力、fixture、負荷で評価する。Arke のパッチ調査と比較候補の採否は個別に記録する。恒久フォークは原則回避し、必要な HWND/OLE 連携は独立した Win32 層で試す。上流への差分が必要なら原版の結果、差分、代替、追従コストを記録する。W06 の仮想ファイル受信は保留。
 
-アプリ単位の Neovim は軽量でも独立窓間で current window・モード・停止を共有する。窓単位は窓間移動時に undo の移送が必要。**タブ単位**なら窓を跨いでもプロセス・buffer・Neovim window の対応を保持できる。ペイン単位は停止範囲が最小だが、2 ペイン時にプロセスが増える。タブ内のモード分離が不成立ならペイン単位を次候補にする。
+AD-02=E。タブ単位（最大2ペイン共有）と現行のペイン単位を headless RPC で比較する。Window/Tab/Pane は fyler、バッファ・Vim 編集・編集 Undo は Neovim が所有する。FS 操作・グローバル Undo・復旧には別の管理主体が責任を持つ。窓間のタブ移動で Neovim を再起動しない。
 
-各 Pane に buffer と Neovim window を割当て、Tab の RPC キューで対象 window 選択と入力を順序付ける。Neovim が文字列・選択・編集 undo・モードの権威、UI が OS フォーカス・表示領域・未確定 IME の所有者。redraw を flush 単位で公開し、旧 view 世代の通知を新窓に描かない。合成中のキーを二重転送せず、確定文字だけを一度渡す。移動時は元の IME を確定または取消してから所有世代を替え、新窓の DPI でキャレット矩形を再計算する。[Neovim UI プロトコル](https://neovim.io/doc/user/api-ui-events/)
+各 Pane に buffer と Neovim window を割り当てる。プロセスごとの入力キュー・モード・レジスタは共有される。ext_multigrid は表示に使い、入力の完了は実 buffer・モード・選択を照合して判定する。非同期の nvim_input 直後のペイン変更を注入し、operator や keymap 待ちも扱う。レジスタ共有は独立した UX 判断とする。redraw は flush 単位で適用し、旧 view 世代を捨てる。確定前の IME テキストは OS フォーカスを持つ GUI が保有し、移動前に元の所有者へ確定または取消する。新窓の DPI でキャレットを再計算する。[Neovim UI プロトコル](https://neovim.io/doc/user/api-ui-events/)
+
+遅延起動と Dormant を比較する。Dormant はプロセスを終了し、必要な状態を再生成する。Clean でも基準・視点・選択・編集 Undo・適用キーマップ・モードや保持対象のレジスタを棚卸しし、復元不能時はエンジンを保持する。Dirty・変換中・保存中は状態を保全する。台数・時間上限は実測後に判断する。
 
 Filter 欄、Picker、検索、ごみ箱、プレビュー、標準モーダルは各操作面が入力を受け、閉じたら呼出元 Pane に戻す。通常一覧は Vim 入力を優先。編集 undo は Neovim、明示した FS undo は管理主体へ送る。leader・割当変更・解除・再読込と Help は同じ設定解決器を使う。単一タブ時も新規作成操作を残す。Clean で保存・入力・モーダルがないタブから監視を休止。Dirty は undo・モードを保てるまでエンジンを保持する。RPC 切断で当該タブの入力を止め、最後のチェックポイントから候補を開き、適用済み結果と照合する。
 

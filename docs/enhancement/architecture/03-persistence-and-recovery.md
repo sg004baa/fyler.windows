@@ -1,6 +1,6 @@
 # 永続化・復旧・資産所有
 
-現行の [undo journal](../../../crates/fyler-app/src/undo_journal.rs) と [セッション](../../../crates/fyler-app/src/session.rs) は分離して比較する。全状態を単一ファイルへ上書きすると破損範囲が広く、操作途中の履歴を表現しにくい。追記ログ＋世代別スナップショットは移植しやすいが、途中レコード、排他、圧縮、照合索引を自前で維持する必要がある。推奨は **ローカル SQLite のトランザクションを操作・復旧メタデータに限定し、大きな退避実体を別ファイルに置く方式**。単一ライター・短いトランザクションを基本とし、まず rollback journal + synchronous=FULL、読み書き競合が予算を超えれば WAL + FULL を同じ故障試験で比較する。WAL は同じホスト内で使い、DB 単体のコピーによる復旧を避ける。SQLite 本体は public domain。Windows 向け同梱ビルドと Rust バインディングは版・ライセンスを別途固定する。[SQLite の commit](https://www.sqlite.org/atomiccommit.html)・[WAL](https://www.sqlite.org/wal.html)・[配布条件](https://www.sqlite.org/copyright.html)
+現行の [undo journal](../../../crates/fyler-app/src/undo_journal.rs) と [セッション](../../../crates/fyler-app/src/session.rs) は分離して比較する。全状態を単一ファイルへ上書きすると破損範囲が広く、操作途中の履歴を表現しにくい。追記ログ＋世代別スナップショットは移植しやすいが、途中レコード、排他、圧縮、照合索引を自前で維持する必要がある。PoC の第一候補は **ローカル SQLite のトランザクションを操作・復旧メタデータに限定し、大きな退避実体を別ファイルに置く方式**。単一ライター・短いトランザクションを基本とし、まず rollback journal + synchronous=FULL、読み書き競合が予算を超えれば WAL + FULL を同じ故障試験で比較する。WAL は同じホスト内で使い、DB 単体のコピーによる復旧を避ける。SQLite 本体は public domain。Windows 向け同梱ビルドと Rust バインディングは版・ライセンスを別途固定する。[SQLite の commit](https://www.sqlite.org/atomiccommit.html)・[WAL](https://www.sqlite.org/wal.html)・[配布条件](https://www.sqlite.org/copyright.html)
 
 | 資産 | 帰属・書き手 | 失敗・保持 |
 | --- | --- | --- |
@@ -10,6 +10,8 @@
 | 設定・名前付き workspace／前回配置 | 設定・名前付きはユーザー、前回配置は利用セッションを識別。世代を比較して一時ファイルから置換 | 世代競合は別保存か選択。破損原本を残し既定値で起動。配置と復旧入口を独立に復元 |
 | 索引・サムネイル・通常ログ | ユーザー×端末、索引と画像は再生成可能 | 容量上限で整理。破損した索引だけ再構築。ACL は表示時にも確認 |
 | Shell 登録復元情報 | 変更前値・設置値・所有世代をユーザー別に保存 | 現値が第三者の値なら上書きしない。復元完了まで記録を保全 |
+
+C では同じ要求 ID の耐久受付と結果を一つの管理主体が所有する。応答喪失後は照会し、既受理の要求を再適用しない。A も同じ journal と実体の照合契約を使う。[AD-03](04-system-architecture.md)
 
 ## 一項目のクラッシュ境界
 
