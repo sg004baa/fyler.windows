@@ -29,4 +29,4 @@
 
 ## 実装前の進め方
 
-D-01〜D-09 の開発者判断は反映済み。Phase 0 は AD-01=B、AD-02=E、AD-03=D の独立比較、実機試験、開発者レビューと統合 PoC を経て技術選定する。[比較方針と結果](architecture/README.md)Explorer・Arke・現行コードを比較し、合意済みの保証を満たす構成と対象環境を確認してから、詳細設計・実装計画へ進む。成立しない契約や機能廃止は開発者へ戻す。 [開発者決定](review/07-developer-decisions.md) [全体設計](review/03-architecture-questions.md) [PoC](review/04-poc-candidates.md) [横断受入](review/05-acceptance-test-gaps.md) [依存と到達条件](review/06-roadmap-review.md)
+D-01〜D-09 の開発者判断は反映済み。Phase 0 は AD-02=A（ペイン単位の Neovim）を採用し、AD-01=B と AD-03=B の追加成立性検証を開発者レビューへ戻す。候補決定後に統合 PoC を行う。[方式判断と結果](architecture/README.md) Explorer・Arke・現行コードを比較し、合意済みの保証を満たす構成と対象環境を確認してから、詳細設計・実装計画へ進む。成立しない契約や機能廃止は開発者へ戻す。 [開発者決定](review/07-developer-decisions.md) [全体設計](review/03-architecture-questions.md) [PoC](review/04-poc-candidates.md) [横断受入](review/05-acceptance-test-gaps.md) [依存と到達条件](review/06-roadmap-review.md)

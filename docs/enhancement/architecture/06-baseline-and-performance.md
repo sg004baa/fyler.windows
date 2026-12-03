@@ -8,7 +8,7 @@ Windows build 26300、Ryzen 7 5825U。現行 Scoop 配布 v0.2.1 同梱 Neovim v
 
 ## 再現手順
 
-G は列挙・描画・操作可能フレーム、N は子起動・RPC・初編集、M は受付・実停止・結果の永続化を分ける。WSL では GNU check/build と cargo-xwin による MSVC link を個別に記録し、Windows 実行・配布を別に確認する。現行版と候補の差は版・条件・生値と共に [結果](poc-results/README.md) に記録する。
+G は列挙・可視行レイアウト・paint・present・入力から実表示、N は子起動・RPC・初編集、M は ready・受付・実停止・結果の永続化を分ける。追加比較は WSL cargo-xwin の release MSVC link と実 Windows 起動を先に確認する。G の表示・非表示・最小化を各60秒、窓1/2/5で WPR/ETW と資源採取を行い、present・VSync・wake・GPU を照合する。Rust の IPC と内部通信対照は応答・操作・資源を同条件で計測する。[初回計測](poc-results/README.md)・[追加検証](poc-results/round2/README.md)
 
 1. 専用 Windows アカウントに Rust、MSVC と SDK、指定版 Neovim を用意する。下記をリポジトリのルートで実行。計測物は OneDrive の外の専用ローカル領域へ置く。OS build、CPU/RAM/GPU・ドライバ、媒体/FS・SMB 条件、モニター DPI/Hz、IME、電源モード、ウイルス対策、Git SHA・lockfile・実行物ハッシュを結果に添える。
 2. 同じ名前・深さ・サイズ・件数の fixture を全候補に使う。小規模は 100 件、巨大一覧は単一ディレクトリ 10 万件、索引は階層化した 10万／100万／500万件。連番の空ファイル、別の固定サイズ転送ファイル、日本語名、深い枝を混ぜて manifest に記録。冷・温の索引は別プロファイル。初期生成時間を除外する。

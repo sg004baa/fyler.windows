@@ -1,6 +1,6 @@
 # Phase 0　全体アーキテクチャ案
 
-[Issue #103](https://github.com/sg004baa/fyler.windows/issues/103) で [開発者の比較方針](07-architecture-decisions.md) を検証する。AD-01=B は egui / 上流 GPUI、AD-02=E はタブ（最大2ペイン共有） / ペイン、AD-03=D は同一プロセス A / 操作管理のみ別プロセス C。各軸を独立して比較し、実測と必須契約から技術選定を行う。[検証表と証拠](poc-results/README.md) を参照。
+[初回 PoC 後の開発者レビュー](https://github.com/sg004baa/fyler.windows/issues/103#issuecomment-7362729068) で AD-02（ペイン単位の Neovim）を正式採用した。AD-01 は egui 0.35.0 と更新版の未改変 GPUI の段階比較、AD-03 は Operation Host 分離を第一候補とする限定追加検証を経て判断する。[決定記録](07-architecture-decisions.md)・[初回の検証表](poc-results/README.md)・[追加検証](poc-results/round2/README.md)
 
 | 読みたい事項 | 設計と検証の入口 |
 | --- | --- |

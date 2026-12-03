@@ -21,4 +21,4 @@
 - 既存の undo journal は未完了書込みの復旧候補を保持し、正常完了済みの記録を起動時に削除する。現行の保存方式を採用する場合も再起動後 LIFO と復旧は別々に設計する。 [起動時 journal 走査](https://github.com/sg004baa/fyler.windows/blob/87e03841601cd998f047f9e70f42a2868a4653a0/crates/fyler-app/src/undo_journal.rs#L124-L165)
 - Arke の Shell ファイル操作実装には abort 照会失敗を false として扱う経路がある。fyler の結果不明契約では、照会不能時に観測できた項目結果を残し、不明な副作用を保持する必要がある。 [Arke の操作結果取得](https://github.com/Koimsurai/Arke/blob/8409e9567846860eb143341475ddbcae424f4e23/crates/platform/src/windows/fileops.rs#L1353-L1388) [Microsoft の abort 照会契約](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-getanyoperationsaborted)
 
-A-01〜A-10 の比較条件は [Phase 0 の開発者決定](../architecture/07-architecture-decisions.md) と [追跡表](../architecture/poc-results/README.md) を参照。
+A-01〜A-10 の比較条件は [Phase 0 の開発者決定](../architecture/07-architecture-decisions.md) と [初回の追跡表](../architecture/poc-results/README.md) を参照。ペイン単位での検証移管と GUI・操作管理の追加試験は [第2ラウンド](../architecture/poc-results/round2/README.md) に記録する。
