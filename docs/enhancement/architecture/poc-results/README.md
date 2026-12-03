@@ -1,5 +1,7 @@
 # Issue #103 比較 PoC の検証表
 
+この表は試験時点の記録。[最終決定](../07-architecture-decisions.md)・[残る試験の実施先](../05-poc-plan.md)。
+
 [独立 PoC の実行手順](../../../../poc/phase0/README.md)・[優先 PoC](../05-poc-plan.md)・[開発者判断](../07-architecture-decisions.md)・[実機と統合の手順](windows-and-integration.md)・[実測と上流調査](observations.md)
 
 Pass は記載の fixture・版・合否条件で観測した結果。Pending は一部実装、一部観測または未実行。Blocked は環境・依存条件で停止。Fail は観測した契約違反。N/A は方式の適用範囲外。未確定の性能閾値は設定しない。開発者の技術選定は保留。

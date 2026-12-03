@@ -24,7 +24,7 @@ Native UI First の適用例：プロパティ、Open With、ファイルアイ�
 
 ## 暫定計画
 
-[ROADMAP.md](ROADMAP.md) は暫定計画。採否と設計原則、および Epic 01・02 の機能仕様19項目、Epic 03 の機能仕様18項目、Epic 05 の機能仕様25項目（サイドペイン・ポップアップ両対応を含む）、Epic 07 の機能仕様25項目、Epic 04 の機能仕様25項目、Epic 06 の機能仕様26項目（コマンド別 UI・クエリ構文のみを含む）、Epic 08 の機能仕様30項目、Epic 09 の機能仕様32項目は確定済み（全9 Epic・計200項目）。各 Epic 内の確定事項・暫定詳細・未決事項を区別する。横断レビューで D-01〜D-09 を確定し、各 Epic・共通契約・受入条件に反映した。Phase 0 は Neovim のペイン単位を採用し、GUI と Operation Host を追加検証する。[方式判断と結果](architecture/README.md) 実装方式、詳細 UI、評価の数値目標、リリース順は設計・測定で決める。古い Epic の既存実装に関する記述は再利用候補であり、本 README の再設計原則を優先する。 [横断レビュー](review/README.md) [共通契約](review/02-cross-cutting-contracts.md) [横断受入条件](review/05-acceptance-test-gaps.md) [既存ワークフロー](review/08-existing-workflows.md)
+[ROADMAP.md](ROADMAP.md) は暫定計画。採否と設計原則、および Epic 01・02 の機能仕様19項目、Epic 03 の機能仕様18項目、Epic 05 の機能仕様25項目（サイドペイン・ポップアップ両対応を含む）、Epic 07 の機能仕様25項目、Epic 04 の機能仕様25項目、Epic 06 の機能仕様26項目（コマンド別 UI・クエリ構文のみを含む）、Epic 08 の機能仕様30項目、Epic 09 の機能仕様32項目は確定済み（全9 Epic・計200項目）。各 Epic 内の確定事項・暫定詳細・未決事項を区別する。横断レビューで D-01〜D-09 を確定し、各 Epic・共通契約・受入条件に反映した。GPUI、ペイン単位の Neovim、独立した Operation Host を正式採用した。[方式判断と結果](architecture/README.md) 実装方式、詳細 UI、評価の数値目標、リリース順は設計・測定で決める。古い Epic の既存実装に関する記述は再利用候補であり、本 README の再設計原則を優先する。 [横断レビュー](review/README.md) [共通契約](review/02-cross-cutting-contracts.md) [横断受入条件](review/05-acceptance-test-gaps.md) [既存ワークフロー](review/08-existing-workflows.md)
 
 - [Epic 01: File Operation Reliability](epics/01-file-operation-reliability.md)
 - [Epic 02: Job Management](epics/02-job-management.md)

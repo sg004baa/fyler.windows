@@ -1,16 +1,18 @@
 # 方式判断と開発者決定
 
-初回方針は設計改訂 2855ac0、初回 PoC の証拠は 1068313 に記録した。f06dd06 の egui とタブ共有の組合せはレビュー前の提案。第2ラウンドの判断は開発者の追記コメントによる。[レビュー決定](https://github.com/sg004baa/fyler.windows/issues/103#issuecomment-7362729068)・[初回の検証表](poc-results/README.md)・[第2ラウンドの検証表](poc-results/round2/README.md)
+[最終開発者決定](https://github.com/sg004baa/fyler.windows/issues/103#issuecomment-7378439602) で主要方式の選定を完了した。Phase 0 全体の品質・統合完了と製品着手の承認は開発者に残る。
 
-| 決定 | 初回比較 | 初回 PoC 後の決定・状態 |
-| --- | --- | --- |
-| AD-01 | B／egui と未改変 GPUI | B／段階的に追加検証。採用保留。WSL/MSVC release を通過した候補の必須機能を照合し、性能・保守・移行費を評価 |
-| AD-02 | E／最大2ペインでタブ共有、またはペイン単位 | A／ペイン単位を正式採用。共有方式の比較を終了し、未完了の N 項目は採用方式の検証へ引き継ぐ |
-| AD-03 | D／A 同一プロセスと C 操作管理のみ分離 | B／Rust/Windows の C を第一候補として限定追加検証。採用保留。A は内部通信・性能対照および代替 |
+| 判断 | 初回比較 | 初回 PoC 後 | 第2ラウンド後の正式採用 |
+| --- | --- | --- | --- |
+| AD-01 | B　egui / 上流 GPUI | B　MSVC release と実機を追加検証 | A　GPUI。Windows 描画・終了と shader 再利用が成立。Entity と Flexbox を窓・配置に使う |
+| AD-02 | E　タブ共有 / ペイン単位 | A　ペイン単位 | A 維持。独立した編集状態と障害隔離を優先 |
+| AD-03 | D　同居 A / 管理のみ分離 C | B　分離を優先して追加検証 | A　Operation Host 分離（初回候補 C）。直接 Pipe と GUI 異常終了後の独立生存を fixture で確認 |
+
+GPUI は未改変上流 `0f03b8cc58d15bcf617489822fa5840832258e06` の gpui/gpui_windows と lockfile を固定する。更新時は推移依存の通知を確認し、同じ SHA の HLSL/include と指定 SDK の fxc で shaders_bytes.rs を再生成してハッシュを照合する。通常の WSL ビルドでは保存済み生成物を GPUI_SHADERS_BYTES に指定する。debug の HLSL 実行時パス問題が残るため、まず release にデバッグ情報を付けて実機起動を確認する。[再現手順](../../../poc/phase0/gui-round2-gpui/README.md)・[生成記録](poc-results/round2/evidence/shaders-metadata.json)
 
 初回の50タブ全分割ではタブ共有／ペインの private bytes は 239.8／475.6 MB、逐次起動は 8.05／15.70 秒。3行 fixture のほぼ単回測定のため製品予算には使わない。タブ共有の直接切替では保留中の operator と別ペインへの入力が結合して誤編集した。guarded_switch は切替要求を抑制した限定試験。独立ペインでは同じ試験で誤編集がなく、強制終了後も兄弟エンジンが生存した。GUI 非同期性、Dirty・Undo の復旧は引き続き検証する。[初回の実測](poc-results/observations.md)
 
-Operation Host の初回観測は Node.js の継承 IPC によるもので、再接続後の resume で既承認操作を再開した。GUI 不在時の実操作、認証済み直接再接続、旧主体停止後の照合・引継ぎ、Shell UI を採用前に検証する。操作別の Shell／独自実行と SQLite メタデータ＋退避ファイルは引き続き PoC の第一候補。[操作エンジン](02-operation-engine.md)・[永続化](03-persistence-and-recovery.md)
+第2ラウンドの Host は35 fixture 条件が成立。10採用条件の内訳は限定 Pass 4、Pending 6。製品起動、実行中取消、Shell UI 所有、退避と再接続を製品で検証する。[初回比較](poc-results/README.md)・[第2ラウンドの判定](poc-results/round2/README.md)・[実装への引継ぎ](05-poc-plan.md)
 
 ## 確定仕様と検証の対応
 
@@ -31,7 +33,7 @@ Operation Host の初回観測は Node.js の継承 IPC によるもので、再
 
 ## 開発者に戻す判断
 
-1. G・M と関連 P の結果を基に AD-01/03 の採用を個別に判断する。必須契約の未達や環境 Blocked は証拠・代替・再試験条件を添えて開発者へ返す。採用済みの AD-02 は N の残存受入条件を検証する。
+1. 未達の必須契約に依存する変更経路は無効にし、再現条件と対策を開発者に戻す。
 2. P-02/P-05 後に、識別子の強さ、再解決の残余時間、障害時の実体一覧を媒体・操作別に見て D-02 の許容条件を承認する。ごみ箱の対象指定が成立しなければ P-03 の結果と対象制限案を返す。内部直接操作は別判断。
 3. P-10/P-09 後に、障害点別の最終回復版・必要容量・資産競合と配布時の残存物から保存方式、チェックポイント頻度、解決済み履歴上限を選ぶ。
 4. Q05 基準と各 PoC の競合時実測後に、対応機器・待機上限・応答と資源の予算を決める。不成立なら再現条件、失った契約、代替経路と再試験結果を添える。Epic 着手や仕様改訂はこのレビューの外で決定する。

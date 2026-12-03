@@ -11,7 +11,7 @@
 
 [Microsoft IFileOperation](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifileoperation)・[進捗 sink](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifileoperationprogresssink)・[Arke の標準経路と独自経路](../../research/arke/03-windows-integration.md)・[現行 apply](../../../crates/fyler-fsops/src/apply.rs)。独自部分は fyler の許諾で実装し、Windows 組込み COM を呼ぶ。windows-rs は MIT / Apache-2.0。OS の Shell DLL を同梱する必要はない。[配布調査](../../research/arke/10-license.md)
 
-操作別併用を PoC の第一候補とする。AD-03 の追加検証は別プロセスの Operation Host と実 IFileOperation を優先し、代替 A は内部通信・性能の最小対照に使う。どちらも委譲先の実停止まで所有権を保持する。[管理主体の境界](04-system-architecture.md)
+操作別の Shell／独自実行は第一候補。Operation Host が承認・排他・結果を所有し、Executor に長時間処理を委譲する。実行中も状態照会・取消・終了要求を受ける。[管理主体の境界](04-system-architecture.md)
 
 ## 実変更の契約
 

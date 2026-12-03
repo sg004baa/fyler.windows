@@ -1,20 +1,10 @@
 # GUI・Neovim・編集射影
 
-Explorer を実ファイルの受け渡し、標準ダイアログ、IME の位置・フォーカスの対照にする。Vim の範囲編集は同一の Neovim 入力列を両 GUI に流して比較する。現行の [入力](../../../crates/fyler-gui/src/input.rs)・[RPC](../../../crates/fyler-engine-nvim/src/engine.rs) を起点にする。
+## 表示と入力
 
-| 判断軸 | egui / eframe 0.35 を継続 | 上流 GPUI で表示層を再実装 |
-| --- | --- | --- |
-| redraw・入力 | 既存の変換と描画を使える。viewport ごとの入力所有を追加 | Window と要素に入力を割り当て、grid・RPC アダプターを新設。Arke の一覧操作だけでは Vim 編集の証拠にならない |
-| 日本語 IME | IME イベントとカーソル矩形を変換。Insert・Replace・コマンドラインの DPI 跨ぎを再検証 | テキスト入力インターフェースに編集範囲と bounds を返す。候補の HWND・座標・確定順を実機確認 |
-| 実ファイル・標準 UI | viewport の HWND と OLE 登録を対にする。ドロップ通知だけでは送出・移動結果まで扱えない | 上流 Windows backend の HWND・OLE フック共存を検証。二重登録を避けられない場合は候補から外す |
-| 窓・性能 | UI スレッドで全窓を駆動し、可視範囲だけ描画。巨大一覧の再レイアウト・非表示窓の再描画を測る | 窓別 view と可視行リストを構築。起動・GPU・アイドル・大量更新を同条件で測る。優位性は未確認 |
-| 開発・配布 | Windows 配布経路と CI がある。GNU 向け静的検査と WSL 上での最終リンクは別判定 | 上流版を固定し、Windows SDK・シェーダー・ネイティブ依存を含むクリーンビルドを検証。独自パッチの維持費が選定に響く |
+GPUI の Entity と Flexbox で窓・ペインごとに表示とフォーカスを管理する。RPC と Grid Model は GUI 非依存に保ち、可視セルを専用 Element で描く。PoC の共有 View は製品に引き継がない。依存と shader の固定条件は [決定記録](07-architecture-decisions.md) を参照。
 
-Arke は gpui-pre と gpui-pre-windows 0.3.11 をローカルパッチしている。PoC は未改変の上流を固定し、追加で必要な差分を入力・OLE・描画別に記録する。上流 GPUI は Apache-2.0、egui は MIT / Apache-2.0。実際に配る版の通知・推移依存を照合する。既存の nvim-rs 0.9.2 は LGPL の結合・再結合条件を確認し、成立しない場合は公開 Msgpack-RPC 仕様による独立クライアントを比較。Neovim バイナリ・フォントの通知も別に保持する。[GPUI 上流](https://github.com/zed-industries/zed/tree/main/crates/gpui)・[依存版と配布条件](../../research/arke/10-license.md)・[現行 CI](../../../.github/workflows/ci.yml)
-
-## 所有と入力
-
-AD-01=B（初回 PoC 後、採用保留）。egui 0.35.0 と Zed #67693 を含む未改変の上流 GPUI で、WSL → cargo-xwin → Windows MSVC release のリンク・起動・描画・終了を先に確認する。以後は同一の Neovim、入力、fixture、負荷を使用する。Arke の独自パッチは上流との差を調べ、必要な HWND/OLE 連携は独立した Win32 層で試す。W06 の仮想ファイル受信は保留。
+Windows 連携は HWND ごとに所有する。IME の置換範囲と caret の実座標を返し、通常キーと確定イベントの二重送出を検査する。MS-IME と CorvusSKK の Insert・Replace・cmdline、かな／ASCII、Esc、異 DPI 間移動を試す。OLE は既存 DropTarget との登録競合、popup は狭幅時の focus/capture を確認する。W06 仮想ファイル受信は保留。[配布依存の確認事項](../../research/arke/10-license.md)
 
 AD-02=A（正式採用）。安定した Pane ID ごとに独立した Neovim プロセス、RPC、buffer、モード、編集 Undo、レジスタ、マクロを持つ。Window/Tab/Pane は fyler、編集は Neovim、実ファイル操作・グローバル Undo・復旧は操作管理主体が所有する。窓間移動でも同じ Pane ID とエンジンを維持する。
 

@@ -4,7 +4,7 @@
 
 | Phase | 主な対象 | 開始条件 | 完了条件 |
 | --- | --- | --- | --- |
-| 0 Foundation | Q02・Q03・Q05、D-01〜D-09、優先 PoC、Epic 07 の表示・入力の骨格 | スコープと D-01〜D-09 の確定・反映。今回充足 | 対象・承認・結果・停止、所有権・永続化、編集射影、Shell/IPC の境界を定義。現行値と優先 PoC の結果を記録し、Vim/IME/実ファイル連携を含む方式比較を行う |
+| 0 Foundation | Q02・Q03・Q05、D-01〜D-09、優先 PoC、Epic 07 の表示・入力の骨格 | スコープと D-01〜D-09 の確定・反映。今回充足 | 対象・承認・結果・停止、所有権・永続化、編集射影、Shell/IPC の境界を定義。現行値と優先 PoC の結果を記録し、Vim/IME/実ファイル連携を含む採用方式の統合条件を確認する |
 | 1 Reliable Core | Epic 01・02、06・07 の編集、08 の媒体・停止境界 | 共通の編集・承認・媒体・操作結果・復旧契約と受入条件が揃う | Dirty 保存から部分成功・停止・再起動後の復旧・undo まで通し、記録不能時の変更拒否を確認する |
 | 2 Native Integration | Epic 03・08、04 の登録・復元 | 操作基盤への接続条件、標準 UI と Shell 隔離の役割、ストレージ同一性・停止の根拠を確認 | 管理変更と外部操作の区別、外部変更の再同期、USB/UNC の切断・取り出しが合格する。登録復元は検証した対応範囲を明示する |
 | 3 Everyday Productivity | Epic 05・06・09 | 表示・入力の骨格、権限・鮮度、管理ジョブ、Shell・ストレージの関連契約を利用できる | プレビュー・索引のアクセスと鮮度、ZIP の公開・部分成功、ごみ箱の固定集合を横断で検証する |
@@ -29,4 +29,4 @@
 
 ## 実装前の進め方
 
-D-01〜D-09 の開発者判断は反映済み。Phase 0 は AD-02=A（ペイン単位の Neovim）を採用し、AD-01=B と AD-03=B の追加成立性検証を開発者レビューへ戻す。候補決定後に統合 PoC を行う。[方式判断と結果](architecture/README.md) Explorer・Arke・現行コードを比較し、合意済みの保証を満たす構成と対象環境を確認してから、詳細設計・実装計画へ進む。成立しない契約や機能廃止は開発者へ戻す。 [開発者決定](review/07-developer-decisions.md) [全体設計](review/03-architecture-questions.md) [PoC](review/04-poc-candidates.md) [横断受入](review/05-acceptance-test-gaps.md) [依存と到達条件](review/06-roadmap-review.md)
+D-01〜D-09 の開発者判断は反映済み。GPUI、ペイン単位の Neovim、独立した Operation Host を正式採用した。 次は生成 fixture の改名を保存・再同期まで通す。[作業単位と受入条件](architecture/05-poc-plan.md) 成立しない契約や機能廃止は開発者へ戻す。 [開発者決定](review/07-developer-decisions.md) [全体設計](review/03-architecture-questions.md) [PoC](review/04-poc-candidates.md) [横断受入](review/05-acceptance-test-gaps.md) [依存と到達条件](review/06-roadmap-review.md)

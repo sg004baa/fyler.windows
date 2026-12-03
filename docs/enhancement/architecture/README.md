@@ -1,6 +1,6 @@
-# Phase 0　全体アーキテクチャ案
+# Phase 0　全体アーキテクチャ
 
-[初回 PoC 後の開発者レビュー](https://github.com/sg004baa/fyler.windows/issues/103#issuecomment-7362729068) で AD-02（ペイン単位の Neovim）を正式採用した。AD-01 は egui 0.35.0 と更新版の未改変 GPUI の段階比較、AD-03 は Operation Host 分離を第一候補とする限定追加検証を経て判断する。[決定記録](07-architecture-decisions.md)・[初回の検証表](poc-results/README.md)・[追加検証](poc-results/round2/README.md)
+GPUI、ペイン単位の Neovim、独立した Operation Host を正式採用した。 [決定の経緯](07-architecture-decisions.md)・[実装順と最初の保存試験](05-poc-plan.md)
 
 | 読みたい事項 | 設計と検証の入口 |
 | --- | --- |
@@ -8,7 +8,7 @@
 | A-01・A-02　何を変更し、何が終わったといえるか | [操作エンジン](02-operation-engine.md) |
 | A-06　異常終了後に何を信頼できるか | [永続化・復旧](03-persistence-and-recovery.md) |
 | A-05・A-07・A-08・A-09　所有者、非同期処理、Windows 境界 | [全体構成とシーケンス](04-system-architecture.md) |
-| 候補を落とせる最小の実験 | [優先 PoC 計画](05-poc-plan.md) |
+| 製品基盤の作業単位と受入条件 | [実装・検証計画](05-poc-plan.md) |
 | A-10　基準値、劣化、資源枯渇の判定 | [計測手順](06-baseline-and-performance.md) |
 | 採用条件、代替と開発者判断 | [判断表](07-architecture-decisions.md) |
 

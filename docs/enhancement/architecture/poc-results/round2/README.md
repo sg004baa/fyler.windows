@@ -1,5 +1,7 @@
 # Issue #103 第2ラウンド
 
+この表は試験時点の記録。[最終決定](../../07-architecture-decisions.md)・[残る試験の実施先](../../05-poc-plan.md)。
+
 初回の比較表・コード・生ログは [初回結果](../README.md) とコミット 1068313 に記録。第2ラウンドの判断は [開発者レビュー](../../07-architecture-decisions.md) に従う。初回の限定 Pass は当時の fixture と条件に適用する。
 
 [実行結果と環境・ハッシュ](observations.md)・[実機手順](windows.md)・[生ログ](evidence/)

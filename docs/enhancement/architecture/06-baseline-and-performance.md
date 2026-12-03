@@ -4,11 +4,11 @@
 
 Windows build 26300、Ryzen 7 5825U。現行 Scoop 配布 v0.2.1 同梱 Neovim v0.12.4 の headless 起動から終了までを PowerShell の Stopwatch で計測した。SHA-256 は C969282BBBB92A5F3001499D1037887B6EB38B6D7269DF9D04113884E294E14C。引数は `--clean --headless -i NONE -c 'qa!'`。初回 327 ms、続く10回は 131, 132, 132, 145, 129, 131, 136, 136, 127, 130 ms（中央値 131.5 ms）。初回の OS キャッシュ状態は不明。これは子プロセス往復の参考値で、RPC 接続・描画・ファイル列挙を含まない。
 
-指定コミット 87e0384 の release 実行物は checkout 内に見つからず、インストール済み版とは Cargo.lock が異なる。fyler 本体の冷温起動、操作可能フレーム、巨大一覧、低速 I/O、競合、CPU・メモリ・ハンドルは未測定。製品の基準値と閾値は、次の Windows 対話試験を両候補の前に実施して決める。
+指定コミット 87e0384 の release 実行物は checkout 内に見つからず、インストール済み版とは Cargo.lock が異なる。fyler 本体の冷温起動、操作可能フレーム、巨大一覧、低速 I/O、競合、CPU・メモリ・ハンドルは未測定。製品の基準値と閾値は、次の Windows 対話試験を製品基盤上で実施して決める。
 
 ## 再現手順
 
-G は列挙・可視行レイアウト・paint・present・入力から実表示、N は子起動・RPC・初編集、M は ready・受付・実停止・結果の永続化を分ける。追加比較は WSL cargo-xwin の release MSVC link と実 Windows 起動を先に確認する。G の表示・非表示・最小化を各60秒、窓1/2/5で WPR/ETW と資源採取を行い、present・VSync・wake・GPU を照合する。Rust の IPC と内部通信対照は応答・操作・資源を同条件で計測する。[初回計測](poc-results/README.md)・[追加検証](poc-results/round2/README.md)
+G は列挙・可視行レイアウト・paint・present・入力から実表示、N は子起動・RPC・初編集、M は ready・受付・実停止・結果の永続化を分ける。1窓 Private Bytes は egui/wgpu 327.30 MB、GPUI 39.17 MB（単回・並行、GPU/子プロセス除外）。10万件 callback は行構築の前後で観測点が異なる。いずれも製品の操作可能時刻や資源予算には使わない。製品では表示・非表示・最小化を1/2/5窓で採り、同じ入力から present までと子を含む資源を測る。[初回計測](poc-results/README.md)・[追加検証](poc-results/round2/README.md)
 
 1. 専用 Windows アカウントに Rust、MSVC と SDK、指定版 Neovim を用意する。下記をリポジトリのルートで実行。計測物は OneDrive の外の専用ローカル領域へ置く。OS build、CPU/RAM/GPU・ドライバ、媒体/FS・SMB 条件、モニター DPI/Hz、IME、電源モード、ウイルス対策、Git SHA・lockfile・実行物ハッシュを結果に添える。
 2. 同じ名前・深さ・サイズ・件数の fixture を全候補に使う。小規模は 100 件、巨大一覧は単一ディレクトリ 10 万件、索引は階層化した 10万／100万／500万件。連番の空ファイル、別の固定サイズ転送ファイル、日本語名、深い枝を混ぜて manifest に記録。冷・温の索引は別プロファイル。初期生成時間を除外する。
@@ -39,7 +39,7 @@ $p = Start-Process -FilePath $exe -ArgumentList ('"' + $fixture.FullName + '"') 
 wpr -stop "$bench/run.etl"
 ```
 
-上は初回の小規模 fixture と親プロセス採取の例。各試行で出力名を変え、子プロセスも同じ間隔で採る。WPR の権限は収録側だけに付与し、fyler は通常ユーザーで起動する。Neovim を PATH または配布と同じ配置で解決できることを事前確認する。WSL では MinGW リンカーとターゲットを用意し、各候補で cargo build --locked --target x86_64-pc-windows-gnu を実施。生成物の Windows 実行を別記し、WSL 内の時間は実機値に混ぜない。
+上は初回の小規模 fixture と親プロセス採取の例。各試行で出力名を変え、子プロセスも同じ間隔で採る。WPR の権限は収録側だけに付与し、fyler は通常ユーザーで起動する。Neovim を PATH または配布と同じ配置で解決できることを事前確認する。製品は WSL の cargo-xwin と x86_64-pc-windows-msvc でビルドし、実行時の値は Windows で取得する。
 
 | 試験 | 比較する負荷と測定点 | 判定に使う観測 |
 | --- | --- | --- |
