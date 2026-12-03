@@ -22,6 +22,25 @@
 
 IPC 契約と操作ドメインは core、Client と起動は app、実行器と Windows Shell アダプターは fsops 側のモジュールから始める。依存は GUI → Client → 共通契約 ← Host → journal/実行器。読取・検索・Preview の結果は GUI に戻し、ファイル変更は Host に送る。PoC は fixture と観測方法の参照用とする。
 
+### 改名 fixture の起動と確認
+
+Windows x64 の試験用ビルドでは `gpui-fixture` を有効にする。WSL からリンクする場合は、[第2ラウンドの手順](../../../poc/phase0/gui-round2-gpui/README.md)で得た `shaders_bytes.rs` の SHA-256 を確認してから、リポジトリのルートで次を実行する。使用する LLD が `mt.exe` を求める場合は、LLVM の `llvm-mt` を指す `mt.exe` をビルド時の PATH に追加する。
+
+```sh
+GPUI_SHADERS_BYTES=/absolute/path/shaders_bytes.rs \
+  cargo xwin build --release --locked --target x86_64-pc-windows-msvc \
+  -p fyler-app --features gpui-fixture
+```
+
+Windows の試験ユーザーで、`fyler.exe --rename-fixture` を実行する。必要に応じて `FYLER_NVIM_EXE` に検証する Neovim の絶対パスを設定する。初回は Local AppData の `fyler-issue104-fixture-v1` に `a.txt` と試験用記録を作る。
+
+1. Files ペインで `0farb` を入力して `b.txt` に編集し、`:w` を実行する。承認前はディスクに `a.txt` があり、`b.txt` は作成されていない。
+2. F6 で Scratch に移って編集し、F6 で Files に戻る。Esc で承認を取り消せば、Files の編集は Dirty のまま残る。
+3. もう一度 `:w` を実行して Enter で承認する。Files が Clean になり、ディスクには同じ実体の `b.txt` が存在する。
+4. ウィンドウを閉じて起動し直す。`Undo confirmed rename` を選んで承認すると、同じ実体が `a.txt` に戻る。
+
+試験で変更する対象はこの一件と試験用記録に限る。試験を終えたらウィンドウを閉じ、必要なら作成された専用ディレクトリを退避する。異常終了後に画面が `Recovery required` になった場合は、専用ディレクトリと記録を保全する。Explorer 連携やインストールを含む受入は後続段階で行う。
+
 ## 試験の引継ぎ
 
 各 ID の証拠・現判定・個別の合格条件は [第2ラウンドの検証表](poc-results/round2/README.md) を参照。G-12 は Pass、M-07 は fixture 限定 Pass、他の G/N/M は Pending。Stage 1〜3 の合格は上の一件の範囲に限る。

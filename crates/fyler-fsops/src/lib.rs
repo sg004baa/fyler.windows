@@ -21,6 +21,8 @@ pub mod drag;
 pub mod drives;
 pub mod extract;
 pub mod gitstatus;
+#[cfg(windows)]
+pub mod host_pipe;
 pub mod identity;
 pub mod info;
 pub mod known_folders;

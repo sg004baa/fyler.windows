@@ -9,3 +9,4 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
+serde = { version = "1", features = ["derive"] }

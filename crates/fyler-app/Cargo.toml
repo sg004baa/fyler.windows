@@ -10,6 +10,9 @@ publish.workspace = true
 name = "fyler"
 path = "src/main.rs"
 
+[features]
+gpui-fixture = ["dep:gpui", "dep:gpui_windows", "dep:serde", "dep:serde_json"]
+
 [dependencies]
 fyler-core.workspace = true
 fyler-pipeline.workspace = true
@@ -23,6 +26,12 @@ toml.workspace = true
 # rustls(既定feature)はringのCコンパイルを要求しCIのwindows-gnuクロスclippyが割れるため使わない。
 ureq = { version = "3.3.0", default-features = false, features = ["native-tls"] }
 nucleo-matcher = "0.3.1"
+
+[target.'cfg(all(windows, target_env = "msvc"))'.dependencies]
+gpui = { version = "=0.2.2", git = "https://github.com/zed-industries/zed.git", rev = "0f03b8cc58d15bcf617489822fa5840832258e06", default-features = false, optional = true }
+gpui_windows = { git = "https://github.com/zed-industries/zed.git", rev = "0f03b8cc58d15bcf617489822fa5840832258e06", default-features = false, optional = true }
+serde = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
 
 [build-dependencies]
 embed-manifest = "1.5"

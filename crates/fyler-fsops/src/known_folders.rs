@@ -24,15 +24,27 @@ pub fn downloads_dir() -> Option<&'static Path> {
 
 #[cfg(windows)]
 fn resolve_downloads_dir() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::FOLDERID_Downloads;
+    resolve_known_folder(&FOLDERID_Downloads)
+}
+
+#[cfg(windows)]
+pub fn local_app_data() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::FOLDERID_LocalAppData;
+    resolve_known_folder(&FOLDERID_LocalAppData)
+}
+
+#[cfg(windows)]
+fn resolve_known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStringExt;
 
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
     // SAFETY: `SHGetKnownFolderPath`はCoTaskMemで確保したNUL終端UTF-16文字列を`PWSTR`で返す。
     // `htoken = None`は現在のユーザーを意味する。
-    let pwstr = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) }.ok()?;
+    let pwstr = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
     if pwstr.0.is_null() {
         return None;
     }

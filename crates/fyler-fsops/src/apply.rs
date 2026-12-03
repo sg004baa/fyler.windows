@@ -22,6 +22,9 @@ use fyler_core::tree::EntryKind;
 use crate::classify::MoveClass;
 use crate::undo::UndoRecorder;
 
+#[cfg(windows)]
+pub mod fixture_rename;
+
 #[derive(Debug)]
 pub(crate) struct OpFailure {
     pub(crate) error: anyhow::Error,

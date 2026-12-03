@@ -10,12 +10,25 @@ use crate::tree::EntryKind;
 /// Windowsでは `VolumeSerialNumber` と `FILE_ID_INFO` の128bit ID、unixでは
 /// `dev` と `ino` を格納する。同じファイル実体が同一ボリューム内でrenameされても
 /// 変わらないことをundoのstale検知に使う。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileIdentity {
     /// ファイルシステム上のボリューム識別子。
     pub volume: u64,
     /// ボリューム内でのファイル実体識別子。
+    #[serde(with = "file_id_bytes")]
     pub file: u128,
+}
+
+mod file_id_bytes {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(id: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+        id.to_le_bytes().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
+        <[u8; 16]>::deserialize(deserializer).map(u128::from_le_bytes)
+    }
 }
 
 /// 内容を読まずに採取する属性fingerprint。

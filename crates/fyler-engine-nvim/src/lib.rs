@@ -10,6 +10,7 @@
 //! `rpc` モジュールに薄く隔離し、バージョンは固定する(Cargo.tomlで `=0.9.2`)。
 
 pub mod engine;
+pub mod grid;
 pub mod guard;
 pub mod spawn;
 pub mod translate;

@@ -18,6 +18,62 @@ static NVIM_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
+async fn commit_lock_checks_the_live_revision_and_leaves_the_other_pane_editable()
+-> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let config = NvimConfig::new(nvim_exe, std::env::current_dir()?);
+    let (files, mut events) = NvimEngine::start_with_grid(config.clone(), 38, 8).await?;
+    let (scratch, _scratch_events) = NvimEngine::start_with_grid(config, 38, 8).await?;
+    files.set_initial_lines(vec![EditorLine::new("/001 a.txt")])?;
+    scratch.set_initial_lines(vec![EditorLine::new("/001 scratch")])?;
+    wait_for(&files, |line| line == "/001 a.txt").await?;
+    wait_for(&scratch, |line| line == "/001 scratch").await?;
+
+    let initial_tick = files.snapshot().changedtick;
+    for key in ['0', 'f', 'a', 'r', 'b', ':', 'w'] {
+        files.send(key_command(Key::Char(key)))?;
+    }
+    files.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::CommitRequested { lines, .. } if lines[0].text.as_ref() == "/001 b.txt")
+    }).await?;
+    let changedtick = files.snapshot().changedtick;
+    assert!(!files.lock_for_commit(initial_tick).await?);
+    assert!(files.lock_for_commit(changedtick).await?);
+
+    scratch.send(key_command(Key::Char('A')))?;
+    scratch.send(key_command(Key::Char('x')))?;
+    scratch.send(key_command(Key::Esc))?;
+    wait_for(&scratch, |line| line == "/001 scratchx").await?;
+    assert_eq!(files.snapshot().lines[0].text.as_ref(), "/001 b.txt");
+    for (engine, expected) in [(&files, "b.txt"), (&scratch, "scratchx")] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let grid = engine.grid();
+                if grid.frame > 0
+                    && grid.rows[0]
+                        .iter()
+                        .map(|cell| cell.text.as_ref())
+                        .collect::<String>()
+                        .starts_with(expected)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("visible grid did not show {expected}"))?;
+    }
+    files.send(EditorCommand::SetModifiable(true))?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
 async fn spawn_attach_and_edit_updates_snapshot() -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;
     let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")

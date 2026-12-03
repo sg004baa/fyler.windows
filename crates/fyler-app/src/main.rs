@@ -10,8 +10,12 @@ mod config;
 mod drag_flow;
 mod extract_flow;
 mod feedback;
+#[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
+mod fixture_window;
 mod import_flow;
 mod nvim_locate;
+#[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
+mod operation_host;
 mod pane_runtime;
 mod picker;
 mod queue_stats;
@@ -254,6 +258,16 @@ fn default_root() -> anyhow::Result<PathBuf> {
 }
 
 fn main() {
+    #[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--internal-fixture-host"))
+    {
+        if let Err(error) = operation_host::run() {
+            let _ = write_startup_error_log(&error);
+            std::process::exit(1);
+        }
+        return;
+    }
     // `windows_subsystem = "windows"` によりコンソールが無いため、`run` が
     // GUI起動前に返す早期エラー(nvim未検出・scan失敗等)は放置すると無音で
     // 終了してしまう。ネイティブダイアログとログファイルで必ず可視化する。
@@ -289,6 +303,14 @@ fn write_startup_error_log(error: &anyhow::Error) -> Option<PathBuf> {
 }
 
 fn run() -> anyhow::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--rename-fixture")) {
+        #[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
+        return fixture_window::run();
+        #[cfg(not(all(windows, target_env = "msvc", feature = "gpui-fixture")))]
+        anyhow::bail!(
+            "The rename fixture requires a Windows MSVC build with the gpui-fixture feature"
+        );
+    }
     pane_runtime::run()
 }
 

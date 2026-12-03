@@ -15,15 +15,12 @@ pub fn capture_identity(path: &Path) -> anyhow::Result<FileIdentity> {
 
 #[cfg(windows)]
 fn capture_identity_impl(path: &Path) -> anyhow::Result<FileIdentity> {
-    use std::ffi::c_void;
-    use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
-        GetFileInformationByHandleEx, OPEN_EXISTING,
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows::core::PCWSTR;
 
@@ -54,10 +51,22 @@ fn capture_identity_impl(path: &Path) -> anyhow::Result<FileIdentity> {
     }?;
     let handle = OwnedHandle(handle);
 
+    capture_handle_identity(handle.0)
+}
+
+#[cfg(windows)]
+pub(crate) fn capture_handle_identity(
+    handle: windows::Win32::Foundation::HANDLE,
+) -> anyhow::Result<FileIdentity> {
+    use std::{ffi::c_void, mem::size_of};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
     let mut info = FILE_ID_INFO::default();
     unsafe {
         GetFileInformationByHandleEx(
-            handle.0,
+            handle,
             FileIdInfo,
             (&raw mut info).cast::<c_void>(),
             size_of::<FILE_ID_INFO>() as u32,

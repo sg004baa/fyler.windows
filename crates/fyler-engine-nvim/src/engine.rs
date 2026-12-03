@@ -16,8 +16,9 @@ use nvim_rs::create::tokio::new_child_cmd;
 use nvim_rs::{Buffer, Handler, Neovim, UiAttachOptions};
 use rmpv::Value;
 use tokio::process::{ChildStdin, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
+use crate::grid::Grid;
 use crate::guard;
 use crate::spawn::{NVIM_ARGS, NvimConfig};
 use crate::translate;
@@ -48,6 +49,10 @@ impl Handler for NvimHandler {
 enum EngineCommand {
     Editor(EditorCommand),
     SetInitialLines(Vec<EditorLine>),
+    LockForCommit {
+        changedtick: u64,
+        reply: oneshot::Sender<anyhow::Result<bool>>,
+    },
 }
 
 /// `EditorEngine` のNeovim実装。
@@ -57,6 +62,7 @@ enum EngineCommand {
 /// - snapshotは [`ArcSwap`] で原子的に差し替える(GUIはロックなしで読む)
 pub struct NvimEngine {
     snapshot: Arc<ArcSwap<EditorSnapshot>>,
+    grid: Arc<ArcSwap<Grid>>,
     snapshot_notice: Arc<AtomicBool>,
     cmd_tx: mpsc::UnboundedSender<EngineCommand>,
 }
@@ -78,6 +84,31 @@ impl EditorEngine for NvimEngine {
 }
 
 impl NvimEngine {
+    pub fn grid(&self) -> Arc<Grid> {
+        self.grid.load_full()
+    }
+
+    pub async fn start_with_grid(
+        config: NvimConfig,
+        columns: i64,
+        rows: i64,
+    ) -> anyhow::Result<(Arc<Self>, mpsc::UnboundedReceiver<EditorEvent>)> {
+        anyhow::ensure!(
+            (12..=512).contains(&columns) && (4..=256).contains(&rows),
+            "unsupported Neovim grid size"
+        );
+        Self::start_inner(config, Some((columns, rows))).await
+    }
+
+    /// Queue the lock behind earlier input and verify the live buffer revision.
+    pub async fn lock_for_commit(&self, changedtick: u64) -> anyhow::Result<bool> {
+        let (reply, result) = oneshot::channel();
+        self.cmd_tx
+            .send(EngineCommand::LockForCommit { changedtick, reply })
+            .map_err(|_| anyhow::anyhow!("NvimEngine task has stopped"))?;
+        result.await?
+    }
+
     /// 初回スキャンで生成した行をバッファへ設定する。
     ///
     /// 初期投入は通常のPasteと異なり、投入後に`dirty=false`へ戻す。RPC自体は
@@ -121,6 +152,13 @@ impl NvimEngine {
     /// 戻り値: エンジン本体と、GUI/app層が受けるイベントストリーム。
     pub async fn start(
         config: NvimConfig,
+    ) -> anyhow::Result<(Arc<Self>, mpsc::UnboundedReceiver<EditorEvent>)> {
+        Self::start_inner(config, None).await
+    }
+
+    async fn start_inner(
+        config: NvimConfig,
+        grid_size: Option<(i64, i64)>,
     ) -> anyhow::Result<(Arc<Self>, mpsc::UnboundedReceiver<EditorEvent>)> {
         let (notification_tx, mut notification_rx) = mpsc::unbounded_channel();
         let handler = NvimHandler { notification_tx };
@@ -184,7 +222,16 @@ impl NvimEngine {
         // nvim-rs 0.9.2ではこのメソッド名が`messages_externa`になっている。
         ui_options.set_messages_externa(true);
         ui_options.set_popupmenu_external(true);
-        nvim.ui_attach(80, 24, &ui_options)
+        let (columns, rows) = grid_size.unwrap_or((80, 24));
+        if grid_size.is_some() {
+            ui_options.set_linegrid_external(true);
+            nvim.command(
+                r"setlocal conceallevel=2 concealcursor=nvic nowrap | set laststatus=0 noshowmode | syntax match FylerEntryId /^\/[0-9]\+ / conceal",
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("Set up grid buffer: {error}"))?;
+        }
+        nvim.ui_attach(columns, rows, &ui_options)
             .await
             .map_err(|error| anyhow::anyhow!("Failed to attach Neovim UI: {error}"))?;
 
@@ -228,10 +275,13 @@ impl NvimEngine {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let task_snapshot = Arc::clone(&shared_snapshot);
+        let grid = Arc::new(ArcSwap::from_pointee(Grid::default()));
+        let task_grid = Arc::clone(&grid);
         let snapshot_notice = Arc::new(AtomicBool::new(false));
         let task_snapshot_notice = Arc::clone(&snapshot_notice);
 
         tokio::spawn(async move {
+            let mut pending_grid = grid_size.map(|_| Grid::default());
             let mut cmdline_state = None;
             let mut snapshot_pending = false;
             // ミラーが反映済みのbuffer changedtick。全再同期(get_lines)が
@@ -343,6 +393,12 @@ impl NvimEngine {
                                 break "fyler buffer was detached from Neovim".to_owned();
                             }
                             "redraw" => {
+                                if let Some(frame) = pending_grid.as_mut()
+                                    .and_then(|grid| grid.apply(&notification.args))
+                                {
+                                    task_grid.store(Arc::new(frame));
+                                    send_snapshot_notice(&event_tx, &task_snapshot_notice);
+                                }
                                 // cmdline系イベントが来たら検索パターンが変わりうるので
                                 // snapshotを再発行する(incsearchプレビュー追従)。
                                 let outcome = handle_redraw(
@@ -804,6 +860,7 @@ impl NvimEngine {
 
         let engine = Arc::new(Self {
             snapshot: shared_snapshot,
+            grid,
             snapshot_notice,
             cmd_tx,
         });
@@ -841,6 +898,21 @@ async fn handle_command(
         }
         EngineCommand::Editor(EditorCommand::SetModifiable(value)) => {
             set_buffer_modifiable(nvim, buffer, value, "save flow").await?;
+        }
+        EngineCommand::LockForCommit { changedtick, reply } => {
+            let result = async {
+                set_buffer_modifiable(nvim, buffer, false, "confirm save").await?;
+                let tick = buffer
+                    .get_changedtick()
+                    .await
+                    .map_err(|error| anyhow::anyhow!("Read edit revision: {error}"))?;
+                Ok(tick as u64 == changedtick)
+            }
+            .await;
+            if !matches!(&result, Ok(true)) {
+                set_buffer_modifiable(nvim, buffer, true, "release stale save").await?;
+            }
+            let _ = reply.send(result);
         }
         EngineCommand::Editor(EditorCommand::RequestCommit) => {
             nvim.command("write")
