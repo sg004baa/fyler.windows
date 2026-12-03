@@ -1,0 +1,6 @@
+
+running 2 tests
+test tests::grid_updates_include_repetition_and_signed_scroll ... ok
+test tests::real_neovim_flush_uses_fixture_and_routes_input ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s

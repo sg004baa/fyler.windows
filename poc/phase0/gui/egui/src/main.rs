@@ -19,6 +19,9 @@ struct View {
     focus_editor: bool,
     smoke: bool,
     list_smoke: bool,
+    show_sidebar: bool,
+    show_preview: bool,
+    selected_file: Option<usize>,
 }
 
 fn rgb(color: u32) -> Color32 {
@@ -36,6 +39,8 @@ impl eframe::App for View {
                 self.move_tab(false, ui.ctx());
             }
             ui.menu_button("Display", |ui| {
+                ui.checkbox(&mut self.show_sidebar, "Sidebar");
+                ui.checkbox(&mut self.show_preview, "Preview");
                 if ui.button("Neovim").clicked() {
                     self.list = false;
                     ui.close();
@@ -65,7 +70,7 @@ impl eframe::App for View {
                         self.move_tab(true, ui.ctx());
                     }
                     if self.tab_in_second {
-                        self.content(ui);
+                        self.adaptive_content(ui);
                     }
                 },
             );
@@ -116,7 +121,7 @@ impl eframe::App for View {
             }
         }
         if !self.tab_in_second {
-            self.content(ui);
+            self.adaptive_content(ui);
         }
     }
 }
@@ -128,10 +133,48 @@ impl View {
         self.focus_editor = true;
         self.rendered = 0;
         println!(
-            "move_tab,second={second},pixels_per_point={}",
+            "move_tab,pane=fixture,nvim_pid={},second={second},pixels_per_point={}",
+            self.editor.pid(),
             ctx.pixels_per_point()
         );
         ctx.request_repaint();
+    }
+
+    fn adaptive_content(&mut self, ui: &mut egui::Ui) {
+        if ui.available_width() < 880.0 || self.smoke || self.list_smoke {
+            self.content(ui);
+            return;
+        }
+        let height = ui.available_height();
+        let side_width = if self.show_sidebar { 136.0 } else { 0.0 };
+        let preview_width = if self.show_preview { 180.0 } else { 0.0 };
+        let main_width = ui.available_width() - side_width - preview_width - 24.0;
+        let layout = egui::Layout::top_down(egui::Align::Min);
+        ui.horizontal_top(|ui| {
+            if self.show_sidebar {
+                ui.allocate_ui_with_layout(Vec2::new(side_width, height), layout, |ui| {
+                    if ui.selectable_label(!self.list, "Neovim").clicked() {
+                        self.list = false;
+                    }
+                    if ui.selectable_label(self.list, "Files").clicked() {
+                        self.list = true;
+                    }
+                });
+            }
+            ui.allocate_ui_with_layout(Vec2::new(main_width, height), layout, |ui| {
+                ui.set_max_width(main_width);
+                self.content(ui);
+            });
+            if self.show_preview {
+                ui.allocate_ui_with_layout(Vec2::new(preview_width, height), layout, |ui| {
+                    ui.label("Preview");
+                    if let Some(name) = self.selected_file.and_then(|index| self.entries.get(index))
+                    {
+                        ui.label(name);
+                    }
+                });
+            }
+        });
     }
 
     fn content(&mut self, ui: &mut egui::Ui) {
@@ -144,11 +187,15 @@ impl View {
                 |ui, range| {
                     observed = Some(range.clone());
                     for i in range {
-                        ui.label(
-                            egui::RichText::new(&self.entries[i])
-                                .monospace()
-                                .size(FONT_SIZE),
-                        );
+                        let name = egui::RichText::new(&self.entries[i])
+                            .monospace()
+                            .size(FONT_SIZE);
+                        if ui
+                            .selectable_label(self.selected_file == Some(i), name)
+                            .clicked()
+                        {
+                            self.selected_file = Some(i);
+                        }
                     }
                 },
             );
@@ -339,6 +386,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 focus_editor: true,
                 smoke,
                 list_smoke,
+                show_sidebar: true,
+                show_preview: true,
+                selected_file: None,
             }))
         }),
     )?;

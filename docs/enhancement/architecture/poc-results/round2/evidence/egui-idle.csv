@@ -1,0 +1,4 @@
+"exe","state","elapsedMs","cpuDeltaMs","privateBytes","workingSet","handles"
+"phase0-egui.exe","visible","60005.5755","0","327303168","354172928","713"
+"phase0-egui.exe","hidden","60014.6104","0","327237632","354144256","707"
+"phase0-egui.exe","minimized","60003.9133","0","327168000","354103296","705"

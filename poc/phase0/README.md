@@ -1,5 +1,9 @@
 # Phase 0 比較 PoC
 
+[第2ラウンドの Windows GUI](gui-round2-gpui/README.md)・[Rust Operation Host](operation-host-rust/README.md)・[第2ラウンドの結果](../../docs/enhancement/architecture/poc-results/round2/README.md)
+
+## 初回比較
+
 [Issue #103](https://github.com/sg004baa/fyler.windows/issues/103) の独立実験。製品の Cargo workspace とは別に、G の二候補が `gui/Cargo.lock` と共有 fixture を使う。N は Neovim 0.12.6、M は Node.js 24.22.3 の標準ライブラリ（SQLite 3.54.1）を使い、追加パッケージは不要。
 
 PowerShell 7 で、リポジトリのルートから実行する。

@@ -1,0 +1,106 @@
+{"trace":"changed-plan.err","event":"round_trip_us,734"}
+{"trace":"changed-plan.out","event":"{\"error\":\"request ID already used for a different plan\"}"}
+{"trace":"corrupt-host.err","event":"Error: SqliteFailure(Error { code: NotADatabase, extended_code: 26 }, Some(\"file is not a database\"))"}
+{"trace":"crash-host.live","event":"ready,24624"}
+{"trace":"crash-host.live","event":"journal,ba,accepted"}
+{"trace":"crash-host.live","event":"journal,ba,started,"}
+{"trace":"crash-host.live","event":"filesystem,ba,staged"}
+{"trace":"empty-history.err","event":"round_trip_us,2299"}
+{"trace":"empty-history.out","event":"{\"jobs\":[]}"}
+{"trace":"first-client.out","event":"job_assigned,5792"}
+{"trace":"first-client.out","event":"job_closed,5792,exit code: 0"}
+{"trace":"history.err","event":"round_trip_us,1052"}
+{"trace":"history.out","event":"{\"jobs\":[{\"evidence\":\"{\\\"destination\\\":\\\"absent\\\",\\\"source\\\":\\\"fixture\\\",\\\"staging\\\":\\\"fixture\\\"}\",\"id\":\"ba\",\"operation\":\"move\",\"state\":\"unresolved\"}]}"}
+{"trace":"host.err","event":"connection,early eof"}
+{"trace":"host.err","event":"connection,invalid frame length"}
+{"trace":"host.err","event":"connection,匿名レベル セキュリティ トークンを開けません。 (os error 1347)"}
+{"trace":"host.err","event":"connection,パイプを閉じています。 (os error 232)"}
+{"trace":"host.live","event":"ready,15808"}
+{"trace":"host.live","event":"journal,ab,accepted"}
+{"trace":"host.live","event":"journal,ab,started,"}
+{"trace":"host.live","event":"filesystem,ab,staged"}
+{"trace":"host.live","event":"journal,ab,completed,{\"destination\":\"fixture\",\"source\":\"fixture\",\"staging\":\"absent\"}"}
+{"trace":"host.out","event":"operation_us,ab,2255689"}
+{"trace":"host.out","event":"journal,ac,accepted"}
+{"trace":"host.out","event":"journal,ac,started,"}
+{"trace":"host.out","event":"filesystem,ac,staged"}
+{"trace":"host.out","event":"journal,ac,completed,{\"destination\":\"fixture\",\"source\":\"absent\",\"staging\":\"absent\"}"}
+{"trace":"host.out","event":"operation_us,ac,2239751"}
+{"trace":"host.out","event":"stopped"}
+{"trace":"interrupted-client.err","event":"Error: Kind(UnexpectedEof)"}
+{"trace":"job-host.live","event":"job_assigned,25644"}
+{"trace":"job-host.live","event":"ready,25644"}
+{"trace":"job-host.out","event":"job_closed,25644,exit code: 0"}
+{"trace":"job-offline.err","event":"Error: Os { code: 2, kind: NotFound, message: \"指定されたファイルが見つかりません。\" }"}
+{"trace":"locked.err","event":"round_trip_us,767"}
+{"trace":"locked.out","event":"{\"error\":\"recovery required; mutation is locked\"}"}
+{"trace":"move.err","event":"round_trip_us,2249372"}
+{"trace":"move.out","event":"{\"evidence\":\"{\\\"destination\\\":\\\"fixture\\\",\\\"source\\\":\\\"absent\\\",\\\"staging\\\":\\\"absent\\\"}\",\"id\":\"ac\",\"operation\":\"move\",\"state\":\"completed\"}"}
+{"trace":"recovered.err","event":"round_trip_us,2101"}
+{"trace":"recovered.out","event":"{\"evidence\":\"{\\\"destination\\\":\\\"absent\\\",\\\"source\\\":\\\"fixture\\\",\\\"staging\\\":\\\"fixture\\\"}\",\"id\":\"ba\",\"operation\":\"move\",\"state\":\"unresolved\"}"}
+{"trace":"recovery-host.live","event":"journal,ba,unresolved,{\"destination\":\"absent\",\"source\":\"fixture\",\"staging\":\"fixture\"}"}
+{"trace":"recovery-host.live","event":"ready,5824"}
+{"trace":"recovery-host.out","event":"stopped"}
+{"trace":"recovery-shutdown.err","event":"round_trip_us,473"}
+{"trace":"recovery-shutdown.out","event":"{\"state\":\"stopping\"}"}
+{"trace":"replay.err","event":"round_trip_us,775"}
+{"trace":"replay.out","event":"{\"evidence\":\"{\\\"destination\\\":\\\"fixture\\\",\\\"source\\\":\\\"fixture\\\",\\\"staging\\\":\\\"absent\\\"}\",\"id\":\"ab\",\"operation\":\"copy\",\"state\":\"completed\"}"}
+{"trace":"restarted-pending.err","event":"round_trip_us,1978"}
+{"trace":"restarted-pending.out","event":"{\"evidence\":\"\",\"id\":\"ab\",\"operation\":\"copy\",\"state\":\"started\"}"}
+{"trace":"restarted-status.err","event":"round_trip_us,1938"}
+{"trace":"restarted-status.out","event":"{\"evidence\":\"{\\\"destination\\\":\\\"fixture\\\",\\\"source\\\":\\\"fixture\\\",\\\"staging\\\":\\\"absent\\\"}\",\"id\":\"ab\",\"operation\":\"copy\",\"state\":\"completed\"}"}
+{"trace":"second-host.err","event":"Error: \"WouldBlock\""}
+{"trace":"shell-ca.err","event":"round_trip_us,165303"}
+{"trace":"shell-ca.out","event":"{\"evidence\":\"{\\\"destination\\\":\\\"absent\\\",\\\"source\\\":\\\"fixture\\\",\\\"staging\\\":\\\"absent\\\"}\",\"id\":\"ca\",\"operation\":\"shell_copy_cancel\",\"state\":\"cancelled\"}"}
+{"trace":"shell-cb.err","event":"round_trip_us,87729"}
+{"trace":"shell-cb.out","event":"{\"evidence\":\"{\\\"destination\\\":\\\"fixture\\\",\\\"source\\\":\\\"fixture\\\",\\\"staging\\\":\\\"absent\\\"}\",\"id\":\"cb\",\"operation\":\"shell_copy\",\"state\":\"completed\"}"}
+{"trace":"shell-cc.err","event":"round_trip_us,104110"}
+{"trace":"shell-cc.out","event":"{\"evidence\":\"{\\\"destination\\\":\\\"fixture\\\",\\\"source\\\":\\\"absent\\\",\\\"staging\\\":\\\"absent\\\"}\",\"id\":\"cc\",\"operation\":\"shell_move\",\"state\":\"completed\"}"}
+{"trace":"shell-host.live","event":"ready,22320"}
+{"trace":"shell-host.out","event":"journal,ca,accepted"}
+{"trace":"shell-host.out","event":"journal,ca,started,"}
+{"trace":"shell-host.out","event":"shell_begin"}
+{"trace":"shell-host.out","event":"shell_progress,0,0"}
+{"trace":"shell-host.out","event":"shell_progress,0,2"}
+{"trace":"shell-host.out","event":"shell_pre,copy,flags=0x2a8,cancel=true"}
+{"trace":"shell-host.out","event":"shell_post,copy,flags=0x2a8,hr=0x800704c7,actual=None"}
+{"trace":"shell-host.out","event":"shell_finish,hr=0x0"}
+{"trace":"shell-host.out","event":"shell_result,performed=Err(Error { code: HRESULT(0x800704C7), message: \"この操作はユーザーによって取り消されました。\" }),aborted=Ok(false)"}
+{"trace":"shell-host.out","event":"journal,ca,cancelled,{\"destination\":\"absent\",\"source\":\"fixture\",\"staging\":\"absent\"}"}
+{"trace":"shell-host.out","event":"operation_us,ca,155334"}
+{"trace":"shell-host.out","event":"journal,cb,accepted"}
+{"trace":"shell-host.out","event":"journal,cb,started,"}
+{"trace":"shell-host.out","event":"shell_begin"}
+{"trace":"shell-host.out","event":"shell_progress,0,0"}
+{"trace":"shell-host.out","event":"shell_progress,0,2"}
+{"trace":"shell-host.out","event":"shell_pre,copy,flags=0x2a8,cancel=false"}
+{"trace":"shell-host.out","event":"shell_progress,0,2"}
+{"trace":"shell-host.out","event":"shell_post,copy,flags=0x2a8,hr=0x0,actual=Some(\"<fixture>\\\\cb.txt\")"}
+{"trace":"shell-host.out","event":"shell_progress,2,2"}
+{"trace":"shell-host.out","event":"shell_finish,hr=0x0"}
+{"trace":"shell-host.out","event":"shell_result,performed=Ok(()),aborted=Ok(false)"}
+{"trace":"shell-host.out","event":"journal,cb,completed,{\"destination\":\"fixture\",\"source\":\"fixture\",\"staging\":\"absent\"}"}
+{"trace":"shell-host.out","event":"operation_us,cb,78142"}
+{"trace":"shell-host.out","event":"journal,cc,accepted"}
+{"trace":"shell-host.out","event":"journal,cc,started,"}
+{"trace":"shell-host.out","event":"shell_begin"}
+{"trace":"shell-host.out","event":"shell_progress,0,0"}
+{"trace":"shell-host.out","event":"shell_progress,0,1"}
+{"trace":"shell-host.out","event":"shell_pre,move,flags=0x2b0,cancel=false"}
+{"trace":"shell-host.out","event":"shell_post,move,flags=0x2b0,hr=0x270008,actual=Some(\"<fixture>\\\\cc.txt\")"}
+{"trace":"shell-host.out","event":"shell_progress,1,1"}
+{"trace":"shell-host.out","event":"shell_finish,hr=0x0"}
+{"trace":"shell-host.out","event":"shell_result,performed=Ok(()),aborted=Ok(false)"}
+{"trace":"shell-host.out","event":"journal,cc,completed,{\"destination\":\"fixture\",\"source\":\"absent\",\"staging\":\"absent\"}"}
+{"trace":"shell-host.out","event":"operation_us,cc,94528"}
+{"trace":"shell-host.out","event":"stopped"}
+{"trace":"shell-shutdown.err","event":"round_trip_us,482"}
+{"trace":"shell-shutdown.out","event":"{\"state\":\"stopping\"}"}
+{"trace":"shutdown.err","event":"round_trip_us,480"}
+{"trace":"shutdown.out","event":"{\"state\":\"stopping\"}"}
+{"trace":"timing-host.live","event":"ready,29920"}
+{"trace":"timing-host.out","event":"stopped"}
+{"trace":"timing-shutdown.err","event":"round_trip_us,497"}
+{"trace":"timing-shutdown.out","event":"{\"state\":\"stopping\"}"}
+{"trace":"unapproved.err","event":"round_trip_us,563"}
+{"trace":"unapproved.out","event":"{\"error\":\"host stopping or plan lacks approval\"}"}

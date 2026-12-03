@@ -1,0 +1,35 @@
+pass,generated controlled fixture
+pass,second writer rejected while owner alive
+pass,rejected or discarded partial frame
+pass,rejected or discarded oversized frame
+pass,rejected or discarded anonymous frame
+pass,rejected frames left no durable requests
+pass,unapproved fixture mutation rejected
+pass,GUI lifetime job terminated the submitting client before its reply
+pass,host survives client process death
+pass,replacement client can observe in-flight state without waiting for Shell or filesystem
+pass,replacement client observed durable completion
+pass,copy contents match source
+pass,same ID returned recorded result
+pass,same ID with another plan rejected
+pass,move completed and source removed
+pass,move contents match source
+pass,explicit normal stop returned and host exited
+pass,restart classified and preserved interrupted operation
+pass,unresolved state locked further changes
+pass,recovery history matches durable request
+pass,recovery host terminated normally
+pass,IFileOperation copy cancel=True recorded cancelled
+pass,cancelled Shell operation left destination absent
+pass,IFileOperation copy cancel=False recorded completed
+pass,Shell destination contents match source
+pass,IFileOperation move cancel=False recorded completed
+pass,Shell destination contents match source
+pass,Shell move removed source
+pass,Shell host terminated normally
+pass,control host assigned to the GUI lifetime job was terminated
+pass,no Host pipe remains after closing its owning job
+pass,startup refused corrupt SQLite and preserved fixture and journal
+pass,A internal control returned 20 timed reads
+pass,C direct IPC returned 20 timed reads
+pass,timed host terminated normally

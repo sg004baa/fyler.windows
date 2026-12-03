@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "phase0-gpui-round2"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "phase0-gpui-round2"
+path = "src/main.rs"
+
+[dependencies]
+async-channel = "=2.5.0"
+phase0-grid = { path = "../gui/shared" }
+gpui = { git = "https://github.com/zed-industries/zed.git", rev = "0f03b8cc58d15bcf617489822fa5840832258e06", default-features = false, features = ["windows-manifest"] }
+gpui_windows = { git = "https://github.com/zed-industries/zed.git", rev = "0f03b8cc58d15bcf617489822fa5840832258e06" }

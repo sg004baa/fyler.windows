@@ -2,25 +2,27 @@
 
 初回の比較表・コード・生ログは [初回結果](../README.md) とコミット 1068313 に記録。第2ラウンドの判断は [開発者レビュー](../../07-architecture-decisions.md) に従う。初回の限定 Pass は当時の fixture と条件に適用する。
 
+[実行結果と環境・ハッシュ](observations.md)・[実機手順](windows.md)・[生ログ](evidence/)
+
 ## G — GUI の採用は保留
 
 | ID | egui 0.35.0 | 更新版 GPUI | 追加判定の条件と引継ぎ |
 | --- | --- | --- | --- |
-| G-01 | Pending | Pending | 同じ grid の flush、色、カーソル、scroll を実画面と照合 |
+| G-01 | Pending | Pending | 両 MSVC release の flush・paint と共通 RPC テスト2件を確認。色と scroll の実画面照合を残す |
 | G-02 | Pending | Pending | MS-IME と CorvusSKK の確定・取消・Esc、SKK のかな/ASCII、Insert/Replace/cmdline、異 DPI。各入力の Pane を照合 |
-| G-03 | Pending | Pending | 実キーで F5、Visual Block、編集 Undo を行い buffer の内容・世代を照合 |
+| G-03 | Pending | Pending | 自動入力7件の実 RPC と共通テストを確認。実キーで F5・Visual Block・編集 Undo と buffer を照合する |
 | G-04 | Pending | Pending | Explorer と実 CF_HDROP の送受、copy/cut/paste、返却効果と実 FS |
-| G-05 | Pending | Pending | Explorer と別アプリで双方向 OLE、COPY/MOVE、取消と拒否。元・先と返却効果を照合し、共通 Win32 層と backend 制約を切り分ける |
+| G-05 | Pending | Pending | 標準 backend の受信は COPY の静的観測。Explorer と別アプリの双方向・取消・拒否、転送と効果を照合。未成立の MOVE は独立 Win32 層で検証 |
 | G-06 | Pending | Pending | 2 HWND と異 DPI、Dirty Tab 移動前後の同一 Pane ID・Neovim PID・buffer・Undo。N-06/07 と共用 |
 | G-07 | Pending | Pending | HWND/STA、標準 UI、取消後の焦点復帰と結果。M-06/P-02 と共用 |
-| G-08 | Pending | Pending | 同じタブ、サイドバー、プレビュー、ポップアップと狭幅切替。コード量と状態管理を比較 |
-| G-09 | Pending | Pending | 10万件、同一表示条件で列挙・レイアウト・paint・ETW present・入力から実表示を分離 |
-| G-10 | Pending | Pending | 表示・非表示・最小化各60秒。1/2/5窓と異サイズの CPU、wake、VSync、present、private/working set、GPU |
-| G-11 | Pending | Pending | 冷5・温20、初回表示と初回操作可能までの中央値、p95、最大 |
-| G-12 | Pending | Pending | WSL で MSVC release link、Windows で起動・描画・終了。上流シェーダー生成とハッシュを記録 |
+| G-08 | Pending | Pending | 両 PoC にタブ、サイドバー、プレビュー、枠内メニューと狭幅切替を用意。実機で選択・状態保持とフォーカスを確認 |
+| G-09 | Pending | Pending | 10万件を同じ fixture で各20回。列挙と可視行 callback を分離。スクロール入力、ETW present と実表示は残る |
+| G-10 | Pending | Pending | 表示・非表示・最小化各60秒の1窓サンプルを取得。2/5窓・異サイズ、wake、VSync、present、GPU は残る |
+| G-11 | Pending | Pending | 20回の初回 grid paint を取得。冷5回、最初の実 present と操作可能時点は残る |
+| G-12 | Pass | Pass | WSL MSVC release link と、Windows 上の起動・描画・正常終了を確認。GPUI の fxc 生成と WSL オフラインの再ビルドを確認 |
 | G-13 | Pending | Pending | 上流差分とライセンス、推移依存通知、独立 Win32 補完、更新追従を評価 |
 
-まず G-12 の成立性を判定する。技術上の不成立が再現した候補はそこで終了し、環境起因の Blocked は再試験条件を添えて開発者へ返す。両候補が必須項目を満たしたら、GPUI の移行効果を評価する。明確な効果がなければ egui を推奨する。操作エンジン全体・永続 Undo・全媒体の復旧は統合段階の試験へ引き継ぐ。
+G-12 を両候補が通過したため必須機能の実機試験を継続する。性能の予備値には GPUI の private bytes が少ない観測がある。入力・転送・Windows 統合を通過した候補について、実 present、複数窓、保守費も測って移行効果を判断する。明確な効果がなければ egui を推奨する。操作エンジン全体・永続 Undo・全媒体の復旧は統合試験へ引き継ぐ。
 
 ## N — ペイン単位を正式採用
 
@@ -44,32 +46,32 @@
 
 | ID | C の状態 | 追加判定の条件と引継ぎ |
 | --- | --- | --- |
-| M-01 | Pending | 共通計画・承認、実ファイル copy/move と個別結果。D-01/02/05 の編集状態・世代連携 |
-| M-02 | Pending | GUI が実変更中に異常終了しても Host は独立。Job Object と GUI 不在の承認境界を照合 |
-| M-03 | Pending | Host 再起動時に SQLite・実 FS・退避を照合。破損 journal と未解決資産の保全 |
-| M-04 | Pending | 直接 IPC で受付前・中・後に切断し、ACK 消失後に同じ ID を照会・再送。二重適用ゼロ |
-| M-05 | Pending | 再起動クライアントが直接接続し、進捗・状態・結果・履歴の欠落を検出・回復 |
-| M-06 | Pending | IFileOperation、STA ポンプ、進捗 sink、aborted と HRESULT。別プロセス HWND、衝突・取消・焦点・HWND 失効を実機照合 |
-| M-07 | Pending | 実停止と結果記録後に通常終了し、全試験プロセスの終了を確認 |
-| M-08 | Pending | 停止未確認中は排他。警告付き明示強制終了後に未解決資産を保全 |
-| M-09 | Pending | 同時起動、同一ログオン・別ログオン・別ユーザー・通常/昇格で DACL と両端トークン、永続資産の単一ライターを照合 |
-| M-10 | Pending | 冷5・温20、ready/初回要求/通信/実変更/実停止と記録。CPU/private/working/handles |
+| M-01 | Pending | 生成 fixture の承認拒否と実 copy/move・個別結果を確認。D-01/02/05 の編集状態・世代連携が残る |
+| M-02 | Pending | 書込み中にクライアントの Job を閉じ、独立 Host で完了。Host を同じ Job に所属させた対照では停止。本物の GUI と Shell 承認待ちを含めて追試 |
+| M-03 | Pending | Host 再起動時の SQLite、元、宛先、一時ファイルの照合と破損 journal 拒否を確認。公開直後・Shell 委譲先と実退避の照合を残す |
+| M-04 | Pending | 不完全フレームと実行中の ACK 消失、再送時の履歴・別計画拒否を確認。受付 commit 前後の追加故障点を残す |
+| M-05 | Pending | 新クライアントから実行中・確定・履歴を直接照会。進捗通知の欠落・再購読は残る |
+| M-06 | Pending | 別プロセス HWND、STA、実 IFileOperation copy/move、sink 取消・HRESULT と実体を照合。標準衝突 UI、フォーカス、HWND 失効を残す |
+| M-07 | Pass（fixture） | copy/move・取消・復旧結果を記録し、明示通常終了で Host が終了。長時間 Shell の実停止確認は M-08 |
+| M-08 | Pending | Host 死後に未解決・一時資産を保全し新規変更を拒否。警告 UI、外部委譲先の実停止と本格退避は残る |
+| M-09 | Pending | 同一ログオン双方の OS トークン照合、匿名拒否、同 fixture の第二ライター拒否を確認。別ログオン・ユーザー・昇格、製品の単一主体を残す |
+| M-10 | Pending | A/C の20状態照会、C の ready・CPU・private/working/handles を取得。冷温起動・負荷と実停止から記録までの分布は残る |
 | M-11 | Pending | 認証・進捗同期・再接続・所有権・寿命管理のコードと運用負担を比較 |
-| M-12 | Pending | headless 内部モードと別バイナリのサイズ、起動、依存・配布を比較 |
+| M-12 | Pending | GUI/GPU 初期化を行わない headless 内部モードを検証。別バイナリとの差は引き継ぐ |
 
 A は同一プロセス内通信の性能対照に使用。M-04/05 の直接 IPC 固有条件は A では N/A。C 固有の必須条件に実際の不成立があれば A を再検討する。共通の実行器・永続復旧の課題は両方式に適用する。
 
 | C の採用前判定 | 状態 | 追跡 |
 | --- | --- | --- |
-| 1 GUI クラッシュ後の独立生存 | Pending | M-02 |
-| 2 GUI 再起動後の認証済み直接接続 | Pending | M-05/09 |
-| 3 耐久受付済み操作の重複防止 | Pending | M-03/04 |
+| 1 GUI クラッシュ後の独立生存 | Pass（異常終了の fixture） | M-02 |
+| 2 GUI 再起動後の認証済み直接接続 | Pass（同一ログオンの fixture） | M-05/09 |
+| 3 耐久受付済み操作の重複防止 | Pass（ACK 消失後の再送） | M-03/04 |
 | 4 同一セッションの単一主体 | Pending | M-09 |
 | 5 旧主体の停止と所有権の安全な判定 | Pending | M-03/08/09 |
 | 6 Shell UI の所有・承認・取消 | Pending | M-06 |
 | 7 GUI 不在時の未承認変更ゼロ | Pending | M-01/02/06 |
 | 8 停止未確認時の排他・保全 | Pending | M-03/08 |
-| 9 通常終了後に意図しない常駐なし | Pending | M-07/12 |
+| 9 通常終了後に意図しない常駐なし | Pass（fixture） | M-07/12 |
 | 10 起動・資源・実装コストに重大な問題なし | Pending | M-10/11/12 |
 
 ## 実機と統合

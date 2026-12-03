@@ -162,6 +162,10 @@ pub struct Editor {
 }
 
 impl Editor {
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn launch(started: Instant, wake: impl Fn() + Send + 'static) -> io::Result<Self> {
         let executable = std::env::var_os("FYLER_PHASE0_NVIM").unwrap_or_else(|| "nvim".into());
         let mut command = Command::new(executable);
