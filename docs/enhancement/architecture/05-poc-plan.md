@@ -1,14 +1,47 @@
-# 方式を選ぶための優先 PoC
+# 実装順と受入条件
 
-第2ラウンドは GUI の WSL/MSVC release と Rust Operation Host の直接 IPC を独立に先行する。以後は GUI 必須機能・品質、および実 Shell 操作・耐久受付／復旧を段階検証する。ペイン単位の Neovim を採用し、N の残試験を追加 GUI 検証・詳細設計・統合へ移管する。[追加検証表と統合条件](poc-results/round2/README.md)・[初回の比較と全36項目](poc-results/README.md)
+## 次の実装タスク　生成したファイルを Vim で一度だけ改名する
 
-最初に [現行基準](06-baseline-and-performance.md) を記録する。以下は実施順。G と P-06 は GUI 置換コストに、P-02・P-05・P-10・P-09 は全変更の安全性に効くため先行する。G と操作系は独立して着手できる。各行の合格で許可するのは当該版・媒体・権限の経路のみ。[元の検証範囲](../review/04-poc-candidates.md) と [AT の詳細](../review/05-acceptance-test-gaps.md) も各試験に適用する。
+製品着手の承認後、ローカル NTFS の試験ディレクトリに `a.txt` を生成し、一覧で `b.txt` に編集して保存する。初回の対象は同じ親・宛先未存在の一件。実行器は試験専用入口で生成したルート内だけを許可し、実データ・上書き・移動・再解析点は拒否する。
+
+| 順序 | 製品側の変更 | 次へ進む条件 |
+| --- | --- | --- |
+| 1a　画面と編集 | fyler-app の通常起動から GPUI の Window/Tab/Pane を開く。fyler-engine-nvim の RPC と Grid Model を Pane ID と Engine 世代に結び、一覧の行 ID・基準版・編集差分を計画候補に渡す | WSL の cargo-xwin で MSVC release を作り Windows で起動。別 Pane が応答し、非表示行が削除候補に入らず、承認前の実体は元のまま |
+| 1b　操作基盤（1a と並行） | app 起動時に Host 内部モードへ分岐。GUI の Client と Host が GUI 非依存の型付き契約を共有し、Host が計画版・承認・要求 ID を永続化。fsops の実行は別タスクに委譲 | 模擬実行中に状態照会・取消が通る。受付 commit 前後で Pipe を切断し、再接続で同じ要求を照会できる。同 ID の異なる計画を拒否 |
+| 2　実変更（1a・1b 後） | 承認済み計画と親・対象 ID、編集世代、宛先を直前検証。必要な記録を確保し、上書き禁止で改名。実体・逆操作を記録後に結果を返す | 成功時は内容・ID が一致する b が一件、a は消え、一覧は Clean。承認取消・宛先競合・記録不能では a を保持。受付 ACK 消失でも変更は一回 |
+| 3　停止・復旧 | 公開直後・結果記録前で Host/Executor を止め、GUI も再起動。journal・元・宛先を照合して Pane を再同期する | 未適用は Dirty、結果不明は unresolved で排他・資産を保持。自動再実行ゼロ。確定済み改名だけ明示 Undo で戻る。停止を確認できるまで通常終了を保留 |
+
+### 既存コードの使い方
+
+| 現在の入口 | 移行先と検証 |
+| --- | --- |
+| [fyler-app](../../../crates/fyler-app/src/main.rs)・[fyler-gui](../../../crates/fyler-gui) | main → pane_runtime の起動経路を GUI/Host に分岐。窓・フォーカス・表示の所有は app/GPUI へ。旧表示とキー割当は D-09 の比較用に残す |
+| [fyler-engine-nvim](../../../crates/fyler-engine-nvim)・[fyler-core](../../../crates/fyler-core) | RPC、行 ID、計画・検証を再利用候補にする。headless_rpc で実 buffer と入力を照合し、Pane が移動しても同じプロセス・Undo を保持 |
+| [fyler-pipeline](../../../crates/fyler-pipeline) | 読取・射影と変更意図の変換を切り分ける。既存 spec_m2 と隠れた行を含む fixture で計画を検査 |
+| [fyler-fsops](../../../crates/fyler-fsops)・[旧 undo journal](../../../crates/fyler-app/src/undo_journal.rs) | 操作・個別結果・故障注入を Host 側で再利用。結果・排他・復旧の唯一の書き手は Host。版別領域で試し、既存設定・履歴・退避は保全 |
+
+IPC 契約と操作ドメインは core、Client と起動は app、実行器と Windows Shell アダプターは fsops 側のモジュールから始める。依存は GUI → Client → 共通契約 ← Host → journal/実行器。読取・検索・Preview の結果は GUI に戻し、ファイル変更は Host に送る。PoC は fixture と観測方法の参照用とする。
+
+## 試験の引継ぎ
+
+各 ID の証拠・現判定・個別の合格条件は [第2ラウンドの検証表](poc-results/round2/README.md) を参照。G-12 は Pass、M-07 は fixture 限定 Pass、他の G/N/M は Pending。Stage 1〜3 の合格は上の一件の範囲に限る。
+
+| 実施先 | 引き継ぐ試験 | 広げる前に確認すること |
+| --- | --- | --- |
+| GUI・Pane | G-01〜03/06/08、N-03〜11、P-06 | 実キー・IME・異 DPI の Dirty タブ移動、兄弟 Pane のハング、保存中の別 Pane 編集で誤配送・履歴喪失ゼロ |
+| ビルド・計測 | G-09〜13、N-01/02、M-10〜12、Host 条件10 | 同じ観測点の present・入力、冷温起動・子を含む資源を測る。Q05 の上限・配布形態は実測後に判断 |
+| Host・記録 | M-01〜05/07〜09、Host 条件1〜5/7〜9、P-05/10/09 | 別ログオン・偽主体・同時起動を拒否または正しく分離。受付・結果・実停止を区別し、切断や容量不足でも二重変更・退避消失ゼロ |
+| Windows 連携 | G-04/05/07、M-06/08、Host 条件6/7/8、P-02 | 実ファイルの双方向転送、Owner 消失、実行中取消で承認・返却効果・実体が一致。Shell の STA/隔離・操作別 Hybrid はここで決める |
+
+Reliable Core は P-06/02/05/10/09 と部分成功・永続 Undo を優先する。Native Integration で標準 UI・媒体、Everyday Productivity で検索・Preview・ZIP・ごみ箱、Explorer Replacement で起動・配布・既存操作を統合する。媒体別同一性は P-05、SQLite＋退避・checkpoint は P-10/09 で決める。各段階で該当する [AT-01〜22](../review/05-acceptance-test-gaps.md)、[ワークフロー分類](../review/08-existing-workflows.md)、[Q02/03/05 の計測](06-baseline-and-performance.md) を [ロードマップの完了条件](../ROADMAP.md) に照合する。未達時は該当機能を閉じ、機能廃止は開発者判断に戻す。
+
+## 操作・媒体ごとの試験
 
 専用 Windows テストユーザー、空の VM スナップショット、生成したファイルだけの NTFS/exFAT VHD・共有を使う。実 USB・異 DPI・日本語 IME・外部アプリ操作は開発者実機。登録・昇格・ACL 変更は試験 VM 内のみ。WSL はモデル・故障注入・クロスビルドまで。各試行で版、環境、初期データの相対パス・内容ハッシュ、要求／項目／世代 ID、単調時刻、UI 通知、終了後の実体一覧を保存する。項目結果と実体が矛盾したら失敗。不明は不明として保全できたかを判定する。
 
 | 順・対象／依存 | 最小実験・障害注入 | 合否と次の判断 |
 | --- | --- | --- |
-| 1 **G**　GUI 比較、独立。A-04/A-07、P-06、REV-016/018、D-05/09、Epic 03/07、AT-13/15/19 | Windows 通常権限。egui と未改変 GPUI に同じ二窓・一 grid・同じ RPC。両 DPI 間で未確定入力を移動、確定／Esc、標準ダイアログを開閉。Explorer と別アプリへ実ファイルの copy/cut/paste と D&D を双方向で行い、取消・失敗も記録。WSL→Windows のビルドと Windows ネイティブのリンク・起動を別記 | 入力列、caret、実体、希望／返却効果、所有 HWND を照合。誤確定・誤 MOVE・二重受渡しゼロ。通過候補の起動・メモリ・補助コード量を比較。両方失敗なら HWND/OLE・入力接着層を独立検証 |
+| 1 **G**　GPUI 基盤、P-06、D-05/09、AT-13/15/19 | Windows で独立した二窓の入力、異 DPI 間の IME、標準ダイアログ、Explorer と別アプリへの双方向転送を試す | 宛先 Pane・caret・所有 HWND・実体と返却効果が一致し、誤確定・誤 MOVE・二重受渡しゼロ |
 | 2 **P-06**　射影は独立、窓移動は G 後。A-03/04、REV-001/005/016、D-01/09、Epic 01/06/07、AT-01/05/13/17/19/20 | headless で部分列挙・祖先だけの木に Visual Block、置換、undo、Filter 切替、非表示子の外部追加。Windows で Dirty タブ移動、休止、RPC 切断。採用済みペイン方式の子数・切替時間を採る | Filter だけの FS 計画ゼロ、既適用の再提案・別窓への入力ゼロ。編集意図と基準の対応が曖昧なら保留。誤帰属時はペインの入力所有・切替境界を修正 |
 | 3 **P-02**　独立。A-01/05/07、REV-002/004/006、D-02/04/05、Epic 01–03/08、AT-02/04/06/15 | Windows STA の試験 Host で copy/move/rename、上書き・スキップ・取消、プロパティを開く。表示後の Dirty 化、遅延する模擬拡張・Host 終了を挿入。Pre/Post、HRESULT、aborted、実宛先、停止通知を記録 | 既知変更は一ジョブ、正常モーダルを誤停止せず、実体と通知が一致。不明を成功にしない。結果粒度不足なら一項目化、なお不足なら当該操作を独自経路で再試験 |
 | 4 **P-05**　P-02 の実行器。A-01/02/05、REV-002/004、D-02/04、Epic 01/02/08、AT-02/04/09 | NTFS/exFAT・実 USB・制御可能な SMB で、承認後／直前検証直後に同名置換、親リンク変更、媒体交換、回線切断。取消後に別窓でローカル列挙し、取り出しを要求。ID・接続世代・停止時刻・滞留スレッド数を記録 | 別媒体への変更、停止前の排他解除と取り出しゼロ。非関連一覧は進む。条件ごとに許容窓を記録し、失敗した破壊操作は固定ハンドル方式または保留 |
