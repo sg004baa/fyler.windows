@@ -361,9 +361,6 @@ impl FixtureWindow {
             cx.notify();
             return false;
         }
-        self.runtime.spawn(async {
-            let _ = request(Request::Shutdown).await;
-        });
         true
     }
 

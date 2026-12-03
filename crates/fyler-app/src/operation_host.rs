@@ -207,7 +207,12 @@ impl Host {
         match request {
             Request::Inspect => {
                 let identity = journal.identity.clone();
-                let history = journal.jobs.clone();
+                let mut history = journal.jobs.clone();
+                if let Some((_, older_jobs)) = history.split_last_mut() {
+                    for job in older_jobs {
+                        job.detail.clear();
+                    }
+                }
                 // Avoid touching paths while the executor holds its exclusive file handle.
                 ensure!(
                     !journal.pending(),
@@ -566,6 +571,23 @@ mod tests {
             state: JobState::Accepted,
             detail: String::new(),
         });
+        assert!(root.join("a.txt").exists());
+        assert!(!root.join("b.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn cannot_accept_a_request_when_receipt_cannot_be_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("fixture");
+        let host = host(&root);
+        let approval = approval(&host);
+        let read_only = File::open(root.join("fixture-v1.log")).unwrap();
+        host.journal.lock().unwrap().file = read_only;
+        assert!(host.handle(Request::Submit(approval)).is_err());
+        assert_eq!(
+            host.handle(Request::Status(1)).unwrap(),
+            Reply::Status(None)
+        );
         assert!(root.join("a.txt").exists());
         assert!(!root.join("b.txt").exists());
     }

@@ -34,12 +34,14 @@ GPUI_SHADERS_BYTES=/absolute/path/shaders_bytes.rs \
 
 Windows の試験ユーザーで、`fyler.exe --rename-fixture` を実行する。必要に応じて `FYLER_NVIM_EXE` に検証する Neovim の絶対パスを設定する。初回は Local AppData の `fyler-issue104-fixture-v1` に `a.txt` と試験用記録を作る。
 
-1. Files ペインで `0farb` を入力して `b.txt` に編集し、`:w` を実行する。承認前はディスクに `a.txt` があり、`b.txt` は作成されていない。
+1. Files ペインで `:s/a/b/` を実行して `b.txt` に編集し、`:w` を実行する。承認前はディスクに `a.txt` があり、`b.txt` は作成されていない。
 2. F6 で Scratch に移って編集し、F6 で Files に戻る。Esc で承認を取り消せば、Files の編集は Dirty のまま残る。
 3. もう一度 `:w` を実行して Enter で承認する。Files が Clean になり、ディスクには同じ実体の `b.txt` が存在する。
 4. ウィンドウを閉じて起動し直す。`Undo confirmed rename` を選んで承認すると、同じ実体が `a.txt` に戻る。
 
 試験で変更する対象はこの一件と試験用記録に限る。試験を終えたらウィンドウを閉じ、必要なら作成された専用ディレクトリを退避する。異常終了後に画面が `Recovery required` になった場合は、専用ディレクトリと記録を保全する。Explorer 連携やインストールを含む受入は後続段階で行う。
+
+Windows の自動試験では、同一内容への差し替え・ハードリンク・宛先競合の拒否、実体 ID を保つ改名と Undo、記録不能時の変更拒否を確認した。別プロセスの Host を使い、要求切断後の照会、実変更直後の強制終了、再起動後の自動再実行なしも確認した。実 Neovim 0.12.6 では、保存版の照合中も別ペインの Grid に編集が反映された。GPUI の実キー操作、承認前後の画面照合、GUI 再起動後の Undo は手動受入に残る。
 
 ## 試験の引継ぎ
 
