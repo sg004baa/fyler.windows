@@ -116,7 +116,7 @@ enum AppEvent {
         Option<String>,
     ),
     UndoProgress(PaneId, ApplyProgress<UndoStep>),
-    UndoFinished(PaneId, CommitReport<UndoStep>),
+    UndoFinished(PaneId, CommitReport<UndoStep>, Option<String>),
     TransferProgress(ApplyProgress<TransferOp>),
     TransferFinished(CommitReport<TransferOp>),
     ImportProgress(ApplyProgress<ImportOp>),

@@ -231,6 +231,15 @@ impl PendingEdits {
         creation::retain(root, &self.creation_trees, report, receipts)
     }
 
+    pub(super) fn moved_retry_directories(
+        &self,
+        root: &Path,
+        report: &CommitReport,
+        receipts: &[UndoStep],
+    ) -> std::collections::BTreeSet<TreePath> {
+        recursive::moved_directories(&self.recursive, root, report, receipts)
+    }
+
     pub(super) fn reconcile(
         &self,
         root: &Path,

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use anyhow::Context;
 use fyler_core::editor::{EditorCommand, EditorEngine, EditorEvent, FoldOp, MessageKind};
 use fyler_core::feedback::{FeedbackPayload, validate_body};
 use fyler_core::gitstatus::GitBadge;
@@ -1821,6 +1822,23 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     }
                                     continue;
                                 }
+                                if session.undo_slot.is_none()
+                                    && !session.engine.snapshot().dirty
+                                    && session.save_controller.is_idle()
+                                    && !session.save_controller.is_offline()
+                                    && let Some(journal) = &journal
+                                {
+                                    match journal.latest_for_root(&session.root) {
+                                        Ok(slot) => session.undo_slot = slot,
+                                        Err(error) => {
+                                            if send_gui_message(&gui_event_tx, pane_id, MessageKind::Error,
+                                                format!("Could not read file operations for undo: {error:#}")).is_err() {
+                                                return;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
                                 if let Some(reason) = undo_rejection(
                                     session.engine.snapshot().dirty,
                                     session.undo_slot.is_none(),
@@ -1857,7 +1875,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     SaveFlowResult::UndoNothingLeft { .. } => {
                                         if let Some(journal) = &journal
                                             && let Err(error) =
-                                                journal.discard(&restore_transaction.id)
+                                                journal.discard_committed(&restore_transaction.id)
                                         {
                                             eprintln!(
                                                 "Failed to discard undo journal: {error:#}"
@@ -3771,13 +3789,6 @@ pub(super) fn run() -> anyhow::Result<()> {
                             } => {
                                 dialog_owner = None;
                                 apply_owner = Some(pane_id);
-                                if let Some(journal) = &journal
-                                    && let Err(error) = journal.mark_undoing(&transaction.id)
-                                {
-                                    eprintln!(
-                                        "Failed to update undo journal to Undoing: {error:#}"
-                                    );
-                                }
                                 if gui_event_tx
                                     .send(GuiEvent::ShowApplyProgress {
                                         total: transaction.steps.len(),
@@ -3788,22 +3799,36 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 }
                                 let worker_transaction = transaction.clone();
                                 let worker_event_tx = event_tx.clone();
+                                let worker_journal = journal.clone();
                                 // undoの復元処理は再帰深度が読めないため既定stackを維持する。
                                 let spawn_result = thread::Builder::new()
                                     .name("fyler-undo".to_owned())
                                     .spawn(move || {
-                                        let report = fyler_fsops::apply_undo_cancellable(
-                                            &worker_transaction,
-                                            &cancel,
-                                            &mut |progress| {
-                                                let _ = worker_event_tx.send(
-                                                    AppEvent::UndoProgress(pane_id, progress),
-                                                );
-                                            },
-                                        );
+                                        let execution = (|| -> anyhow::Result<_> {
+                                            let journal = worker_journal.as_ref().context("Undo journal is unavailable")?;
+                                            let _lock = journal.begin_undo(&worker_transaction)?;
+                                            let report = fyler_fsops::apply_undo_cancellable(
+                                                &worker_transaction, &cancel, &mut |progress| {
+                                                    let _ = worker_event_tx.send(AppEvent::UndoProgress(pane_id, progress));
+                                                },
+                                            );
+                                            let recovery = match journal.finish_undo(&worker_transaction.id, &report) {
+                                                Err(error) => Some(format!("Could not record undo result {}: {error:#}", worker_transaction.id)),
+                                                Ok(()) if !report.all_succeeded() => Some(format!("Undo {} is incomplete. Its recovery data was preserved.", worker_transaction.id)),
+                                                Ok(()) => None,
+                                            };
+                                            Ok((report, recovery))
+                                        })();
+                                        let (report, recovery) = execution.unwrap_or_else(|error| (CommitReport {
+                                            permission_denied: false,
+                                            results: worker_transaction.steps.iter().cloned().map(|op| OpResult {
+                                                op,
+                                                outcome: OpOutcome::Skipped { reason: format!("Could not start undo: {error:#}") },
+                                            }).collect(),
+                                        }, None));
                                         let permission_denied = report.permission_denied;
                                         let _ = worker_event_tx
-                                            .send(AppEvent::UndoFinished(pane_id, report));
+                                            .send(AppEvent::UndoFinished(pane_id, report, recovery));
                                         super::request_elevation_if_needed(
                                             permission_denied, pane_id, &worker_transaction.root, &worker_event_tx,
                                         );
@@ -3825,7 +3850,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                             .collect(),
                                     };
                                     if event_tx
-                                        .send(AppEvent::UndoFinished(pane_id, report))
+                                        .send(AppEvent::UndoFinished(pane_id, report, None))
                                         .is_err()
                                     {
                                         return;
@@ -4290,20 +4315,18 @@ pub(super) fn run() -> anyhow::Result<()> {
                             }
                         }
                     }
-                    AppEvent::UndoFinished(pane_id, report) => {
+                    AppEvent::UndoFinished(pane_id, report, recovery) => {
                         if apply_owner != Some(pane_id) {
                             continue;
                         }
                         let Some(session) = panes.get_mut(&pane_id) else {
                             continue;
                         };
-                        let transaction_id = session
-                            .save_controller
-                            .applying_undo_transaction_id();
-                        if let (Some(journal), Some(transaction_id)) = (&journal, transaction_id)
-                            && let Err(error) = journal.finish_undo(transaction_id, &report)
-                        {
-                            eprintln!("Failed to update undo journal to Undone: {error:#}");
+                        if let Some(reason) = recovery {
+                            save_host_recovery = Some(reason.clone());
+                            if send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn, reason).is_err() {
+                                return;
+                            }
                         }
                         let result = session.save_controller.on_undo_finished(report);
                         // undoもbaselineを変え得るため、カーソル行dirサイズの
@@ -5840,7 +5863,7 @@ fn discard_undo_slot(session: &mut PaneSession, journal: Option<&undo_journal::U
         return;
     };
     if let Some(journal) = journal
-        && let Err(error) = journal.discard(&transaction.id)
+        && let Err(error) = journal.discard_committed(&transaction.id)
     {
         eprintln!("Failed to discard undo journal: {error:#}");
     }

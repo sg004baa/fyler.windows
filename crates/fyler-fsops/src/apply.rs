@@ -425,6 +425,8 @@ pub enum ApplyEvent<'a> {
     /// Final check after start has been recorded, just before file I/O.
     BeforeChange {
         index: usize,
+        #[cfg(windows)]
+        pinned_rename: &'a mut Option<fixture_rename::PinnedRename>,
     },
     Result {
         index: usize,
@@ -477,15 +479,28 @@ pub fn apply_plan_guarded(
         let first_step = recorder
             .as_ref()
             .map_or(0, |recorder| recorder.steps().len());
+        #[cfg(windows)]
+        let mut pinned_rename = None;
         let outcome = if let Some(failed_parent) = failed_parent(operation, &failed_directories) {
             OpOutcome::Skipped {
                 reason: format!("A preceding parent directory creation failed: {failed_parent}"),
             }
-        } else if let Err(reason) = observe(ApplyEvent::BeforeChange { index }) {
+        } else if let Err(reason) = observe(ApplyEvent::BeforeChange {
+            index,
+            #[cfg(windows)]
+            pinned_rename: &mut pinned_rename,
+        }) {
             OpOutcome::Skipped { reason }
         } else {
             attempted += 1;
-            match execute_operation(root, operation, overwrites, recorder.as_deref_mut()) {
+            match execute_operation(
+                root,
+                operation,
+                overwrites,
+                recorder.as_deref_mut(),
+                #[cfg(windows)]
+                pinned_rename,
+            ) {
                 Ok(()) => OpOutcome::Success,
                 Err(failure) => {
                     permission_denied |= failure.permission_denied;
@@ -879,6 +894,7 @@ fn execute_operation(
     operation: &FsOperation,
     overwrites: &HashSet<TreePath>,
     mut recorder: Option<&mut UndoRecorder>,
+    #[cfg(windows)] pinned_rename: Option<fixture_rename::PinnedRename>,
 ) -> Result<(), OpFailure> {
     match operation {
         FsOperation::Create { path, kind } => {
@@ -937,6 +953,20 @@ fn execute_operation(
         FsOperation::Move { from, to, .. } => {
             let source = from.to_fs_path(root);
             let target = to.to_fs_path(root);
+            #[cfg(windows)]
+            if let Some(rename) = pinned_rename {
+                fault_point("rename", &target).map_err(OpFailure::from)?;
+                let (identity, attributes) = rename.execute().map_err(OpFailure::from)?;
+                if let Some(recorder) = recorder {
+                    recorder.record_move_receipt(
+                        &source,
+                        &target,
+                        (Some(identity), attributes),
+                        false,
+                    );
+                }
+                return Ok(());
+            }
             let fs_source = crate::long_path::to_fs(&source);
             let fs_target = crate::long_path::to_fs(&target);
             let metadata = fs::symlink_metadata(&fs_source)

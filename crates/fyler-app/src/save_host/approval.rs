@@ -129,9 +129,8 @@ impl Guard {
     }
 
     fn verify_path(&self, root: &Path, path: &TreePath, directory: bool) -> anyhow::Result<()> {
-        let produced = directory.then(|| self.produced_dirs.get(path)).flatten();
-        let expected = produced
-            .or_else(|| self.entries.get(path))
+        let expected = self
+            .expected(path, directory)
             .with_context(|| format!("No approved identity for {path}"))?;
         let current = Evidence::capture(&path.to_fs_path(root))
             .with_context(|| format!("Could not verify approved object {path}"))?;
@@ -140,6 +139,64 @@ impl Guard {
             "Approved object changed: {path}"
         );
         Ok(())
+    }
+
+    fn expected(&self, path: &TreePath, directory: bool) -> Option<&Evidence> {
+        directory
+            .then(|| self.produced_dirs.get(path))
+            .flatten()
+            .or_else(|| self.entries.get(path))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn pin_rename(
+        &self,
+        root: &Path,
+        root_identity: &FileIdentity,
+        operation: &FsOperation,
+        overwrites: &HashSet<TreePath>,
+    ) -> anyhow::Result<Option<fyler_fsops::apply::fixture_rename::PinnedRename>> {
+        use fyler_fsops::apply::{
+            fixture_rename::{LocalDirectory, PinnedRename},
+            is_case_only_rename,
+        };
+
+        let FsOperation::Move { from, to, .. } = operation else {
+            return Ok(None);
+        };
+        if overwrites.contains(to) || is_case_only_rename(from, to) {
+            return Ok(None);
+        }
+        let source = self
+            .expected(from, false)
+            .context("Missing approved rename source")?;
+        if !matches!(source.attributes.kind, EntryKind::File | EntryKind::Dir) {
+            return Ok(None);
+        }
+        let parent_identity = |path: &TreePath| {
+            let parent = path.parent().context("Missing approved rename parent")?;
+            if parent.is_root() {
+                Ok(root_identity)
+            } else {
+                self.expected(&parent, true)
+                    .map(|evidence| &evidence.identity)
+                    .with_context(|| format!("Missing approved identity for {parent}"))
+            }
+        };
+        let parents = (parent_identity(from)?, parent_identity(to)?);
+        if parents.0.volume != root_identity.volume
+            || parents.1.volume != root_identity.volume
+            || !LocalDirectory::supports_volume(root)?
+        {
+            return Ok(None);
+        }
+        PinnedRename::open(
+            &from.to_fs_path(root),
+            &to.to_fs_path(root),
+            parents,
+            (&source.identity, &source.attributes),
+        )
+        .map(Some)
     }
 
     pub(super) fn record(&mut self, operation: &FsOperation, receipts: &[UndoStep]) {

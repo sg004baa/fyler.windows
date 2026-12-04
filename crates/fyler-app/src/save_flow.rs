@@ -461,17 +461,6 @@ impl SaveController {
         )
     }
 
-    /// 実行中undo transactionのIDを返す。
-    ///
-    /// app層がundo worker完了後にjournalを消費済みへ進めるために使う。状態機械の
-    /// 所有権は移さず、`ApplyingUndo`以外では`None`を返す。
-    pub fn applying_undo_transaction_id(&self) -> Option<&str> {
-        match &self.state {
-            SaveState::ApplyingUndo { transaction } => Some(&transaction.id),
-            _ => None,
-        }
-    }
-
     /// バッファの`line`に埋め込まれたIDを現在のbaselineへ解決する。
     ///
     /// 戻り値は表示上の編集済みパスではなく、最後に実FSと同期したルート相対パスと
@@ -1613,6 +1602,10 @@ impl SaveController {
                 self.pending_edits
                     .retry_creations(&self.root, report, receipts)
             });
+        let moved_retry_dirs = apply.map_or_else(Default::default, |(report, receipts)| {
+            self.pending_edits
+                .moved_retry_directories(&self.root, report, receipts)
+        });
         let mut ids = self
             .ids
             .lock()
@@ -1632,7 +1625,10 @@ impl SaveController {
                 return Err(error);
             }
         };
-        for dir in creation_retry.verified_directories(&self.root) {
+        for dir in creation_retry
+            .verified_directories(&self.root)
+            .chain(&moved_retry_dirs)
+        {
             if baseline.is_unloaded(dir)
                 && let Ok(loaded) = fyler_fsops::scan::load_directory(
                     &self.root,
@@ -1666,7 +1662,10 @@ impl SaveController {
         let mut context = carry_collapsed_dirs(&self.context, &self.baseline, &baseline);
         let edited = apply.and_then(|report_and_receipts| {
             let mut expanded = context.clone();
-            for dir in creation_retry.verified_directories(&self.root) {
+            for dir in creation_retry
+                .verified_directories(&self.root)
+                .chain(&moved_retry_dirs)
+            {
                 if !baseline.is_unloaded(dir)
                     && let Some(entry) = baseline.get_by_path(dir)
                 {
@@ -4412,6 +4411,132 @@ mod tests {
                     panic!("expected a plan for the pending edits");
                 };
                 assert_eq!(retry.ops, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_save_retries_child_edits_at_the_verified_moved_folder() {
+        for (failed_child, replace_folder, shared_source) in [
+            ("rename", false, false),
+            ("copy", false, false),
+            ("copy", true, false),
+            ("copy", false, true),
+        ] {
+            let temp = tempdir().unwrap();
+            let root = temp.path().join("files");
+            fs::create_dir_all(root.join("old/sub")).unwrap();
+            fs::write(root.join("old/sub/a.txt"), b"rename").unwrap();
+            fs::write(root.join("old/sub/b.txt"), b"copy").unwrap();
+            let (mut controller, engine) = scanned_controller(&root, ScanOptions::default());
+            let lines: Vec<_> = [
+                ("old", "new"),
+                ("old/sub", "new/sub"),
+                ("old/sub/a.txt", "new/sub/renamed.txt"),
+                ("old/sub/b.txt", "new/sub/b.txt"),
+                (
+                    if shared_source {
+                        "old/sub/a.txt"
+                    } else {
+                        "old/sub/b.txt"
+                    },
+                    "new/sub/copied.txt",
+                ),
+            ]
+            .into_iter()
+            .map(|(original, desired)| {
+                let entry = controller
+                    .baseline
+                    .get_by_path(&TreePath::parse(original))
+                    .unwrap();
+                entry_to_line(entry, &TreePath::parse(desired))
+            })
+            .collect();
+            assert!(matches!(
+                controller.on_commit(1, &lines),
+                SaveFlowResult::ShowPlan { .. }
+            ));
+            let SaveFlowResult::StartApply { plan, cancel, .. } =
+                controller.on_choice(ConfirmChoice::Approve)
+            else {
+                panic!("expected the folder move and child edits");
+            };
+            let mut recorder = fyler_fsops::UndoRecorder::new(
+                "mixed".into(),
+                root.clone(),
+                temp.path().join("undo"),
+            );
+            let report = fyler_fsops::apply::apply_plan_guarded(
+                &root,
+                &plan,
+                &HashSet::new(),
+                &cancel,
+                &mut |event| {
+                    if let fyler_fsops::apply::ApplyEvent::BeforeChange { index, .. } = event {
+                        let skipped = match &plan.ops[index] {
+                            FsOperation::Move { from, .. } => {
+                                failed_child == "rename"
+                                    && *from == TreePath::parse("old/sub/a.txt")
+                            }
+                            FsOperation::Copy { .. } => failed_child == "copy",
+                            _ => false,
+                        };
+                        if skipped {
+                            return Err("Skip one child operation".into());
+                        }
+                    }
+                    Ok(())
+                },
+                Some(&mut recorder),
+            );
+            assert_eq!(report.results.len(), 3);
+            assert!(matches!(
+                report.results.last().unwrap().outcome,
+                OpOutcome::Success
+            ));
+            assert!(!root.join("old").exists());
+            if replace_folder {
+                fs::rename(root.join("new"), temp.path().join("original")).unwrap();
+                fs::create_dir_all(root.join("new/sub")).unwrap();
+                fs::write(root.join("new/sub/b.txt"), b"copy").unwrap();
+                fs::write(root.join("new/sub/renamed.txt"), b"rename").unwrap();
+            }
+            let receipts = recorder.into_transaction().steps;
+            assert!(matches!(
+                controller.on_apply_finished_with_receipts(report, &receipts),
+                SaveFlowResult::ShowReport(_)
+            ));
+            let edited = engine
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|command| match command {
+                    EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                    _ => None,
+                });
+            if replace_folder {
+                assert!(edited.is_none());
+                continue;
+            }
+            let SaveFlowResult::ShowPlan { plan: retry, .. } = controller.on_commit(
+                2,
+                &edited.expect("the skipped child should remain dirty at the new path"),
+            ) else {
+                panic!("expected one child edit to retry");
+            };
+            assert_eq!(retry.ops.len(), 1);
+            if failed_child == "rename" {
+                assert!(matches!(&retry.ops[0], FsOperation::Move { from, to, .. }
+                    if *from == TreePath::parse("new/sub/a.txt") && *to == TreePath::parse("new/sub/renamed.txt")));
+            } else {
+                let source = if shared_source {
+                    "new/sub/renamed.txt"
+                } else {
+                    "new/sub/b.txt"
+                };
+                assert!(matches!(&retry.ops[0], FsOperation::Copy { from, to, .. }
+                    if *from == TreePath::parse(source) && *to == TreePath::parse("new/sub/copied.txt")));
             }
         }
     }

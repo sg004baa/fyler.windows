@@ -94,6 +94,18 @@ impl ItemLog {
     }
 
     fn append(&mut self, record: &Record) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if let Ok(stage) = std::env::var("FYLER_TEST_FULL_SAVE_JOURNAL")
+            && matches!(
+                (stage.as_str(), record),
+                ("plan", Record::Plan { .. })
+                    | ("start", Record::Started { index: 0, .. })
+                    | ("result", Record::Finished { index: 0, .. })
+            )
+        {
+            return Err(io::Error::from(io::ErrorKind::StorageFull))
+                .context("Write save item record");
+        }
         let mut bytes = serde_json::to_vec(record).context("Encode save item record")?;
         bytes.push(b'\n');
         self.0.write_all(&bytes).context("Write save item record")?;
@@ -333,6 +345,30 @@ fn operation_label(op: &FsOperation) -> String {
 pub(super) fn capture_root(root: &Path) -> anyhow::Result<FileIdentity> {
     let root = fs::canonicalize(fyler_fsops::long_path::to_fs(root))?;
     fyler_fsops::identity::capture_identity(&root)
+}
+
+pub(super) fn verify_undo_root(dir: &Path, root: &Path) -> anyhow::Result<()> {
+    let file = match File::open(dir.join(FILE_NAME)) {
+        Ok(file) => file,
+        // Older committed manifests predate the item log and still use the
+        // per-step identity and attribute checks in the undo executor.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let Some(Record::Plan {
+        version,
+        root: recorded,
+        identity,
+        ..
+    }) = read_record(&mut BufReader::new(file), &mut String::new())?
+    else {
+        anyhow::bail!("Undo item log header is missing");
+    };
+    ensure!(
+        version == VERSION && recorded == root && capture_root(root)? == identity,
+        "The original undo root could not be verified"
+    );
+    Ok(())
 }
 
 pub(super) fn validate_path(path: &TreePath) -> anyhow::Result<()> {

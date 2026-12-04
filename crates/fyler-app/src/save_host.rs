@@ -257,15 +257,33 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                             .is_ok();
                     log.start(index, &request.root, operation, capture_move_evidence)
                 }
-                ApplyEvent::BeforeChange { index } => {
+                ApplyEvent::BeforeChange {
+                    index,
+                    #[cfg(windows)]
+                    pinned_rename,
+                } => {
                     if capture_root(&request.root).ok().as_ref() != Some(&root_identity) {
                         let error = format!("The save root changed during {id}");
                         recovery_problem = Some(error.clone());
                         return Err(error);
                     }
-                    return guard
-                        .verify(&request.root, &request.plan.ops[index], &request.overwrites)
-                        .map_err(|error| format!("Item {} was skipped: {error:#}", index + 1));
+                    let operation = &request.plan.ops[index];
+                    let skipped = |error| format!("Item {} was skipped: {error:#}", index + 1);
+                    guard
+                        .verify(&request.root, operation, &request.overwrites)
+                        .map_err(skipped)?;
+                    #[cfg(windows)]
+                    {
+                        *pinned_rename = guard
+                            .pin_rename(
+                                &request.root,
+                                &root_identity,
+                                operation,
+                                &request.overwrites,
+                            )
+                            .map_err(skipped)?;
+                    }
+                    return Ok(());
                 }
                 ApplyEvent::Result {
                     index,
@@ -370,6 +388,7 @@ mod tests {
 
     const PAUSE_MARKER: &str = "FYLER_TEST_SAVE_CHANGE_MARKER";
     const REQUEST_PATH: &str = "FYLER_TEST_SAVE_REQUEST_PATH";
+    const REPLY_PATH: &str = "FYLER_TEST_SAVE_REPLY_PATH";
 
     pub(super) fn pause_after_change(outcome: &OpOutcome) {
         if matches!(outcome, OpOutcome::Success)
@@ -386,7 +405,90 @@ mod tests {
     #[ignore = "child entry point for interrupted_move_evidence_survives_host_death"]
     fn interrupted_move_child() {
         let request = fs::read(std::env::var_os(REQUEST_PATH).unwrap()).unwrap();
-        serve(Cursor::new(request), &mut io::sink()).unwrap();
+        if let Some(path) = std::env::var_os(REPLY_PATH) {
+            serve(Cursor::new(request), &mut fs::File::create(path).unwrap()).unwrap();
+        } else {
+            serve(Cursor::new(request), &mut io::sink()).unwrap();
+        }
+    }
+
+    #[test]
+    fn full_journal_prevents_new_changes_and_preserves_unrecorded_results() {
+        for stage in ["plan", "start", "result"] {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().join("files");
+            let journal = fixture.path().join("undo");
+            fs::create_dir(&root).unwrap();
+            let request_path = fixture.path().join("request");
+            let reply_path = fixture.path().join("reply");
+            let plan = OperationPlan {
+                ops: ["first.txt", "second.txt"]
+                    .into_iter()
+                    .map(|name| FsOperation::Create {
+                        path: TreePath::parse(name),
+                        kind: fyler_core::tree::EntryKind::File,
+                    })
+                    .collect(),
+            };
+            let request = Request {
+                version: VERSION,
+                approval: Approval::capture(&root, &plan, &HashSet::new()),
+                root: root.clone(),
+                plan,
+                overwrites: HashSet::new(),
+            };
+            let mut bytes = serde_json::to_vec(&request).unwrap();
+            bytes.extend_from_slice(b"\nRR");
+            fs::write(&request_path, bytes).unwrap();
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "save_host::tests::interrupted_move_child",
+                    "--ignored",
+                ])
+                .env("FYLER_UNDO_DIR", &journal)
+                .env("FYLER_TEST_FULL_SAVE_JOURNAL", stage)
+                .env(REQUEST_PATH, &request_path)
+                .env(REPLY_PATH, &reply_path)
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "child failed at {stage}: {:?}",
+                child.stderr
+            );
+            let replies = fs::read_to_string(&reply_path).unwrap();
+            let last: Reply = serde_json::from_str(replies.lines().last().unwrap()).unwrap();
+            assert_eq!(root.join("first.txt").exists(), stage == "result");
+            assert!(!root.join("second.txt").exists());
+            if stage == "plan" {
+                assert!(matches!(last, Reply::Rejected(_)));
+                continue;
+            }
+            assert!(matches!(last, Reply::RecoveryRequired(_)));
+            let entry = fs::read_dir(&journal)
+                .unwrap()
+                .map(Result::unwrap)
+                .find(|entry| entry.file_type().unwrap().is_dir())
+                .unwrap();
+            let log = fs::read_to_string(entry.path().join("save-items.jsonl")).unwrap();
+            assert_eq!(log.lines().count(), if stage == "start" { 1 } else { 2 });
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "save_host::tests::interrupted_move_child",
+                    "--ignored",
+                ])
+                .env("FYLER_UNDO_DIR", &journal)
+                .env(REQUEST_PATH, &request_path)
+                .env(REPLY_PATH, &reply_path)
+                .output()
+                .unwrap();
+            assert!(child.status.success());
+            let reply: Reply = serde_json::from_slice(&fs::read(&reply_path).unwrap()).unwrap();
+            assert!(matches!(reply, Reply::Rejected(message) if message.contains("recovery")));
+            assert!(!root.join("second.txt").exists());
+        }
     }
 
     struct ChildProcess(Child);

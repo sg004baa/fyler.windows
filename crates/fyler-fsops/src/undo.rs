@@ -91,12 +91,20 @@ impl UndoRecorder {
         kind: EntryKind,
         case_only: bool,
     ) {
-        let from = absolute_path(from);
-        let to = absolute_path(to);
-        let (identity, post) = capture_post(&to, kind);
+        let evidence = capture_post(to, kind);
+        self.record_move_receipt(from, to, evidence, case_only);
+    }
+
+    pub(crate) fn record_move_receipt(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        (identity, post): (Option<FileIdentity>, Fingerprint),
+        case_only: bool,
+    ) {
         self.steps.push(UndoStep::MoveBack {
-            from,
-            to,
+            from: absolute_path(from),
+            to: absolute_path(to),
             identity,
             post,
             case_only,

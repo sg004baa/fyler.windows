@@ -11,7 +11,8 @@ use std::{
 use anyhow::{Context, ensure};
 use fyler_core::{
     operation_host::{ApprovedRequest, CONTENT, FixtureIdentity, FixtureName, Observation},
-    undo::FileIdentity,
+    tree::EntryKind,
+    undo::{FileIdentity, Fingerprint},
 };
 use windows::Win32::{
     Foundation::{GENERIC_READ, HANDLE},
@@ -38,6 +39,23 @@ pub struct LocalDirectory {
 }
 
 impl LocalDirectory {
+    pub fn supports_volume(path: &Path) -> anyhow::Result<bool> {
+        let path = long_path::from_fs(path);
+        let Some(Component::Prefix(drive)) = path.components().next() else {
+            return Ok(false);
+        };
+        if !matches!(drive.kind(), Prefix::Disk(_)) || !path.is_absolute() {
+            return Ok(false);
+        }
+        let mut root = PathBuf::from(drive.as_os_str());
+        root.push(r"\");
+        let wide: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
+        if unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) } != DRIVE_FIXED {
+            return Ok(false);
+        }
+        is_ntfs(handle(&open_directory(&root)?))
+    }
+
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let mut components = path.components();
         let Some(Component::Prefix(drive)) = components.next() else {
@@ -70,21 +88,7 @@ impl LocalDirectory {
             path: current,
             handles,
         };
-        let mut filesystem = [0; 16];
-        unsafe {
-            GetVolumeInformationByHandleW(
-                directory.handle(),
-                None,
-                None,
-                None,
-                None,
-                Some(&mut filesystem),
-            )
-        }?;
-        ensure!(
-            filesystem.starts_with(&[78, 84, 70, 83, 0]),
-            "fixture requires NTFS"
-        );
+        ensure!(is_ntfs(directory.handle())?, "fixture requires NTFS");
         Ok(directory)
     }
 
@@ -198,6 +202,77 @@ impl LocalDirectory {
     }
 }
 
+fn is_ntfs(handle: HANDLE) -> anyhow::Result<bool> {
+    let mut filesystem = [0; 16];
+    unsafe {
+        GetVolumeInformationByHandleW(handle, None, None, None, None, Some(&mut filesystem))
+    }?;
+    Ok(filesystem.starts_with(&[78, 84, 70, 83, 0]))
+}
+
+/// Keeps the identities used for approval live until a no-replace rename finishes.
+pub struct PinnedRename {
+    _source_parent: LocalDirectory,
+    _destination_parent: LocalDirectory,
+    source: File,
+    destination: PathBuf,
+    evidence: (FileIdentity, Fingerprint),
+}
+
+impl PinnedRename {
+    pub fn open(
+        source: &Path,
+        destination: &Path,
+        parents: (&FileIdentity, &FileIdentity),
+        approved: (&FileIdentity, &Fingerprint),
+    ) -> anyhow::Result<Self> {
+        let source_parent = LocalDirectory::open(&long_path::from_fs(
+            source.parent().context("Missing source parent")?,
+        ))?;
+        let destination_parent = LocalDirectory::open(&long_path::from_fs(
+            destination.parent().context("Missing destination parent")?,
+        ))?;
+        ensure!(
+            &source_parent.identity()? == parents.0
+                && &destination_parent.identity()? == parents.1
+                && [parents.0.volume, parents.1.volume]
+                    .into_iter()
+                    .all(|volume| volume == approved.0.volume),
+            "Approved rename parents changed"
+        );
+        let source = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0 | DELETE_ACCESS)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
+            .open(long_path::to_fs(source))
+            .context("Open approved rename source")?;
+        let metadata = source.metadata()?;
+        let kind = crate::scan::kind_from_metadata(&metadata);
+        ensure!(
+            &capture_handle_identity(handle(&source))? == approved.0
+                && kind == approved.1.kind
+                && (kind == EntryKind::Dir
+                    || (kind == EntryKind::File
+                        && Some(metadata.len()) == approved.1.size
+                        && metadata.modified().ok() == approved.1.mtime)),
+            "Approved rename source changed"
+        );
+        Ok(Self {
+            _source_parent: source_parent,
+            _destination_parent: destination_parent,
+            source,
+            destination: destination.to_path_buf(),
+            evidence: (approved.0.clone(), approved.1.clone()),
+        })
+    }
+
+    pub(super) fn execute(self) -> anyhow::Result<(FileIdentity, Fingerprint)> {
+        rename_by_handle(handle(&self.source), &self.destination)
+            .with_context(|| format!("Rename approved object to {}", self.destination.display()))?;
+        Ok(self.evidence)
+    }
+}
+
 fn open_directory(path: &Path) -> anyhow::Result<File> {
     let file = OpenOptions::new()
         .access_mode((FILE_READ_ATTRIBUTES | FILE_TRAVERSE).0)
@@ -290,6 +365,35 @@ mod tests {
     use fyler_core::operation_host::{Action, Plan, VERSION};
 
     use super::*;
+
+    #[test]
+    fn pinned_rename_holds_the_sources_and_parents_and_never_replaces_a_new_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let from_dir = temp.path().join("from");
+        let to_dir = temp.path().join("to");
+        fs::create_dir(&from_dir).unwrap();
+        fs::create_dir(&to_dir).unwrap();
+        let from = from_dir.join("source.txt");
+        let to = to_dir.join("target.txt");
+        fs::write(&from, b"original").unwrap();
+        let from_id = crate::identity::capture_identity(&from_dir).unwrap();
+        let to_id = crate::identity::capture_identity(&to_dir).unwrap();
+        let (id, post) = crate::identity::observe_move_file(&from).unwrap().unwrap();
+        let pin = || PinnedRename::open(&from, &to, (&from_id, &to_id), (&id, &post)).unwrap();
+
+        let rename = pin();
+        assert!(fs::rename(&from, from_dir.join("parked.txt")).is_err());
+        assert!(fs::rename(&to_dir, temp.path().join("parked")).is_err());
+        fs::write(&to, b"late target").unwrap();
+        assert!(rename.execute().is_err());
+        assert_eq!(fs::read(&from).unwrap(), b"original");
+        assert_eq!(fs::read(&to).unwrap(), b"late target");
+
+        fs::remove_file(&to).unwrap();
+        assert_eq!(pin().execute().unwrap(), (id.clone(), post));
+        assert!(!from.exists());
+        assert_eq!(crate::identity::capture_identity(&to).unwrap(), id);
+    }
 
     #[test]
     fn rename_conflict_success_identity_and_undo() {
