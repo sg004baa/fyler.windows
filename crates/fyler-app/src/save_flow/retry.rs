@@ -5,16 +5,21 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::path::Path;
 
 use fyler_core::editor::EditorLine;
+use fyler_core::id::EntryId;
 use fyler_core::path::TreePath;
 use fyler_core::plan::{FsOperation, OperationPlan};
 use fyler_core::report::{CommitReport, OpOutcome};
 use fyler_core::tree::{BaselineEntry, BaselineTree, EditContext, EntryKind};
-use fyler_core::undo::FileIdentity;
-use fyler_fsops::{identity::capture_identity, long_path};
+use fyler_core::undo::{FileIdentity, Fingerprint, UndoStep};
+use fyler_fsops::{
+    identity::{capture_identity, capture_move_parent, observe_move_file},
+    long_path,
+};
 
 use super::path_to_line;
 
 mod creation;
+mod dependent;
 mod recursive;
 
 pub(super) use creation::CreationRetry;
@@ -24,11 +29,20 @@ pub(super) struct PendingEdits {
     candidates: HashMap<TreePath, Candidate>,
     creation_trees: Vec<creation::CreationTree>,
     recursive: Vec<recursive::Candidate>,
+    dependent: Vec<dependent::Candidate>,
 }
 
 struct Candidate {
     operation: FsOperation,
     identities: Vec<(TreePath, FileIdentity)>,
+    overwrite: Option<(FileIdentity, Fingerprint)>,
+}
+
+#[derive(Default)]
+struct Edits {
+    operations: Vec<FsOperation>,
+    changes: HashMap<EntryId, Option<TreePath>>,
+    additions: Vec<(TreePath, Option<EntryId>, EntryKind)>,
 }
 
 impl PendingEdits {
@@ -67,11 +81,25 @@ impl PendingEdits {
                 {
                     return None;
                 }
-                if let Some(destination) = destination
-                    && (overwrites.contains(destination) || !is_missing(root, destination))
-                {
-                    return None;
-                }
+                let overwrite = match destination {
+                    Some(destination) if overwrites.contains(destination) => {
+                        if baseline.get_by_path(destination).is_some()
+                            || matches!(
+                                op,
+                                FsOperation::Create {
+                                    kind: EntryKind::Dir,
+                                    ..
+                                }
+                            )
+                        {
+                            return None;
+                        }
+                        capture_move_parent(&destination.parent()?.to_fs_path(root)).ok()?;
+                        Some(observe_move_file(&destination.to_fs_path(root)).ok()??)
+                    }
+                    Some(destination) if !is_missing(root, destination) => return None,
+                    _ => None,
+                };
                 let endpoints: Vec<_> = source.into_iter().chain(destination).collect();
                 let mut evidence = Vec::new();
                 for path in &endpoints {
@@ -96,16 +124,19 @@ impl PendingEdits {
                     Candidate {
                         operation: op.clone(),
                         identities: evidence,
+                        overwrite,
                     },
                 ))
             })
             .collect();
         let creation_trees = creation::capture(root, plan, overwrites, &touches);
         let recursive = recursive::capture(root, baseline, plan, overwrites, &touches);
+        let dependent = dependent::capture(root, baseline, plan, overwrites, &touches);
         Self {
             candidates,
             creation_trees,
             recursive,
+            dependent,
         }
     }
 
@@ -124,21 +155,20 @@ impl PendingEdits {
         baseline: &BaselineTree,
         context: &EditContext,
         entries: &[&BaselineEntry],
-        report: &CommitReport,
+        apply: (&CommitReport, &[UndoStep]),
         creation_retry: &CreationRetry,
     ) -> Option<Vec<EditorLine>> {
+        let (report, receipts) = apply;
         let visible: HashSet<_> = entries.iter().map(|entry| &entry.path).collect();
-        let mut retries = HashMap::new();
+        let mut retries = HashSet::new();
         let mut changed = HashMap::new();
         let mut additions = Vec::new();
+        let mut overwrites = HashSet::new();
         for (path, kind) in creation_retry.visible_additions(root, baseline, context, &visible) {
-            retries.insert(
-                path.clone(),
-                FsOperation::Create {
-                    path: path.clone(),
-                    kind,
-                },
-            );
+            retries.insert(FsOperation::Create {
+                path: path.clone(),
+                kind,
+            });
             additions.push((path.clone(), None, kind));
         }
         let directory_edits = recursive::retain(
@@ -150,11 +180,20 @@ impl PendingEdits {
             &visible,
             report,
         );
-        for operation in directory_edits.operations {
-            retries.insert(endpoint(&operation).clone(), operation);
+        let dependent_edits = dependent::retain(
+            &self.dependent,
+            root,
+            baseline,
+            context,
+            &visible,
+            report,
+            receipts,
+        );
+        for edits in [directory_edits, dependent_edits] {
+            retries.extend(edits.operations);
+            changed.extend(edits.changes);
+            additions.extend(edits.additions);
         }
-        changed.extend(directory_edits.changes);
-        additions.extend(directory_edits.additions);
         for result in &report.results {
             if !matches!(
                 result.outcome,
@@ -180,10 +219,25 @@ impl PendingEdits {
             if source.is_some() && source_entry.is_none_or(|entry| entry.kind != EntryKind::File) {
                 continue;
             }
-            if destination
-                .is_some_and(|path| !available_destination(root, path, baseline, context, &visible))
-            {
-                continue;
+            if let Some(path) = destination {
+                if let Some(expected) = &candidate.overwrite {
+                    if !visible_parent(path, baseline, context, &visible)
+                        || baseline.get_by_path(path).is_some()
+                        || path.parent().is_none_or(|parent| {
+                            capture_move_parent(&parent.to_fs_path(root)).is_err()
+                        })
+                        || observe_move_file(&path.to_fs_path(root))
+                            .ok()
+                            .flatten()
+                            .as_ref()
+                            != Some(expected)
+                    {
+                        continue;
+                    }
+                    overwrites.insert(path.clone());
+                } else if !available_destination(root, path, baseline, context, &visible) {
+                    continue;
+                }
             }
 
             // Rescanning may assign a fresh row ID. Bind the retry to the
@@ -218,7 +272,7 @@ impl PendingEdits {
                 }
                 _ => continue,
             };
-            retries.insert(endpoint(&retry).clone(), retry);
+            retries.insert(retry);
         }
         if retries.is_empty() {
             return None;
@@ -260,19 +314,22 @@ impl PendingEdits {
             return None;
         }
         let plan = fyler_pipeline::diff::build_plan(baseline, &desired, context).ok()?;
+        let conflicts = fyler_fsops::preflight::scan_plan_conflicts(root, &plan);
         (retries.len() == plan.ops.len()
-            && plan
-                .ops
-                .iter()
-                .all(|op| retries.get(endpoint(op)) == Some(op)))
+            && conflicts.blocked.is_empty()
+            && overwrites == conflicts.overwritable.into_iter().collect()
+            && plan.ops.iter().all(|op| retries.contains(op)))
         .then_some(edited)
     }
 }
 
 fn independent_path(path: &TreePath, touches: &BTreeMap<Vec<String>, usize>) -> bool {
+    touches[&folded(path)] == 1 && isolated_namespace(path, touches)
+}
+
+fn isolated_namespace(path: &TreePath, touches: &BTreeMap<Vec<String>, usize>) -> bool {
     let key = folded(path);
-    touches[&key] == 1
-        && !(1..key.len()).any(|len| touches.contains_key(&key[..len]))
+    !(1..key.len()).any(|len| touches.contains_key(&key[..len]))
         && !touches
             .range::<[String], _>((Excluded(key.as_slice()), Unbounded))
             .next()
@@ -286,14 +343,22 @@ fn available_destination(
     context: &EditContext,
     visible: &HashSet<&TreePath>,
 ) -> bool {
-    is_missing(root, path)
-        && path.parent().is_some_and(|parent| {
-            parent.is_root()
-                || (visible.contains(&parent)
-                    && baseline.get_by_path(&parent).is_some_and(|entry| {
-                        entry.kind == EntryKind::Dir && !context.collapsed_dirs.contains(&entry.id)
-                    }))
-        })
+    is_missing(root, path) && visible_parent(path, baseline, context, visible)
+}
+
+fn visible_parent(
+    path: &TreePath,
+    baseline: &BaselineTree,
+    context: &EditContext,
+    visible: &HashSet<&TreePath>,
+) -> bool {
+    path.parent().is_some_and(|parent| {
+        parent.is_root()
+            || (visible.contains(&parent)
+                && baseline.get_by_path(&parent).is_some_and(|entry| {
+                    entry.kind == EntryKind::Dir && !context.collapsed_dirs.contains(&entry.id)
+                }))
+    })
 }
 
 fn paths(op: &FsOperation) -> (Option<&TreePath>, Option<&TreePath>) {

@@ -1648,7 +1648,7 @@ impl SaveController {
         let cursor_target = cursor_hint.or(pending.as_ref().map(|(path, _, _)| path));
         let fallback_line = pending.as_ref().map_or(snapshot_line, |(_, line, _)| *line);
         let mut context = carry_collapsed_dirs(&self.context, &self.baseline, &baseline);
-        let edited = apply.and_then(|(report, _)| {
+        let edited = apply.and_then(|report_and_receipts| {
             let mut expanded = context.clone();
             for dir in creation_retry.verified_directories(&self.root) {
                 if !baseline.is_unloaded(dir)
@@ -1662,7 +1662,7 @@ impl SaveController {
                 &baseline,
                 &expanded,
                 &visible_entries(&baseline, &expanded),
-                report,
+                report_and_receipts,
                 &creation_retry,
             ) {
                 context = expanded;
@@ -1673,7 +1673,7 @@ impl SaveController {
                     &baseline,
                     &context,
                     &visible_entries(&baseline, &context),
-                    report,
+                    report_and_receipts,
                     &retry::CreationRetry::default(),
                 )
             } else {
@@ -3662,6 +3662,289 @@ mod tests {
             fs::read(root.join("replaced.txt")).unwrap(),
             b"unrelated replacement"
         );
+    }
+
+    fn retained_save_lines(engine: &RecordingEngine) -> Option<Vec<EditorLine>> {
+        engine
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|command| match command {
+                EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn partial_save_keeps_pending_moves_that_share_a_path() {
+        for (move_first, replace_destination) in [(false, false), (true, false), (true, true)] {
+            let fixture = tempdir().unwrap();
+            let root = fixture.path().join("files");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("a.txt"), b"first").unwrap();
+            fs::write(root.join("b.txt"), b"second").unwrap();
+            let (mut controller, engine) = scanned_controller(&root, ScanOptions::default());
+            let a = TreePath::parse("a.txt");
+            let b = TreePath::parse("b.txt");
+            let c = TreePath::parse("c.txt");
+            let lines = [
+                EditorLine::new("done.txt"),
+                entry_to_line(controller.baseline.get_by_path(&a).unwrap(), &b),
+                entry_to_line(controller.baseline.get_by_path(&b).unwrap(), &c),
+            ];
+            assert!(matches!(
+                controller.on_commit(1, &lines),
+                SaveFlowResult::ShowPlan { .. }
+            ));
+            let SaveFlowResult::StartApply { plan, cancel, .. } =
+                controller.on_choice(ConfirmChoice::Approve)
+            else {
+                panic!("expected a move chain");
+            };
+            let stop_at = if move_first { &b } else { &c };
+            let report = fyler_fsops::apply::apply_plan_guarded(
+                &root,
+                &plan,
+                &HashSet::new(),
+                &cancel,
+                &mut |event| {
+                    if let fyler_fsops::apply::ApplyEvent::Progress(progress) = event
+                        && matches!(progress.current, Some(FsOperation::Move { to, .. }) if to == *stop_at)
+                    {
+                        return Err("Cancelled by user".into());
+                    }
+                    Ok(())
+                },
+                None,
+            );
+            assert!(root.join("done.txt").is_file());
+            assert_eq!(root.join("c.txt").is_file(), move_first);
+            if replace_destination {
+                fs::rename(root.join("c.txt"), fixture.path().join("original.txt")).unwrap();
+                fs::write(root.join("c.txt"), b"second").unwrap();
+            }
+            let wanted: Vec<_> = report
+                .results
+                .iter()
+                .filter_map(|item| {
+                    matches!(item.outcome, OpOutcome::Skipped { .. }).then_some(&item.op)
+                })
+                .collect();
+            assert_eq!(wanted.len(), if move_first { 1 } else { 2 });
+            assert!(matches!(
+                controller.on_apply_finished(report.clone()),
+                SaveFlowResult::ShowReport(_)
+            ));
+            let edited = retained_save_lines(&engine);
+            if replace_destination {
+                assert!(edited.is_none());
+            } else {
+                let SaveFlowResult::ShowPlan {
+                    plan: retry,
+                    overwrites,
+                    ..
+                } = controller.on_commit(2, &edited.expect("pending moves should remain dirty"))
+                else {
+                    panic!("expected pending moves to be replanned");
+                };
+                assert_eq!(retry.ops.iter().collect::<Vec<_>>(), wanted);
+                assert!(overwrites.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn partial_save_rebinds_a_failed_copy_to_the_confirmed_move_destination() {
+        let fixture = tempdir().unwrap();
+        let root = fixture.path().join("files");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.txt"), b"source").unwrap();
+        let (mut controller, engine) = scanned_controller(&root, ScanOptions::default());
+        let source = &controller.baseline.entries()[0];
+        let moved = TreePath::parse("b.txt");
+        let copy = TreePath::parse("copy.txt");
+        let lines = [entry_to_line(source, &moved), entry_to_line(source, &copy)];
+        assert!(matches!(
+            controller.on_commit(1, &lines),
+            SaveFlowResult::ShowPlan { .. }
+        ));
+        let SaveFlowResult::StartApply { plan, cancel, .. } =
+            controller.on_choice(ConfirmChoice::Approve)
+        else {
+            panic!("expected a copy followed by a move");
+        };
+        let report = fyler_fsops::apply::apply_plan_cancellable(
+            &root,
+            &plan,
+            &HashSet::new(),
+            &cancel,
+            &mut |progress| {
+                if matches!(progress.current, Some(FsOperation::Copy { .. })) {
+                    fs::write(copy.to_fs_path(&root), b"external collision").unwrap();
+                }
+            },
+            None,
+        );
+        assert!(matches!(
+            report.results[0].outcome,
+            OpOutcome::Failed { progress: None, .. }
+        ));
+        assert_eq!(report.results[1].outcome, OpOutcome::Success);
+        fs::rename(copy.to_fs_path(&root), fixture.path().join("external.txt")).unwrap();
+        assert!(matches!(
+            controller.on_apply_finished(report),
+            SaveFlowResult::ShowReport(_)
+        ));
+        let edited = retained_save_lines(&engine).expect("the failed copy should remain dirty");
+        let SaveFlowResult::ShowPlan {
+            plan: retry,
+            overwrites,
+            ..
+        } = controller.on_commit(2, &edited)
+        else {
+            panic!("expected a copy of the moved file");
+        };
+        assert!(
+            matches!(&retry.ops[..], [FsOperation::Copy { from, to, .. }] if *from == moved && *to == copy)
+        );
+        assert!(overwrites.is_empty());
+        assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"source");
+    }
+
+    #[test]
+    fn partial_save_keeps_a_pending_delete_and_create_with_the_same_path() {
+        let fixture = tempdir().unwrap();
+        let root = fixture.path();
+        fs::write(root.join("replace.txt"), b"source").unwrap();
+        let (mut controller, engine) = scanned_controller(root, ScanOptions::default());
+        let lines = ["done.txt", "replace.txt"].map(EditorLine::new);
+        assert!(matches!(
+            controller.on_commit(1, &lines),
+            SaveFlowResult::ShowPlan { .. }
+        ));
+        let SaveFlowResult::StartApply { plan, cancel, .. } =
+            controller.on_choice(ConfirmChoice::Approve)
+        else {
+            panic!("expected a delete and create");
+        };
+        let report = fyler_fsops::apply::apply_plan_guarded(
+            root,
+            &plan,
+            &HashSet::new(),
+            &cancel,
+            &mut |event| {
+                if let fyler_fsops::apply::ApplyEvent::Progress(progress) = event
+                    && matches!(progress.current, Some(FsOperation::Delete { .. }))
+                {
+                    return Err("Cancelled by user".into());
+                }
+                Ok(())
+            },
+            None,
+        );
+        assert!(root.join("done.txt").is_file());
+        assert_eq!(fs::read(root.join("replace.txt")).unwrap(), b"source");
+        assert!(matches!(
+            controller.on_apply_finished(report),
+            SaveFlowResult::ShowReport(_)
+        ));
+        let edited =
+            retained_save_lines(&engine).expect("both pending operations should remain dirty");
+        let SaveFlowResult::ShowPlan {
+            plan: retry,
+            overwrites,
+            ..
+        } = controller.on_commit(2, &edited)
+        else {
+            panic!("expected both operations at the same path");
+        };
+        assert!(
+            matches!(&retry.ops[..], [FsOperation::Delete { path, .. }, FsOperation::Create { path: created, .. }]
+            if *path == TreePath::parse("replace.txt") && path == created)
+        );
+        assert!(overwrites.is_empty());
+    }
+
+    #[test]
+    fn partial_save_reconfirms_an_overwrite_only_for_the_same_target() {
+        for replace_target in [false, true] {
+            let fixture = tempdir().unwrap();
+            let root = fixture.path().join("files");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("visible.txt"), b"source").unwrap();
+            fs::write(root.join(".hidden"), b"original target").unwrap();
+            let options = ScanOptions {
+                show_hidden: false,
+                ..ScanOptions::default()
+            };
+            let (mut controller, engine) = scanned_controller(&root, options);
+            let target = TreePath::parse(".hidden");
+            let lines = [
+                EditorLine::new("done.txt"),
+                entry_to_line(&controller.baseline.entries()[0], &target),
+            ];
+            assert!(matches!(controller.on_commit(1, &lines),
+                SaveFlowResult::ShowPlan { overwrites, .. } if overwrites == [target.clone()]));
+            let SaveFlowResult::StartApply {
+                plan,
+                cancel,
+                overwrites,
+            } = controller.on_choice(ConfirmChoice::Approve)
+            else {
+                panic!("expected an approved overwrite");
+            };
+            let report = fyler_fsops::apply::apply_plan_guarded(
+                &root,
+                &plan,
+                &overwrites,
+                &cancel,
+                &mut |event| {
+                    if let fyler_fsops::apply::ApplyEvent::Progress(progress) = event
+                        && matches!(progress.current, Some(FsOperation::Move { .. }))
+                    {
+                        return Err("Cancelled by user".into());
+                    }
+                    Ok(())
+                },
+                None,
+            );
+            if replace_target {
+                let modified = fs::metadata(root.join(".hidden"))
+                    .unwrap()
+                    .modified()
+                    .unwrap();
+                fs::rename(root.join(".hidden"), fixture.path().join("previous.txt")).unwrap();
+                fs::write(root.join(".hidden"), b"original target").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(root.join(".hidden"))
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(modified))
+                    .unwrap();
+            }
+            assert!(root.join("done.txt").is_file());
+            assert!(matches!(
+                controller.on_apply_finished(report),
+                SaveFlowResult::ShowReport(_)
+            ));
+            let edited = retained_save_lines(&engine);
+            if replace_target {
+                assert!(edited.is_none());
+            } else {
+                let SaveFlowResult::ShowPlan {
+                    plan: retry,
+                    overwrites,
+                    ..
+                } = controller.on_commit(2, &edited.expect("overwrite edit should remain dirty"))
+                else {
+                    panic!("expected a fresh overwrite prompt");
+                };
+                assert!(matches!(&retry.ops[..], [FsOperation::Move { to, .. }] if *to == target));
+                assert_eq!(overwrites, [target]);
+            }
+            assert_eq!(fs::read(root.join(".hidden")).unwrap(), b"original target");
+        }
     }
 
     #[test]

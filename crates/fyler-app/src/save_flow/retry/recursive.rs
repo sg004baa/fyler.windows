@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use fyler_core::id::EntryId;
 use fyler_core::path::TreePath;
 use fyler_core::plan::{FsOperation, OperationPlan};
 use fyler_core::report::{CommitReport, OpOutcome, OpResult};
@@ -12,7 +11,7 @@ use fyler_core::undo::FileIdentity;
 use fyler_fsops::identity::{SaveDirectorySnapshot, capture_move_parent, capture_save_directory};
 
 use super::super::remap_descendant_path;
-use super::{available_destination, endpoint, folded, independent_path, is_missing, paths};
+use super::{Edits, available_destination, endpoint, folded, independent_path, is_missing, paths};
 
 pub(super) struct Candidate {
     source: TreePath,
@@ -92,13 +91,6 @@ pub(super) fn capture(
             })
         })
         .collect()
-}
-
-#[derive(Default)]
-pub(super) struct Edits {
-    pub(super) operations: Vec<FsOperation>,
-    pub(super) changes: HashMap<EntryId, Option<TreePath>>,
-    pub(super) additions: Vec<(TreePath, Option<EntryId>, EntryKind)>,
 }
 
 pub(super) fn retain(

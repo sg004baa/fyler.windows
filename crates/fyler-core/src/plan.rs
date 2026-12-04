@@ -6,7 +6,7 @@ use crate::tree::EntryKind;
 
 /// 1件のファイル操作。パスはすべて表示ルート相対の [`TreePath`]
 /// (実FSパス・OS固有形式への変換はfsops層の責務)。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum FsOperation {
     /// IDのない行 → 新規作成。
     Create { path: TreePath, kind: EntryKind },
