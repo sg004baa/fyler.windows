@@ -18,7 +18,7 @@ use fyler_core::plan::{FsOperation, OperationPlan};
 use fyler_core::report::{CommitReport, OpOutcome};
 use fyler_core::save::{self, SaveEffect, SaveEvent, SaveState};
 use fyler_core::tree::{BaselineEntry, BaselineTree, EditContext, EntryKind};
-use fyler_core::undo::{UndoStep, UndoStepStatus, UndoTransaction};
+use fyler_core::undo::{FileIdentity, UndoStep, UndoStepStatus, UndoTransaction};
 use fyler_core::validate::ValidateError;
 use fyler_fsops::scan::ScanOptions;
 use fyler_gui::confirm::ConfirmChoice;
@@ -280,6 +280,7 @@ pub struct SaveController {
     scan_options: ScanOptions,
     pending_cursor: Option<(TreePath, usize, u64)>,
     pending_overwrites: HashSet<TreePath>,
+    pending_rename_ids: HashMap<EntryId, (FileIdentity, FileIdentity)>,
     apply_cancel: Option<Arc<AtomicBool>>,
     offline: Option<String>,
     reported_incomplete: BTreeSet<TreePath>,
@@ -314,6 +315,7 @@ impl SaveController {
             scan_options: ScanOptions::default(),
             pending_cursor: None,
             pending_overwrites: HashSet::new(),
+            pending_rename_ids: HashMap::new(),
             apply_cancel: None,
             offline: None,
             reported_incomplete: BTreeSet::new(),
@@ -610,7 +612,7 @@ impl SaveController {
     /// Update scan options and immediately reconcile the current root.
     pub fn reload_scan_options(&mut self, scan_options: ScanOptions) -> anyhow::Result<()> {
         self.scan_options = scan_options;
-        self.reconcile_from_fs_preserving_state(None)
+        self.reconcile_from_fs_preserving_state(None, None)
     }
 
     /// 現在のソート条件を返す。
@@ -1102,6 +1104,7 @@ impl SaveController {
         }
         let overwrites = conflicts.overwritable;
         self.pending_overwrites = overwrites.iter().cloned().collect();
+        self.pending_rename_ids = self.capture_independent_renames(&plan);
         let display_plan = plan.clone();
         let warnings = plan_warnings(
             &self.root,
@@ -1241,7 +1244,7 @@ impl SaveController {
             .any(|effect| matches!(effect, SaveEffect::ReconcileFromFs))
         {
             let moved_cursor = self.successful_move_target(&report);
-            match self.reconcile_from_fs_with_target(moved_cursor.as_ref()) {
+            match self.reconcile_from_fs_with_target(moved_cursor.as_ref(), Some(&report)) {
                 Ok(()) => SaveFlowResult::ShowReport(report),
                 Err(error) => SaveFlowResult::ReconcileFailed {
                     report,
@@ -1254,6 +1257,7 @@ impl SaveController {
 
         self.apply_cancel = None;
         self.pending_overwrites.clear();
+        self.pending_rename_ids.clear();
         result
     }
 
@@ -1279,7 +1283,7 @@ impl SaveController {
         if effects
             .iter()
             .any(|effect| matches!(effect, SaveEffect::ReconcileFromFs))
-            && let Err(error) = self.reconcile_from_fs_with_target(undo_target.as_ref())
+            && let Err(error) = self.reconcile_from_fs_with_target(undo_target.as_ref(), None)
         {
             self.apply_cancel = None;
             return SaveFlowResult::UndoReconcileFailed {
@@ -1524,8 +1528,12 @@ impl SaveController {
         }
     }
 
-    fn reconcile_from_fs_with_target(&mut self, target: Option<&TreePath>) -> anyhow::Result<()> {
-        let result = self.reconcile_from_fs_preserving_state(target);
+    fn reconcile_from_fs_with_target(
+        &mut self,
+        target: Option<&TreePath>,
+        report: Option<&CommitReport>,
+    ) -> anyhow::Result<()> {
+        let result = self.reconcile_from_fs_preserving_state(target, report);
         let effects = self.apply_event(SaveEvent::ReconcileFinished);
         debug_assert!(matches!(self.state, SaveState::Idle));
         debug_assert!(
@@ -1545,7 +1553,7 @@ impl SaveController {
     /// pane間transfer完了後に、保存状態機械を変更せず実FSから再同期する。
     pub fn reconcile_after_transfer(&mut self) -> anyhow::Result<()> {
         debug_assert!(self.is_idle());
-        self.reconcile_from_fs_preserving_state(None)
+        self.reconcile_from_fs_preserving_state(None, None)
     }
 
     /// `:refresh`(manual refresh)向けに、rootを再スキャンして表示を更新する。
@@ -1558,12 +1566,13 @@ impl SaveController {
     pub fn refresh(&mut self, cursor_hint: Option<&TreePath>) -> anyhow::Result<()> {
         debug_assert!(self.is_idle());
         debug_assert!(!self.is_offline());
-        self.reconcile_from_fs_preserving_state(cursor_hint)
+        self.reconcile_from_fs_preserving_state(cursor_hint, None)
     }
 
     fn reconcile_from_fs_preserving_state(
         &mut self,
         cursor_hint: Option<&TreePath>,
+        report: Option<&CommitReport>,
     ) -> anyhow::Result<()> {
         let mut ids = self
             .ids
@@ -1609,15 +1618,112 @@ impl SaveController {
             selected_id,
             fallback_line,
         );
-        let lines = baseline_to_lines(&baseline, &context);
+        let entries = visible_entries(&baseline, &context);
+        let lines: Vec<_> = entries
+            .iter()
+            .map(|entry| entry_to_line(entry, &entry.path))
+            .collect();
+        let command = if let Some(retained) =
+            report.and_then(|report| self.retained_rename_paths(&baseline, report))
+        {
+            let edited = entries
+                .iter()
+                .map(|entry| entry_to_line(entry, retained.get(&entry.id).unwrap_or(&entry.path)))
+                .collect();
+            EditorCommand::ReconcileWithEdits {
+                baseline: lines,
+                edited,
+                cursor_line,
+            }
+        } else {
+            EditorCommand::SetLines { lines, cursor_line }
+        };
         self.engine
-            .send(EditorCommand::SetLines { lines, cursor_line })
+            .send(command)
             .context("Failed to send buffer lines to the engine after reconcile")?;
         self.remember_pending_cursor(&baseline, &context, cursor_line, snapshot.revision);
 
         self.baseline = baseline;
         self.context = context;
         Ok(())
+    }
+
+    fn capture_independent_renames(
+        &self,
+        plan: &OperationPlan,
+    ) -> HashMap<EntryId, (FileIdentity, FileIdentity)> {
+        if plan.ops.len() < 2 || !self.pending_overwrites.is_empty() {
+            return HashMap::new();
+        }
+        let mut names = HashSet::new();
+        let mut parents = HashMap::new();
+        let mut identities = HashMap::new();
+        for op in &plan.ops {
+            let FsOperation::Move { id, from, to } = op else {
+                return HashMap::new();
+            };
+            let Some(parent) = from.parent() else {
+                return HashMap::new();
+            };
+            if to.parent().as_ref() != Some(&parent)
+                || self
+                    .baseline
+                    .get(*id)
+                    .is_none_or(|entry| entry.kind != EntryKind::File)
+                || !names.insert(from.to_string().to_lowercase())
+                || !names.insert(to.to_string().to_lowercase())
+            {
+                return HashMap::new();
+            }
+            let parent_id = parents.entry(parent.clone()).or_insert_with(|| {
+                fyler_fsops::identity::capture_identity(&parent.to_fs_path(&self.root)).ok()
+            });
+            if let (Some(parent_id), Ok(source_id)) = (
+                parent_id,
+                fyler_fsops::identity::capture_identity(&from.to_fs_path(&self.root)),
+            ) {
+                identities.insert(*id, (source_id, parent_id.clone()));
+            }
+        }
+        identities
+    }
+
+    fn retained_rename_paths(
+        &self,
+        baseline: &BaselineTree,
+        report: &CommitReport,
+    ) -> Option<HashMap<EntryId, TreePath>> {
+        let paths: HashMap<_, _> = report
+            .results
+            .iter()
+            .filter_map(|result| {
+                match result.outcome {
+                    OpOutcome::Failed { progress: None, .. } | OpOutcome::Skipped { .. } => {}
+                    _ => return None,
+                }
+                let FsOperation::Move { id, from, to } = &result.op else {
+                    return None;
+                };
+                let (source, parent) = self.pending_rename_ids.get(id)?;
+                let entry = baseline.get_by_path(from)?;
+                if entry.kind != EntryKind::File
+                    || fyler_fsops::identity::capture_identity(&from.to_fs_path(&self.root))
+                        .ok()
+                        .as_ref()
+                        != Some(source)
+                    || fyler_fsops::identity::capture_identity(
+                        &from.parent()?.to_fs_path(&self.root),
+                    )
+                    .ok()
+                    .as_ref()
+                        != Some(parent)
+                {
+                    return None;
+                }
+                Some((entry.id, to.clone()))
+            })
+            .collect();
+        (!paths.is_empty()).then_some(paths)
     }
 
     fn snapshot_selection(
@@ -2101,23 +2207,22 @@ fn visible_entries<'a>(
 pub(crate) fn baseline_to_lines(baseline: &BaselineTree, context: &EditContext) -> Vec<EditorLine> {
     visible_entries(baseline, context)
         .into_iter()
-        .map(|entry| {
-            let indent =
-                fyler_core::grammar::INDENT_UNIT.repeat(entry.path.depth().saturating_sub(1));
-            let directory_suffix = if entry.kind == EntryKind::Dir {
-                fyler_core::grammar::DIR_SUFFIX.to_string()
-            } else {
-                String::new()
-            };
-            EditorLine::new(format!(
-                "{}{}{}{}",
-                fyler_core::grammar::format_id_prefix(entry.id),
-                indent,
-                entry.path.name().unwrap_or_default(),
-                directory_suffix,
-            ))
-        })
+        .map(|entry| entry_to_line(entry, &entry.path))
         .collect()
+}
+
+fn entry_to_line(entry: &BaselineEntry, path: &TreePath) -> EditorLine {
+    let indent = fyler_core::grammar::INDENT_UNIT.repeat(path.depth().saturating_sub(1));
+    let suffix = if entry.kind == EntryKind::Dir {
+        "/"
+    } else {
+        ""
+    };
+    EditorLine::new(format!(
+        "{}{indent}{}{suffix}",
+        fyler_core::grammar::format_id_prefix(entry.id),
+        path.name().unwrap_or_default(),
+    ))
 }
 
 #[cfg(test)]
@@ -3404,6 +3509,80 @@ mod tests {
         assert!(temp_root.path().join("a.txt").is_file());
         assert!(!temp_root.path().join("b.txt").exists());
         assert_eq!(modifiable_values(&engine), [false, true]);
+    }
+
+    #[test]
+    fn partial_rename_keeps_skipped_edit_and_does_not_replan_success() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("a.txt"), b"first").unwrap();
+        fs::write(root.join("c.txt"), b"second").unwrap();
+        let (mut controller, engine) = scanned_controller(root, ScanOptions::default());
+        let lines = controller
+            .baseline
+            .entries()
+            .iter()
+            .map(|entry| {
+                let target = if entry.path == TreePath::parse("a.txt") {
+                    "b.txt"
+                } else {
+                    "d.txt"
+                };
+                entry_to_line(entry, &TreePath::parse(target))
+            })
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            controller.on_commit(1, &lines),
+            SaveFlowResult::ShowPlan { .. }
+        ));
+        let SaveFlowResult::StartApply { plan, cancel, .. } =
+            controller.on_choice(ConfirmChoice::Approve)
+        else {
+            panic!("expected approved plan");
+        };
+        let report = fyler_fsops::apply::apply_plan_cancellable(
+            root,
+            &plan,
+            &HashSet::new(),
+            &cancel,
+            &mut |progress| {
+                if progress.current.is_some() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            None,
+        );
+        assert!(matches!(report.results[0].outcome, OpOutcome::Success));
+        assert!(matches!(
+            report.results[1].outcome,
+            OpOutcome::Skipped { .. }
+        ));
+        assert!(matches!(
+            controller.on_apply_finished(report.clone()),
+            SaveFlowResult::ShowReport(_)
+        ));
+        let edited = engine
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|command| {
+                if let EditorCommand::ReconcileWithEdits { edited, .. } = command {
+                    Some(edited.clone())
+                } else {
+                    None
+                }
+            })
+            .expect("retained edit");
+        let SaveFlowResult::ShowPlan { plan: retry, .. } = controller.on_commit(2, &edited) else {
+            panic!("expected the skipped item to be editable");
+        };
+        assert_eq!(retry.ops, [report.results[1].op.clone()]);
+        let FsOperation::Move { from, to, .. } = &report.results[0].op else {
+            unreachable!()
+        };
+        assert!(!from.to_fs_path(root).exists());
+        assert!(to.to_fs_path(root).is_file());
     }
 
     #[test]

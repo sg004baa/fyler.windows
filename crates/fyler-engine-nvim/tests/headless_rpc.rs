@@ -18,6 +18,55 @@ static NVIM_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
+async fn undo_after_partial_save_keeps_successes_and_reverts_only_pending_edits()
+-> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![
+        EditorLine::new("/001 a.txt"),
+        EditorLine::new("/002 c.txt"),
+    ])?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .first()
+            .is_some_and(|line| line.text.as_ref() == "/001 a.txt")
+    })
+    .await?;
+    engine.send(EditorCommand::ReconcileWithEdits {
+        baseline: vec![EditorLine::new("/001 b.txt"), EditorLine::new("/002 c.txt")],
+        edited: vec![EditorLine::new("/001 b.txt"), EditorLine::new("/002 d.txt")],
+        cursor_line: Some(1),
+    })?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .get(1)
+            .is_some_and(|line| line.text.as_ref() == "/002 d.txt")
+    })
+    .await?;
+    assert!(engine.snapshot().dirty);
+    engine.send(key_command(Key::Char('u')))?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .get(1)
+            .is_some_and(|line| line.text.as_ref() == "/002 c.txt")
+    })
+    .await?;
+    assert_eq!(engine.snapshot().lines[0].text.as_ref(), "/001 b.txt");
+    assert!(!engine.snapshot().dirty);
+    assert_no_event(&mut events, |event| {
+        matches!(event, EditorEvent::UndoRequested)
+            || matches!(event, EditorEvent::Message(message) if message.kind == MessageKind::Error)
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
 async fn commit_lock_checks_the_live_revision_and_leaves_the_other_pane_editable()
 -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;

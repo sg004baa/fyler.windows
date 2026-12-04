@@ -51,6 +51,12 @@ pub enum EditorCommand {
         lines: Vec<EditorLine>,
         cursor_line: Option<usize>,
     },
+    /// Set the confirmed filesystem baseline, then restore pending edits as one undoable change.
+    ReconcileWithEdits {
+        baseline: Vec<EditorLine>,
+        edited: Vec<EditorLine>,
+        cursor_line: Option<usize>,
+    },
     /// バッファ内容を変更せず、カーソルを0始まりの指定行へ移動する。
     /// 行数を超える指定は最終行へクランプする。
     SetCursorLine(usize),

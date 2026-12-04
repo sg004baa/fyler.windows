@@ -4317,8 +4317,12 @@ pub(super) fn run() -> anyhow::Result<()> {
                         };
                         let transaction_id = session
                             .save_controller
-                            .applying_undo_transaction_id()
-                            .map(str::to_owned);
+                            .applying_undo_transaction_id();
+                        if let (Some(journal), Some(transaction_id)) = (&journal, transaction_id)
+                            && let Err(error) = journal.finish_undo(transaction_id, &report)
+                        {
+                            eprintln!("Failed to update undo journal to Undone: {error:#}");
+                        }
                         let result = session.save_controller.on_undo_finished(report);
                         // undoもbaselineを変え得るため、カーソル行dirサイズの
                         // overlayを破棄する(issue #38フォローアップ、案B)。
@@ -4335,11 +4339,6 @@ pub(super) fn run() -> anyhow::Result<()> {
                             return;
                         }
                         git.request(pane_id, session.root.clone());
-                        if let (Some(journal), Some(transaction_id)) = (&journal, transaction_id)
-                            && let Err(error) = journal.finish_undone(&transaction_id)
-                        {
-                            eprintln!("Failed to update undo journal to Undone: {error:#}");
-                        }
                         apply_owner = None;
 
                         let pane_ids = panes.keys().copied().collect::<Vec<_>>();

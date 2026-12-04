@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
+use fyler_core::report::CommitReport;
 use fyler_core::tree::EntryKind;
 use fyler_core::undo::{
     BackupRef, FileIdentity, Fingerprint, ManifestEntry, UndoStep, UndoTransaction,
@@ -102,8 +103,11 @@ impl UndoJournal {
         self.update_state(id, JournalState::Undoing)
     }
 
-    /// undo完了後にpayloadを破棄し、transactionディレクトリを削除する。
-    pub fn finish_undone(&self, id: &str) -> anyhow::Result<()> {
+    /// Keep an incomplete undo in the recovery list with all of its remaining payload.
+    pub fn finish_undo(&self, id: &str, report: &CommitReport<UndoStep>) -> anyhow::Result<()> {
+        if report.results.is_empty() || !report.all_succeeded() {
+            return Ok(());
+        }
         self.update_state(id, JournalState::Undone)?;
         let transaction_dir = self.transaction_dir(id);
         let payload = transaction_dir.join(PAYLOAD_DIR);
@@ -854,8 +858,32 @@ mod tests {
             ("tx-1".to_owned(), JournalState::Undoing)
         );
 
-        fs::create_dir_all(transaction_dir.join(PAYLOAD_DIR)).unwrap();
-        journal.finish_undone("tx-1").unwrap();
+        use fyler_core::report::{OpOutcome, OpResult};
+        let payload = transaction_dir.join(PAYLOAD_DIR);
+        fs::create_dir_all(&payload).unwrap();
+        fs::write(payload.join("retained.txt"), b"backup").unwrap();
+        let complete = CommitReport {
+            results: transaction
+                .steps
+                .iter()
+                .cloned()
+                .map(|op| OpResult {
+                    op,
+                    outcome: OpOutcome::Success,
+                })
+                .collect(),
+            permission_denied: false,
+        };
+        let mut partial = complete.clone();
+        partial.results[1].outcome = OpOutcome::Skipped {
+            reason: "Cancelled by user".into(),
+        };
+        journal.finish_undo("tx-1", &partial).unwrap();
+        assert_eq!(fs::read(payload.join("retained.txt")).unwrap(), b"backup");
+        let recovery = journal.scan_on_startup().unwrap();
+        assert_eq!(recovery.len(), 1);
+        assert_eq!(recovery[0].state, JournalState::Undoing);
+        journal.finish_undo("tx-1", &complete).unwrap();
         assert!(!transaction_dir.exists());
     }
 

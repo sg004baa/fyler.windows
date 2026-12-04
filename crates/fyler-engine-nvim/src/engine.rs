@@ -891,7 +891,22 @@ async fn handle_command(
                 .map_err(|error| anyhow::anyhow!("Text input RPC failed: {error}"))?;
         }
         EngineCommand::Editor(EditorCommand::SetLines { lines, cursor_line }) => {
-            replace_buffer_lines(nvim, buffer, lines, cursor_line, "reconcile").await?;
+            replace_buffer_lines(nvim, buffer, lines, None, cursor_line, "reconcile").await?;
+        }
+        EngineCommand::Editor(EditorCommand::ReconcileWithEdits {
+            baseline,
+            edited,
+            cursor_line,
+        }) => {
+            replace_buffer_lines(
+                nvim,
+                buffer,
+                baseline,
+                Some(edited),
+                cursor_line,
+                "partial save",
+            )
+            .await?;
         }
         EngineCommand::Editor(EditorCommand::SetCursorLine(line)) => {
             set_cursor_line(nvim, buffer, line).await?;
@@ -939,7 +954,7 @@ async fn handle_command(
             delete_line(nvim, buffer, line).await?;
         }
         EngineCommand::SetInitialLines(editor_lines) => {
-            replace_buffer_lines(nvim, buffer, editor_lines, None, "initialization").await?;
+            replace_buffer_lines(nvim, buffer, editor_lines, None, None, "initialization").await?;
         }
     }
     Ok(())
@@ -1099,39 +1114,37 @@ async fn replace_buffer_lines(
     nvim: &Nvim,
     buffer: &Buffer<NvimWriter>,
     editor_lines: Vec<EditorLine>,
+    edited_lines: Option<Vec<EditorLine>>,
     cursor_line: Option<usize>,
     purpose: &str,
 ) -> anyhow::Result<()> {
     set_buffer_modifiable(nvim, buffer, true, purpose).await?;
 
-    let new_lines: Vec<String> = if editor_lines.is_empty() {
-        vec![String::new()]
-    } else {
-        editor_lines
-            .into_iter()
-            .map(|line| line.text.to_string())
-            .collect()
-    };
+    let displayed_lines = edited_lines.as_ref().unwrap_or(&editor_lines);
     let target_line = cursor_line
         .unwrap_or(0)
-        .min(new_lines.len().saturating_sub(1));
-    let target_column = new_lines
+        .min(displayed_lines.len().saturating_sub(1));
+    let target_column = displayed_lines
         .get(target_line)
-        .map(|line| fyler_core::grammar::id_prefix_len(line))
+        .map(|line| fyler_core::grammar::id_prefix_len(&line.text))
         .unwrap_or_default();
 
     let buffer_number = buffer.get_number().await.map_err(|error| {
         anyhow::anyhow!("Failed to get fyler buffer number for {purpose}: {error}")
     })?;
-    let lines_value = Value::Array(
-        new_lines
-            .iter()
-            .map(|line| Value::from(line.as_str()))
-            .collect(),
-    );
+    let encode_lines = |lines: Vec<EditorLine>| {
+        Value::Array(if lines.is_empty() {
+            vec![Value::from("")]
+        } else {
+            lines
+                .into_iter()
+                .map(|line| Value::from(line.text.as_ref()))
+                .collect()
+        })
+    };
     nvim.exec_lua(
         r#"
-local buf, lines = ...
+local buf, lines, edited = ...
 local ul = vim.bo[buf].undolevels
 vim.bo[buf].undolevels = -1
 local ok, err = pcall(vim.api.nvim_buf_set_lines, buf, 0, -1, false, lines)
@@ -1140,8 +1153,15 @@ if not ok then
   error(err)
 end
 vim.bo[buf].modified = false
+if type(edited) == "table" then
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, edited)
+end
 "#,
-        vec![Value::from(buffer_number), lines_value],
+        vec![
+            Value::from(buffer_number),
+            encode_lines(editor_lines),
+            edited_lines.map_or(Value::Nil, encode_lines),
+        ],
     )
     .await
     .map_err(|error| {
