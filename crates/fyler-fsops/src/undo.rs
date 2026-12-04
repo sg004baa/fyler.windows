@@ -48,6 +48,10 @@ impl UndoRecorder {
         }
     }
 
+    pub(crate) fn steps(&self) -> &[UndoStep] {
+        &self.steps
+    }
+
     pub(crate) fn backup_for_next_step(&self, source: &Path) -> anyhow::Result<BackupRef> {
         crate::backup::backup_entry(source, &self.backup_dir, self.steps.len())
     }

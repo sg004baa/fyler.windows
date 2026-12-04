@@ -52,13 +52,16 @@ pub(super) fn undo_report_lines(report: &CommitReport<UndoStep>) -> (Vec<String>
 pub(super) fn recovery_descriptions(entries: &[JournalEntry]) -> Vec<String> {
     entries
         .iter()
-        .map(|entry| {
-            format!(
+        .flat_map(|entry| {
+            let header = format!(
                 "{}: {} ({})",
                 entry.id,
                 journal_state_label(entry.state),
                 entry.dir.display()
-            )
+            );
+            std::iter::once(header).chain(crate::save_recovery::recovery_descriptions(
+                &entry.id, &entry.dir,
+            ))
         })
         .collect()
 }

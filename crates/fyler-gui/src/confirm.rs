@@ -655,12 +655,12 @@ pub fn draw_import_report(
 
 /// 起動時のundo journal復旧候補を表示する。
 ///
-/// `Approve`は候補の破棄、`Cancel`は保持して閉じることを表す。
+/// `Approve` archives the reviewed records. `Cancel` keeps them pending.
 pub fn draw_undo_recovery(ui: &mut egui::Ui, descriptions: &[String]) -> Option<ConfirmChoice> {
     let key_choice = ui.ctx().input(|input| {
         plan_choice_from_keys(
             input.key_pressed(egui::Key::Y),
-            input.key_pressed(egui::Key::Enter),
+            false,
             input.key_pressed(egui::Key::N),
             input.key_pressed(egui::Key::Escape),
         )
@@ -672,17 +672,22 @@ pub fn draw_undo_recovery(ui: &mut egui::Ui, descriptions: &[String]) -> Option<
             ui.add_space(8.0);
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                "Unfinished undo journal entries were found.",
+                "Review the listed files before allowing new saves.",
             );
             ui.add_space(4.0);
-            for description in descriptions {
-                ui.monospace(description);
-            }
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for description in descriptions {
+                        ui.monospace(description);
+                    }
+                });
+            ui.label("Archiving keeps the recovery records and backups.");
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let discard_clicked = ui.button("Discard (y)").clicked();
+                let archive_clicked = ui.button("Archive and allow saves (y)").clicked();
                 let keep_clicked = ui.button("Keep and close (n / Esc)").clicked();
-                confirm_choice_from_buttons(discard_clicked, keep_clicked, key_choice)
+                confirm_choice_from_buttons(archive_clicked, keep_clicked, key_choice)
             })
             .inner
         })

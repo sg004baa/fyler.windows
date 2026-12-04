@@ -174,6 +174,32 @@ fn child_stops_at_the_next_operation_on_cancellation_or_lost_input() {
                     .iter()
                     .all(|message| message.get("Finished").is_none())
             );
+            let transaction_dir = fs::read_dir(&journal)
+                .unwrap()
+                .map(Result::unwrap)
+                .find(|entry| entry.file_type().unwrap().is_dir())
+                .unwrap()
+                .path();
+            let records: Vec<Value> = fs::read_to_string(transaction_dir.join("save-items.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(records.len(), 3);
+            assert_eq!(
+                records[0]["Plan"]["operations"].as_array().unwrap().len(),
+                3
+            );
+            assert_eq!(records[1]["Started"]["index"], 0);
+            assert_eq!(records[2]["Finished"]["index"], 0);
+            assert_eq!(records[2]["Finished"]["outcome"], "Success");
+            assert_eq!(
+                records[2]["Finished"]["undo_steps"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
         } else {
             let report: CommitReport =
                 serde_json::from_value(messages.last().unwrap()["Finished"]["report"].clone())

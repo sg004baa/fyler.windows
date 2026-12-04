@@ -18,6 +18,7 @@ use fyler_core::transfer::{
     DropEffect, ImportOp, ImportPlan, TransferKind, TransferOp, TransferPlan,
 };
 use fyler_core::tree::EntryKind;
+use fyler_core::undo::UndoStep;
 
 use crate::classify::MoveClass;
 use crate::undo::UndoRecorder;
@@ -409,22 +410,33 @@ pub fn apply_plan_cancellable(
         plan,
         overwrites,
         cancel,
-        &mut |progress| {
-            on_progress(progress);
+        &mut |event| {
+            if let ApplyEvent::Progress(progress) = event {
+                on_progress(progress);
+            }
             Ok(())
         },
         recorder,
     )
 }
 
-/// An isolated executor can refuse to start the next operation if its approved
-/// root or connection can no longer be verified.
+pub enum ApplyEvent<'a> {
+    Progress(ApplyProgress),
+    Result {
+        index: usize,
+        result: &'a OpResult,
+        undo_steps: &'a [UndoStep],
+    },
+}
+
+/// A failed observer stops execution before the next operation. It can gate
+/// each start and persist the result and new undo steps before allowing more I/O.
 pub fn apply_plan_guarded(
     root: &Path,
     plan: &OperationPlan,
     overwrites: &HashSet<TreePath>,
     cancel: &AtomicBool,
-    before_operation: &mut dyn FnMut(ApplyProgress) -> Result<(), String>,
+    observe: &mut dyn FnMut(ApplyEvent<'_>) -> Result<(), String>,
     mut recorder: Option<&mut UndoRecorder>,
 ) -> CommitReport {
     let mut results = Vec::with_capacity(plan.ops.len());
@@ -444,11 +456,11 @@ pub fn apply_plan_guarded(
             break;
         }
 
-        if let Err(reason) = before_operation(ApplyProgress {
+        if let Err(reason) = observe(ApplyEvent::Progress(ApplyProgress {
             completed: index,
             total,
             current: Some(operation.clone()),
-        }) {
+        })) {
             results.extend(plan.ops[index..].iter().cloned().map(|op| OpResult {
                 op,
                 outcome: OpOutcome::Skipped {
@@ -458,48 +470,62 @@ pub fn apply_plan_guarded(
             break;
         }
 
-        if let Some(failed_parent) = failed_parent(operation, &failed_directories) {
-            results.push(OpResult {
-                op: operation.clone(),
-                outcome: OpOutcome::Skipped {
-                    reason: format!(
-                        "A preceding parent directory creation failed: {failed_parent}"
-                    ),
-                },
-            });
-            continue;
-        }
-
-        attempted += 1;
-        let outcome = match execute_operation(root, operation, overwrites, recorder.as_deref_mut())
-        {
-            Ok(()) => OpOutcome::Success,
-            Err(failure) => {
-                permission_denied |= failure.permission_denied;
-                if let FsOperation::Create {
-                    path,
-                    kind: EntryKind::Dir,
-                } = operation
-                {
-                    failed_directories.push(path.clone());
-                }
-                OpOutcome::Failed {
-                    error: failure.error.to_string(),
-                    progress: failure.progress,
+        let first_step = recorder
+            .as_ref()
+            .map_or(0, |recorder| recorder.steps().len());
+        let outcome = if let Some(failed_parent) = failed_parent(operation, &failed_directories) {
+            OpOutcome::Skipped {
+                reason: format!("A preceding parent directory creation failed: {failed_parent}"),
+            }
+        } else {
+            attempted += 1;
+            match execute_operation(root, operation, overwrites, recorder.as_deref_mut()) {
+                Ok(()) => OpOutcome::Success,
+                Err(failure) => {
+                    permission_denied |= failure.permission_denied;
+                    if let FsOperation::Create {
+                        path,
+                        kind: EntryKind::Dir,
+                    } = operation
+                    {
+                        failed_directories.push(path.clone());
+                    }
+                    OpOutcome::Failed {
+                        error: failure.error.to_string(),
+                        progress: failure.progress,
+                    }
                 }
             }
         };
-        results.push(OpResult {
+        let result = OpResult {
             op: operation.clone(),
             outcome,
+        };
+        let undo_steps = recorder
+            .as_ref()
+            .map_or(&[][..], |value| &value.steps()[first_step..]);
+        let checkpoint = observe(ApplyEvent::Result {
+            index,
+            result: &result,
+            undo_steps,
         });
+        results.push(result);
+        if let Err(reason) = checkpoint {
+            results.extend(plan.ops[index + 1..].iter().cloned().map(|op| OpResult {
+                op,
+                outcome: OpOutcome::Skipped {
+                    reason: reason.clone(),
+                },
+            }));
+            break;
+        }
     }
 
-    let _ = before_operation(ApplyProgress {
+    let _ = observe(ApplyEvent::Progress(ApplyProgress {
         completed: attempted,
         total,
         current: None,
-    });
+    }));
 
     CommitReport {
         results,

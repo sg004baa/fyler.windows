@@ -21,6 +21,7 @@ mod picker;
 mod queue_stats;
 pub mod save_flow;
 mod save_host;
+mod save_recovery;
 mod session;
 mod transfer_flow;
 mod undo_format;

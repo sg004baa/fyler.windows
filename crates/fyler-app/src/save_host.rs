@@ -1,7 +1,6 @@
 //! One approved list save per child process, over inherited standard I/O.
 
 use std::collections::HashSet;
-use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,9 +11,10 @@ use fyler_core::path::TreePath;
 use fyler_core::plan::{FsOperation, OperationPlan};
 use fyler_core::report::{ApplyProgress, CommitReport, OpOutcome};
 use fyler_core::undo::{FileIdentity, UndoTransaction};
-use fyler_fsops::identity::capture_identity;
+use fyler_fsops::apply::{ApplyEvent, apply_plan_guarded};
 use serde::{Deserialize, Serialize};
 
+use crate::save_recovery::{ItemLog, capture_root};
 use crate::undo_journal::{self, UndoJournal};
 
 pub(crate) const ARGUMENT: &str = "--internal-save-host";
@@ -58,7 +58,7 @@ pub(crate) fn apply(
         let root = std::path::absolute(root)?;
         let request = Request {
             version: VERSION,
-            root_identity: root_identity(&root)?,
+            root_identity: capture_root(&root)?,
             root,
             plan: plan.clone(),
             overwrites,
@@ -190,42 +190,86 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
             "Review the existing recovery records before starting another save"
         );
         ensure!(
-            root_identity(&request.root)? == request.root_identity,
+            capture_root(&request.root)? == request.root_identity,
             "Save root changed before execution"
         );
         let id = undo_journal::new_transaction_id();
         let dir = journal.begin(&id, &request.root)?;
-        Ok((request, journal, lock, id, dir))
+        let log = ItemLog::create(&dir, &request.root, &request.root_identity, &request.plan);
+        let log = match log {
+            Ok(log) => log,
+            Err(error) => {
+                // No operation has started, so this transaction has no payload.
+                journal
+                    .discard(&id)
+                    .context("Clean up the save that failed to prepare")?;
+                return Err(error);
+            }
+        };
+        Ok((request, journal, lock, id, dir, log))
     })();
-    let (request, journal, _lock, id, dir) = match prepared {
+    let (request, journal, _lock, id, dir, mut log) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => return send(output, &Reply::Rejected(format!("{error:#}"))),
     };
 
     let cancel = AtomicBool::new(false);
     let mut recorder = fyler_fsops::UndoRecorder::new(id.clone(), request.root.clone(), dir);
-    let mut root_changed = false;
-    let report = fyler_fsops::apply::apply_plan_guarded(
+    let mut recovery_problem = None;
+    let report = apply_plan_guarded(
         &request.root,
         &request.plan,
         &request.overwrites,
         &cancel,
-        &mut |progress| {
-            let awaiting_permission = progress.current.is_some();
-            send(output, &Reply::Progress(progress))
-                .map_err(|error| format!("Save Host disconnected: {error:#}"))?;
-            if awaiting_permission {
-                let mut decision = [0];
-                input
-                    .read_exact(&mut decision)
-                    .map_err(|error| format!("Save Host disconnected: {error}"))?;
-                if decision != *b"R" {
-                    return Err("Cancelled by user".into());
+        &mut |event| {
+            let recorded = match event {
+                ApplyEvent::Progress(progress) => {
+                    let index = progress.completed;
+                    let awaiting_permission = progress.current.is_some();
+                    send(output, &Reply::Progress(progress))
+                        .map_err(|error| format!("Save Host disconnected: {error:#}"))?;
+                    if !awaiting_permission {
+                        return Ok(());
+                    }
+                    let mut decision = [0];
+                    input
+                        .read_exact(&mut decision)
+                        .map_err(|error| format!("Save Host disconnected: {error}"))?;
+                    if decision != *b"R" {
+                        return Err("Cancelled by user".into());
+                    }
+                    if capture_root(&request.root).ok().as_ref() != Some(&request.root_identity) {
+                        let error = format!("The save root changed during {id}");
+                        recovery_problem = Some(error.clone());
+                        return Err(error);
+                    }
+                    log.start(index)
                 }
-                if root_identity(&request.root).ok().as_ref() != Some(&request.root_identity) {
-                    root_changed = true;
-                    return Err("Save root changed during execution".into());
-                }
+                ApplyEvent::Result {
+                    index,
+                    result,
+                    undo_steps,
+                } => match log.finish(index, &result.outcome, undo_steps) {
+                    Ok(())
+                        if matches!(
+                            result.outcome,
+                            OpOutcome::Failed {
+                                progress: Some(_),
+                                ..
+                            }
+                        ) =>
+                    {
+                        let error = format!("Save {id} stopped inside a file operation");
+                        recovery_problem = Some(error.clone());
+                        return Err(error);
+                    }
+                    recorded => recorded,
+                },
+            };
+            if let Err(error) = recorded {
+                let error = format!("Could not record an item in save {id}: {error:#}");
+                recovery_problem = Some(error.clone());
+                return Err(error);
             }
             Ok(())
         },
@@ -240,28 +284,10 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
             &Reply::RecoveryRequired(format!("Could not record result for save {id}: {error:#}")),
         );
     }
-    if root_changed {
+    if let Some(problem) = recovery_problem {
         return send(
             output,
-            &Reply::RecoveryRequired(format!(
-                "The save root changed during {id}. Its recovery data was preserved."
-            )),
-        );
-    }
-    if report.results.iter().any(|result| {
-        matches!(
-            result.outcome,
-            OpOutcome::Failed {
-                progress: Some(_),
-                ..
-            }
-        )
-    }) {
-        return send(
-            output,
-            &Reply::RecoveryRequired(format!(
-                "Save {id} stopped inside a file operation. Its recovery data was preserved."
-            )),
+            &Reply::RecoveryRequired(format!("{problem}. Its recovery data was preserved.")),
         );
     }
     send(
@@ -320,9 +346,4 @@ fn validate_path(path: &TreePath) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-fn root_identity(root: &Path) -> anyhow::Result<FileIdentity> {
-    let root = fs::canonicalize(fyler_fsops::long_path::to_fs(root))?;
-    capture_identity(&root)
 }

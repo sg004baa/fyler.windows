@@ -3353,14 +3353,8 @@ pub(super) fn run() -> anyhow::Result<()> {
                             if choice == ConfirmChoice::Approve
                                 && let Some(journal) = &journal
                             {
-                                for entry in &pending_recovery {
-                                    if let Err(error) = journal.discard(&entry.id) {
-                                        save_host_recovery = Some(format!("Could not discard recovery record {}: {error:#}", entry.id));
-                                        eprintln!(
-                                            "Failed to discard undo recovery candidate: {}: {error:#}",
-                                            entry.dir.display()
-                                        );
-                                    }
+                                if let Err(error) = journal.archive_recovery(&pending_recovery) {
+                                    save_host_recovery = Some(format!("Could not archive recovery records: {error:#}"));
                                 }
                             } else {
                                 save_host_recovery = Some("A recovery record was kept for manual review".into());

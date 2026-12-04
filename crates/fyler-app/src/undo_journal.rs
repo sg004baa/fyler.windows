@@ -19,6 +19,7 @@ use fyler_core::undo::{
 
 const MANIFEST_FILE: &str = "manifest.toml";
 const PAYLOAD_DIR: &str = "payload";
+const REVIEWED_DIR: &str = "reviewed";
 
 static TX_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -156,6 +157,47 @@ impl UndoJournal {
         Ok(!self.scan_entries(false)?.is_empty())
     }
 
+    /// Move reviewed records aside without deleting any receipts or payloads.
+    pub(crate) fn archive_recovery(&self, entries: &[JournalEntry]) -> anyhow::Result<()> {
+        let _lock = self.lock_save_host()?;
+        let archive = self.dir.join(REVIEWED_DIR);
+        match fs::create_dir(&archive) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("Create reviewed recovery directory"),
+        }
+        anyhow::ensure!(
+            fs::symlink_metadata(&archive)?.is_dir(),
+            "Reviewed recovery path is not a directory"
+        );
+        for entry in entries {
+            let source = &entry.dir;
+            anyhow::ensure!(
+                source.parent() == Some(self.dir.as_path())
+                    && source.file_name() == Some(std::ffi::OsStr::new(&entry.id))
+                    && entry.id != REVIEWED_DIR,
+                "Unexpected recovery record directory"
+            );
+            if let Ok((_, state)) = read_manifest_state(source) {
+                anyhow::ensure!(
+                    matches!(state, JournalState::Preparing | JournalState::Undoing),
+                    "Recovery record {} changed since it was reviewed",
+                    entry.id
+                );
+            }
+            let destination = archive.join(&entry.id);
+            anyhow::ensure!(
+                fs::symlink_metadata(&destination)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "A reviewed recovery record already exists for {}",
+                entry.id
+            );
+            fs::rename(source, &destination)
+                .with_context(|| format!("Archive recovery record {}", source.display()))?;
+        }
+        Ok(())
+    }
+
     fn scan_entries(&self, purge_finished: bool) -> anyhow::Result<Vec<JournalEntry>> {
         let mut entries = Vec::new();
         for entry in fs::read_dir(&self.dir)
@@ -163,7 +205,7 @@ impl UndoJournal {
         {
             let entry = entry?;
             let transaction_dir = entry.path();
-            if !transaction_dir.is_dir() {
+            if entry.file_name() == REVIEWED_DIR || !transaction_dir.is_dir() {
                 continue;
             }
             let fallback_id = entry.file_name().to_string_lossy().into_owned();
@@ -972,6 +1014,34 @@ mod tests {
         let undo = tempdir().unwrap();
         let journal = UndoJournal::at_dir(undo.path().to_path_buf());
 
+        assert!(journal.scan_on_startup().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reviewed_recovery_is_removed_from_admission_checks_and_keeps_its_files() {
+        let undo = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let journal = UndoJournal::at_dir(undo.path().to_path_buf());
+        let dir = journal.begin("interrupted", root.path()).unwrap();
+        fs::create_dir(dir.join(PAYLOAD_DIR)).unwrap();
+        fs::write(dir.join(PAYLOAD_DIR).join("copy"), b"recovery data").unwrap();
+        fs::write(dir.join("save-items.jsonl"), b"interrupted log").unwrap();
+
+        let pending = journal.scan_on_startup().unwrap();
+        assert_eq!(pending.len(), 1);
+        journal.archive_recovery(&pending).unwrap();
+
+        let archived = undo.path().join(REVIEWED_DIR).join("interrupted");
+        assert!(archived.join(MANIFEST_FILE).is_file());
+        assert_eq!(
+            fs::read(archived.join(PAYLOAD_DIR).join("copy")).unwrap(),
+            b"recovery data"
+        );
+        assert_eq!(
+            fs::read(archived.join("save-items.jsonl")).unwrap(),
+            b"interrupted log"
+        );
+        assert!(!dir.exists());
         assert!(journal.scan_on_startup().unwrap().is_empty());
     }
 
