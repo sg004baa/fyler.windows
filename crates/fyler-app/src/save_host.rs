@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,7 +14,7 @@ use fyler_core::undo::{FileIdentity, UndoTransaction};
 use fyler_fsops::apply::{ApplyEvent, apply_plan_guarded};
 use serde::{Deserialize, Serialize};
 
-use crate::save_recovery::{ItemLog, capture_root};
+use crate::save_recovery::{ItemLog, capture_root, validate_path};
 use crate::undo_journal::{self, UndoJournal};
 
 pub(crate) const ARGUMENT: &str = "--internal-save-host";
@@ -243,28 +243,35 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                         recovery_problem = Some(error.clone());
                         return Err(error);
                     }
-                    log.start(index)
+                    let operation = &request.plan.ops[index];
+                    let allow_overwrite = matches!(operation, FsOperation::Move { to, .. }
+                        if request.overwrites.contains(to));
+                    log.start(index, &request.root, operation, allow_overwrite)
                 }
                 ApplyEvent::Result {
                     index,
                     result,
                     undo_steps,
-                } => match log.finish(index, &result.outcome, undo_steps) {
-                    Ok(())
-                        if matches!(
-                            result.outcome,
-                            OpOutcome::Failed {
-                                progress: Some(_),
-                                ..
-                            }
-                        ) =>
-                    {
-                        let error = format!("Save {id} stopped inside a file operation");
-                        recovery_problem = Some(error.clone());
-                        return Err(error);
+                } => {
+                    #[cfg(test)]
+                    tests::pause_after_change(&result.outcome);
+                    match log.finish(index, &result.outcome, undo_steps) {
+                        Ok(())
+                            if matches!(
+                                result.outcome,
+                                OpOutcome::Failed {
+                                    progress: Some(_),
+                                    ..
+                                }
+                            ) =>
+                        {
+                            let error = format!("Save {id} stopped inside a file operation");
+                            recovery_problem = Some(error.clone());
+                            return Err(error);
+                        }
+                        recorded => recorded,
                     }
-                    recorded => recorded,
-                },
+                }
             };
             if let Err(error) = recorded {
                 let error = format!("Could not record an item in save {id}: {error:#}");
@@ -322,28 +329,130 @@ impl Request {
     }
 }
 
-fn validate_path(path: &TreePath) -> anyhow::Result<()> {
-    ensure!(!path.is_root(), "Save Host cannot operate on the root");
-    for name in path.components() {
-        let mut components = Path::new(name).components();
-        ensure!(
-            matches!(components.next(), Some(Component::Normal(part)) if part == name.as_str())
-                && components.next().is_none()
-                && !name.contains('\0'),
-            "Invalid save Host path component"
-        );
-        #[cfg(windows)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::save_recovery::recovery_descriptions;
+    use fyler_core::id::EntryId;
+    use fyler_fsops::identity::capture_identity;
+    use std::fs;
+    use std::io::Cursor;
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+
+    const PAUSE_MARKER: &str = "FYLER_TEST_SAVE_CHANGE_MARKER";
+    const REQUEST_PATH: &str = "FYLER_TEST_SAVE_REQUEST_PATH";
+
+    pub(super) fn pause_after_change(outcome: &OpOutcome) {
+        if matches!(outcome, OpOutcome::Success)
+            && let Some(path) = std::env::var_os(PAUSE_MARKER)
         {
-            use fyler_core::win_naming::{
-                find_reserved_char, has_invalid_trailing, is_reserved_name,
-            };
-            ensure!(
-                find_reserved_char(name).is_none()
-                    && !has_invalid_trailing(name)
-                    && !is_reserved_name(name),
-                "Invalid Windows save Host path component"
-            );
+            fs::write(path, b"changed before recording result").unwrap();
+            loop {
+                std::thread::park();
+            }
         }
     }
-    Ok(())
+
+    #[test]
+    #[ignore = "child entry point for interrupted_move_evidence_survives_host_death"]
+    fn interrupted_move_child() {
+        let request = fs::read(std::env::var_os(REQUEST_PATH).unwrap()).unwrap();
+        serve(Cursor::new(request), &mut io::sink()).unwrap();
+    }
+
+    struct ChildProcess(Child);
+
+    impl Drop for ChildProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn interrupted_move_evidence_survives_host_death() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("files");
+        let journal = fixture.path().join("undo");
+        let marker = fixture.path().join("changed");
+        let request_path = fixture.path().join("request");
+        let source = root.join("old.txt");
+        let destination = root.join("sub").join("new.txt");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(&source, b"generated move test").unwrap();
+        let original_identity = capture_identity(&source).unwrap();
+        let plan = OperationPlan {
+            ops: vec![FsOperation::Move {
+                id: EntryId(1),
+                from: TreePath::parse("old.txt"),
+                to: TreePath::parse("sub/new.txt"),
+            }],
+        };
+        let request = Request {
+            version: VERSION,
+            root_identity: capture_root(&root).unwrap(),
+            root: root.clone(),
+            plan,
+            overwrites: HashSet::new(),
+        };
+        let mut bytes = serde_json::to_vec(&request).unwrap();
+        bytes.extend_from_slice(b"\nR");
+        fs::write(&request_path, bytes).unwrap();
+
+        let mut child = ChildProcess(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "save_host::tests::interrupted_move_child",
+                    "--ignored",
+                ])
+                .env("FYLER_UNDO_DIR", &journal)
+                .env(PAUSE_MARKER, &marker)
+                .env(REQUEST_PATH, &request_path)
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.is_file() {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "save Host exited before the crash point"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "save Host never reached the crash point"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.0.kill().unwrap();
+        assert!(!child.0.wait().unwrap().success());
+        assert!(!source.exists());
+        assert_eq!(capture_identity(&destination).unwrap(), original_identity);
+
+        let dir = fs::read_dir(journal)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.file_type().unwrap().is_dir())
+            .unwrap()
+            .path();
+        let status = |label: &str| {
+            recovery_descriptions("test", &dir)
+                .iter()
+                .any(|line| line == &format!("{label}: Move old.txt → sub/new.txt"))
+        };
+        assert!(status("Original file at destination; result not recorded"));
+        assert!(
+            !fs::read_to_string(dir.join("save-items.jsonl"))
+                .unwrap()
+                .contains("\"Finished\"")
+        );
+
+        fs::rename(&destination, &source).unwrap();
+        assert!(status("Original file at source; result not recorded"));
+        fs::rename(&source, root.join("unrelated.txt")).unwrap();
+        fs::write(&destination, b"generated move test").unwrap();
+        assert_ne!(capture_identity(&destination).unwrap(), original_identity);
+        assert!(status("Result unknown; check the files"));
+    }
 }

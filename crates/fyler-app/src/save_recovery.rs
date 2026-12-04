@@ -5,11 +5,16 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
+use fyler_core::path::TreePath;
 use fyler_core::plan::{FsOperation, OperationPlan};
 use fyler_core::report::OpOutcome;
 use fyler_core::tree::EntryKind;
 use fyler_core::undo::{FileIdentity, UndoStep, UndoStepStatus, UndoTransaction};
 use serde::{Deserialize, Serialize};
+
+mod move_evidence;
+
+use move_evidence::MoveEvidence;
 
 const FILE_NAME: &str = "save-items.jsonl";
 const VERSION: u32 = 1;
@@ -24,6 +29,8 @@ enum Record {
     },
     Started {
         index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        move_evidence: Option<MoveEvidence>,
     },
     Finished {
         index: usize,
@@ -57,8 +64,22 @@ impl ItemLog {
         Ok(log)
     }
 
-    pub(super) fn start(&mut self, index: usize) -> anyhow::Result<()> {
-        self.append(&Record::Started { index })
+    pub(super) fn start(
+        &mut self,
+        index: usize,
+        root: &Path,
+        operation: &FsOperation,
+        allow_overwrite: bool,
+    ) -> anyhow::Result<()> {
+        let move_evidence = if allow_overwrite {
+            None
+        } else {
+            MoveEvidence::capture(root, operation)
+        };
+        self.append(&Record::Started {
+            index,
+            move_evidence,
+        })
     }
 
     pub(super) fn finish(
@@ -92,7 +113,7 @@ struct History {
 
 enum ItemState {
     NotStarted,
-    Started,
+    Started(Option<MoveEvidence>),
     Finished {
         outcome: OpOutcome,
         undo_steps: Vec<UndoStep>,
@@ -125,13 +146,15 @@ impl History {
         loop {
             match read_record(&mut input, &mut line) {
                 Ok(None) => break,
-                Ok(Some(Record::Started { index }))
-                    if index == next
-                        && items
-                            .get(next)
-                            .is_some_and(|(_, state)| matches!(state, ItemState::NotStarted)) =>
+                Ok(Some(Record::Started {
+                    index,
+                    move_evidence,
+                })) if index == next
+                    && items
+                        .get(next)
+                        .is_some_and(|(_, state)| matches!(state, ItemState::NotStarted)) =>
                 {
-                    items[next].1 = ItemState::Started;
+                    items[next].1 = ItemState::Started(move_evidence);
                 }
                 Ok(Some(Record::Finished {
                     index,
@@ -140,7 +163,7 @@ impl History {
                 })) if index == next
                     && items
                         .get(next)
-                        .is_some_and(|(_, state)| matches!(state, ItemState::Started)) =>
+                        .is_some_and(|(_, state)| matches!(state, ItemState::Started(_))) =>
                 {
                     items[next].1 = ItemState::Finished {
                         outcome,
@@ -185,7 +208,10 @@ impl History {
             let label = match state {
                 ItemState::NotStarted if self.damaged => "Unverified",
                 ItemState::NotStarted => "Unstarted",
-                ItemState::Started => "Result unknown; check the files",
+                ItemState::Started(evidence) => evidence
+                    .filter(|_| root_matches)
+                    .and_then(|evidence| evidence.interrupted_label(&self.root, &op))
+                    .unwrap_or("Result unknown; check the files"),
                 ItemState::Finished {
                     outcome: OpOutcome::Success,
                     undo_steps,
@@ -311,10 +337,37 @@ pub(super) fn capture_root(root: &Path) -> anyhow::Result<FileIdentity> {
     fyler_fsops::identity::capture_identity(&root)
 }
 
+pub(super) fn validate_path(path: &TreePath) -> anyhow::Result<()> {
+    use std::path::Component;
+
+    ensure!(!path.is_root(), "Save Host cannot operate on the root");
+    for name in path.components() {
+        let mut components = Path::new(name).components();
+        ensure!(
+            matches!(components.next(), Some(Component::Normal(part)) if part == name.as_str())
+                && components.next().is_none()
+                && !name.contains('\0'),
+            "Invalid save Host path component"
+        );
+        #[cfg(windows)]
+        {
+            use fyler_core::win_naming::{
+                find_reserved_char, has_invalid_trailing, is_reserved_name,
+            };
+            ensure!(
+                find_reserved_char(name).is_none()
+                    && !has_invalid_trailing(name)
+                    && !is_reserved_name(name),
+                "Invalid Windows save Host path component"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fyler_core::path::TreePath;
     use fyler_fsops::identity::{capture_fingerprint, capture_identity};
 
     #[test]
@@ -334,7 +387,7 @@ mod tests {
                 .collect(),
         };
         let mut log = ItemLog::create(&dir, &root, &capture_root(&root).unwrap(), &plan).unwrap();
-        log.start(0).unwrap();
+        log.start(0, &root, &plan.ops[0], false).unwrap();
         let first = root.join("first");
         fs::write(&first, b"original").unwrap();
         log.finish(
@@ -347,7 +400,7 @@ mod tests {
             }],
         )
         .unwrap();
-        log.start(1).unwrap();
+        log.start(1, &root, &plan.ops[1], false).unwrap();
         log.0.write_all(b"{\"Finished\":{\"index\":1").unwrap();
         drop(log);
 

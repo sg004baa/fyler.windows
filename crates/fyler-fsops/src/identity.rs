@@ -13,6 +13,93 @@ pub fn capture_identity(path: &Path) -> anyhow::Result<FileIdentity> {
         .with_context(|| format!("Failed to capture object identity: {}", path.display()))
 }
 
+/// Identifies an ordinary directory for interrupted-move recovery. On Windows
+/// this uses the existing fixed NTFS check and rejects redirected ancestors.
+#[cfg(windows)]
+pub fn capture_move_parent(path: &Path) -> anyhow::Result<FileIdentity> {
+    crate::apply::fixture_rename::LocalDirectory::open(&crate::long_path::from_fs(path))?.identity()
+}
+
+#[cfg(not(windows))]
+pub fn capture_move_parent(path: &Path) -> anyhow::Result<FileIdentity> {
+    anyhow::ensure!(path.is_absolute(), "An absolute move parent is required");
+    for ancestor in path.ancestors() {
+        anyhow::ensure!(
+            fs::symlink_metadata(ancestor)?.is_dir(),
+            "The move parent path must contain ordinary directories"
+        );
+    }
+    capture_identity(path)
+}
+
+/// Reads identity and attributes from one observation. Only a missing leaf is
+/// equivalent to absence, so other file types and access errors stay unknown.
+pub fn observe_move_file(path: &Path) -> anyhow::Result<Option<(FileIdentity, Fingerprint)>> {
+    let Some((identity, metadata)) = inspect_move_leaf(path)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        metadata.is_file() && !crate::scan::is_link_or_reparse(&metadata),
+        "The move entry is not an ordinary file"
+    );
+    let mtime = metadata.modified()?;
+    // The save journal's timestamp encoding uses UNIX_EPOCH as its origin.
+    mtime.duration_since(std::time::UNIX_EPOCH)?;
+    Ok(Some((
+        identity,
+        Fingerprint {
+            kind: EntryKind::File,
+            size: Some(metadata.len()),
+            mtime: Some(mtime),
+            link_target: None,
+        },
+    )))
+}
+
+#[cfg(windows)]
+fn inspect_move_leaf(path: &Path) -> anyhow::Result<Option<(FileIdentity, fs::Metadata)>> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        },
+    };
+    let file = match fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
+        .open(crate::long_path::to_fs(path))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let identity = capture_handle_identity(HANDLE(file.as_raw_handle()))?;
+    Ok(Some((identity, file.metadata()?)))
+}
+
+#[cfg(unix)]
+fn inspect_move_leaf(path: &Path) -> anyhow::Result<Option<(FileIdentity, fs::Metadata)>> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let identity = FileIdentity {
+        volume: metadata.dev(),
+        file: u128::from(metadata.ino()),
+    };
+    Ok(Some((identity, metadata)))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn inspect_move_leaf(_path: &Path) -> anyhow::Result<Option<(FileIdentity, fs::Metadata)>> {
+    anyhow::bail!("Identifying a move entry is not supported on this platform")
+}
+
 #[cfg(windows)]
 fn capture_identity_impl(path: &Path) -> anyhow::Result<FileIdentity> {
     use std::os::windows::ffi::OsStrExt;

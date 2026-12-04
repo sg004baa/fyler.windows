@@ -1455,7 +1455,7 @@ fn remove_symlink(path: &Path) -> std::io::Result<()> {
     }
 }
 
-pub(crate) fn is_case_only_rename(from: &TreePath, to: &TreePath) -> bool {
+pub fn is_case_only_rename(from: &TreePath, to: &TreePath) -> bool {
     let (Some(from_name), Some(to_name)) = (from.name(), to.name()) else {
         return false;
     };
