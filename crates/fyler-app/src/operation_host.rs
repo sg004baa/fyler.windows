@@ -30,7 +30,7 @@ struct Journal {
     file: File,
     identity: FixtureIdentity,
     jobs: Vec<Job>,
-    write_failed: bool,
+    recovery_issue: Option<String>,
 }
 
 impl Journal {
@@ -38,10 +38,10 @@ impl Journal {
         let mut file = directory.open_journal(initialize)?;
         file.try_lock()
             .context("another fixture Host owns the journal")?;
-        let identity = if initialize {
+        let (identity, jobs, recovery_issue) = if initialize {
             let identity = directory.create_fixture()?;
             append(&mut file, &identity)?;
-            identity
+            (identity, Vec::new(), None)
         } else {
             let bytes = file.metadata()?.len();
             ensure!(
@@ -51,43 +51,46 @@ impl Journal {
             let mut reader = BufReader::new(&file);
             let mut line = String::new();
             read_record(&mut reader, &mut line)?;
-            serde_json::from_str(&line).context("read fixture identity")?
+            let identity = serde_json::from_str(&line).context("read fixture identity")?;
+            let mut jobs = Vec::new();
+            let result = (|| -> anyhow::Result<()> {
+                while read_record(&mut reader, &mut line)? {
+                    let job: Job = serde_json::from_str(&line).context("read fixture job")?;
+                    validate_record(&identity, &jobs, &job)?;
+                    update_jobs(&mut jobs, job);
+                }
+                Ok(())
+            })();
+            (
+                identity,
+                jobs,
+                result.err().map(|error| {
+                    let detail: String = error.to_string().chars().take(160).collect();
+                    format!("Fixture journal needs recovery: {detail}")
+                }),
+            )
         };
         ensure!(
             directory.identity()? == identity.parent,
             "fixture directory was replaced"
         );
 
-        let mut journal = Self {
+        Ok(Self {
             file,
             identity,
-            jobs: Vec::new(),
-            write_failed: false,
-        };
-        if !initialize {
-            // Read from the beginning again so the same record parser handles every transition.
-            use std::io::Seek;
-            journal.file.rewind()?;
-            let mut reader = BufReader::new(&journal.file);
-            let mut line = String::new();
-            read_record(&mut reader, &mut line)?;
-            while read_record(&mut reader, &mut line)? {
-                let job: Job = serde_json::from_str(&line).context("read fixture job")?;
-                validate_record(&journal.identity, &journal.jobs, &job)?;
-                update_jobs(&mut journal.jobs, job);
-            }
-        }
-        Ok(journal)
+            jobs,
+            recovery_issue,
+        })
     }
 
     fn record(&mut self, job: Job) -> anyhow::Result<()> {
-        ensure!(
-            !self.write_failed,
-            "fixture journal is locked after a write failure"
-        );
+        if let Some(reason) = &self.recovery_issue {
+            bail!("{reason}");
+        }
         validate_record(&self.identity, &self.jobs, &job)?;
         if let Err(error) = append(&mut self.file, &job) {
-            self.write_failed = true;
+            self.recovery_issue =
+                Some("Fixture journal write failed. Existing data was preserved.".into());
             return Err(error.context("persist fixture job"));
         }
         update_jobs(&mut self.jobs, job);
@@ -186,6 +189,12 @@ impl Host {
         let mut journal = Journal::open(&directory, initialize)?;
         for mut job in journal.jobs.clone() {
             if matches!(job.state, JobState::Accepted | JobState::Running) {
+                if let Some(reason) = &journal.recovery_issue {
+                    job.state = JobState::Unresolved;
+                    job.detail = reason.clone();
+                    update_jobs(&mut journal.jobs, job);
+                    continue;
+                }
                 job.state = if source_intact(&directory, &job.request).unwrap_or(false) {
                     JobState::Unapplied
                 } else {
@@ -207,6 +216,7 @@ impl Host {
         match request {
             Request::Inspect => {
                 let identity = journal.identity.clone();
+                let recovery_issue = journal.recovery_issue.clone();
                 let mut history = journal.jobs.clone();
                 if let Some((_, older_jobs)) = history.split_last_mut() {
                     for job in older_jobs {
@@ -224,6 +234,7 @@ impl Host {
                     renamed: self.directory.observe(FixtureName::Renamed, &identity)?,
                     identity,
                     history,
+                    recovery_issue,
                 })
             }
             Request::Status(id) => Ok(Reply::Status(find_job(&journal, id).cloned())),
@@ -590,6 +601,48 @@ mod tests {
         );
         assert!(root.join("a.txt").exists());
         assert!(!root.join("b.txt").exists());
+    }
+
+    #[test]
+    fn torn_result_opens_read_only_and_preserves_published_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("fixture");
+        let first = host(&root);
+        let plan = approval(&first);
+        prepare(&first, plan.clone(), JobState::Running);
+        first.directory.rename(&plan).unwrap();
+        drop(first);
+        let path = root.join("fixture-v1.log");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"request\":")
+            .unwrap();
+        let original_journal = fs::read(&path).unwrap();
+        let restarted = host(&root);
+        assert!(matches!(
+            restarted.handle(Request::Inspect).unwrap(),
+            Reply::Fixture {
+                recovery_issue: Some(_),
+                original: Observation::Missing,
+                renamed: Observation::Fixture,
+                ..
+            }
+        ));
+        assert!(matches!(
+            restarted.handle(Request::Submit(plan)).unwrap(),
+            Reply::Status(Some(Job {
+                state: JobState::Unresolved,
+                ..
+            }))
+        ));
+        drop(restarted);
+        assert_eq!(fs::read(path).unwrap(), original_journal);
+        assert_eq!(
+            fs::read(root.join("b.txt")).unwrap(),
+            fyler_core::operation_host::CONTENT
+        );
     }
 
     #[test]

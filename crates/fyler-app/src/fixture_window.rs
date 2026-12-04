@@ -57,6 +57,7 @@ struct Fixture {
     original: Observation,
     renamed: Observation,
     history: Vec<Job>,
+    recovery_issue: Option<String>,
 }
 
 impl Fixture {
@@ -67,11 +68,13 @@ impl Fixture {
                 original,
                 renamed,
                 history,
+                recovery_issue,
             } => Ok(Self {
                 identity,
                 original,
                 renamed,
                 history,
+                recovery_issue,
             }),
             Reply::Rejected(reason) => bail!("{reason}"),
             _ => bail!("unexpected fixture inspection reply"),
@@ -87,7 +90,8 @@ impl Fixture {
     }
 
     fn unresolved(&self) -> bool {
-        self.name().is_none()
+        self.recovery_issue.is_some()
+            || self.name().is_none()
             || self
                 .history
                 .iter()
@@ -181,13 +185,14 @@ impl FixtureWindow {
             path: TreePath::parse(source.as_str()),
             kind: EntryKind::File,
         });
-        let desired = fyler_pipeline::parse::to_desired_tree(&fyler_pipeline::parse::parse(lines))
-            .map_err(|errors| anyhow::anyhow!("{errors:?}"))?;
-        let edit_context = EditContext::default();
-        let errors = fyler_pipeline::validate::validate(&baseline, &desired, &edit_context);
-        ensure!(errors.is_empty(), "{errors:?}");
-        let operations = fyler_pipeline::diff::build_plan(&baseline, &desired, &edit_context)
-            .map_err(|errors| anyhow::anyhow!("{errors:?}"))?;
+        let operations = fyler_pipeline::projection::plan_visible_edit(
+            &baseline,
+            lines,
+            &EditContext::default(),
+            &[ENTRY].into_iter().collect(),
+            &Default::default(),
+        )
+        .map_err(|errors| anyhow::anyhow!("{errors:?}"))?;
         if operations.is_empty() {
             self.status = "No file changes.".into();
             return Ok(());
@@ -634,12 +639,13 @@ pub(super) fn run() -> anyhow::Result<()> {
     let runtime_handle = runtime.handle().clone();
     Application::with_platform(Rc::new(platform)).run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(800.), px(480.)), cx);
-        let status = if fixture.unresolved() {
-            "Recovery required. The fixture is locked."
+        let status = if let Some(reason) = &fixture.recovery_issue {
+            format!("Recovery required. {reason}")
+        } else if fixture.unresolved() {
+            "Recovery required. The fixture is locked.".to_owned()
         } else {
-            "Ready"
-        }
-        .to_owned();
+            "Ready".to_owned()
+        };
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(gpui::TitlebarOptions {

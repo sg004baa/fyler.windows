@@ -10,4 +10,5 @@
 //! - acceptance criteria: `tests/spec_m2.rs`(実装したら `#[ignore]` を外す)
 pub mod diff;
 pub mod parse;
+pub mod projection;
 pub mod validate;

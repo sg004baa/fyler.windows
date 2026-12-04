@@ -65,4 +65,10 @@ pub enum ValidateError {
         "directory was not completely read: {path}; restore access or the connection and it will be rescanned automatically"
     )]
     IncompleteDirectory { path: TreePath },
+
+    #[error("entry cannot be edited in this view: {path}")]
+    OutsideEditableProjection { path: TreePath },
+
+    #[error("operation includes entries outside the view: {path}")]
+    HiddenDescendants { path: TreePath },
 }

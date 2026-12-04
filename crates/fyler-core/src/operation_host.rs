@@ -106,6 +106,7 @@ pub enum Reply {
         original: Observation,
         renamed: Observation,
         history: Vec<Job>,
+        recovery_issue: Option<String>,
     },
     Status(Option<Job>),
     Stopping,

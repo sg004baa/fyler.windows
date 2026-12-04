@@ -9,7 +9,7 @@
 //! | IDのない行 | Create |
 //! | 同一IDが複数行に出現(yy→p) | 1つを元位置とみなし、残りはCopy |
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use fyler_core::id::EntryId;
 use fyler_core::path::TreePath;
@@ -63,6 +63,15 @@ pub fn build_plan(
     baseline: &BaselineTree,
     desired: &DesiredTree,
     ctx: &EditContext,
+) -> Result<OperationPlan, Vec<ValidateError>> {
+    build_plan_with_scope(baseline, desired, ctx, None)
+}
+
+pub(crate) fn build_plan_with_scope(
+    baseline: &BaselineTree,
+    desired: &DesiredTree,
+    ctx: &EditContext,
+    editable: Option<&HashSet<EntryId>>,
 ) -> Result<OperationPlan, Vec<ValidateError>> {
     let mut desired_ids: HashMap<EntryId, usize> = HashMap::with_capacity(desired.entries.len());
     let mut occurrences_by_id: Vec<DesiredOccurrences<'_>> =
@@ -137,6 +146,7 @@ pub fn build_plan(
             .filter(|entry| {
                 !desired_ids.contains_key(&entry.id)
                     && !is_hidden_by_collapsed_dir(&entry.path, baseline, ctx)
+                    && editable.is_none_or(|ids| ids.contains(&entry.id))
             })
             .map(|entry| FsOperation::Delete {
                 id: entry.id,

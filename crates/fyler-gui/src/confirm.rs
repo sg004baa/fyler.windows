@@ -1049,7 +1049,9 @@ fn validation_error_label(error: &ValidateError) -> String {
         | ValidateError::MoveIntoSelf { .. }
         | ValidateError::MoveCycle { .. }
         | ValidateError::TargetOccupiedByDirectory { .. }
-        | ValidateError::IncompleteDirectory { .. } => None,
+        | ValidateError::IncompleteDirectory { .. }
+        | ValidateError::OutsideEditableProjection { .. }
+        | ValidateError::HiddenDescendants { .. } => None,
     };
 
     let label = error.to_string();
