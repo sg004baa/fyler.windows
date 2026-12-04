@@ -297,6 +297,88 @@ pub struct SaveController {
 }
 
 impl SaveController {
+    pub(super) fn checkpoint_snapshot(
+        &self,
+        lines: Arc<[EditorLine]>,
+    ) -> super::dirty_checkpoint::Snapshot {
+        super::dirty_checkpoint::Snapshot {
+            root: self.root.clone(),
+            rows: checkpoint_rows(&self.baseline, &self.context),
+            expanded: visible_entries(&self.baseline, &self.context)
+                .into_iter()
+                .filter(|entry| {
+                    entry.kind == EntryKind::Dir && !self.context.collapsed_dirs.contains(&entry.id)
+                })
+                .map(|entry| entry.path.clone())
+                .collect(),
+            lines,
+        }
+    }
+
+    pub(super) fn restore_checkpoint(
+        &mut self,
+        store: &super::dirty_checkpoint::Store,
+        pane: u64,
+        recovery: &super::dirty_checkpoint::Recovery,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.is_idle() && !self.is_offline() && !self.engine.snapshot().dirty,
+            "Restore needs a clean, idle folder"
+        );
+        let baseline = {
+            let mut ids = self
+                .ids
+                .lock()
+                .map_err(|_| anyhow::anyhow!("ID allocator lock is poisoned"))?;
+            let mut baseline = fyler_fsops::scan::rescan_preserving_ids_with(
+                &self.root,
+                &mut ids,
+                &self.baseline,
+                &self.scan_options,
+            )?;
+            let mut expanded = recovery.checkpoint.expanded.clone();
+            expanded.sort_by_key(TreePath::depth);
+            for dir in expanded {
+                if baseline.is_unloaded(&dir) {
+                    baseline = fyler_fsops::scan::load_directory(
+                        &self.root,
+                        &dir,
+                        &mut ids,
+                        &baseline,
+                        &self.scan_options,
+                    )?;
+                }
+            }
+            baseline
+        };
+        let expanded: HashSet<_> = recovery.checkpoint.expanded.iter().collect();
+        let context = EditContext {
+            collapsed_dirs: baseline
+                .entries()
+                .iter()
+                .filter(|entry| entry.kind == EntryKind::Dir && !expanded.contains(&entry.path))
+                .map(|entry| entry.id)
+                .collect(),
+        };
+        let edited = recovery
+            .checkpoint
+            .restore(&self.root, &checkpoint_rows(&baseline, &context))?;
+        let clean = visible_entries(&baseline, &context)
+            .into_iter()
+            .map(|entry| entry_to_line(entry, &entry.path))
+            .collect();
+        store.adopt(pane, recovery)?;
+        self.engine.send(EditorCommand::ReconcileWithEdits {
+            baseline: clean,
+            edited,
+            cursor_line: None,
+        })?;
+        self.baseline = baseline;
+        self.context = context;
+        self.retained_overwrites.clear();
+        Ok(())
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         root: PathBuf,
@@ -2182,6 +2264,16 @@ fn visible_position_by_id(
 ///
 /// baselineの表示順は親の直後に全子孫が連続するDFS順であることを前提とする。
 /// これは`fyler-fsops/src/scan.rs`の構築契約である。
+fn checkpoint_rows(
+    baseline: &BaselineTree,
+    context: &EditContext,
+) -> Vec<super::dirty_checkpoint::Row> {
+    visible_entries(baseline, context)
+        .into_iter()
+        .map(|entry| (entry.id, entry.path.clone(), entry.kind))
+        .collect()
+}
+
 fn visible_entries<'a>(
     baseline: &'a BaselineTree,
     context: &EditContext,

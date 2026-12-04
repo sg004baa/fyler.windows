@@ -36,17 +36,24 @@ pub(crate) struct OpFailure {
 
 #[derive(Debug)]
 enum RecoveryDisposition {
-    RollBackDestination,
-    RetainCopiedDestination,
+    Rollback,
+    KeepDestination,
 }
 
 impl OpFailure {
+    fn occupied(error: anyhow::Error) -> Self {
+        Self {
+            recovery: RecoveryDisposition::KeepDestination,
+            ..Self::from(error)
+        }
+    }
+
     pub(crate) fn with_progress(error: anyhow::Error, progress: impl Into<String>) -> Self {
         Self {
             permission_denied: crate::privilege::is_permission_denied(&error),
             error,
             progress: Some(progress.into()),
-            recovery: RecoveryDisposition::RollBackDestination,
+            recovery: RecoveryDisposition::Rollback,
         }
     }
 }
@@ -57,7 +64,7 @@ impl From<anyhow::Error> for OpFailure {
             permission_denied: crate::privilege::is_permission_denied(&error),
             error,
             progress: None,
-            recovery: RecoveryDisposition::RollBackDestination,
+            recovery: RecoveryDisposition::Rollback,
         }
     }
 }
@@ -105,11 +112,7 @@ impl StagedTarget {
 
     fn restore(self) -> anyhow::Result<()> {
         fault_point("restore", &self.staged_path)?;
-        fs::rename(
-            crate::long_path::to_fs(&self.staged_path),
-            crate::long_path::to_fs(&self.original),
-        )
-        .with_context(|| {
+        rename_vacant_entry(&self.staged_path, &self.original).with_context(|| {
             format!(
                 "Failed to restore staged old entry to its original location: {} → {}",
                 self.staged_path.display(),
@@ -119,6 +122,34 @@ impl StagedTarget {
         let _ = fs::remove_dir(crate::long_path::to_fs(&self.staging_dir));
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn rename_vacant_entry(from: &Path, to: &Path) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{Win32::Storage::FileSystem::MoveFileW, core::PCWSTR};
+
+    let wide = |path: &Path| {
+        crate::long_path::to_fs(path)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let (from, to) = (wide(from), wide(to));
+    // MoveFileW refuses an occupied destination. Restoring the old object must
+    // preserve an unrelated entry that appeared after the failed operation.
+    unsafe {
+        MoveFileW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn rename_vacant_entry(from: &Path, to: &Path) -> anyhow::Result<()> {
+    ensure_target_vacant(to).map_err(|failure| failure.error)?;
+    fs::rename(from, to)?;
+    Ok(())
 }
 
 fn stage_target_aside(target: &Path) -> Result<Option<StagedTarget>, OpFailure> {
@@ -261,12 +292,12 @@ fn execute_with_staged_overwrite(
         Err(mut operation_error)
             if matches!(
                 operation_error.recovery,
-                RecoveryDisposition::RetainCopiedDestination
-            ) =>
+                RecoveryDisposition::KeepDestination
+            ) || is_destination_conflict(&operation_error.error) =>
         {
             let progress = operation_error.progress.get_or_insert_with(String::new);
             progress.push_str(&format!(
-                " The completed destination at {} and the old entry staged at {} are retained. Recover manually; the old entry's original location is {}.",
+                " The destination at {} and the old entry staged at {} are retained. Recover manually; the old entry's original location is {}.",
                 target.display(),
                 staged_path.display(),
                 original.display()
@@ -324,6 +355,25 @@ fn execute_with_staged_overwrite(
             }
         }
     }
+}
+
+fn is_destination_conflict(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let occupied = cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists);
+        #[cfg(windows)]
+        let occupied = occupied
+            || cause
+                .downcast_ref::<windows::core::Error>()
+                .is_some_and(|error| {
+                    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+                    [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]
+                        .into_iter()
+                        .any(|code| error.code() == code.to_hresult())
+                });
+        occupied
+    })
 }
 
 fn cleanup_staged_operation_target(target: &Path) -> anyhow::Result<()> {
@@ -968,7 +1018,6 @@ fn execute_operation(
                 return Ok(());
             }
             let fs_source = crate::long_path::to_fs(&source);
-            let fs_target = crate::long_path::to_fs(&target);
             let metadata = fs::symlink_metadata(&fs_source)
                 .with_context(|| format!("Failed to get source metadata: {}", source.display()))
                 .map_err(OpFailure::from)?;
@@ -1000,7 +1049,7 @@ fn execute_operation(
                         {
                             MoveClass::SameVolumeRename => {
                                 fault_point("rename", &target).map_err(OpFailure::from)?;
-                                fs::rename(&fs_source, &fs_target)
+                                rename_vacant_entry(&source, &target)
                                     .with_context(|| {
                                         format!(
                                             "Failed to rename: {} → {}",
@@ -1052,11 +1101,15 @@ fn execute_operation(
                         }
                         kind @ (EntryKind::File | EntryKind::Symlink) => {
                             fault_point("copy_single", &target).map_err(OpFailure::from)?;
-                            copy_single_entry(&source, &target, kind).map_err(|error| {
-                                OpFailure::with_progress(
-                                    error,
-                                    "Copy complete: 0/1 entries; an incomplete file may remain at the destination",
-                                )
+                            copy_single_into_vacant_path(&source, &target, kind).map_err(|error| {
+                                if is_destination_conflict(&error) {
+                                    OpFailure::occupied(error)
+                                } else {
+                                    OpFailure::with_progress(
+                                        error,
+                                        "Copy complete: 0/1 entries; an incomplete file may remain at the destination",
+                                    )
+                                }
                             })
                         }
                     }
@@ -1109,7 +1162,7 @@ fn recycle_with_optional_backup(
 /// baseline取得後の外部変更(TOCTOU)による黙った上書きへの最終防衛線。
 pub(crate) fn ensure_target_vacant(target: &Path) -> Result<(), OpFailure> {
     match fs::symlink_metadata(crate::long_path::to_fs(target)) {
-        Ok(_) => Err(OpFailure::from(anyhow!(
+        Ok(_) => Err(OpFailure::occupied(anyhow!(
             "Another entry already exists at the destination, possibly due to an external change: {}",
             target.display()
         ))),
@@ -1195,7 +1248,7 @@ pub(crate) fn move_directory_across_volumes(source: &Path, target: &Path) -> Res
                 target.display()
             ),
         );
-        failure.recovery = RecoveryDisposition::RetainCopiedDestination;
+        failure.recovery = RecoveryDisposition::KeepDestination;
         failure
     })
 }
@@ -1224,6 +1277,37 @@ pub(crate) fn copy_single_entry(
             source.display()
         ),
     }
+}
+
+fn copy_single_into_vacant_path(
+    source: &Path,
+    target: &Path,
+    kind: EntryKind,
+) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if kind == EntryKind::File {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{Win32::Storage::FileSystem::CopyFileW, core::PCWSTR};
+
+        let wide = |path: &Path| {
+            crate::long_path::to_fs(path)
+                .as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect::<Vec<_>>()
+        };
+        let (from, to) = (wide(source), wide(target));
+        // Preserve a destination created between the preflight and the copy.
+        return unsafe { CopyFileW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), true) }
+            .with_context(|| {
+                format!(
+                    "Failed to copy file: {} → {}",
+                    source.display(),
+                    target.display()
+                )
+            });
+    }
+    copy_single_entry(source, target, kind)
 }
 
 #[derive(Debug)]
@@ -1683,6 +1767,47 @@ mod tests {
             outcome => panic!("expected failed overwrite, got {outcome:?}"),
         }
         assert!(matches!(report.results[1].outcome, OpOutcome::Success));
+    }
+
+    #[test]
+    fn a_destination_created_after_staging_and_the_original_are_both_preserved() {
+        let temp = tempdir().unwrap();
+        let target = temp.path().join("target.txt");
+        fs::write(&target, b"approved old file").unwrap();
+        let error = execute_with_staged_overwrite(&target, true, None, || {
+            fs::write(&target, b"external new file").unwrap();
+            ensure_target_vacant(&target)
+        })
+        .unwrap_err();
+        assert!(error.progress.is_some());
+        assert_eq!(fs::read(&target).unwrap(), b"external new file");
+        let staged = fs::read_dir(temp.path())
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.file_type().unwrap().is_dir())
+            .unwrap();
+        assert_eq!(
+            fs::read(staged.path().join("target.txt")).unwrap(),
+            b"approved old file"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_copy_and_rename_refuse_a_late_destination() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("source.txt");
+        let target = temp.path().join("target.txt");
+        fs::write(&source, b"source file").unwrap();
+        fs::write(&target, b"external new file").unwrap();
+        for failure in [
+            copy_single_into_vacant_path(&source, &target, EntryKind::File).unwrap_err(),
+            rename_vacant_entry(&source, &target).unwrap_err(),
+        ] {
+            assert!(is_destination_conflict(&failure));
+            assert_eq!(fs::read(&source).unwrap(), b"source file");
+            assert_eq!(fs::read(&target).unwrap(), b"external new file");
+        }
     }
 
     fn assert_compensation_error_reports(compensation_kind: std::io::ErrorKind) {

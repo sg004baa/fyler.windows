@@ -776,6 +776,12 @@ impl NvimEngine {
                             "fyler_undo" => {
                                 let _ = event_tx.send(EditorEvent::UndoRequested);
                             }
+                            "fyler_recover_edits" => {
+                                let _ = event_tx.send(EditorEvent::RecoverEditsRequested);
+                            }
+                            "fyler_save_and_close" => {
+                                let _ = event_tx.send(EditorEvent::SaveAndCloseRequested);
+                            }
                             "fyler_feedback" => {
                                 let _ = event_tx.send(EditorEvent::FeedbackRequested);
                             }

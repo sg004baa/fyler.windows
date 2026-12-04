@@ -1071,6 +1071,10 @@ pub(super) fn run() -> anyhow::Result<()> {
             let mut extract = ExtractController::new();
             let mut drag_out = DragOutController::new();
             let mut pending_recovery = pending_recovery;
+            let checkpoint_store = super::config::state_dir()
+                .and_then(|dir| super::dirty_checkpoint::Store::open(dir.join("edit-checkpoints")));
+            let mut checkpoint_ticks = HashMap::<PaneId, (PathBuf, u64)>::new();
+            let mut save_before_close = VecDeque::new();
             let mut pending_open_with: Option<(
                 PathBuf,
                 Vec<fyler_fsops::openwith::OpenWithHandler>,
@@ -1124,6 +1128,15 @@ pub(super) fn run() -> anyhow::Result<()> {
                     .is_err()
             {
                 return;
+            }
+            if let Err(error) = &checkpoint_store {
+                let _ = send_gui_message(&gui_event_tx, initial_id, MessageKind::Warn,
+                    format!("Could not open edit checkpoints: {error:#}"));
+            } else if let Ok(store) = &checkpoint_store
+                && store.find(&panes[&initial_id].root).is_ok_and(|record| record.is_some())
+            {
+                let _ = send_gui_message(&gui_event_tx, initial_id, MessageKind::Info,
+                    "Unsaved edits are available. Use :FylerRecover to restore them for review.");
             }
             if let Err(error) = super::config::record_recent_root(&panes[&initial_id].root)
                 && send_gui_message(
@@ -1685,6 +1698,47 @@ pub(super) fn run() -> anyhow::Result<()> {
                             return;
                         }
                     }
+                    AppEvent::Editor(pane_id, EditorEvent::SaveAndCloseRequested) => {
+                        if !save_before_close.is_empty() || dialog_owner.is_some() || apply_owner.is_some()
+                            || loader_owner.is_some() || transfer.is_awaiting() || transfer.is_running()
+                            || import.is_awaiting() || import.is_running() || extract.is_awaiting()
+                            || extract.is_running() || drag_out.is_busy() {
+                            let _ = send_gui_message(&gui_event_tx, pane_id, MessageKind::Info,
+                                "Finish the current operation before saving and closing.");
+                            continue;
+                        }
+                        if save_host_recovery.is_some() || !pending_recovery.is_empty()
+                            || panes.values().any(|pane| pane.engine.snapshot().dirty && (pane.crashed || pane.save_controller.is_offline())) {
+                            let _ = send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
+                                "Review recovery and reconnect any edited folders before saving and closing.");
+                            continue;
+                        }
+                        save_before_close.extend(layout.leaves().into_iter().filter(|id| {
+                            panes.get(id).is_some_and(|pane| pane.engine.snapshot().dirty)
+                        }));
+                        pending_events.push_back(AppEvent::ContinueSaveAndClose);
+                    }
+                    AppEvent::ContinueSaveAndClose => {
+                        let Some(&pane_id) = save_before_close.front() else {
+                            if gui_event_tx.send(GuiEvent::CloseAfterSave).is_err() { return; }
+                            continue;
+                        };
+                        let Some(session) = panes.get_mut(&pane_id) else {
+                            save_before_close.clear();
+                            continue;
+                        };
+                        let snapshot = session.engine.snapshot();
+                        let result = session.save_controller.on_commit(snapshot.changedtick, &snapshot.lines);
+                        match &result {
+                            SaveFlowResult::ShowPlan { .. } => dialog_owner = Some(pane_id),
+                            SaveFlowResult::NoChanges => {
+                                save_before_close.pop_front();
+                                pending_events.push_back(AppEvent::ContinueSaveAndClose);
+                            }
+                            _ => save_before_close.clear(),
+                        }
+                        if send_save_result(&gui_event_tx, pane_id, result).is_err() { return; }
+                    }
                     AppEvent::Editor(pane_id, event) => {
                         let Some(session) = panes.get_mut(&pane_id) else {
                             continue;
@@ -1767,6 +1821,11 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 }
                             }
                             EditorEvent::CommitRequested { changedtick, lines } => {
+                                if !save_before_close.is_empty() {
+                                    let _ = send_gui_message(&gui_event_tx, pane_id, MessageKind::Info,
+                                        "A save-and-close operation is waiting for its result.");
+                                    continue;
+                                }
                                 if let Some(reason) = save_host_recovery.as_deref().or(
                                     (!pending_recovery.is_empty()).then_some("A recovery record is awaiting review"),
                                 ) {
@@ -1807,6 +1866,31 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 if send_save_result(&gui_event_tx, pane_id, result).is_err() {
                                     return;
                                 }
+                            }
+                            EditorEvent::RecoverEditsRequested => {
+                                let result = (|| -> anyhow::Result<bool> {
+                                    anyhow::ensure!(save_host_recovery.is_none()
+                                        && pending_recovery.is_empty()
+                                        && apply_owner.is_none()
+                                        && dialog_owner.is_none()
+                                        && loader_owner.is_none()
+                                        && !transfer.is_running() && !import.is_running()
+                                        && !extract.is_running() && !drag_out.is_busy(),
+                                        "Finish the current operation or review its recovery record first");
+                                    let store = checkpoint_store.as_ref().map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                                    let Some(record) = store.find(&session.root)? else { return Ok(false); };
+                                    let tick = session.engine.snapshot().changedtick;
+                                    session.save_controller.restore_checkpoint(store, pane_id.get(), &record)?;
+                                    checkpoint_ticks.insert(pane_id, (session.root.clone(), tick));
+                                    Ok(true)
+                                })();
+                                let (kind, message) = match result {
+                                    Ok(true) => (MessageKind::Info, "Unsaved edits restored. Review them before saving.".to_owned()),
+                                    Ok(false) => (MessageKind::Info, "No saved edit checkpoint for this folder.".to_owned()),
+                                    Err(error) => (MessageKind::Warn, format!("Could not restore unsaved edits: {error:#}")),
+                                };
+                                if send_view_state(&gui_event_tx, pane_id, &mut session.save_controller, &session.computed_dir_sizes).is_err()
+                                    || send_gui_message(&gui_event_tx, pane_id, kind, message).is_err() { return; }
                             }
                             EditorEvent::UndoRequested => {
                                 if let Some(reason) = save_host_recovery.as_deref().or(
@@ -3311,6 +3395,10 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                     }
                     AppEvent::Confirm(choice) => {
+                        if choice == ConfirmChoice::Cancel
+                            && save_before_close.front().is_some_and(|pane| dialog_owner == Some(*pane) || apply_owner == Some(*pane)) {
+                            save_before_close.clear();
+                        }
                         if let ConfirmChoice::OpenWithSelected(index) = choice {
                             let Some((path, handlers)) = pending_open_with.take() else {
                                 continue;
@@ -4254,8 +4342,25 @@ pub(super) fn run() -> anyhow::Result<()> {
                         {
                             eprintln!("Failed to discard undo journal for failed apply: {error:#}");
                         }
+                        let save_succeeded = report.all_succeeded() && save_host_recovery.is_none();
                         let receipts = session.undo_slot.as_ref().map_or(&[][..], |transaction| transaction.steps.as_slice());
                         let result = session.save_controller.on_apply_finished_with_receipts(report, receipts);
+                        if save_succeeded && matches!(&result, SaveFlowResult::ShowReport(_))
+                            && let Ok(store) = &checkpoint_store {
+                            checkpoint_ticks.insert(pane_id, (session.root.clone(), session.engine.snapshot().changedtick));
+                            if let Err(error) = store.retire(pane_id.get()) {
+                                let _ = send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
+                                    format!("Could not retire the saved edit checkpoint: {error:#}"));
+                            }
+                        }
+                        if save_before_close.front() == Some(&pane_id) {
+                            if save_succeeded && matches!(&result, SaveFlowResult::ShowReport(_)) {
+                                save_before_close.pop_front();
+                                pending_events.push_back(AppEvent::ContinueSaveAndClose);
+                            } else {
+                                save_before_close.clear();
+                            }
+                        }
                         // applyはReconcileでbaselineが変わり得るため、カーソル行dir
                         // サイズのoverlayを破棄する(issue #38フォローアップ、案B)。
                         session.computed_dir_sizes.clear();
@@ -4757,6 +4862,9 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 }
                                 if outcome.invalidated_dialog && dialog_owner == Some(changed_id) {
                                     dialog_owner = None;
+                                    if save_before_close.front() == Some(&changed_id) {
+                                        save_before_close.clear();
+                                    }
                                 }
                             }
                         }
@@ -4805,6 +4913,34 @@ pub(super) fn run() -> anyhow::Result<()> {
                             || drag_out.is_busy()
                         {
                             continue;
+                        }
+                        if let Ok(store) = &checkpoint_store {
+                            for (id, error) in store.errors.try_iter() {
+                                if let Some(pane_id) = panes.keys().copied().find(|pane| pane.get() == id) {
+                                    checkpoint_ticks.remove(&pane_id);
+                                    let _ = send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
+                                        format!("Could not record unsaved edits: {error:#}"));
+                                }
+                            }
+                            for (&pane_id, session) in &panes {
+                                if session.crashed || !session.save_controller.is_idle() || session.save_controller.is_offline() {
+                                    continue;
+                                }
+                                let snapshot = session.engine.snapshot();
+                                let previous = checkpoint_ticks.get(&pane_id);
+                                if previous.is_some_and(|(root, tick)| *root == session.root && *tick == snapshot.changedtick)
+                                    || (!snapshot.dirty && previous.is_none()) {
+                                    continue;
+                                }
+                                if snapshot.dirty {
+                                    let checkpoint = session.save_controller.checkpoint_snapshot(Arc::clone(&snapshot.lines));
+                                    if store.enqueue(pane_id.get(), checkpoint) {
+                                        checkpoint_ticks.insert(pane_id, (session.root.clone(), snapshot.changedtick));
+                                    }
+                                } else if store.retire(pane_id.get()).is_ok() {
+                                    checkpoint_ticks.remove(&pane_id);
+                                }
+                            }
                         }
                         let pane_ids = panes.keys().copied().collect::<Vec<_>>();
                         for pane_id in pane_ids {

@@ -372,6 +372,7 @@ pub enum GuiEvent {
     ShowUndoRecovery {
         descriptions: Vec<String>,
     },
+    CloseAfterSave,
     FatalError(String),
     CloseDialog,
 }
@@ -609,6 +610,7 @@ pub struct FylerApp {
     tree_drag: Option<TreeDragSession>,
     pending_font: Option<Option<PathBuf>>,
     viewport_close_requested: bool,
+    close_after_save: Option<std::time::Instant>,
     viewport_maximize_requested: bool,
     viewport_minimize_requested: bool,
     native_caption: Option<Box<dyn NativeWindowCaption>>,
@@ -704,6 +706,7 @@ impl FylerApp {
             tree_drag: None,
             pending_font: None,
             viewport_close_requested: false,
+            close_after_save: None,
             viewport_maximize_requested: false,
             viewport_minimize_requested: false,
             native_caption,
@@ -824,7 +827,9 @@ impl FylerApp {
                     EditorEvent::CreateShortcut { .. } => {}
                     EditorEvent::ExtractArchive { .. } => {}
                     EditorEvent::CommitRequested { .. } => {}
-                    EditorEvent::UndoRequested => {}
+                    EditorEvent::UndoRequested
+                    | EditorEvent::RecoverEditsRequested
+                    | EditorEvent::SaveAndCloseRequested => {}
                     EditorEvent::CmdlineShow(state) if self.active == Some(pane_id) => {
                         self.cmdline = Some(state);
                     }
@@ -1176,6 +1181,10 @@ impl FylerApp {
                 GuiEvent::ShowUndoRecovery { descriptions } => {
                     self.dialog = Some(DialogState::UndoRecovery { descriptions });
                 }
+                GuiEvent::CloseAfterSave => {
+                    self.close_after_save =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                }
                 GuiEvent::FatalError(error) => {
                     self.fatal_error = Some(error);
                 }
@@ -1199,8 +1208,43 @@ impl eframe::App for FylerApp {
             }
             install_fallback_font(ctx, font.as_deref());
         }
-        if self.viewport_close_requested {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if let Some(deadline) = self.close_after_save {
+            if self
+                .panes
+                .values()
+                .all(|pane| !pane.engine.snapshot().dirty)
+            {
+                self.viewport_close_requested = true;
+                self.close_after_save = None;
+            } else if std::time::Instant::now() >= deadline {
+                self.close_after_save = None;
+                self.message = Some(EditorMessage {
+                    kind: fyler_core::editor::MessageKind::Warn,
+                    text: "Window kept open because there are unsaved edits.".to_owned(),
+                });
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            }
+        }
+        let native_close = ctx.input(|input| input.viewport().close_requested());
+        if self.viewport_close_requested || native_close {
+            let saving = matches!(
+                self.dialog,
+                Some(
+                    DialogState::Plan { .. }
+                        | DialogState::UndoPlan { .. }
+                        | DialogState::Progress { .. }
+                )
+            );
+            if saving || self.panes.values().any(|pane| pane.engine.snapshot().dirty) {
+                if native_close {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                self.message = Some(EditorMessage { kind: fyler_core::editor::MessageKind::Warn,
+                    text: "Window kept open while changes are pending. Use :FylerSaveAndClose to save and close.".to_owned() });
+            } else if self.viewport_close_requested && !native_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             self.viewport_close_requested = false;
         }
         if self.viewport_maximize_requested {
@@ -3928,6 +3972,7 @@ mod tests {
                 tree_drag: None,
                 pending_font: None,
                 viewport_close_requested: false,
+                close_after_save: None,
                 viewport_maximize_requested: false,
                 viewport_minimize_requested: false,
                 native_caption: None,
@@ -4790,6 +4835,7 @@ mod tests {
             tree_drag: None,
             pending_font: None,
             viewport_close_requested: false,
+            close_after_save: None,
             viewport_maximize_requested: false,
             viewport_minimize_requested: false,
             native_caption: None,

@@ -7,6 +7,7 @@
 //! 「保存状態機械の副作用(SaveEffect)の実行」のみ。
 
 mod config;
+mod dirty_checkpoint;
 mod drag_flow;
 mod extract_flow;
 mod feedback;
@@ -85,6 +86,7 @@ enum AppEvent {
     ExternalChange(PaneId, ExternalChange),
     WatchDegraded(PaneId, String),
     OfflineRetryTick,
+    ContinueSaveAndClose,
     GitStatus {
         pane_id: PaneId,
         root: PathBuf,

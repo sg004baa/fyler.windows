@@ -558,6 +558,10 @@ pub enum EditorEvent {
     },
     /// `:FylerUndo` — 直近のapply transactionのundo要求。バッファundoの`u`とは無関係。
     UndoRequested,
+    /// `:FylerRecover` requests an inactive edit checkpoint for this folder.
+    RecoverEditsRequested,
+    /// Save the current file list and close the window only after success.
+    SaveAndCloseRequested,
     /// cmdline表示の更新(`:` / `/` 入力中の内容)。GUIが自前描画する。
     CmdlineShow(CmdlineState),
     CmdlineHide,

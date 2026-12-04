@@ -226,7 +226,7 @@ vim.bo[buffer].cindent = false
 vim.bo[buffer].indentexpr = ""
 
 local group = vim.api.nvim_create_augroup("fyler_guards", { clear = true })
-for _, name in ipairs({ "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract" }) do
+for _, name in ipairs({ "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerRecover", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract" }) do
   pcall(vim.api.nvim_buf_del_user_command, buffer, name)
 end
 
@@ -453,6 +453,14 @@ end, { nargs = "?" })
 
 vim.api.nvim_buf_create_user_command(buffer, "FylerUndo", function()
   vim.rpcnotify(channel, "fyler_undo")
+end, {})
+
+vim.api.nvim_buf_create_user_command(buffer, "FylerRecover", function()
+  vim.rpcnotify(channel, "fyler_recover_edits")
+end, {})
+
+vim.api.nvim_buf_create_user_command(buffer, "FylerSaveAndClose", function()
+  vim.rpcnotify(channel, "fyler_save_and_close")
 end, {})
 
 vim.api.nvim_buf_create_user_command(buffer, "FylerFeedback", function()
