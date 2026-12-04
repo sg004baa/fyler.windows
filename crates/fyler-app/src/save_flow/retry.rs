@@ -261,7 +261,7 @@ impl PendingEdits {
             context,
             entries,
             &visible,
-            report,
+            apply,
         );
         let dependent_edits = dependent::retain(
             &self.dependent,

@@ -4288,6 +4288,135 @@ mod tests {
     }
 
     #[test]
+    fn partial_save_retries_folder_move_and_only_unfinished_child_renames_and_copies() {
+        for (completed_children, replace_copy, omit_receipts) in [
+            (0, false, false),
+            (1, false, false),
+            (2, false, false),
+            (2, true, false),
+            (2, false, true),
+        ] {
+            let temp = tempdir().unwrap();
+            let root = temp.path().join("files");
+            fs::create_dir_all(root.join("old")).unwrap();
+            fs::write(root.join("old/a.txt"), b"rename").unwrap();
+            fs::write(root.join("old/b.txt"), b"copy").unwrap();
+            let (mut controller, engine) = scanned_controller(&root, ScanOptions::default());
+            let mut lines = vec![EditorLine::new("done.txt")];
+            for (original, desired) in [
+                ("old", "new"),
+                ("old/a.txt", "new/renamed.txt"),
+                ("old/b.txt", "new/b.txt"),
+                ("old/b.txt", "new/copied.txt"),
+            ] {
+                let entry = controller
+                    .baseline
+                    .get_by_path(&TreePath::parse(original))
+                    .unwrap();
+                lines.push(entry_to_line(entry, &TreePath::parse(desired)));
+            }
+            assert!(matches!(
+                controller.on_commit(1, &lines),
+                SaveFlowResult::ShowPlan { .. }
+            ));
+            let SaveFlowResult::StartApply { plan, cancel, .. } =
+                controller.on_choice(ConfirmChoice::Approve)
+            else {
+                panic!("expected an approved folder move with child edits");
+            };
+            assert_eq!(plan.ops.len(), 4);
+            let mut recorder = fyler_fsops::UndoRecorder::new(
+                "mixed".into(),
+                root.clone(),
+                temp.path().join("undo"),
+            );
+            let mut children_started = 0;
+            let report = fyler_fsops::apply::apply_plan_guarded(
+                &root,
+                &plan,
+                &HashSet::new(),
+                &cancel,
+                &mut |event| {
+                    if let fyler_fsops::apply::ApplyEvent::Progress(progress) = event {
+                        match progress.current {
+                            Some(FsOperation::Move { from, .. })
+                                if from == TreePath::parse("old") =>
+                            {
+                                return Err("Cancelled before folder move".into());
+                            }
+                            Some(FsOperation::Move { .. } | FsOperation::Copy { .. }) => {
+                                if children_started == completed_children {
+                                    return Err("Cancelled before child edit".into());
+                                }
+                                children_started += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                },
+                Some(&mut recorder),
+            );
+            let mut receipts = recorder.into_transaction().steps;
+            if replace_copy {
+                let copy = root.join("old/copied.txt");
+                let modified = fs::metadata(&copy).unwrap().modified().unwrap();
+                fs::rename(&copy, temp.path().join("original-copy")).unwrap();
+                fs::write(&copy, b"copy").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(copy)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+            }
+            if omit_receipts {
+                receipts.clear();
+            }
+            assert_eq!(
+                report
+                    .results
+                    .iter()
+                    .filter(|result| matches!(result.outcome, OpOutcome::Success))
+                    .count(),
+                1 + completed_children
+            );
+            let expected: Vec<_> = report
+                .results
+                .iter()
+                .filter(|result| !matches!(result.outcome, OpOutcome::Success))
+                .map(|result| result.op.clone())
+                .collect();
+            assert!(matches!(
+                controller.on_apply_finished_with_receipts(report, &receipts),
+                SaveFlowResult::ShowReport(_)
+            ));
+            let edited = engine
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|command| match command {
+                    EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                    _ => None,
+                });
+            assert!(root.join("old").is_dir());
+            assert!(!root.join("new").exists());
+            if replace_copy || omit_receipts {
+                assert!(edited.is_none());
+            } else {
+                let SaveFlowResult::ShowPlan { plan: retry, .. } = controller.on_commit(
+                    2,
+                    &edited.expect("the pending folder move should remain dirty"),
+                ) else {
+                    panic!("expected a plan for the pending edits");
+                };
+                assert_eq!(retry.ops, expected);
+            }
+        }
+    }
+
+    #[test]
     fn cancel_while_applying_sets_worker_flag_and_keeps_applying() {
         let temp_root = tempdir().unwrap();
         fs::write(temp_root.path().join("a.txt"), b"content").unwrap();

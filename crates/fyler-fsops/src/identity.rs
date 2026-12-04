@@ -234,13 +234,57 @@ pub fn capture_manifest(dir: &Path) -> anyhow::Result<Vec<ManifestEntry>> {
 
 /// A read-only snapshot used to reject recursive save retries when the
 /// directory or its contents changed. Windows starts from a fixed NTFS path.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SaveDirectorySnapshot {
     root: FileIdentity,
     entries: Vec<(ManifestEntry, FileIdentity)>,
 }
 
 impl SaveDirectorySnapshot {
+    /// Project a confirmed same-volume rename at paths relative to the snapshot.
+    pub fn record_file_move(&mut self, from: &TreePath, to: &TreePath) -> Option<()> {
+        let index = self.entry_index(&from.to_string()).ok()?;
+        if self.entries[index].0.kind != EntryKind::File {
+            return None;
+        }
+        let path = to.to_string();
+        let destination = self.entry_index(&path).err()?;
+        let (mut entry, identity) = self.entries.remove(index);
+        entry.rel_path = path;
+        self.entries.insert(
+            destination - usize::from(index < destination),
+            (entry, identity),
+        );
+        Some(())
+    }
+
+    /// Project a confirmed copy using the destination identity and attributes.
+    pub fn record_file_copy(
+        &mut self,
+        to: &TreePath,
+        identity: &FileIdentity,
+        post: &Fingerprint,
+    ) -> Option<()> {
+        if post.kind != EntryKind::File || identity.volume != self.root.volume {
+            return None;
+        }
+        let rel_path = to.to_string();
+        let index = self.entry_index(&rel_path).err()?;
+        let entry = ManifestEntry {
+            rel_path,
+            kind: post.kind,
+            size: post.size,
+            mtime: post.mtime,
+        };
+        self.entries.insert(index, (entry, identity.clone()));
+        Some(())
+    }
+
+    fn entry_index(&self, path: &str) -> Result<usize, usize> {
+        self.entries
+            .binary_search_by(|(entry, _)| entry.rel_path.as_str().cmp(path))
+    }
+
     /// The current tree may lack only entries removed by confirmed deletes.
     /// Paths are relative to this snapshot's directory.
     pub fn matches_after_deletes(&self, current: &Self, removed: &[TreePath]) -> bool {

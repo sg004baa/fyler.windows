@@ -1,4 +1,4 @@
-//! Restore an untouched recursive edit without broadening its original scope.
+//! Restore recursive edits after verifying the directory against completed work.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -7,10 +7,10 @@ use fyler_core::path::TreePath;
 use fyler_core::plan::{FsOperation, OperationPlan};
 use fyler_core::report::{CommitReport, OpOutcome, OpResult};
 use fyler_core::tree::{BaselineEntry, BaselineTree, EditContext, EntryKind};
-use fyler_core::undo::FileIdentity;
+use fyler_core::undo::{FileIdentity, Fingerprint, UndoStep};
 use fyler_fsops::identity::{SaveDirectorySnapshot, capture_move_parent, capture_save_directory};
 
-use super::super::remap_descendant_path;
+use super::super::{absolute_tree_path, remap_descendant_path};
 use super::{Edits, available_destination, endpoint, folded, independent_path, is_missing, paths};
 
 pub(super) struct Candidate {
@@ -27,14 +27,13 @@ pub(super) fn capture(
     overwrites: &HashSet<TreePath>,
     touches: &BTreeMap<Vec<String>, usize>,
 ) -> Vec<Candidate> {
-    let deletes: HashMap<_, _> = plan
-        .ops
-        .iter()
-        .filter_map(|op| match op {
-            FsOperation::Delete { path, .. } => Some((folded(path), op)),
-            _ => None,
-        })
-        .collect();
+    let mut sites = HashMap::new();
+    for (index, op) in plan.ops.iter().enumerate() {
+        let (source, destination) = paths(op);
+        for path in source.into_iter().chain(destination) {
+            sites.insert(folded(path), index);
+        }
+    }
     let mut parent_ids = HashMap::new();
     plan.ops
         .iter()
@@ -53,7 +52,15 @@ pub(super) fn capture(
                 }
                 if matches!(op, FsOperation::Move { .. }) {
                     let mut operations = vec![op.clone()];
-                    operations.extend(subtree_deletes(source, touches, &deletes)?);
+                    operations.extend(subtree_operations(
+                        source,
+                        Some(root),
+                        baseline,
+                        plan,
+                        overwrites,
+                        touches,
+                        &sites,
+                    )?);
                     operations
                 } else if independent_path(source, touches) {
                     vec![op.clone()]
@@ -62,7 +69,9 @@ pub(super) fn capture(
                 }
             } else {
                 let mut operations = vec![op.clone()];
-                operations.extend(subtree_deletes(source, touches, &deletes)?);
+                operations.extend(subtree_operations(
+                    source, None, baseline, plan, overwrites, touches, &sites,
+                )?);
                 operations
             };
 
@@ -88,22 +97,53 @@ pub(super) fn capture(
         .collect()
 }
 
-fn subtree_deletes(
+fn subtree_operations(
     source: &TreePath,
+    move_root: Option<&Path>,
+    baseline: &BaselineTree,
+    plan: &OperationPlan,
+    overwrites: &HashSet<TreePath>,
     touches: &BTreeMap<Vec<String>, usize>,
-    deletes: &HashMap<Vec<String>, &FsOperation>,
+    sites: &HashMap<Vec<String>, usize>,
 ) -> Option<Vec<FsOperation>> {
     let key = folded(source);
     if touches[&key] != 1 || (1..key.len()).any(|len| touches.contains_key(&key[..len])) {
         return None;
     }
-    touches
+    let mut indexes = touches
         .range(key.clone()..)
         .skip(1)
         .take_while(|(path, _)| path.starts_with(&key))
-        .map(|(path, count)| {
-            let op = *deletes.get(path)?;
-            (*count == 1 && source.is_strict_ancestor_of(endpoint(op))).then(|| op.clone())
+        .map(|(path, count)| (*count == 1).then(|| sites[path]))
+        .collect::<Option<Vec<_>>>()?;
+    indexes.sort_unstable();
+    indexes.dedup();
+    indexes
+        .into_iter()
+        .map(|index| {
+            let op = &plan.ops[index];
+            match op {
+                FsOperation::Delete { path, .. } if source.is_strict_ancestor_of(path) => {}
+                FsOperation::Move { from, to, .. } | FsOperation::Copy { from, to, .. } => {
+                    let root = move_root?;
+                    if !source.is_strict_ancestor_of(from)
+                        || !source.is_strict_ancestor_of(to)
+                        || baseline.get_by_path(from)?.kind != EntryKind::File
+                        || baseline.get_by_path(&to.parent()?)?.kind != EntryKind::Dir
+                        || [from, to].into_iter().any(|site| {
+                            let key = folded(site);
+                            (source.depth() + 1..key.len())
+                                .any(|len| touches.contains_key(&key[..len]))
+                        })
+                        || overwrites.contains(to)
+                        || !is_missing(root, to)
+                    {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            Some(op.clone())
         })
         .collect()
 }
@@ -115,8 +155,9 @@ pub(super) fn retain(
     context: &EditContext,
     entries: &[&BaselineEntry],
     visible: &HashSet<&TreePath>,
-    report: &CommitReport,
+    apply: (&CommitReport, &[UndoStep]),
 ) -> Edits {
+    let (report, receipts) = apply;
     let mut edits = Edits::default();
     if candidates.is_empty() || report.all_succeeded() {
         return edits;
@@ -125,6 +166,19 @@ pub(super) fn retain(
         .results
         .iter()
         .map(|item| (endpoint(&item.op), item))
+        .collect();
+    let absolute_root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    let copies: HashMap<_, _> = receipts
+        .iter()
+        .filter_map(|step| match step {
+            UndoStep::RemoveCopied {
+                path,
+                identity: Some(id),
+                post,
+                manifest: None,
+            } => Some((absolute_tree_path(&absolute_root, path)?, (id, post))),
+            _ => None,
+        })
         .collect();
     let visible_positions: HashMap<_, _> = entries
         .iter()
@@ -142,55 +196,42 @@ pub(super) fn retain(
         {
             continue;
         }
-        let Some((pending, removed)) = candidate.pending_after(&outcomes) else {
-            continue;
-        };
         let (_, destination) = paths(&candidate.operations[0]);
         if destination
             .is_some_and(|path| !available_destination(root, path, baseline, context, visible))
-            || !capture_save_directory(&candidate.source.to_fs_path(root))
-                .is_ok_and(|current| candidate.snapshot.matches_after_deletes(&current, &removed))
         {
             continue;
         }
+        let Ok(current) = capture_save_directory(&candidate.source.to_fs_path(root)) else {
+            continue;
+        };
+        let Some(pending) = candidate.verified_pending(&outcomes, &copies, &current) else {
+            continue;
+        };
         let source = entries[index];
         let rows = entries[index..].iter().take_while(|entry| {
             entry.path == candidate.source || candidate.source.is_strict_ancestor_of(&entry.path)
         });
         match &candidate.operations[0] {
             FsOperation::Move { from, to, .. } => {
-                let deletes: HashSet<_> = pending
-                    .into_iter()
-                    .filter_map(|op| match op {
-                        FsOperation::Delete { path, .. } => Some(path),
-                        _ => None,
-                    })
-                    .collect();
-                let rows: Vec<_> = rows.collect();
-                let visible_deletes: Vec<_> = rows
-                    .iter()
-                    .filter(|row| deletes.contains(&row.path))
-                    .collect();
-                if visible_deletes.len() != deletes.len() {
+                let Some(children) =
+                    child_edits(pending.into_iter().skip(1), baseline, visible, from, to)
+                else {
                     continue;
-                }
+                };
                 edits.operations.push(FsOperation::Move {
                     id: source.id,
                     from: from.clone(),
                     to: to.clone(),
                 });
                 for entry in rows {
-                    let path = if deletes.contains(&entry.path) {
-                        edits.operations.push(FsOperation::Delete {
-                            id: entry.id,
-                            path: entry.path.clone(),
-                        });
-                        None
-                    } else {
-                        Some(remap_descendant_path(&entry.path, from, to))
-                    };
-                    edits.changes.insert(entry.id, path);
+                    edits
+                        .changes
+                        .insert(entry.id, Some(remap_descendant_path(&entry.path, from, to)));
                 }
+                edits.operations.extend(children.operations);
+                edits.changes.extend(children.changes);
+                edits.additions.extend(children.additions);
             }
             FsOperation::Copy { from, to, .. } => {
                 edits.operations.push(FsOperation::Copy {
@@ -227,13 +268,67 @@ pub(super) fn retain(
     edits
 }
 
+fn child_edits<'a>(
+    pending: impl Iterator<Item = &'a FsOperation>,
+    baseline: &BaselineTree,
+    visible: &HashSet<&TreePath>,
+    folder_from: &TreePath,
+    folder_to: &TreePath,
+) -> Option<Edits> {
+    let mut edits = Edits::default();
+    for op in pending {
+        let (source, _) = paths(op);
+        let source = source.filter(|path| visible.contains(path))?;
+        let entry = baseline.get_by_path(source)?;
+        edits.operations.push(match op {
+            FsOperation::Move { from, to, .. } => {
+                edits.changes.insert(
+                    entry.id,
+                    Some(remap_descendant_path(to, folder_from, folder_to)),
+                );
+                FsOperation::Move {
+                    id: entry.id,
+                    from: from.clone(),
+                    to: to.clone(),
+                }
+            }
+            FsOperation::Copy { from, to, .. } => {
+                edits.additions.push((
+                    remap_descendant_path(to, folder_from, folder_to),
+                    Some(entry.id),
+                    entry.kind,
+                ));
+                FsOperation::Copy {
+                    src: entry.id,
+                    from: from.clone(),
+                    to: to.clone(),
+                }
+            }
+            FsOperation::Delete { path, .. } => {
+                edits.changes.insert(entry.id, None);
+                FsOperation::Delete {
+                    id: entry.id,
+                    path: path.clone(),
+                }
+            }
+            FsOperation::Create { .. } => return None,
+        });
+    }
+    Some(edits)
+}
+
 impl Candidate {
-    fn pending_after(
+    fn verified_pending(
         &self,
         outcomes: &HashMap<&TreePath, &OpResult>,
-    ) -> Option<(Vec<&FsOperation>, Vec<TreePath>)> {
+        copies: &HashMap<TreePath, (&FileIdentity, &Fingerprint)>,
+        current: &SaveDirectorySnapshot,
+    ) -> Option<Vec<&FsOperation>> {
         let mut pending = Vec::new();
         let mut removed = Vec::new();
+        let mut expected = std::borrow::Cow::Borrowed(&self.snapshot);
+        let relative =
+            |path: &TreePath| TreePath::from_components(&path.components()[self.source.depth()..]);
         for op in &self.operations {
             let result = outcomes.get(endpoint(op))?;
             if result.op != *op {
@@ -246,9 +341,22 @@ impl Candidate {
                 (OpOutcome::Success, FsOperation::Delete { path, .. })
                     if self.source.is_strict_ancestor_of(path) =>
                 {
-                    removed.push(TreePath::from_components(
-                        &path.components()[self.source.depth()..],
-                    ));
+                    removed.push(relative(path));
+                }
+                (OpOutcome::Success, FsOperation::Move { from, to, .. })
+                    if self.source.is_strict_ancestor_of(from) =>
+                {
+                    expected
+                        .to_mut()
+                        .record_file_move(&relative(from), &relative(to))?;
+                }
+                (OpOutcome::Success, FsOperation::Copy { to, .. })
+                    if self.source.is_strict_ancestor_of(to) =>
+                {
+                    let (id, post) = copies.get(to)?;
+                    expected
+                        .to_mut()
+                        .record_file_copy(&relative(to), id, post)?;
                 }
                 _ => return None,
             }
@@ -262,6 +370,7 @@ impl Candidate {
                 !(1..=relative.len()).any(|len| removed_paths.contains(&relative[..len]))
             });
         }
-        (!pending.is_empty()).then_some((pending, removed))
+        (!pending.is_empty() && expected.matches_after_deletes(current, &removed))
+            .then_some(pending)
     }
 }
