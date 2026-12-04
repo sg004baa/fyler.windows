@@ -1,9 +1,11 @@
 //! undo receipt用の実体識別子と属性fingerprint採取。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
 use anyhow::Context;
+use fyler_core::path::TreePath;
 use fyler_core::tree::EntryKind;
 use fyler_core::undo::{FileIdentity, Fingerprint, ManifestEntry};
 
@@ -221,17 +223,94 @@ pub fn capture_fingerprint(path: &Path) -> anyhow::Result<Fingerprint> {
 ///
 /// `rel_path`は`/`区切り・ソート済みの決定的順序で返す。非UTF-8名はErr。
 pub fn capture_manifest(dir: &Path) -> anyhow::Result<Vec<ManifestEntry>> {
-    let root = dir.to_path_buf();
     let mut entries = Vec::new();
-    collect_manifest_entries(&root, &mut Vec::new(), &mut entries)?;
+    visit_manifest_entries(dir, &mut Vec::new(), &mut |_, entry| {
+        entries.push(entry);
+        Ok(())
+    })?;
     entries.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
     Ok(entries)
 }
 
-fn collect_manifest_entries(
+/// A read-only snapshot used to reject recursive save retries when the
+/// directory or its contents changed. Windows starts from a fixed NTFS path.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SaveDirectorySnapshot {
+    root: FileIdentity,
+    entries: Vec<(ManifestEntry, FileIdentity)>,
+}
+
+impl SaveDirectorySnapshot {
+    /// The current tree may lack only entries removed by confirmed deletes.
+    /// Paths are relative to this snapshot's directory.
+    pub fn matches_after_deletes(&self, current: &Self, removed: &[TreePath]) -> bool {
+        if removed.is_empty() {
+            return self == current;
+        }
+        let removed: HashSet<_> = removed.iter().map(ToString::to_string).collect();
+        self.root == current.root
+            && self
+                .entries
+                .iter()
+                .filter(|(entry, _)| {
+                    let path = &entry.rel_path;
+                    !removed.contains(path)
+                        && !path
+                            .match_indices('/')
+                            .any(|(index, _)| removed.contains(&path[..index]))
+                })
+                .eq(&current.entries)
+    }
+}
+
+pub fn capture_save_directory(dir: &Path) -> anyhow::Result<SaveDirectorySnapshot> {
+    let root = capture_move_parent(dir)?;
+    let mut entries = Vec::new();
+    visit_manifest_entries(dir, &mut Vec::new(), &mut |path, entry| {
+        let identity = match entry.kind {
+            EntryKind::Dir => {
+                let (identity, metadata) = inspect_move_leaf(path)?.with_context(|| {
+                    format!("Directory disappeared while checking {}", path.display())
+                })?;
+                anyhow::ensure!(
+                    metadata.is_dir() && !crate::scan::is_link_or_reparse(&metadata),
+                    "Directory changed type while checking {}",
+                    path.display()
+                );
+                identity
+            }
+            EntryKind::File => {
+                let (identity, fingerprint) = observe_move_file(path)?.with_context(|| {
+                    format!("File disappeared while checking {}", path.display())
+                })?;
+                anyhow::ensure!(
+                    fingerprint.size == entry.size && fingerprint.mtime == entry.mtime,
+                    "File changed while checking {}",
+                    path.display()
+                );
+                identity
+            }
+            EntryKind::Symlink => anyhow::bail!("Cannot verify recursive save across a link"),
+        };
+        anyhow::ensure!(
+            identity.volume == root.volume,
+            "Directory contains another volume"
+        );
+        entries.push((entry, identity));
+        Ok(())
+    })?;
+    anyhow::ensure!(
+        capture_move_parent(dir)? == root,
+        "Directory changed during snapshot"
+    );
+    entries.sort_by(|(left, _), (right, _)| left.rel_path.cmp(&right.rel_path));
+    Ok(SaveDirectorySnapshot { root, entries })
+}
+
+fn visit_manifest_entries(
     directory: &Path,
     relative: &mut Vec<String>,
-    entries: &mut Vec<ManifestEntry>,
+    visit: &mut impl FnMut(&Path, ManifestEntry) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let read_dir = fs::read_dir(crate::long_path::to_fs(directory)).with_context(|| {
         format!(
@@ -263,17 +342,20 @@ fn collect_manifest_entries(
         let kind = crate::scan::kind_from_metadata(&metadata);
 
         relative.push(name.to_owned());
-        entries.push(ManifestEntry {
-            rel_path: relative.join("/"),
-            kind,
-            size: (kind != EntryKind::Dir).then_some(metadata.len()),
-            mtime: (kind != EntryKind::Dir)
-                .then(|| metadata.modified().ok())
-                .flatten(),
-        });
+        visit(
+            &path,
+            ManifestEntry {
+                rel_path: relative.join("/"),
+                kind,
+                size: (kind != EntryKind::Dir).then_some(metadata.len()),
+                mtime: (kind != EntryKind::Dir)
+                    .then(|| metadata.modified().ok())
+                    .flatten(),
+            },
+        )?;
 
         if kind == EntryKind::Dir {
-            collect_manifest_entries(&path, relative, entries)?;
+            visit_manifest_entries(&path, relative, visit)?;
         }
         relative.pop();
     }

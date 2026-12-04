@@ -3761,6 +3761,123 @@ mod tests {
     }
 
     #[test]
+    fn partial_save_retries_unchanged_recursive_edits_and_excludes_replaced_descendants() {
+        for (replace_descendant, delete_child) in [(false, false), (true, false), (false, true)] {
+            let temp = tempdir().unwrap();
+            let root = temp.path().join("files");
+            for name in ["copy-source", "move-source", "remove-source"] {
+                let directory = root.join(name).join("nested");
+                fs::create_dir_all(&directory).unwrap();
+                fs::write(directory.join("item.txt"), b"same contents").unwrap();
+            }
+            let (mut controller, engine) = scanned_controller(&root, ScanOptions::default());
+            let copy = TreePath::parse("copy-source");
+            let from = TreePath::parse("move-source");
+            let to = TreePath::parse("moved");
+            let remove = TreePath::parse("remove-source");
+            let mut lines = vec![EditorLine::new("done.txt")];
+            for entry in controller.baseline.entries() {
+                if entry.path == remove || remove.is_strict_ancestor_of(&entry.path) {
+                    continue;
+                }
+                let path = remap_descendant_path(&entry.path, &from, &to);
+                lines.push(entry_to_line(entry, &path));
+            }
+            for entry in controller.baseline.entries() {
+                if entry.path == copy || copy.is_strict_ancestor_of(&entry.path) {
+                    let path =
+                        remap_descendant_path(&entry.path, &copy, &TreePath::parse("duplicate"));
+                    lines.push(entry_to_line(entry, &path));
+                }
+            }
+            assert!(matches!(
+                controller.on_commit(1, &lines),
+                SaveFlowResult::ShowPlan { .. }
+            ));
+            let SaveFlowResult::StartApply { plan, cancel, .. } =
+                controller.on_choice(ConfirmChoice::Approve)
+            else {
+                panic!("expected an approved recursive plan");
+            };
+            let (apply_now, pending): (Vec<_>, Vec<_>) = plan.ops.into_iter().partition(|op| {
+                matches!(op, FsOperation::Create { path, .. } if *path == TreePath::parse("done.txt"))
+            });
+            assert_eq!(pending.len(), 5);
+            let mut report =
+                fyler_fsops::apply::apply_plan(&root, &OperationPlan { ops: apply_now });
+            assert!(report.all_succeeded());
+            cancel.store(true, Ordering::Relaxed);
+            report.results.extend(
+                fyler_fsops::apply::apply_plan_cancellable(
+                    &root,
+                    &OperationPlan {
+                        ops: pending.clone(),
+                    },
+                    &HashSet::new(),
+                    &cancel,
+                    &mut |_| {},
+                    None,
+                )
+                .results,
+            );
+            if replace_descendant {
+                let path = root.join("move-source/nested/item.txt");
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                fs::rename(&path, temp.path().join("original.txt")).unwrap();
+                fs::write(&path, b"same contents").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(modified))
+                    .unwrap();
+            }
+            let completed_delete = TreePath::parse("remove-source/nested/item.txt");
+            if delete_child {
+                // Reproduce the file system after a confirmed child delete
+                // without sending the generated file to the real Recycle Bin.
+                fs::rename(
+                    completed_delete.to_fs_path(&root),
+                    temp.path().join("removed-item.txt"),
+                )
+                .unwrap();
+                let result = report.results.iter_mut().find(|item| {
+                    matches!(&item.op, FsOperation::Delete { path, .. } if *path == completed_delete)
+                }).unwrap();
+                result.outcome = OpOutcome::Success;
+            }
+
+            assert!(matches!(
+                controller.on_apply_finished(report),
+                SaveFlowResult::ShowReport(_)
+            ));
+            let edited = engine
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|command| match command {
+                    EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                    _ => None,
+                })
+                .expect("unchanged recursive edits should remain dirty");
+            let SaveFlowResult::ShowPlan { plan: retry, .. } = controller.on_commit(2, &edited)
+            else {
+                panic!("expected a plan containing the unchanged recursive edits");
+            };
+            let wanted: Vec<_> = pending.into_iter().filter(|op| {
+                !matches!(op, FsOperation::Move { .. } if replace_descendant)
+                    && !matches!(op, FsOperation::Delete { path, .. } if delete_child && *path == completed_delete)
+            }).collect();
+            assert_eq!(retry.ops.len(), wanted.len());
+            assert!(wanted.iter().all(|op| retry.ops.contains(op)));
+            assert!(root.join("done.txt").is_file());
+            assert!(!root.join("duplicate").exists());
+            assert_eq!(completed_delete.to_fs_path(&root).is_file(), !delete_child);
+        }
+    }
+
+    #[test]
     fn cancel_while_applying_sets_worker_flag_and_keeps_applying() {
         let temp_root = tempdir().unwrap();
         fs::write(temp_root.path().join("a.txt"), b"content").unwrap();
