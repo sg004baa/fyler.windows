@@ -17,6 +17,7 @@ use fyler_core::keymap::{BindingTarget, EditorAction, HelpEntry, KeyBinding, Key
 use fyler_core::options::SortKey;
 use fyler_core::pane::{FocusDirection, PaneAction, PaneId, PaneLayout, SplitDirection};
 use fyler_core::path::TreePath;
+use fyler_core::plan::OperationPlan;
 use fyler_core::report::{ApplyProgress, CommitReport, OpOutcome, OpResult};
 use fyler_core::transfer::{DragOutcome, DropEffect, ImportPlan, TransferKind};
 use fyler_core::tree::{BaselineTree, EntryKind};
@@ -915,7 +916,7 @@ pub(super) fn run() -> anyhow::Result<()> {
         Err(error) => (
             None,
             Some(format!(
-                "Failed to open undo journal. The next apply cannot be undone: {error:#}"
+                "Failed to open undo journal. File list saves are disabled: {error:#}"
             )),
         ),
     };
@@ -3681,35 +3682,33 @@ pub(super) fn run() -> anyhow::Result<()> {
                             } => {
                                 dialog_owner = None;
                                 apply_owner = Some(pane_id);
-                                let mut recorder = None;
-                                let mut recorder_id = None;
-                                if let Some(journal) = &journal {
-                                    let id = undo_journal::new_transaction_id();
-                                    match journal.begin(&id, &session.root) {
-                                        Ok(dir) => {
-                                            recorder = Some(fyler_fsops::UndoRecorder::new(
-                                                id.clone(),
-                                                session.root.clone(),
-                                                dir,
-                                            ));
-                                            recorder_id = Some(id);
-                                        }
-                                        Err(error) => {
-                                            if send_gui_message(
-                                                &gui_event_tx,
-                                                pane_id,
-                                                MessageKind::Warn,
-                                                format!(
-                                                    "Failed to start undo journal. This apply cannot be undone: {error:#}"
-                                                ),
-                                            )
-                                            .is_err()
-                                            {
-                                                return;
-                                            }
-                                        }
+                                let Some(journal) = &journal else {
+                                    let report =
+                                        unapplied_save_report(plan, "Undo journal is unavailable".into());
+                                    if event_tx.send(AppEvent::ApplyFinished(pane_id, report, None)).is_err() {
+                                        return;
                                     }
-                                }
+                                    continue;
+                                };
+                                let id = undo_journal::new_transaction_id();
+                                let dir = match journal.begin(&id, &session.root) {
+                                    Ok(dir) => dir,
+                                    Err(error) => {
+                                        let report = unapplied_save_report(
+                                            plan,
+                                            format!("Failed to start undo journal: {error:#}"),
+                                        );
+                                        if event_tx.send(AppEvent::ApplyFinished(pane_id, report, None)).is_err() {
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                };
+                                let recorder = fyler_fsops::UndoRecorder::new(
+                                    id.clone(),
+                                    session.root.clone(),
+                                    dir,
+                                );
                                 if gui_event_tx
                                     .send(GuiEvent::ShowApplyProgress {
                                         total: plan.ops.len(),
@@ -3737,43 +3736,29 @@ pub(super) fn run() -> anyhow::Result<()> {
                                                         AppEvent::ApplyProgress(pane_id, progress),
                                                     );
                                                 },
-                                                recorder.as_mut(),
+                                                Some(&mut recorder),
                                             );
-                                        let transaction =
-                                            recorder.map(fyler_fsops::UndoRecorder::into_transaction);
+                                        let transaction = recorder.into_transaction();
                                         let permission_denied = report.permission_denied;
                                         let _ = worker_event_tx.send(AppEvent::ApplyFinished(
                                             pane_id,
                                             report,
-                                            transaction,
+                                            Some(transaction),
                                         ));
                                         super::request_elevation_if_needed(
                                             permission_denied, pane_id, &worker_root, &worker_event_tx,
                                         );
                                     });
                                 if let Err(error) = spawn_result {
-                                    if let (Some(journal), Some(id)) = (&journal, recorder_id)
-                                        && let Err(error) = journal.discard(&id)
-                                    {
+                                    if let Err(error) = journal.discard(&id) {
                                         eprintln!(
                                             "Failed to discard undo journal for an apply that failed to start: {error:#}"
                                         );
                                     }
-                                    let error = format!("Failed to start apply worker: {error}");
-                                    let report = CommitReport {
-                                        permission_denied: false,
-                                        results: plan
-                                            .ops
-                                            .into_iter()
-                                            .map(|op| OpResult {
-                                                op,
-                                                outcome: OpOutcome::Failed {
-                                                    error: error.clone(),
-                                                    progress: None,
-                                                },
-                                            })
-                                            .collect(),
-                                    };
+                                    let report = unapplied_save_report(
+                                        plan,
+                                        format!("Failed to start apply worker: {error}"),
+                                    );
                                     if event_tx
                                         .send(AppEvent::ApplyFinished(pane_id, report, None))
                                         .is_err()
@@ -5766,6 +5751,23 @@ fn close_rejection(
         Some("A pane that is saving cannot be closed")
     } else {
         None
+    }
+}
+
+fn unapplied_save_report(plan: OperationPlan, error: String) -> CommitReport {
+    CommitReport {
+        permission_denied: false,
+        results: plan
+            .ops
+            .into_iter()
+            .map(|op| OpResult {
+                op,
+                outcome: OpOutcome::Failed {
+                    error: error.clone(),
+                    progress: None,
+                },
+            })
+            .collect(),
     }
 }
 

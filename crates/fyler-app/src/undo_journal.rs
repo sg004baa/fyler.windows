@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -244,12 +245,20 @@ fn write_manifest(transaction_dir: &Path, table: toml::Table) -> anyhow::Result<
     })?;
     let target = transaction_dir.join(MANIFEST_FILE);
     let temporary = transaction_dir.join(format!(".{MANIFEST_FILE}.{}.tmp", std::process::id()));
-    fs::write(&temporary, table.to_string()).with_context(|| {
-        format!(
-            "Failed to write temporary undo manifest: {}",
-            temporary.display()
-        )
-    })?;
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(table.to_string().as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| {
+            format!(
+                "Failed to persist temporary undo manifest: {}",
+                temporary.display()
+            )
+        });
+    }
     if let Err(error) = fs::rename(&temporary, &target) {
         let _ = fs::remove_file(&temporary);
         return Err(error)
