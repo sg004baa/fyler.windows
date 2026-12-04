@@ -422,6 +422,10 @@ pub fn apply_plan_cancellable(
 
 pub enum ApplyEvent<'a> {
     Progress(ApplyProgress),
+    /// Final check after start has been recorded, just before file I/O.
+    BeforeChange {
+        index: usize,
+    },
     Result {
         index: usize,
         result: &'a OpResult,
@@ -429,8 +433,8 @@ pub enum ApplyEvent<'a> {
     },
 }
 
-/// A failed observer stops execution before the next operation. It can gate
-/// each start and persist the result and new undo steps before allowing more I/O.
+/// Progress and result callbacks can stop the remaining plan. A failed final
+/// check skips that item, then passes its outcome to the result callback.
 pub fn apply_plan_guarded(
     root: &Path,
     plan: &OperationPlan,
@@ -477,6 +481,8 @@ pub fn apply_plan_guarded(
             OpOutcome::Skipped {
                 reason: format!("A preceding parent directory creation failed: {failed_parent}"),
             }
+        } else if let Err(reason) = observe(ApplyEvent::BeforeChange { index }) {
+            OpOutcome::Skipped { reason }
         } else {
             attempted += 1;
             match execute_operation(root, operation, overwrites, recorder.as_deref_mut()) {

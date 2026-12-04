@@ -45,30 +45,25 @@ pub(super) fn capture(
                 return None;
             }
             let operations = if let Some(destination) = destination {
-                if !independent_path(source, touches)
-                    || !independent_path(destination, touches)
+                if !independent_path(destination, touches)
                     || overwrites.contains(destination)
                     || !is_missing(root, destination)
                 {
                     return None;
                 }
-                vec![op.clone()]
-            } else {
-                let key = folded(source);
-                if (1..key.len()).any(|len| touches.contains_key(&key[..len])) {
+                if matches!(op, FsOperation::Move { .. }) {
+                    let mut operations = vec![op.clone()];
+                    operations.extend(subtree_deletes(source, touches, &deletes)?);
+                    operations
+                } else if independent_path(source, touches) {
+                    vec![op.clone()]
+                } else {
                     return None;
                 }
-                touches
-                    .range(key.clone()..)
-                    .take_while(|(path, _)| path.starts_with(&key))
-                    .map(|(path, count)| {
-                        let op = *deletes.get(path)?;
-                        let deleted = endpoint(op);
-                        (*count == 1
-                            && (deleted == source || source.is_strict_ancestor_of(deleted)))
-                        .then(|| op.clone())
-                    })
-                    .collect::<Option<Vec<_>>>()?
+            } else {
+                let mut operations = vec![op.clone()];
+                operations.extend(subtree_deletes(source, touches, &deletes)?);
+                operations
             };
 
             let parents = std::iter::once(source)
@@ -89,6 +84,26 @@ pub(super) fn capture(
                 operations,
                 parents,
             })
+        })
+        .collect()
+}
+
+fn subtree_deletes(
+    source: &TreePath,
+    touches: &BTreeMap<Vec<String>, usize>,
+    deletes: &HashMap<Vec<String>, &FsOperation>,
+) -> Option<Vec<FsOperation>> {
+    let key = folded(source);
+    if touches[&key] != 1 || (1..key.len()).any(|len| touches.contains_key(&key[..len])) {
+        return None;
+    }
+    touches
+        .range(key.clone()..)
+        .skip(1)
+        .take_while(|(path, _)| path.starts_with(&key))
+        .map(|(path, count)| {
+            let op = *deletes.get(path)?;
+            (*count == 1 && source.is_strict_ancestor_of(endpoint(op))).then(|| op.clone())
         })
         .collect()
 }
@@ -144,15 +159,37 @@ pub(super) fn retain(
         });
         match &candidate.operations[0] {
             FsOperation::Move { from, to, .. } => {
+                let deletes: HashSet<_> = pending
+                    .into_iter()
+                    .filter_map(|op| match op {
+                        FsOperation::Delete { path, .. } => Some(path),
+                        _ => None,
+                    })
+                    .collect();
+                let rows: Vec<_> = rows.collect();
+                let visible_deletes: Vec<_> = rows
+                    .iter()
+                    .filter(|row| deletes.contains(&row.path))
+                    .collect();
+                if visible_deletes.len() != deletes.len() {
+                    continue;
+                }
                 edits.operations.push(FsOperation::Move {
                     id: source.id,
                     from: from.clone(),
                     to: to.clone(),
                 });
                 for entry in rows {
-                    edits
-                        .changes
-                        .insert(entry.id, Some(remap_descendant_path(&entry.path, from, to)));
+                    let path = if deletes.contains(&entry.path) {
+                        edits.operations.push(FsOperation::Delete {
+                            id: entry.id,
+                            path: entry.path.clone(),
+                        });
+                        None
+                    } else {
+                        Some(remap_descendant_path(&entry.path, from, to))
+                    };
+                    edits.changes.insert(entry.id, path);
                 }
             }
             FsOperation::Copy { from, to, .. } => {

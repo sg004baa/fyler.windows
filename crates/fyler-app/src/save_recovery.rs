@@ -69,13 +69,11 @@ impl ItemLog {
         index: usize,
         root: &Path,
         operation: &FsOperation,
-        allow_overwrite: bool,
+        capture_move_evidence: bool,
     ) -> anyhow::Result<()> {
-        let move_evidence = if allow_overwrite {
-            None
-        } else {
-            MoveEvidence::capture(root, operation)
-        };
+        let move_evidence = capture_move_evidence
+            .then(|| MoveEvidence::capture(root, operation))
+            .flatten();
         self.append(&Record::Started {
             index,
             move_evidence,

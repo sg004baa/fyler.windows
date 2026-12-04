@@ -10,7 +10,7 @@ use anyhow::{Context, ensure};
 use fyler_core::path::TreePath;
 use fyler_core::plan::{FsOperation, OperationPlan};
 use fyler_core::report::{ApplyProgress, CommitReport, OpOutcome};
-use fyler_core::undo::{FileIdentity, UndoTransaction};
+use fyler_core::undo::UndoTransaction;
 use fyler_fsops::apply::{ApplyEvent, apply_plan_guarded};
 use serde::{Deserialize, Serialize};
 
@@ -18,14 +18,17 @@ use crate::save_recovery::{ItemLog, capture_root, validate_path};
 use crate::undo_journal::{self, UndoJournal};
 
 pub(crate) const ARGUMENT: &str = "--internal-save-host";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+
+mod approval;
+pub(crate) use approval::Approval;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     version: u32,
     root: PathBuf,
-    root_identity: FileIdentity,
+    approval: Approval,
     plan: OperationPlan,
     overwrites: HashSet<TreePath>,
 }
@@ -51,6 +54,7 @@ pub(crate) fn apply(
     root: &Path,
     plan: &OperationPlan,
     overwrites: HashSet<TreePath>,
+    approval: Approval,
     cancel: &AtomicBool,
     on_progress: impl FnMut(ApplyProgress) -> bool,
 ) -> Outcome {
@@ -58,7 +62,7 @@ pub(crate) fn apply(
         let root = std::path::absolute(root)?;
         let request = Request {
             version: VERSION,
-            root_identity: capture_root(&root)?,
+            approval,
             root,
             plan: plan.clone(),
             overwrites,
@@ -189,13 +193,14 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
             !journal.has_pending_recovery()?,
             "Review the existing recovery records before starting another save"
         );
+        let root_identity = capture_root(&request.root)?;
         ensure!(
-            capture_root(&request.root)? == request.root_identity,
+            request.approval.root_identity.as_ref() == Some(&root_identity),
             "Save root changed before execution"
         );
         let id = undo_journal::new_transaction_id();
         let dir = journal.begin(&id, &request.root)?;
-        let log = ItemLog::create(&dir, &request.root, &request.root_identity, &request.plan);
+        let log = ItemLog::create(&dir, &request.root, &root_identity, &request.plan);
         let log = match log {
             Ok(log) => log,
             Err(error) => {
@@ -206,9 +211,9 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                 return Err(error);
             }
         };
-        Ok((request, journal, lock, id, dir, log))
+        Ok((request, root_identity, journal, lock, id, dir, log))
     })();
-    let (request, journal, _lock, id, dir, mut log) = match prepared {
+    let (request, root_identity, journal, _lock, id, dir, mut log) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => return send(output, &Reply::Rejected(format!("{error:#}"))),
     };
@@ -216,6 +221,7 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
     let cancel = AtomicBool::new(false);
     let mut recorder = fyler_fsops::UndoRecorder::new(id.clone(), request.root.clone(), dir);
     let mut recovery_problem = None;
+    let mut guard = approval::Guard::new(request.approval);
     let report = apply_plan_guarded(
         &request.root,
         &request.plan,
@@ -238,15 +244,28 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                     if decision != *b"R" {
                         return Err("Cancelled by user".into());
                     }
-                    if capture_root(&request.root).ok().as_ref() != Some(&request.root_identity) {
+                    if capture_root(&request.root).ok().as_ref() != Some(&root_identity) {
                         let error = format!("The save root changed during {id}");
                         recovery_problem = Some(error.clone());
                         return Err(error);
                     }
                     let operation = &request.plan.ops[index];
-                    let allow_overwrite = matches!(operation, FsOperation::Move { to, .. }
-                        if request.overwrites.contains(to));
-                    log.start(index, &request.root, operation, allow_overwrite)
+                    let capture_move_evidence = matches!(operation, FsOperation::Move { to, .. }
+                        if !request.overwrites.contains(to))
+                        && guard
+                            .verify(&request.root, operation, &request.overwrites)
+                            .is_ok();
+                    log.start(index, &request.root, operation, capture_move_evidence)
+                }
+                ApplyEvent::BeforeChange { index } => {
+                    if capture_root(&request.root).ok().as_ref() != Some(&root_identity) {
+                        let error = format!("The save root changed during {id}");
+                        recovery_problem = Some(error.clone());
+                        return Err(error);
+                    }
+                    return guard
+                        .verify(&request.root, &request.plan.ops[index], &request.overwrites)
+                        .map_err(|error| format!("Item {} was skipped: {error:#}", index + 1));
                 }
                 ApplyEvent::Result {
                     index,
@@ -255,7 +274,16 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                 } => {
                     #[cfg(test)]
                     tests::pause_after_change(&result.outcome);
-                    match log.finish(index, &result.outcome, undo_steps) {
+                    if matches!(result.outcome, OpOutcome::Success) {
+                        guard.record(&result.op, undo_steps);
+                    }
+                    let recorded = log.finish(index, &result.outcome, undo_steps);
+                    if recorded.is_ok()
+                        && let Some(problem) = &recovery_problem
+                    {
+                        return Err(problem.clone());
+                    }
+                    match recorded {
                         Ok(())
                             if matches!(
                                 result.outcome,
@@ -325,7 +353,7 @@ impl Request {
         for path in &self.overwrites {
             validate_path(path)?;
         }
-        Ok(())
+        self.approval.validate()
     }
 }
 
@@ -391,7 +419,7 @@ mod tests {
         };
         let request = Request {
             version: VERSION,
-            root_identity: capture_root(&root).unwrap(),
+            approval: Approval::capture(&root, &plan, &HashSet::new()),
             root: root.clone(),
             plan,
             overwrites: HashSet::new(),

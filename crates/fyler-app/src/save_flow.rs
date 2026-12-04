@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::save_host::Approval;
 use anyhow::Context;
 use fyler_core::editor::{EditorCommand, EditorEngine, EditorLine, FoldOp};
 use fyler_core::fileinfo::{FileInfo, human_readable_size};
@@ -43,6 +44,7 @@ pub enum SaveFlowResult {
         plan: OperationPlan,
         /// ユーザーが承認した上書き対象。
         overwrites: HashSet<TreePath>,
+        approval: Approval,
         /// 操作間キャンセルをworkerへ通知する共有フラグ。
         cancel: Arc<AtomicBool>,
     },
@@ -123,15 +125,18 @@ impl PartialEq for SaveFlowResult {
                     plan: left_plan,
                     overwrites: left_overwrites,
                     cancel: left_cancel,
+                    approval: left_approval,
                 },
                 Self::StartApply {
                     plan: right_plan,
                     overwrites: right_overwrites,
                     cancel: right_cancel,
+                    approval: right_approval,
                 },
             ) => {
                 left_plan == right_plan
                     && left_overwrites == right_overwrites
+                    && left_approval == right_approval
                     && Arc::ptr_eq(left_cancel, right_cancel)
             }
             (
@@ -282,6 +287,8 @@ pub struct SaveController {
     scan_options: ScanOptions,
     pending_cursor: Option<(TreePath, usize, u64)>,
     pending_overwrites: HashSet<TreePath>,
+    pending_approval: Approval,
+    retained_overwrites: Vec<retry::VisibleOverwrite>,
     pending_edits: retry::PendingEdits,
     apply_cancel: Option<Arc<AtomicBool>>,
     offline: Option<String>,
@@ -317,6 +324,8 @@ impl SaveController {
             scan_options: ScanOptions::default(),
             pending_cursor: None,
             pending_overwrites: HashSet::new(),
+            pending_approval: Approval::default(),
+            retained_overwrites: Vec::new(),
             pending_edits: retry::PendingEdits::default(),
             apply_cancel: None,
             offline: None,
@@ -1055,6 +1064,7 @@ impl SaveController {
         self.root = root;
         self.baseline = baseline;
         self.pending_cursor = None;
+        self.retained_overwrites.clear();
         self.context = context_with_unloaded_dirs(EditContext::default(), &self.baseline);
         self.offline = None;
         self.reported_incomplete.clear();
@@ -1085,12 +1095,13 @@ impl SaveController {
             Err(errors) => return self.validation_failed(errors),
         };
 
-        let errors = fyler_pipeline::validate::validate(&self.baseline, &desired, &self.context);
-        if !errors.is_empty() {
-            return self.validation_failed(errors);
-        }
-
-        let plan = match fyler_pipeline::diff::build_plan(&self.baseline, &desired, &self.context) {
+        let plan = match retry::build_plan(
+            &self.root,
+            &self.baseline,
+            &self.context,
+            &desired,
+            &self.retained_overwrites,
+        ) {
             Ok(plan) => plan,
             Err(errors) => return self.validation_failed(errors),
         };
@@ -1106,6 +1117,7 @@ impl SaveController {
         }
         let overwrites = conflicts.overwritable;
         self.pending_overwrites = overwrites.iter().cloned().collect();
+        self.pending_approval = Approval::capture(&self.root, &plan, &self.pending_overwrites);
         self.pending_edits = retry::PendingEdits::capture(
             &self.root,
             &self.baseline,
@@ -1131,6 +1143,7 @@ impl SaveController {
                 overwrites,
             }
         } else {
+            self.retained_overwrites.clear();
             SaveFlowResult::NoChanges
         }
     }
@@ -1221,6 +1234,7 @@ impl SaveController {
             ConfirmChoice::Cancel => {
                 self.apply_event(SaveEvent::Cancelled);
                 self.pending_overwrites.clear();
+                self.pending_approval = Approval::default();
                 SaveFlowResult::Cancelled
             }
             ConfirmChoice::Approve => self.approve_and_apply(),
@@ -1361,6 +1375,7 @@ impl SaveController {
         if matches!(self.state, SaveState::AwaitingConfirmation { .. }) {
             self.apply_event(SaveEvent::Cancelled);
             self.pending_overwrites.clear();
+            self.pending_approval = Approval::default();
             return SaveFlowResult::PlanInvalidated(
                 "Save was cancelled because files changed externally. Review the changes and run :w again."
                     .to_owned(),
@@ -1520,6 +1535,7 @@ impl SaveController {
         SaveFlowResult::StartApply {
             plan,
             overwrites: self.pending_overwrites.clone(),
+            approval: std::mem::take(&mut self.pending_approval),
             cancel,
         }
     }
@@ -1692,14 +1708,17 @@ impl SaveController {
             .iter()
             .map(|entry| entry_to_line(entry, &entry.path))
             .collect();
-        let command = if let Some(edited) = edited {
-            EditorCommand::ReconcileWithEdits {
-                baseline: lines,
-                edited,
-                cursor_line,
-            }
+        let (command, retained_overwrites) = if let Some((edited, retained_overwrites)) = edited {
+            (
+                EditorCommand::ReconcileWithEdits {
+                    baseline: lines,
+                    edited,
+                    cursor_line,
+                },
+                retained_overwrites,
+            )
         } else {
-            EditorCommand::SetLines { lines, cursor_line }
+            (EditorCommand::SetLines { lines, cursor_line }, Vec::new())
         };
         self.engine
             .send(command)
@@ -1708,6 +1727,7 @@ impl SaveController {
 
         self.baseline = baseline;
         self.context = context;
+        self.retained_overwrites = retained_overwrites;
         Ok(())
     }
 
@@ -2376,6 +2396,7 @@ mod tests {
                 plan,
                 overwrites,
                 cancel,
+                ..
             } => (plan, overwrites, cancel),
             result => panic!("StartApply was not returned after approval: {result:?}"),
         }
@@ -3197,6 +3218,7 @@ mod tests {
             plan,
             overwrites,
             cancel,
+            ..
         } = start
         else {
             panic!("StartApply was not returned after approval");
@@ -3286,6 +3308,7 @@ mod tests {
             plan,
             overwrites,
             cancel,
+            ..
         } = start
         else {
             panic!("StartApply was not returned after approval");
@@ -3439,6 +3462,7 @@ mod tests {
             plan,
             overwrites,
             cancel,
+            ..
         } = start
         else {
             panic!("StartApply was not returned after approval");
@@ -3868,7 +3892,9 @@ mod tests {
 
     #[test]
     fn partial_save_reconfirms_an_overwrite_only_for_the_same_target() {
-        for replace_target in [false, true] {
+        for (make_visible, replace_target) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
             let fixture = tempdir().unwrap();
             let root = fixture.path().join("files");
             fs::create_dir(&root).unwrap();
@@ -3890,6 +3916,7 @@ mod tests {
                 plan,
                 cancel,
                 overwrites,
+                ..
             } = controller.on_choice(ConfirmChoice::Approve)
             else {
                 panic!("expected an approved overwrite");
@@ -3909,6 +3936,12 @@ mod tests {
                 },
                 None,
             );
+            if make_visible {
+                controller.set_scan_options(ScanOptions {
+                    show_hidden: true,
+                    ..controller.scan_options()
+                });
+            }
             if replace_target {
                 let modified = fs::metadata(root.join(".hidden"))
                     .unwrap()
@@ -3932,11 +3965,16 @@ mod tests {
             if replace_target {
                 assert!(edited.is_none());
             } else {
+                let edited = edited.expect("overwrite edit should remain dirty");
+                if make_visible {
+                    let target_entry = controller.baseline.get_by_path(&target).unwrap();
+                    assert!(edited.contains(&entry_to_line(target_entry, &target)));
+                }
                 let SaveFlowResult::ShowPlan {
                     plan: retry,
                     overwrites,
                     ..
-                } = controller.on_commit(2, &edited.expect("overwrite edit should remain dirty"))
+                } = controller.on_commit(2, &edited)
                 else {
                     panic!("expected a fresh overwrite prompt");
                 };
@@ -4157,6 +4195,95 @@ mod tests {
             assert!(root.join("done.txt").is_file());
             assert!(!root.join("duplicate").exists());
             assert_eq!(completed_delete.to_fs_path(&root).is_file(), !delete_child);
+        }
+    }
+
+    #[test]
+    fn partial_save_retries_folder_move_and_only_unfinished_child_deletes() {
+        for completed_delete in [false, true] {
+            let temp = tempdir().unwrap();
+            let root = temp.path().join("files");
+            fs::create_dir_all(root.join("old")).unwrap();
+            fs::write(root.join("old/keep.txt"), b"keep").unwrap();
+            fs::write(root.join("old/remove.txt"), b"remove").unwrap();
+            let (mut controller, engine) = scanned_controller(&root, ScanOptions::default());
+            let from = TreePath::parse("old");
+            let to = TreePath::parse("new");
+            let child = TreePath::parse("old/remove.txt");
+            let mut lines = vec![EditorLine::new("done.txt")];
+            lines.extend(
+                controller
+                    .baseline
+                    .entries()
+                    .iter()
+                    .filter(|entry| entry.path != child)
+                    .map(|entry| {
+                        entry_to_line(entry, &remap_descendant_path(&entry.path, &from, &to))
+                    }),
+            );
+            assert!(matches!(
+                controller.on_commit(1, &lines),
+                SaveFlowResult::ShowPlan { .. }
+            ));
+            let SaveFlowResult::StartApply { plan, cancel, .. } =
+                controller.on_choice(ConfirmChoice::Approve)
+            else {
+                panic!("expected an approved mixed plan");
+            };
+            let mut recorder = fyler_fsops::UndoRecorder::new(
+                "mixed".into(),
+                root.clone(),
+                temp.path().join("undo"),
+            );
+            let report = fyler_fsops::apply::apply_plan_guarded(
+                &root,
+                &plan,
+                &HashSet::new(),
+                &cancel,
+                &mut |event| {
+                    if let fyler_fsops::apply::ApplyEvent::Progress(progress) = event
+                        && match progress.current {
+                            Some(FsOperation::Move { .. }) => true,
+                            Some(FsOperation::Delete { .. }) => !completed_delete,
+                            _ => false,
+                        }
+                    {
+                        return Err("Cancelled".into());
+                    }
+                    Ok(())
+                },
+                Some(&mut recorder),
+            );
+            assert_eq!(root.join("old/remove.txt").is_file(), !completed_delete);
+            assert!(root.join("done.txt").is_file());
+            assert!(matches!(
+                controller.on_apply_finished(report),
+                SaveFlowResult::ShowReport(_)
+            ));
+            let edited = engine
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|command| match command {
+                    EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                    _ => None,
+                })
+                .expect("the unfinished edits should remain dirty");
+            let SaveFlowResult::ShowPlan { plan: retry, .. } = controller.on_commit(2, &edited)
+            else {
+                panic!("expected the unfinished recursive move");
+            };
+            let expected: Vec<_> = plan
+                .ops
+                .into_iter()
+                .filter(|op| match op {
+                    FsOperation::Delete { .. } => !completed_delete,
+                    FsOperation::Move { .. } => true,
+                    _ => false,
+                })
+                .collect();
+            assert_eq!(retry.ops, expected);
         }
     }
 
@@ -4850,6 +4977,7 @@ mod tests {
             plan,
             overwrites,
             cancel,
+            ..
         } = start
         else {
             panic!("StartApply was not returned after approval");

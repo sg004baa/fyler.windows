@@ -3,12 +3,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use fyler_core::id::EntryId;
 use fyler_core::path::TreePath;
 use fyler_core::plan::{FsOperation, OperationPlan};
 use fyler_core::report::{CommitReport, OpOutcome};
 use fyler_core::tree::EntryKind;
 use fyler_core::undo::UndoTransaction;
-use fyler_fsops::identity::capture_identity;
+use fyler_fsops::identity::{capture_fingerprint, capture_identity};
 use serde_json::{Value, json};
 
 fn create(name: &str) -> FsOperation {
@@ -23,6 +24,7 @@ enum Interrupt {
     Cancel,
     Disconnect,
     Kill,
+    Replace(&'static str),
 }
 
 fn host(
@@ -31,13 +33,39 @@ fn host(
     ops: Vec<FsOperation>,
     interrupt: Option<(usize, Interrupt)>,
 ) -> Vec<Value> {
-    let request = json!({
-        "version": 1,
+    let request = request(root, ops, &[], &[]);
+    run_host(root, journal, request, interrupt)
+}
+
+fn request(root: &Path, ops: Vec<FsOperation>, overwrites: &[TreePath], entries: &[&str]) -> Value {
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|name| {
+            let path = root.join(name);
+            (
+                TreePath::parse(name),
+                json!({
+                    "identity": capture_identity(&path).unwrap(),
+                    "attributes": capture_fingerprint(&path).unwrap(),
+                }),
+            )
+        })
+        .collect();
+    json!({
+        "version": 2,
         "root": root,
-        "root_identity": capture_identity(root).unwrap(),
+        "approval": { "root_identity": capture_identity(root).unwrap(), "entries": entries },
         "plan": OperationPlan { ops },
-        "overwrites": [],
-    });
+        "overwrites": overwrites,
+    })
+}
+
+fn run_host(
+    root: &Path,
+    journal: &Path,
+    request: Value,
+    interrupt: Option<(usize, Interrupt)>,
+) -> Vec<Value> {
     let exe = std::env::var_os("FYLER_TEST_APP_EXE")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_fyler").into());
     let mut child = Command::new(exe)
@@ -67,6 +95,12 @@ fn host(
                     child.kill().unwrap();
                     drop(input.take());
                 }
+                Some((boundary, Interrupt::Replace(path))) if boundary == index => {
+                    let live = root.join(path);
+                    fs::rename(live, root.join("parked")).unwrap();
+                    fs::rename(root.join("replacement"), root.join(path)).unwrap();
+                    input.as_mut().unwrap().write_all(b"R").unwrap();
+                }
                 _ => input.as_mut().unwrap().write_all(b"R").unwrap(),
             }
         }
@@ -81,6 +115,117 @@ fn host(
         String::from_utf8_lossy(&output.stderr)
     );
     messages
+}
+
+#[test]
+fn child_checks_approved_objects_after_requesting_permission_for_the_item() {
+    for replace in [
+        None,
+        Some("folder/source"),
+        Some("folder/target"),
+        Some("folder"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("files");
+        let journal = temp.path().join("undo");
+        fs::create_dir_all(root.join("folder")).unwrap();
+        fs::write(root.join("folder/source"), b"original").unwrap();
+        fs::write(root.join("folder/target"), b"existing").unwrap();
+        if replace == Some("folder") {
+            fs::create_dir(root.join("replacement")).unwrap();
+            fs::hard_link(root.join("folder/source"), root.join("replacement/source")).unwrap();
+            fs::hard_link(root.join("folder/target"), root.join("replacement/target")).unwrap();
+        } else if let Some(path) = replace {
+            let original = root.join(path);
+            let replacement = root.join("replacement");
+            fs::copy(&original, &replacement).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(replacement)
+                .unwrap()
+                .set_modified(fs::metadata(original).unwrap().modified().unwrap())
+                .unwrap();
+        }
+
+        let target = TreePath::parse("folder/target");
+        let request = request(
+            &root,
+            vec![
+                create("before"),
+                FsOperation::Move {
+                    id: EntryId(1),
+                    from: TreePath::parse("folder/source"),
+                    to: target.clone(),
+                },
+                create("after"),
+            ],
+            &[target],
+            &["folder", "folder/source", "folder/target"],
+        );
+        let messages = run_host(
+            &root,
+            &journal,
+            request,
+            replace.map(|path| (1, Interrupt::Replace(path))),
+        );
+        let finished = &messages.last().unwrap()["Finished"];
+        let report: CommitReport = serde_json::from_value(finished["report"].clone()).unwrap();
+        let transaction: UndoTransaction =
+            serde_json::from_value(finished["transaction"].clone()).unwrap();
+        assert_eq!(report.results[0].outcome, OpOutcome::Success);
+        assert_eq!(report.results[2].outcome, OpOutcome::Success);
+        if let Some(path) = replace {
+            assert!(matches!(&report.results[1].outcome,
+                OpOutcome::Skipped { reason } if reason.contains(&format!("Approved object changed: {path}"))
+            ));
+            assert_eq!(fs::read(root.join("folder/source")).unwrap(), b"original");
+            assert_eq!(fs::read(root.join("folder/target")).unwrap(), b"existing");
+            assert_eq!(transaction.steps.len(), 2);
+        } else {
+            assert_eq!(report.results[1].outcome, OpOutcome::Success);
+            assert!(!root.join("folder/source").exists());
+            assert_eq!(fs::read(root.join("folder/target")).unwrap(), b"original");
+            assert_eq!(transaction.steps.len(), 4);
+        }
+    }
+}
+
+#[test]
+fn a_directory_created_by_the_plan_is_verified_from_its_receipt() {
+    for replace in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("files");
+        let journal = temp.path().join("undo");
+        fs::create_dir_all(root.join("replacement")).unwrap();
+        let messages = host(
+            &root,
+            &journal,
+            vec![
+                FsOperation::Create {
+                    path: TreePath::parse("folder"),
+                    kind: EntryKind::Dir,
+                },
+                FsOperation::Create {
+                    path: TreePath::parse("folder/child"),
+                    kind: EntryKind::File,
+                },
+                create("after"),
+            ],
+            replace.then_some((1, Interrupt::Replace("folder"))),
+        );
+        let report: CommitReport =
+            serde_json::from_value(messages.last().unwrap()["Finished"]["report"].clone()).unwrap();
+        assert_eq!(report.results[0].outcome, OpOutcome::Success);
+        if replace {
+            assert!(matches!(&report.results[1].outcome,
+                OpOutcome::Skipped { reason } if reason.contains("Approved object changed: folder")
+            ));
+        } else {
+            assert_eq!(report.results[1].outcome, OpOutcome::Success);
+        }
+        assert_eq!(root.join("folder/child").is_file(), !replace);
+        assert_eq!(report.results[2].outcome, OpOutcome::Success);
+    }
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -9,8 +10,9 @@ use fyler_core::id::EntryId;
 use fyler_core::path::TreePath;
 use fyler_core::plan::{FsOperation, OperationPlan};
 use fyler_core::report::{CommitReport, OpOutcome};
-use fyler_core::tree::{BaselineEntry, BaselineTree, EditContext, EntryKind};
+use fyler_core::tree::{BaselineEntry, BaselineTree, DesiredTree, EditContext, EntryKind};
 use fyler_core::undo::{FileIdentity, Fingerprint, UndoStep};
+use fyler_core::validate::ValidateError;
 use fyler_fsops::{
     identity::{capture_identity, capture_move_parent, observe_move_file},
     long_path,
@@ -23,6 +25,86 @@ mod dependent;
 mod recursive;
 
 pub(super) use creation::CreationRetry;
+
+#[derive(Debug)]
+pub(super) struct VisibleOverwrite {
+    target: EntryId,
+    operation: FsOperation,
+    evidence: (FileIdentity, Fingerprint),
+}
+
+// Reconciliation leaves the visible target row in the buffer. Normalize only
+// the exact two rows for the retained edit, and let preflight request overwrite
+// approval without adding a separate Delete for the target.
+pub(super) fn build_plan(
+    root: &Path,
+    baseline: &BaselineTree,
+    context: &EditContext,
+    desired: &DesiredTree,
+    retained: &[VisibleOverwrite],
+) -> Result<OperationPlan, Vec<ValidateError>> {
+    let mut normalized = Cow::Borrowed(desired);
+    let mut replacements = Vec::new();
+    for overwrite in retained {
+        let (_, destination) = paths(&overwrite.operation);
+        let Some(path) = destination else { continue };
+        let mut rows = desired.entries.iter().filter(|row| row.path == *path);
+        let target_row = rows.clone().any(|row| row.id == Some(overwrite.target));
+        let replacement_id = match overwrite.operation {
+            FsOperation::Move { id, .. } => Some(id),
+            FsOperation::Copy { src, .. } => Some(src),
+            _ => None,
+        };
+        if target_row
+            && rows.any(|row| row.id == replacement_id)
+            && desired
+                .entries
+                .iter()
+                .filter(|row| row.id == Some(overwrite.target))
+                .count()
+                == 1
+        {
+            if observe_move_file(&path.to_fs_path(root))
+                .ok()
+                .flatten()
+                .as_ref()
+                != Some(&overwrite.evidence)
+            {
+                return Err(vec![ValidateError::DuplicateName { path: path.clone() }]);
+            }
+            normalized
+                .to_mut()
+                .entries
+                .retain(|row| row.id != Some(overwrite.target));
+            replacements.push((path, overwrite));
+        }
+    }
+    let errors = fyler_pipeline::validate::validate(baseline, &normalized, context);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let mut plan = fyler_pipeline::diff::build_plan(baseline, &normalized, context)?;
+    for (path, overwrite) in &replacements {
+        plan.ops.retain(|op| {
+            !matches!(op, FsOperation::Delete { id, path: deleted }
+            if *id == overwrite.target && deleted == *path)
+        });
+    }
+    for (path, overwrite) in replacements {
+        let key = folded(path);
+        let mut related = plan.ops.iter().filter(|op| {
+            let (source, destination) = paths(op);
+            source.into_iter().chain(destination).any(|site| {
+                let site = folded(site);
+                site.starts_with(&key) || key.starts_with(&site)
+            })
+        });
+        if related.next() != Some(&overwrite.operation) || related.next().is_some() {
+            return Err(vec![ValidateError::DuplicateName { path: path.clone() }]);
+        }
+    }
+    Ok(plan)
+}
 
 #[derive(Default)]
 pub(super) struct PendingEdits {
@@ -157,13 +239,14 @@ impl PendingEdits {
         entries: &[&BaselineEntry],
         apply: (&CommitReport, &[UndoStep]),
         creation_retry: &CreationRetry,
-    ) -> Option<Vec<EditorLine>> {
+    ) -> Option<(Vec<EditorLine>, Vec<VisibleOverwrite>)> {
         let (report, receipts) = apply;
         let visible: HashSet<_> = entries.iter().map(|entry| &entry.path).collect();
         let mut retries = HashSet::new();
         let mut changed = HashMap::new();
         let mut additions = Vec::new();
         let mut overwrites = HashSet::new();
+        let mut visible_overwrites = Vec::new();
         for (path, kind) in creation_retry.visible_additions(root, baseline, context, &visible) {
             retries.insert(FsOperation::Create {
                 path: path.clone(),
@@ -222,7 +305,9 @@ impl PendingEdits {
             if let Some(path) = destination {
                 if let Some(expected) = &candidate.overwrite {
                     if !visible_parent(path, baseline, context, &visible)
-                        || baseline.get_by_path(path).is_some()
+                        || baseline.get_by_path(path).is_some_and(|target| {
+                            target.kind != EntryKind::File || !visible.contains(path)
+                        })
                         || path.parent().is_none_or(|parent| {
                             capture_move_parent(&parent.to_fs_path(root)).is_err()
                         })
@@ -272,6 +357,16 @@ impl PendingEdits {
                 }
                 _ => continue,
             };
+            if let Some(path) = destination
+                && let Some(evidence) = &candidate.overwrite
+                && let Some(target) = baseline.get_by_path(path)
+            {
+                visible_overwrites.push(VisibleOverwrite {
+                    target: target.id,
+                    operation: retry.clone(),
+                    evidence: evidence.clone(),
+                });
+            }
             retries.insert(retry);
         }
         if retries.is_empty() {
@@ -310,16 +405,13 @@ impl PendingEdits {
         // ancestry and duplicate-ID rules can affect the reconstructed plan.
         let parsed = fyler_pipeline::parse::parse(&edited);
         let desired = fyler_pipeline::parse::to_desired_tree(&parsed).ok()?;
-        if !fyler_pipeline::validate::validate(baseline, &desired, context).is_empty() {
-            return None;
-        }
-        let plan = fyler_pipeline::diff::build_plan(baseline, &desired, context).ok()?;
+        let plan = build_plan(root, baseline, context, &desired, &visible_overwrites).ok()?;
         let conflicts = fyler_fsops::preflight::scan_plan_conflicts(root, &plan);
         (retries.len() == plan.ops.len()
             && conflicts.blocked.is_empty()
             && overwrites == conflicts.overwritable.into_iter().collect()
             && plan.ops.iter().all(|op| retries.contains(op)))
-        .then_some(edited)
+        .then_some((edited, visible_overwrites))
     }
 }
 

@@ -3703,6 +3703,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             SaveFlowResult::StartApply {
                                 plan,
                                 overwrites,
+                                approval,
                                 cancel,
                             } => {
                                 dialog_owner = None;
@@ -3725,6 +3726,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                             &worker_root,
                                             &worker_plan,
                                             overwrites,
+                                            approval,
                                             &cancel,
                                             |progress| {
                                                 worker_event_tx.send(
