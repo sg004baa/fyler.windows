@@ -1,0 +1,195 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use fyler_core::path::TreePath;
+use fyler_core::plan::{FsOperation, OperationPlan};
+use fyler_core::report::{CommitReport, OpOutcome};
+use fyler_core::tree::EntryKind;
+use fyler_core::undo::UndoTransaction;
+use fyler_fsops::identity::capture_identity;
+use serde_json::{Value, json};
+
+fn create(name: &str) -> FsOperation {
+    FsOperation::Create {
+        path: TreePath::from_components([name]),
+        kind: EntryKind::File,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Interrupt {
+    Cancel,
+    Disconnect,
+    Kill,
+}
+
+fn host(
+    root: &Path,
+    journal: &Path,
+    ops: Vec<FsOperation>,
+    interrupt: Option<(usize, Interrupt)>,
+) -> Vec<Value> {
+    let request = json!({
+        "version": 1,
+        "root": root,
+        "root_identity": capture_identity(root).unwrap(),
+        "plan": OperationPlan { ops },
+        "overwrites": [],
+    });
+    let exe = std::env::var_os("FYLER_TEST_APP_EXE")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_fyler").into());
+    let mut child = Command::new(exe)
+        .arg("--internal-save-host")
+        .env("FYLER_UNDO_DIR", journal)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take();
+    writeln!(input.as_mut().unwrap(), "{request}").unwrap();
+    let output = BufReader::new(child.stdout.take().unwrap());
+    let mut messages = Vec::new();
+    for line in output.lines() {
+        let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if let Some(progress) = message.get("Progress")
+            && !progress["current"].is_null()
+        {
+            let index = progress["completed"].as_u64().unwrap() as usize;
+            match interrupt {
+                Some((boundary, Interrupt::Disconnect)) if boundary == index => drop(input.take()),
+                Some((boundary, Interrupt::Cancel)) if boundary == index => {
+                    input.as_mut().unwrap().write_all(b"C").unwrap();
+                }
+                Some((boundary, Interrupt::Kill)) if boundary == index => {
+                    child.kill().unwrap();
+                    drop(input.take());
+                }
+                _ => input.as_mut().unwrap().write_all(b"R").unwrap(),
+            }
+        }
+        messages.push(message);
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.success(),
+        !matches!(interrupt, Some((_, Interrupt::Kill))),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    messages
+}
+
+#[test]
+fn child_executes_multiple_operations_and_records_a_partial_result() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let journal = temp.path().join("undo");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("occupied"), b"existing content").unwrap();
+    let ops = vec![create("first"), create("occupied"), create("third")];
+
+    let messages = host(&root, &journal, ops.clone(), None);
+    let finished = &messages.last().unwrap()["Finished"];
+    let report: CommitReport = serde_json::from_value(finished["report"].clone()).unwrap();
+    let transaction: UndoTransaction =
+        serde_json::from_value(finished["transaction"].clone()).unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.get("Progress").is_some())
+    );
+    assert_eq!(
+        report
+            .results
+            .iter()
+            .map(|result| &result.op)
+            .collect::<Vec<_>>(),
+        ops.iter().collect::<Vec<_>>()
+    );
+    assert_eq!(report.results[0].outcome, OpOutcome::Success);
+    assert!(matches!(
+        report.results[1].outcome,
+        OpOutcome::Failed { progress: None, .. }
+    ));
+    assert_eq!(report.results[2].outcome, OpOutcome::Success);
+    assert!(root.join("first").is_file());
+    assert!(root.join("third").is_file());
+    assert_eq!(
+        fs::read(root.join("occupied")).unwrap(),
+        b"existing content"
+    );
+    assert_eq!(transaction.steps.len(), 2);
+    let manifest = fs::read_to_string(journal.join(&transaction.id).join("manifest.toml")).unwrap();
+    let manifest = manifest.parse::<toml::Table>().unwrap();
+    assert_eq!(manifest["state"].as_str(), Some("Preparing"));
+    assert_eq!(manifest["steps"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn child_rejects_invalid_paths_and_unavailable_journals_before_mutation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let journal = temp.path().join("undo");
+    fs::create_dir(&root).unwrap();
+    let escaping = FsOperation::Create {
+        path: TreePath::from_components(["..", "outside"]),
+        kind: EntryKind::File,
+    };
+    let request = host(&root, &journal, vec![create("first"), escaping], None);
+    assert!(request[0].get("Rejected").is_some());
+    assert!(!root.join("first").exists());
+    assert!(!temp.path().join("outside").exists());
+
+    fs::write(&journal, b"a file where the journal directory should be").unwrap();
+    let request = host(
+        &root,
+        &journal,
+        vec![create("first"), create("second")],
+        None,
+    );
+    assert!(request[0].get("Rejected").is_some());
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[test]
+fn child_stops_at_the_next_operation_on_cancellation_or_lost_input() {
+    for interrupt in [Interrupt::Cancel, Interrupt::Disconnect, Interrupt::Kill] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("files");
+        let journal = temp.path().join("undo");
+        fs::create_dir(&root).unwrap();
+        let messages = host(
+            &root,
+            &journal,
+            vec![create("first"), create("second"), create("third")],
+            Some((1, interrupt)),
+        );
+        if matches!(interrupt, Interrupt::Kill) {
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| message.get("Finished").is_none())
+            );
+        } else {
+            let report: CommitReport =
+                serde_json::from_value(messages.last().unwrap()["Finished"]["report"].clone())
+                    .unwrap();
+            assert_eq!(report.results[0].outcome, OpOutcome::Success);
+            assert!(
+                report.results[1..]
+                    .iter()
+                    .all(|result| matches!(result.outcome, OpOutcome::Skipped { .. }))
+            );
+        }
+        assert!(root.join("first").exists());
+        assert!(!root.join("second").exists());
+        assert!(!root.join("third").exists());
+        let retry = host(&root, &journal, vec![create("second")], None);
+        assert!(retry[0].get("Rejected").is_some());
+        assert!(!root.join("second").exists());
+    }
+}

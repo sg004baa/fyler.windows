@@ -402,6 +402,29 @@ pub fn apply_plan_cancellable(
     overwrites: &HashSet<TreePath>,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(ApplyProgress),
+    recorder: Option<&mut UndoRecorder>,
+) -> CommitReport {
+    apply_plan_guarded(
+        root,
+        plan,
+        overwrites,
+        cancel,
+        &mut |progress| {
+            on_progress(progress);
+            Ok(())
+        },
+        recorder,
+    )
+}
+
+/// An isolated executor can refuse to start the next operation if its approved
+/// root or connection can no longer be verified.
+pub fn apply_plan_guarded(
+    root: &Path,
+    plan: &OperationPlan,
+    overwrites: &HashSet<TreePath>,
+    cancel: &AtomicBool,
+    before_operation: &mut dyn FnMut(ApplyProgress) -> Result<(), String>,
     mut recorder: Option<&mut UndoRecorder>,
 ) -> CommitReport {
     let mut results = Vec::with_capacity(plan.ops.len());
@@ -421,11 +444,19 @@ pub fn apply_plan_cancellable(
             break;
         }
 
-        on_progress(ApplyProgress {
+        if let Err(reason) = before_operation(ApplyProgress {
             completed: index,
             total,
             current: Some(operation.clone()),
-        });
+        }) {
+            results.extend(plan.ops[index..].iter().cloned().map(|op| OpResult {
+                op,
+                outcome: OpOutcome::Skipped {
+                    reason: reason.clone(),
+                },
+            }));
+            break;
+        }
 
         if let Some(failed_parent) = failed_parent(operation, &failed_directories) {
             results.push(OpResult {
@@ -464,7 +495,7 @@ pub fn apply_plan_cancellable(
         });
     }
 
-    on_progress(ApplyProgress {
+    let _ = before_operation(ApplyProgress {
         completed: attempted,
         total,
         current: None,

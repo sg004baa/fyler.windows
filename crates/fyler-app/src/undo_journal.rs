@@ -64,7 +64,7 @@ impl UndoJournal {
             )
         })?;
         let transaction_dir = self.transaction_dir(id);
-        fs::create_dir_all(&transaction_dir).with_context(|| {
+        fs::create_dir(&transaction_dir).with_context(|| {
             format!(
                 "Failed to create undo transaction directory: {}",
                 transaction_dir.display()
@@ -86,17 +86,35 @@ impl UndoJournal {
 
     /// apply完了後にtransaction全体をCommitted manifestとして保存する。
     pub fn commit(&self, transaction: &UndoTransaction) -> anyhow::Result<()> {
+        self.write_transaction(transaction, JournalState::Committed)
+    }
+
+    pub(crate) fn checkpoint(&self, transaction: &UndoTransaction) -> anyhow::Result<()> {
+        self.write_transaction(transaction, JournalState::Preparing)
+    }
+
+    fn write_transaction(
+        &self,
+        transaction: &UndoTransaction,
+        state: JournalState,
+    ) -> anyhow::Result<()> {
         let transaction_dir = self.transaction_dir(&transaction.id);
-        fs::create_dir_all(&transaction_dir).with_context(|| {
-            format!(
-                "Failed to create undo transaction directory: {}",
-                transaction_dir.display()
-            )
-        })?;
-        let Some(table) = transaction_manifest_table(transaction, JournalState::Committed)? else {
-            return Ok(());
-        };
+        let table = transaction_manifest_table(transaction, state)?
+            .context("Undo transaction contains a path that cannot be recorded")?;
         write_manifest(&transaction_dir, table)
+    }
+
+    pub(crate) fn lock_save_host(&self) -> anyhow::Result<fs::File> {
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.dir.join("save-host.lock"))
+            .context("Open save Host lock")?;
+        lock.try_lock()
+            .context("Another process owns the save Host lock")?;
+        Ok(lock)
     }
 
     /// undo承認直後にmanifestをUndoingへ進める。
@@ -128,6 +146,17 @@ impl UndoJournal {
 
     /// 起動時にjournalを走査し、手動判断が必要なPreparing/Undoingだけを返す。
     pub fn scan_on_startup(&self) -> anyhow::Result<Vec<JournalEntry>> {
+        let _lock = self.lock_save_host()?;
+        self.scan_entries(true)
+    }
+
+    /// Call while holding the save Host lock. Another GUI may still be using
+    /// its committed receipts, so admission only inspects the records.
+    pub(crate) fn has_pending_recovery(&self) -> anyhow::Result<bool> {
+        Ok(!self.scan_entries(false)?.is_empty())
+    }
+
+    fn scan_entries(&self, purge_finished: bool) -> anyhow::Result<Vec<JournalEntry>> {
         let mut entries = Vec::new();
         for entry in fs::read_dir(&self.dir)
             .with_context(|| format!("Failed to scan undo journal: {}", self.dir.display()))?
@@ -138,7 +167,13 @@ impl UndoJournal {
                 continue;
             }
             let fallback_id = entry.file_name().to_string_lossy().into_owned();
-            let state = match read_manifest_state(&transaction_dir) {
+            let state = match read_manifest_state(&transaction_dir).and_then(|(id, state)| {
+                anyhow::ensure!(
+                    id == fallback_id,
+                    "Undo journal ID does not match its directory"
+                );
+                Ok((id, state))
+            }) {
                 Ok((id, state)) => match state {
                     JournalState::Preparing | JournalState::Undoing => {
                         entries.push(JournalEntry {
@@ -163,7 +198,7 @@ impl UndoJournal {
                     continue;
                 }
             };
-            if matches!(state, JournalState::Committed | JournalState::Undone) {
+            if purge_finished && matches!(state, JournalState::Committed | JournalState::Undone) {
                 remove_dir_all_if_exists(&transaction_dir)?;
             }
         }

@@ -1,0 +1,328 @@
+//! One approved list save per child process, over inherited standard I/O.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{Context, ensure};
+use fyler_core::path::TreePath;
+use fyler_core::plan::{FsOperation, OperationPlan};
+use fyler_core::report::{ApplyProgress, CommitReport, OpOutcome};
+use fyler_core::undo::{FileIdentity, UndoTransaction};
+use fyler_fsops::identity::capture_identity;
+use serde::{Deserialize, Serialize};
+
+use crate::undo_journal::{self, UndoJournal};
+
+pub(crate) const ARGUMENT: &str = "--internal-save-host";
+const VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    version: u32,
+    root: PathBuf,
+    root_identity: FileIdentity,
+    plan: OperationPlan,
+    overwrites: HashSet<TreePath>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Reply {
+    Rejected(String),
+    Progress(ApplyProgress),
+    Finished {
+        report: CommitReport,
+        transaction: UndoTransaction,
+    },
+    RecoveryRequired(String),
+}
+
+pub(crate) enum Outcome {
+    Rejected(String),
+    Finished(CommitReport, UndoTransaction),
+    RecoveryRequired(String),
+}
+
+pub(crate) fn apply(
+    root: &Path,
+    plan: &OperationPlan,
+    overwrites: HashSet<TreePath>,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(ApplyProgress) -> bool,
+) -> Outcome {
+    let prepared = (|| -> anyhow::Result<_> {
+        let root = std::path::absolute(root)?;
+        let request = Request {
+            version: VERSION,
+            root_identity: root_identity(&root)?,
+            root,
+            plan: plan.clone(),
+            overwrites,
+        };
+        let mut bytes = serde_json::to_vec(&request)?;
+        bytes.push(b'\n');
+        Ok((std::env::current_exe()?, request.root, bytes))
+    })();
+    let (exe, root, bytes) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return Outcome::Rejected(format!("Could not prepare save Host: {error:#}")),
+    };
+    let mut command = Command::new(exe);
+    command
+        .arg(ARGUMENT)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return Outcome::Rejected(format!("Could not start save Host: {error}")),
+    };
+    let mut input = child.stdin.take().expect("save Host stdin is piped");
+    let output = child.stdout.take().expect("save Host stdout is piped");
+
+    let result = (|| -> anyhow::Result<Reply> {
+        input.write_all(&bytes).context("Send approved save plan")?;
+        read_result(BufReader::new(output), &mut input, cancel, on_progress)
+    })();
+    drop(input);
+    // EOF/cancellation is requested before waiting. Status is released only
+    // after the child has really stopped, including any in-flight operation.
+    let status = child.wait();
+    match (result, status) {
+        (Ok(Reply::Rejected(reason)), Ok(status)) if status.success() => Outcome::Rejected(reason),
+        (Ok(Reply::RecoveryRequired(reason)), Ok(status)) if status.success() => {
+            Outcome::RecoveryRequired(reason)
+        }
+        (
+            Ok(Reply::Finished {
+                report,
+                transaction,
+            }),
+            Ok(status),
+        ) if status.success()
+            && transaction.root == root
+            && report.results.len() == plan.ops.len()
+            && report
+                .results
+                .iter()
+                .zip(&plan.ops)
+                .all(|(result, op)| result.op == *op) =>
+        {
+            Outcome::Finished(report, transaction)
+        }
+        (Err(error), _) => Outcome::RecoveryRequired(format!("Save Host reply lost: {error:#}")),
+        (_, Err(error)) => {
+            Outcome::RecoveryRequired(format!("Could not confirm save Host exit: {error}"))
+        }
+        _ => Outcome::RecoveryRequired("Save Host stopped without a verified result".into()),
+    }
+}
+
+fn read_result(
+    mut input: impl BufRead,
+    output: &mut impl Write,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(ApplyProgress) -> bool,
+) -> anyhow::Result<Reply> {
+    let mut line = String::new();
+    loop {
+        read_line(&mut input, &mut line)?;
+        match serde_json::from_str(&line)? {
+            Reply::Progress(progress) => {
+                let awaiting_permission = progress.current.is_some();
+                let attached = on_progress(progress);
+                if awaiting_permission {
+                    let decision = if attached && !cancel.load(Ordering::Relaxed) {
+                        b"R"
+                    } else {
+                        b"C"
+                    };
+                    output
+                        .write_all(decision)
+                        .context("Reply to save Host progress")?;
+                }
+            }
+            reply => return Ok(reply),
+        }
+    }
+}
+
+fn read_line(input: &mut impl BufRead, line: &mut String) -> anyhow::Result<()> {
+    line.clear();
+    input.read_line(line)?;
+    ensure!(
+        line.ends_with('\n'),
+        "Missing or incomplete save Host frame"
+    );
+    Ok(())
+}
+
+fn send(output: &mut impl Write, reply: &Reply) -> anyhow::Result<()> {
+    serde_json::to_writer(&mut *output, reply)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
+    Ok(())
+}
+
+pub(crate) fn run() -> anyhow::Result<()> {
+    serve(BufReader::new(io::stdin()), &mut io::stdout().lock())
+}
+
+fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()> {
+    let mut line = String::new();
+    read_line(&mut input, &mut line)?;
+    let prepared = (|| -> anyhow::Result<_> {
+        let request: Request = serde_json::from_str(&line)?;
+        request.validate()?;
+        let journal = UndoJournal::open()?;
+        let lock = journal.lock_save_host()?;
+        ensure!(
+            !journal.has_pending_recovery()?,
+            "Review the existing recovery records before starting another save"
+        );
+        ensure!(
+            root_identity(&request.root)? == request.root_identity,
+            "Save root changed before execution"
+        );
+        let id = undo_journal::new_transaction_id();
+        let dir = journal.begin(&id, &request.root)?;
+        Ok((request, journal, lock, id, dir))
+    })();
+    let (request, journal, _lock, id, dir) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return send(output, &Reply::Rejected(format!("{error:#}"))),
+    };
+
+    let cancel = AtomicBool::new(false);
+    let mut recorder = fyler_fsops::UndoRecorder::new(id.clone(), request.root.clone(), dir);
+    let mut root_changed = false;
+    let report = fyler_fsops::apply::apply_plan_guarded(
+        &request.root,
+        &request.plan,
+        &request.overwrites,
+        &cancel,
+        &mut |progress| {
+            let awaiting_permission = progress.current.is_some();
+            send(output, &Reply::Progress(progress))
+                .map_err(|error| format!("Save Host disconnected: {error:#}"))?;
+            if awaiting_permission {
+                let mut decision = [0];
+                input
+                    .read_exact(&mut decision)
+                    .map_err(|error| format!("Save Host disconnected: {error}"))?;
+                if decision != *b"R" {
+                    return Err("Cancelled by user".into());
+                }
+                if root_identity(&request.root).ok().as_ref() != Some(&request.root_identity) {
+                    root_changed = true;
+                    return Err("Save root changed during execution".into());
+                }
+            }
+            Ok(())
+        },
+        Some(&mut recorder),
+    );
+    let transaction = recorder.into_transaction();
+    // A disconnected GUI must still find these receipts as a recovery
+    // candidate. Only the GUI commits the acknowledged result.
+    if let Err(error) = journal.checkpoint(&transaction) {
+        return send(
+            output,
+            &Reply::RecoveryRequired(format!("Could not record result for save {id}: {error:#}")),
+        );
+    }
+    if root_changed {
+        return send(
+            output,
+            &Reply::RecoveryRequired(format!(
+                "The save root changed during {id}. Its recovery data was preserved."
+            )),
+        );
+    }
+    if report.results.iter().any(|result| {
+        matches!(
+            result.outcome,
+            OpOutcome::Failed {
+                progress: Some(_),
+                ..
+            }
+        )
+    }) {
+        return send(
+            output,
+            &Reply::RecoveryRequired(format!(
+                "Save {id} stopped inside a file operation. Its recovery data was preserved."
+            )),
+        );
+    }
+    send(
+        output,
+        &Reply::Finished {
+            report,
+            transaction,
+        },
+    )
+}
+
+impl Request {
+    fn validate(&self) -> anyhow::Result<()> {
+        ensure!(self.version == VERSION, "Unsupported save Host version");
+        ensure!(self.root.is_absolute(), "Save Host root must be absolute");
+        ensure!(!self.plan.is_empty(), "Save Host requires an approved plan");
+        for operation in &self.plan.ops {
+            match operation {
+                FsOperation::Create { path, .. } | FsOperation::Delete { path, .. } => {
+                    validate_path(path)?;
+                }
+                FsOperation::Move { from, to, .. } | FsOperation::Copy { from, to, .. } => {
+                    validate_path(from)?;
+                    validate_path(to)?;
+                }
+            }
+        }
+        for path in &self.overwrites {
+            validate_path(path)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_path(path: &TreePath) -> anyhow::Result<()> {
+    ensure!(!path.is_root(), "Save Host cannot operate on the root");
+    for name in path.components() {
+        let mut components = Path::new(name).components();
+        ensure!(
+            matches!(components.next(), Some(Component::Normal(part)) if part == name.as_str())
+                && components.next().is_none()
+                && !name.contains('\0'),
+            "Invalid save Host path component"
+        );
+        #[cfg(windows)]
+        {
+            use fyler_core::win_naming::{
+                find_reserved_char, has_invalid_trailing, is_reserved_name,
+            };
+            ensure!(
+                find_reserved_char(name).is_none()
+                    && !has_invalid_trailing(name)
+                    && !is_reserved_name(name),
+                "Invalid Windows save Host path component"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn root_identity(root: &Path) -> anyhow::Result<FileIdentity> {
+    let root = fs::canonicalize(fyler_fsops::long_path::to_fs(root))?;
+    capture_identity(&root)
+}

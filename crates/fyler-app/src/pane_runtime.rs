@@ -39,6 +39,7 @@ use super::import_flow::{self, ImportController, ImportFlowResult};
 use super::nvim_locate;
 use super::picker::{ActivePicker, CatalogService, PickerSearchWorker};
 use super::save_flow::{FoldResult, SaveController, SaveFlowResult};
+use super::save_host;
 use super::session::{self, SessionPane, SessionState};
 use super::transfer_flow::{
     TransferController, TransferFlowResult, TransferPaneState, build_plan, destination_directory,
@@ -1061,6 +1062,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             let mut dialog_owner = None;
             let mut feedback_open = false;
             let mut apply_owner = None;
+            let mut save_host_recovery = recovery_warning.clone().or_else(|| journal_warning.clone());
             let mut elevation_pending = false;
             let mut loader_owner: Option<LoaderOwner> = None;
             let mut transfer = TransferController::new();
@@ -1764,6 +1766,19 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 }
                             }
                             EditorEvent::CommitRequested { changedtick, lines } => {
+                                if let Some(reason) = save_host_recovery.as_deref().or(
+                                    (!pending_recovery.is_empty()).then_some("A recovery record is awaiting review"),
+                                ) {
+                                    if send_gui_message(
+                                        &gui_event_tx,
+                                        pane_id,
+                                        MessageKind::Error,
+                                        format!("Review save recovery before saving again: {reason}"),
+                                    ).is_err() {
+                                        return;
+                                    }
+                                    continue;
+                                }
                                 if apply_owner.is_some()
                                     || dialog_owner.is_some()
                                     || transfer.is_awaiting()
@@ -1793,6 +1808,19 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 }
                             }
                             EditorEvent::UndoRequested => {
+                                if let Some(reason) = save_host_recovery.as_deref().or(
+                                    (!pending_recovery.is_empty()).then_some("A recovery record is awaiting review"),
+                                ) {
+                                    if send_gui_message(
+                                        &gui_event_tx,
+                                        pane_id,
+                                        MessageKind::Error,
+                                        format!("Review save recovery before undoing file operations: {reason}"),
+                                    ).is_err() {
+                                        return;
+                                    }
+                                    continue;
+                                }
                                 if let Some(reason) = undo_rejection(
                                     session.engine.snapshot().dirty,
                                     session.undo_slot.is_none(),
@@ -3327,12 +3355,15 @@ pub(super) fn run() -> anyhow::Result<()> {
                             {
                                 for entry in &pending_recovery {
                                     if let Err(error) = journal.discard(&entry.id) {
+                                        save_host_recovery = Some(format!("Could not discard recovery record {}: {error:#}", entry.id));
                                         eprintln!(
                                             "Failed to discard undo recovery candidate: {}: {error:#}",
                                             entry.dir.display()
                                         );
                                     }
                                 }
+                            } else {
+                                save_host_recovery = Some("A recovery record was kept for manual review".into());
                             }
                             pending_recovery.clear();
                             if gui_event_tx.send(GuiEvent::CloseDialog).is_err() {
@@ -3682,33 +3713,6 @@ pub(super) fn run() -> anyhow::Result<()> {
                             } => {
                                 dialog_owner = None;
                                 apply_owner = Some(pane_id);
-                                let Some(journal) = &journal else {
-                                    let report =
-                                        unapplied_save_report(plan, "Undo journal is unavailable".into());
-                                    if event_tx.send(AppEvent::ApplyFinished(pane_id, report, None)).is_err() {
-                                        return;
-                                    }
-                                    continue;
-                                };
-                                let id = undo_journal::new_transaction_id();
-                                let dir = match journal.begin(&id, &session.root) {
-                                    Ok(dir) => dir,
-                                    Err(error) => {
-                                        let report = unapplied_save_report(
-                                            plan,
-                                            format!("Failed to start undo journal: {error:#}"),
-                                        );
-                                        if event_tx.send(AppEvent::ApplyFinished(pane_id, report, None)).is_err() {
-                                            return;
-                                        }
-                                        continue;
-                                    }
-                                };
-                                let recorder = fyler_fsops::UndoRecorder::new(
-                                    id.clone(),
-                                    session.root.clone(),
-                                    dir,
-                                );
                                 if gui_event_tx
                                     .send(GuiEvent::ShowApplyProgress {
                                         total: plan.ops.len(),
@@ -3720,47 +3724,45 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 let worker_root = session.root.clone();
                                 let worker_plan = plan.clone();
                                 let worker_event_tx = event_tx.clone();
-                                // scan/applyは再帰深度が読めないため既定stackを維持する。
                                 let spawn_result = thread::Builder::new()
-                                    .name("fyler-apply".to_owned())
+                                    .name("fyler-save-host-client".to_owned())
                                     .spawn(move || {
-                                        let mut recorder = recorder;
-                                        let report =
-                                            fyler_fsops::apply::apply_plan_cancellable(
-                                                &worker_root,
-                                                &worker_plan,
-                                                &overwrites,
-                                                &cancel,
-                                                &mut |progress| {
-                                                    let _ = worker_event_tx.send(
-                                                        AppEvent::ApplyProgress(pane_id, progress),
-                                                    );
-                                                },
-                                                Some(&mut recorder),
-                                            );
-                                        let transaction = recorder.into_transaction();
+                                        let outcome = save_host::apply(
+                                            &worker_root,
+                                            &worker_plan,
+                                            overwrites,
+                                            &cancel,
+                                            |progress| {
+                                                worker_event_tx.send(
+                                                    AppEvent::ApplyProgress(pane_id, progress),
+                                                ).is_ok()
+                                            },
+                                        );
+                                        let (report, transaction, recovery) = match outcome {
+                                            save_host::Outcome::Finished(report, transaction) => (report, Some(transaction), None),
+                                            save_host::Outcome::Rejected(reason) => (unapplied_save_report(worker_plan, reason), None, None),
+                                            save_host::Outcome::RecoveryRequired(reason) => {
+                                                (unverified_save_report(worker_plan, &reason), None, Some(reason))
+                                            }
+                                        };
                                         let permission_denied = report.permission_denied;
                                         let _ = worker_event_tx.send(AppEvent::ApplyFinished(
                                             pane_id,
                                             report,
-                                            Some(transaction),
+                                            transaction,
+                                            recovery,
                                         ));
                                         super::request_elevation_if_needed(
                                             permission_denied, pane_id, &worker_root, &worker_event_tx,
                                         );
                                     });
                                 if let Err(error) = spawn_result {
-                                    if let Err(error) = journal.discard(&id) {
-                                        eprintln!(
-                                            "Failed to discard undo journal for an apply that failed to start: {error:#}"
-                                        );
-                                    }
                                     let report = unapplied_save_report(
                                         plan,
                                         format!("Failed to start apply worker: {error}"),
                                     );
                                     if event_tx
-                                        .send(AppEvent::ApplyFinished(pane_id, report, None))
+                                        .send(AppEvent::ApplyFinished(pane_id, report, None, None))
                                         .is_err()
                                     {
                                         return;
@@ -4175,13 +4177,16 @@ pub(super) fn run() -> anyhow::Result<()> {
                             return;
                         }
                     }
-                    AppEvent::ApplyFinished(pane_id, report, transaction) => {
+                    AppEvent::ApplyFinished(pane_id, report, transaction, recovery) => {
                         if apply_owner != Some(pane_id) {
                             continue;
                         }
                         let Some(session) = panes.get_mut(&pane_id) else {
                             continue;
                         };
+                        if let Some(reason) = recovery {
+                            save_host_recovery = Some(reason);
+                        }
                         let any_success = report
                             .results
                             .iter()
@@ -4190,13 +4195,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             discard_undo_slot(session, journal.as_ref());
                             if let Some(transaction) = transaction {
                                 if transaction.steps.is_empty() {
-                                    if let Some(journal) = &journal
-                                        && let Err(error) = journal.discard(&transaction.id)
-                                    {
-                                        eprintln!(
-                                            "Failed to discard empty undo transaction: {error:#}"
-                                        );
-                                    }
+                                    save_host_recovery = Some("Save Host completed without an undo receipt".into());
                                     if send_gui_message(
                                         &gui_event_tx,
                                         pane_id,
@@ -4211,6 +4210,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     if let Some(journal) = &journal
                                         && let Err(error) = journal.commit(&transaction)
                                     {
+                                        save_host_recovery = Some(format!("Could not finalize save {}: {error:#}", transaction.id));
                                         eprintln!(
                                             "Failed to update undo journal to Committed: {error:#}"
                                         );
@@ -5755,6 +5755,18 @@ fn close_rejection(
 }
 
 fn unapplied_save_report(plan: OperationPlan, error: String) -> CommitReport {
+    failed_save_report(plan, &error, None)
+}
+
+fn unverified_save_report(plan: OperationPlan, error: &str) -> CommitReport {
+    failed_save_report(
+        plan,
+        error,
+        Some("File system result could not be verified"),
+    )
+}
+
+fn failed_save_report(plan: OperationPlan, error: &str, progress: Option<&str>) -> CommitReport {
     CommitReport {
         permission_denied: false,
         results: plan
@@ -5763,8 +5775,8 @@ fn unapplied_save_report(plan: OperationPlan, error: String) -> CommitReport {
             .map(|op| OpResult {
                 op,
                 outcome: OpOutcome::Failed {
-                    error: error.clone(),
-                    progress: None,
+                    error: error.to_owned(),
+                    progress: progress.map(str::to_owned),
                 },
             })
             .collect(),

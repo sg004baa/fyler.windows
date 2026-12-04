@@ -20,6 +20,7 @@ mod pane_runtime;
 mod picker;
 mod queue_stats;
 pub mod save_flow;
+mod save_host;
 mod session;
 mod transfer_flow;
 mod undo_format;
@@ -107,7 +108,12 @@ enum AppEvent {
     },
     LoaderCancel,
     ApplyProgress(PaneId, ApplyProgress),
-    ApplyFinished(PaneId, CommitReport, Option<UndoTransaction>),
+    ApplyFinished(
+        PaneId,
+        CommitReport,
+        Option<UndoTransaction>,
+        Option<String>,
+    ),
     UndoProgress(PaneId, ApplyProgress<UndoStep>),
     UndoFinished(PaneId, CommitReport<UndoStep>),
     TransferProgress(ApplyProgress<TransferOp>),
@@ -258,6 +264,13 @@ fn default_root() -> anyhow::Result<PathBuf> {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(save_host::ARGUMENT)) {
+        if let Err(error) = save_host::run() {
+            eprintln!("fyler save Host: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("--internal-fixture-host"))

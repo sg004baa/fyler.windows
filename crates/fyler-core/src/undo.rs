@@ -35,7 +35,7 @@ mod file_id_bytes {
 ///
 /// 内容hashは取らない。OneDriveなどのplaceholderをhydrateしないため、Fileは
 /// size/mtime、Dirは両方None、Symlinkはリンク先パスだけを照合材料にする。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Fingerprint {
     /// 採取時点のエントリ種別。
     pub kind: EntryKind,
@@ -51,7 +51,7 @@ pub struct Fingerprint {
 ///
 /// Copyしたディレクトリをundoで消してよいかを判定するための記録。対象は
 /// ディレクトリ自身ではなく子孫で、symlink配下へは潜らない。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ManifestEntry {
     /// ディレクトリからの相対パス。区切りはOSに関わらず `/`。
     pub rel_path: String,
@@ -67,7 +67,7 @@ pub struct ManifestEntry {
 ///
 /// パスはすべて絶対パスとして記録する。`steps` は実行順で保持し、undo実行時は
 /// 後ろから処理する。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UndoStep {
     /// Create の逆操作。作成物が未変更ならごみ箱へ移動する。
     RemoveCreated {
@@ -119,7 +119,7 @@ pub enum UndoStep {
 }
 
 /// transaction dir 内の payload 相対パス参照。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BackupRef {
     /// transaction dirからの相対パス。区切りはOSに関わらず `/`。
     pub payload_rel: String,
@@ -128,7 +128,7 @@ pub struct BackupRef {
 }
 
 /// forward apply 1回分のundo receipt。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UndoTransaction {
     /// transaction識別子。形式はapp層で `{unix_ms}-{pid}-{seq}` として採番する。
     pub id: String,

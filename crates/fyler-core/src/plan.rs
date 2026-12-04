@@ -6,7 +6,7 @@ use crate::tree::EntryKind;
 
 /// 1件のファイル操作。パスはすべて表示ルート相対の [`TreePath`]
 /// (実FSパス・OS固有形式への変換はfsops層の責務)。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FsOperation {
     /// IDのない行 → 新規作成。
     Create { path: TreePath, kind: EntryKind },
@@ -37,7 +37,7 @@ pub enum FsOperation {
 /// - 親ディレクトリのCreateは子のCreate/Move先より前
 /// - Move/Copyの読み取り元が先行操作で消えない(Deleteは最後)
 /// - Move同士の玉突き(a→b, b→c)は依存順に並べる
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct OperationPlan {
     pub ops: Vec<FsOperation>,
 }
