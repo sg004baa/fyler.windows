@@ -1232,7 +1232,16 @@ impl SaveController {
     ///
     /// `Applying`状態以外で呼ばれた場合は状態を変更せず
     /// [`SaveFlowResult::Ignored`]を返す。
+    #[cfg(test)]
     pub fn on_apply_finished(&mut self, report: CommitReport) -> SaveFlowResult {
+        self.on_apply_finished_with_receipts(report, &[])
+    }
+
+    pub(crate) fn on_apply_finished_with_receipts(
+        &mut self,
+        report: CommitReport,
+        receipts: &[UndoStep],
+    ) -> SaveFlowResult {
         if !matches!(self.state, SaveState::Applying { .. }) {
             return SaveFlowResult::Ignored;
         }
@@ -1251,7 +1260,9 @@ impl SaveController {
             .any(|effect| matches!(effect, SaveEffect::ReconcileFromFs))
         {
             let moved_cursor = self.successful_move_target(&report);
-            match self.reconcile_from_fs_with_target(moved_cursor.as_ref(), Some(&report)) {
+            match self
+                .reconcile_from_fs_with_target(moved_cursor.as_ref(), Some((&report, receipts)))
+            {
                 Ok(()) => SaveFlowResult::ShowReport(report),
                 Err(error) => SaveFlowResult::ReconcileFailed {
                     report,
@@ -1538,9 +1549,9 @@ impl SaveController {
     fn reconcile_from_fs_with_target(
         &mut self,
         target: Option<&TreePath>,
-        report: Option<&CommitReport>,
+        apply: Option<(&CommitReport, &[UndoStep])>,
     ) -> anyhow::Result<()> {
-        let result = self.reconcile_from_fs_preserving_state(target, report);
+        let result = self.reconcile_from_fs_preserving_state(target, apply);
         let effects = self.apply_event(SaveEvent::ReconcileFinished);
         debug_assert!(matches!(self.state, SaveState::Idle));
         debug_assert!(
@@ -1579,8 +1590,13 @@ impl SaveController {
     fn reconcile_from_fs_preserving_state(
         &mut self,
         cursor_hint: Option<&TreePath>,
-        report: Option<&CommitReport>,
+        apply: Option<(&CommitReport, &[UndoStep])>,
     ) -> anyhow::Result<()> {
+        let creation_retry =
+            apply.map_or_else(retry::CreationRetry::default, |(report, receipts)| {
+                self.pending_edits
+                    .retry_creations(&self.root, report, receipts)
+            });
         let mut ids = self
             .ids
             .lock()
@@ -1592,14 +1608,28 @@ impl SaveController {
             &self.scan_options,
         )
         .context("Failed to rescan file system");
-        drop(ids);
-        let baseline = match baseline_result {
+        let mut baseline = match baseline_result {
             Ok(baseline) => baseline,
             Err(error) => {
+                drop(ids);
                 let _ = self.enter_offline(error.to_string());
                 return Err(error);
             }
         };
+        for dir in creation_retry.verified_directories(&self.root) {
+            if baseline.is_unloaded(dir)
+                && let Ok(loaded) = fyler_fsops::scan::load_directory(
+                    &self.root,
+                    dir,
+                    &mut ids,
+                    &baseline,
+                    &self.scan_options,
+                )
+            {
+                baseline = loaded;
+            }
+        }
+        drop(ids);
         let snapshot = self.engine.snapshot();
         let (selected_id, snapshot_line) = self.snapshot_selection(&snapshot);
         if selected_id.is_some()
@@ -1617,7 +1647,39 @@ impl SaveController {
         };
         let cursor_target = cursor_hint.or(pending.as_ref().map(|(path, _, _)| path));
         let fallback_line = pending.as_ref().map_or(snapshot_line, |(_, line, _)| *line);
-        let context = carry_collapsed_dirs(&self.context, &self.baseline, &baseline);
+        let mut context = carry_collapsed_dirs(&self.context, &self.baseline, &baseline);
+        let edited = apply.and_then(|(report, _)| {
+            let mut expanded = context.clone();
+            for dir in creation_retry.verified_directories(&self.root) {
+                if !baseline.is_unloaded(dir)
+                    && let Some(entry) = baseline.get_by_path(dir)
+                {
+                    expanded.collapsed_dirs.remove(&entry.id);
+                }
+            }
+            if let Some(edited) = self.pending_edits.reconcile(
+                &self.root,
+                &baseline,
+                &expanded,
+                &visible_entries(&baseline, &expanded),
+                report,
+                &creation_retry,
+            ) {
+                context = expanded;
+                Some(edited)
+            } else if !creation_retry.is_empty() {
+                self.pending_edits.reconcile(
+                    &self.root,
+                    &baseline,
+                    &context,
+                    &visible_entries(&baseline, &context),
+                    report,
+                    &retry::CreationRetry::default(),
+                )
+            } else {
+                None
+            }
+        });
         let cursor_line = self.cursor_line_for(
             &baseline,
             &context,
@@ -1630,10 +1692,7 @@ impl SaveController {
             .iter()
             .map(|entry| entry_to_line(entry, &entry.path))
             .collect();
-        let command = if let Some(edited) = report.and_then(|report| {
-            self.pending_edits
-                .reconcile(&self.root, &baseline, &context, &entries, report)
-        }) {
+        let command = if let Some(edited) = edited {
             EditorCommand::ReconcileWithEdits {
                 baseline: lines,
                 edited,
@@ -3603,6 +3662,102 @@ mod tests {
             fs::read(root.join("replaced.txt")).unwrap(),
             b"unrelated replacement"
         );
+    }
+
+    #[test]
+    fn partial_creation_keeps_nested_edits_only_under_verified_directories() {
+        for (create_parents, replace_parent) in [(false, false), (true, false), (true, true)] {
+            let temp = tempdir().unwrap();
+            let root = temp.path().join("files");
+            fs::create_dir(&root).unwrap();
+            let mut ids = IdAllocator::new();
+            let baseline = fyler_fsops::scan::scan_baseline_shallow_with(
+                &root,
+                &mut ids,
+                &ScanOptions::default(),
+            )
+            .unwrap();
+            let engine = Arc::new(RecordingEngine::default());
+            let mut controller = SaveController::new(
+                root.clone(),
+                ids,
+                baseline,
+                Arc::<RecordingEngine>::clone(&engine),
+            );
+            let lines = ["done.txt", "project/", "\tsub/", "\t\tpending.txt"].map(EditorLine::new);
+            assert!(matches!(
+                controller.on_commit(1, &lines),
+                SaveFlowResult::ShowPlan { .. }
+            ));
+            let SaveFlowResult::StartApply { plan, cancel, .. } =
+                controller.on_choice(ConfirmChoice::Approve)
+            else {
+                panic!("expected an approved creation plan");
+            };
+            let (apply_now, pending): (Vec<_>, Vec<_>) = plan.ops.into_iter().partition(|op| {
+                matches!(op, FsOperation::Create { path, kind }
+                    if *path == TreePath::parse("done.txt") || (create_parents && *kind == EntryKind::Dir))
+            });
+            let mut recorder = fyler_fsops::UndoRecorder::new(
+                "save".into(),
+                root.clone(),
+                temp.path().join("undo"),
+            );
+            let mut report = fyler_fsops::apply::apply_plan_cancellable(
+                &root,
+                &OperationPlan { ops: apply_now },
+                &HashSet::new(),
+                &cancel,
+                &mut |_| {},
+                Some(&mut recorder),
+            );
+            assert!(report.all_succeeded());
+            cancel.store(true, Ordering::Relaxed);
+            report.results.extend(
+                fyler_fsops::apply::apply_plan_cancellable(
+                    &root,
+                    &OperationPlan {
+                        ops: pending.clone(),
+                    },
+                    &HashSet::new(),
+                    &cancel,
+                    &mut |_| {},
+                    None,
+                )
+                .results,
+            );
+            let receipts = recorder.into_transaction().steps;
+            if replace_parent {
+                fs::rename(root.join("project"), root.join("original")).unwrap();
+                fs::create_dir_all(root.join("project/sub")).unwrap();
+            }
+
+            assert!(matches!(
+                controller.on_apply_finished_with_receipts(report, &receipts),
+                SaveFlowResult::ShowReport(_)
+            ));
+            let edited = engine
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|command| match command {
+                    EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                    _ => None,
+                });
+            if replace_parent {
+                assert!(edited.is_none());
+            } else {
+                let SaveFlowResult::ShowPlan { plan: retry, .. } =
+                    controller.on_commit(2, &edited.expect("the nested edits should remain dirty"))
+                else {
+                    panic!("expected a plan containing the interrupted nested edits");
+                };
+                assert_eq!(retry.ops, pending);
+            }
+            assert!(root.join("done.txt").is_file());
+            assert!(!root.join("project/sub/pending.txt").exists());
+        }
     }
 
     #[test]

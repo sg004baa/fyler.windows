@@ -14,9 +14,14 @@ use fyler_fsops::{identity::capture_identity, long_path};
 
 use super::path_to_line;
 
+mod creation;
+
+pub(super) use creation::CreationRetry;
+
 #[derive(Default)]
 pub(super) struct PendingEdits {
     candidates: HashMap<TreePath, Candidate>,
+    creation_trees: Vec<creation::CreationTree>,
 }
 
 struct Candidate {
@@ -100,7 +105,20 @@ impl PendingEdits {
                 ))
             })
             .collect();
-        Self { candidates }
+        let creation_trees = creation::capture(root, plan, overwrites, &touches);
+        Self {
+            candidates,
+            creation_trees,
+        }
+    }
+
+    pub(super) fn retry_creations(
+        &self,
+        root: &Path,
+        report: &CommitReport,
+        receipts: &[fyler_core::undo::UndoStep],
+    ) -> CreationRetry {
+        creation::retain(root, &self.creation_trees, report, receipts)
     }
 
     pub(super) fn reconcile(
@@ -110,11 +128,22 @@ impl PendingEdits {
         context: &EditContext,
         entries: &[&BaselineEntry],
         report: &CommitReport,
+        creation_retry: &CreationRetry,
     ) -> Option<Vec<EditorLine>> {
         let visible: HashSet<_> = entries.iter().map(|entry| &entry.path).collect();
         let mut retries = HashMap::new();
         let mut changed = HashMap::new();
         let mut additions = Vec::new();
+        for (path, kind) in creation_retry.visible_additions(root, baseline, context, &visible) {
+            retries.insert(
+                path.clone(),
+                FsOperation::Create {
+                    path: path.clone(),
+                    kind,
+                },
+            );
+            additions.push((path, None, kind));
+        }
         for result in &report.results {
             if !matches!(
                 result.outcome,

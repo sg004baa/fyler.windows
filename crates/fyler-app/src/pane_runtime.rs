@@ -4227,7 +4227,8 @@ pub(super) fn run() -> anyhow::Result<()> {
                         {
                             eprintln!("Failed to discard undo journal for failed apply: {error:#}");
                         }
-                        let result = session.save_controller.on_apply_finished(report);
+                        let receipts = session.undo_slot.as_ref().map_or(&[][..], |transaction| transaction.steps.as_slice());
+                        let result = session.save_controller.on_apply_finished_with_receipts(report, receipts);
                         // applyはReconcileでbaselineが変わり得るため、カーソル行dir
                         // サイズのoverlayを破棄する(issue #38フォローアップ、案B)。
                         session.computed_dir_sizes.clear();
