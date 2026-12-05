@@ -1,8 +1,11 @@
-//! One approved list save per child process, over inherited standard I/O.
+//! Approved list saves and media transfers executed by the Operation Host.
 
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+#[cfg(all(windows, test))]
+use std::process::Command;
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,11 +22,14 @@ use crate::undo_journal::{self, UndoJournal};
 
 pub(crate) const ARGUMENT: &str = "--internal-save-host";
 const VERSION: u32 = 2;
+const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 mod approval;
 pub(crate) use approval::Approval;
 #[cfg(windows)]
 pub(crate) mod media_copy;
+#[cfg(windows)]
+pub(crate) mod transport;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +44,7 @@ struct Request {
 #[derive(Serialize, Deserialize)]
 enum Reply<O = FsOperation> {
     Rejected(String),
+    Accepted(String),
     Progress(ApplyProgress<O>),
     Finished {
         report: CommitReport<O>,
@@ -87,18 +94,15 @@ pub(crate) fn apply(
         Err(error) => return Outcome::Rejected(format!("Could not start save Host: {error:#}")),
     };
     match (result, status) {
-        (Ok(Reply::Rejected(reason)), Ok(status)) if status.success() => Outcome::Rejected(reason),
-        (Ok(Reply::RecoveryRequired(reason)), Ok(status)) if status.success() => {
-            Outcome::RecoveryRequired(reason)
-        }
+        (Ok(Reply::Rejected(reason)), Ok(true)) => Outcome::Rejected(reason),
+        (Ok(Reply::RecoveryRequired(reason)), Ok(true)) => Outcome::RecoveryRequired(reason),
         (
             Ok(Reply::Finished {
                 report,
                 transaction,
             }),
-            Ok(status),
-        ) if status.success()
-            && transaction.root == root
+            Ok(true),
+        ) if transaction.root == root
             && report.results.len() == plan.ops.len()
             && report
                 .results
@@ -116,12 +120,22 @@ pub(crate) fn apply(
     }
 }
 
-type ChildExchange<O> = (
-    anyhow::Result<Reply<O>>,
-    io::Result<std::process::ExitStatus>,
-);
+type ChildExchange<O> = (anyhow::Result<Reply<O>>, io::Result<bool>);
 
 fn exchange<O: DeserializeOwned>(
+    argument: &str,
+    request: &[u8],
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(ApplyProgress<O>) -> bool,
+) -> anyhow::Result<ChildExchange<O>> {
+    #[cfg(windows)]
+    return transport::exchange(argument, request, cancel, on_progress);
+    #[cfg(not(windows))]
+    exchange_stdio(argument, request, cancel, on_progress)
+}
+
+#[cfg(not(windows))]
+fn exchange_stdio<O: DeserializeOwned>(
     argument: &str,
     request: &[u8],
     cancel: &AtomicBool,
@@ -133,11 +147,6 @@ fn exchange<O: DeserializeOwned>(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     let mut child = command.spawn()?;
     let mut input = child.stdin.take().expect("save Host stdin is piped");
     let output = child.stdout.take().expect("save Host stdout is piped");
@@ -151,7 +160,7 @@ fn exchange<O: DeserializeOwned>(
     drop(input);
     // EOF/cancellation is requested before waiting. Status is released only
     // after the child has really stopped, including any in-flight operation.
-    Ok((result, child.wait()))
+    Ok((result, child.wait().map(|status| status.success())))
 }
 
 fn read_result<O: DeserializeOwned>(
@@ -161,9 +170,16 @@ fn read_result<O: DeserializeOwned>(
     mut on_progress: impl FnMut(ApplyProgress<O>) -> bool,
 ) -> anyhow::Result<Reply<O>> {
     let mut line = String::new();
+    let mut accepted = None;
     loop {
-        read_line(&mut input, &mut line)?;
-        match serde_json::from_str(&line)? {
+        let result =
+            read_line(&mut input, &mut line).and_then(|()| Ok(serde_json::from_str(&line)?));
+        let reply = match &accepted {
+            Some(id) => result.with_context(|| format!("Operation Host request {id}"))?,
+            None => result?,
+        };
+        match reply {
+            Reply::Accepted(id) => accepted = Some(id),
             Reply::Progress(progress) => {
                 let awaiting_permission = progress.current.is_some();
                 let attached = on_progress(progress);
@@ -183,6 +199,11 @@ fn read_result<O: DeserializeOwned>(
     }
 }
 
+fn read_request(input: &mut impl BufRead, line: &mut String) -> anyhow::Result<()> {
+    let mut limited = std::io::Read::take(input, MAX_REQUEST_BYTES as u64);
+    read_line(&mut limited, line).context("Invalid or oversized Operation Host request")
+}
+
 fn read_line(input: &mut impl BufRead, line: &mut String) -> anyhow::Result<()> {
     line.clear();
     input.read_line(line)?;
@@ -194,19 +215,87 @@ fn read_line(input: &mut impl BufRead, line: &mut String) -> anyhow::Result<()> 
 }
 
 fn send<O: Serialize>(output: &mut impl Write, reply: &Reply<O>) -> anyhow::Result<()> {
-    serde_json::to_writer(&mut *output, reply)?;
-    output.write_all(b"\n")?;
+    let mut bytes = serde_json::to_vec(reply)?;
+    bytes.push(b'\n');
+    output.write_all(&bytes)?;
     output.flush()?;
     Ok(())
 }
 
-pub(crate) fn run() -> anyhow::Result<()> {
-    serve(BufReader::new(io::stdin()), &mut io::stdout().lock())
+struct ProgressLink<'a, I, O> {
+    input: &'a mut I,
+    output: &'a mut O,
+    detached: bool,
+    connected: bool,
 }
 
-fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()> {
+impl<'a, I: BufRead, O: Write> ProgressLink<'a, I, O> {
+    fn new(input: &'a mut I, output: &'a mut O, detached: bool) -> Self {
+        Self {
+            input,
+            output,
+            detached,
+            connected: true,
+        }
+    }
+
+    fn accept<T: Serialize>(&mut self, id: &str) -> anyhow::Result<()> {
+        if self.detached {
+            self.reply(&Reply::<T>::Accepted(id.to_owned()))?;
+        }
+        Ok(())
+    }
+
+    fn progress<T: Serialize>(&mut self, progress: ApplyProgress<T>) -> anyhow::Result<bool> {
+        let waiting = progress.current.is_some();
+        self.reply(&Reply::Progress(progress))?;
+        if !waiting || !self.connected {
+            return Ok(true);
+        }
+        let mut decision = [0];
+        match self.input.read_exact(&mut decision) {
+            Ok(()) => Ok(decision == *b"R"),
+            Err(error) if self.detached && lost_peer(&error) => {
+                self.connected = false;
+                Ok(true)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn reply<T: Serialize>(&mut self, reply: &Reply<T>) -> anyhow::Result<()> {
+        if !self.connected {
+            return Ok(());
+        }
+        match send(self.output, reply) {
+            Err(error)
+                if self.detached
+                    && error
+                        .chain()
+                        .any(|cause| cause.downcast_ref::<io::Error>().is_some_and(lost_peer)) =>
+            {
+                self.connected = false;
+                Ok(())
+            }
+            result => result,
+        }
+    }
+}
+
+fn lost_peer(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+    ) || cfg!(windows) && matches!(error.raw_os_error(), Some(109 | 232 | 233))
+}
+
+pub(crate) fn run() -> anyhow::Result<()> {
+    serve(BufReader::new(io::stdin()), &mut io::stdout().lock(), false)
+}
+
+fn serve(mut input: impl BufRead, output: &mut impl Write, detached: bool) -> anyhow::Result<()> {
     let mut line = String::new();
-    read_line(&mut input, &mut line)?;
+    read_request(&mut input, &mut line)?;
     let prepared = (|| -> anyhow::Result<_> {
         let request: Request = serde_json::from_str(&line)?;
         request.validate()?;
@@ -236,7 +325,7 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
         };
         Ok((request, root_identity, journal, lock, id, dir, log))
     })();
-    let (request, root_identity, journal, _lock, id, dir, mut log) = match prepared {
+    let (request, root_identity, journal, lock, id, dir, mut log) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             return send(
@@ -245,6 +334,9 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
             );
         }
     };
+
+    let mut link = ProgressLink::new(&mut input, output, detached);
+    link.accept::<FsOperation>(&id)?;
 
     let cancel = AtomicBool::new(false);
     let mut recorder = fyler_fsops::UndoRecorder::new(id.clone(), request.root.clone(), dir);
@@ -260,17 +352,14 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                 ApplyEvent::Progress(progress) => {
                     let index = progress.completed;
                     let awaiting_permission = progress.current.is_some();
-                    send(output, &Reply::Progress(progress))
-                        .map_err(|error| format!("Save Host disconnected: {error:#}"))?;
+                    if !link
+                        .progress(progress)
+                        .map_err(|error| format!("Save Host disconnected: {error:#}"))?
+                    {
+                        return Err("Cancelled by user".into());
+                    }
                     if !awaiting_permission {
                         return Ok(());
-                    }
-                    let mut decision = [0];
-                    input
-                        .read_exact(&mut decision)
-                        .map_err(|error| format!("Save Host disconnected: {error}"))?;
-                    if decision != *b"R" {
-                        return Err("Cancelled by user".into());
                     }
                     if capture_root(&request.root).ok().as_ref() != Some(&root_identity) {
                         let error = format!("The save root changed during {id}");
@@ -373,28 +462,23 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
     // A disconnected GUI must still find these receipts as a recovery
     // candidate. Only the GUI commits the acknowledged result.
     if let Err(error) = journal.checkpoint(&transaction) {
-        return send(
-            output,
-            &Reply::<FsOperation>::RecoveryRequired(format!(
-                "Could not record result for save {id}: {error:#}"
-            )),
-        );
+        return link.reply(&Reply::<FsOperation>::RecoveryRequired(format!(
+            "Could not record result for save {id}: {error:#}"
+        )));
     }
+    if detached {
+        journal.record_host_stopped(&id, recovery_problem.is_some())?;
+    }
+    drop(lock);
     if let Some(problem) = recovery_problem {
-        return send(
-            output,
-            &Reply::<FsOperation>::RecoveryRequired(format!(
-                "{problem}. Its recovery data was preserved."
-            )),
-        );
+        return link.reply(&Reply::<FsOperation>::RecoveryRequired(format!(
+            "{problem}. Its recovery data was preserved."
+        )));
     }
-    send(
-        output,
-        &Reply::Finished {
-            report,
-            transaction,
-        },
-    )
+    link.reply(&Reply::Finished {
+        report,
+        transaction,
+    })
 }
 
 impl Request {
@@ -451,9 +535,14 @@ mod tests {
     fn interrupted_move_child() {
         let request = fs::read(std::env::var_os(REQUEST_PATH).unwrap()).unwrap();
         if let Some(path) = std::env::var_os(REPLY_PATH) {
-            serve(Cursor::new(request), &mut fs::File::create(path).unwrap()).unwrap();
+            serve(
+                Cursor::new(request),
+                &mut fs::File::create(path).unwrap(),
+                false,
+            )
+            .unwrap();
         } else {
-            serve(Cursor::new(request), &mut io::sink()).unwrap();
+            serve(Cursor::new(request), &mut io::sink(), false).unwrap();
         }
     }
 

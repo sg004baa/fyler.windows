@@ -98,6 +98,7 @@ enum AppEvent {
     OfflineRetryTick {
         storage_changed: bool,
     },
+    StartupRecoveryReady(Result<Vec<undo_journal::JournalEntry>, String>),
     EjectPrepared {
         owner: PaneId,
         result: Result<pane_runtime::EjectPlan, String>,
@@ -317,6 +318,10 @@ fn default_root() -> anyhow::Result<PathBuf> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if save_host::transport::handle_command_line() {
+        return;
+    }
     #[cfg(windows)]
     if let Some(argument) = std::env::args_os().nth(1)
         && let Some(code) = argument.to_str().and_then(explorer_registration::command)

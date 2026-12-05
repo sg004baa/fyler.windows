@@ -17,7 +17,7 @@ use fyler_fsops::copy_to_new_file::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{Reply, exchange, read_line, send};
+use super::{ProgressLink, Reply, exchange, read_line, read_request, send};
 use crate::undo_journal::{UndoJournal, new_transaction_id};
 
 pub(crate) const ARGUMENT: &str = "--internal-media-copy-host";
@@ -158,11 +158,9 @@ impl Request {
                     .all(|(index, entry)| entry.op == index)
         };
         match (reply, status) {
-            (Ok(Reply::Rejected(reason)), Ok(status)) if status.success() => {
-                Outcome::Rejected(reason)
-            }
-            (Ok(Reply::TransferInterrupted { report, reason }), Ok(status))
-                if status.success() && report_matches(&report) =>
+            (Ok(Reply::Rejected(reason)), Ok(true)) => Outcome::Rejected(reason),
+            (Ok(Reply::TransferInterrupted { report, reason }), Ok(true))
+                if report_matches(&report) =>
             {
                 Outcome::Interrupted(reason, Some(report))
             }
@@ -171,13 +169,11 @@ impl Request {
                     report,
                     transaction,
                 }),
-                Ok(status),
-            ) if status.success() && report_matches(&report) && transaction.root == self.root => {
+                Ok(true),
+            ) if report_matches(&report) && transaction.root == self.root => {
                 Outcome::Completed(report, transaction)
             }
-            (Ok(Reply::RecoveryRequired(reason)), Ok(status)) if status.success() => {
-                Outcome::Interrupted(reason, None)
-            }
+            (Ok(Reply::RecoveryRequired(reason)), Ok(true)) => Outcome::Interrupted(reason, None),
             (Err(error), _) => {
                 Outcome::Interrupted(format!("Transfer Host reply lost: {error:#}"), None)
             }
@@ -190,12 +186,16 @@ impl Request {
 }
 
 pub(crate) fn run() -> anyhow::Result<()> {
-    serve(BufReader::new(io::stdin()), &mut io::stdout().lock())
+    serve(BufReader::new(io::stdin()), &mut io::stdout().lock(), false)
 }
 
-fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()> {
+pub(super) fn serve(
+    mut input: impl BufRead,
+    output: &mut impl Write,
+    detached: bool,
+) -> anyhow::Result<()> {
     let mut frame = String::new();
-    read_line(&mut input, &mut frame)?;
+    read_request(&mut input, &mut frame)?;
     let prepared = (|| {
         let request: Request = serde_json::from_str(&frame)?;
         request.validate()?;
@@ -236,10 +236,12 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
         };
         Ok((request, journal, lock, id, log))
     })();
-    let (request, journal, _lock, id, mut log) = match prepared {
+    let (request, journal, lock, id, mut log) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => return send(output, &Reply::<usize>::Rejected(format!("{error:#}"))),
     };
+    let mut link = ProgressLink::new(&mut input, output, detached);
+    link.accept::<usize>(&id)?;
     let mut report = CommitReport {
         results: Vec::with_capacity(request.items.len()),
         permission_denied: false,
@@ -256,7 +258,7 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                 reason: reason.clone(),
             }
         } else {
-            if !continue_item(&mut input, output, index, request.items.len())? {
+            if !link.progress(item_progress(index, request.items.len()))? {
                 let reason = "Cancelled by user".to_owned();
                 stop = Some(reason.clone());
                 OpOutcome::Skipped { reason }
@@ -304,12 +306,7 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                                 if last_checked.elapsed() >= Duration::from_millis(250) {
                                     last_checked = Instant::now();
                                     ensure!(
-                                        continue_item(
-                                            &mut input,
-                                            output,
-                                            index,
-                                            request.items.len()
-                                        )?,
+                                        link.progress(item_progress(index, request.items.len()))?,
                                         "Transfer cancelled while staging"
                                     );
                                 }
@@ -334,7 +331,7 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                             append(&mut log, &Record::Progress { index, operation })?;
                             if has_more_changes {
                                 ensure!(
-                                    continue_item(&mut input, output, index, request.items.len())?,
+                                    link.progress(item_progress(index, request.items.len()))?,
                                     "Transfer cancelled before the next change"
                                 );
                             }
@@ -430,43 +427,30 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
         backup_dir: None,
     };
     if let Err(error) = journal.checkpoint(&transaction) {
-        return send(
-            output,
-            &Reply::TransferInterrupted {
-                report,
-                reason: format!("Could not finalize the transfer record: {error:#}"),
-            },
-        );
-    }
-    if let Some(reason) = recovery {
-        return send(output, &Reply::TransferInterrupted { report, reason });
-    }
-    send(
-        output,
-        &Reply::Finished {
+        return link.reply(&Reply::TransferInterrupted {
             report,
-            transaction,
-        },
-    )
+            reason: format!("Could not finalize the transfer record: {error:#}"),
+        });
+    }
+    if detached {
+        journal.record_host_stopped(&transaction.id, recovery.is_some())?;
+    }
+    drop(lock);
+    if let Some(reason) = recovery {
+        return link.reply(&Reply::TransferInterrupted { report, reason });
+    }
+    link.reply(&Reply::Finished {
+        report,
+        transaction,
+    })
 }
 
-fn continue_item(
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-    index: usize,
-    total: usize,
-) -> anyhow::Result<bool> {
-    send(
-        output,
-        &Reply::Progress(ApplyProgress {
-            completed: index,
-            total,
-            current: Some(index),
-        }),
-    )?;
-    let mut decision = [0];
-    input.read_exact(&mut decision)?;
-    Ok(decision == *b"R")
+fn item_progress(index: usize, total: usize) -> ApplyProgress<usize> {
+    ApplyProgress {
+        completed: index,
+        total,
+        current: Some(index),
+    }
 }
 
 fn prepare(item: &CopyItem) -> anyhow::Result<CopyToNewFile> {

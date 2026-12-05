@@ -968,15 +968,24 @@ pub(super) fn run() -> anyhow::Result<()> {
             )),
         ),
     };
-    let (pending_recovery, recovery_warning) = match &journal {
+    let (pending_recovery, recovery_warning, recovery_waiting) = match &journal {
         Some(journal) => match journal.scan_on_startup() {
-            Ok(entries) => (entries, None),
+            Ok(entries) => (entries, None, false),
+            Err(error) if undo_journal::UndoJournal::is_host_busy(&error) => (
+                Vec::new(),
+                Some(
+                    "Waiting for the Operation Host to finish before reviewing recovery records"
+                        .into(),
+                ),
+                true,
+            ),
             Err(error) => (
                 Vec::new(),
                 Some(format!("Failed to scan undo journal at startup: {error:#}")),
+                false,
             ),
         },
-        None => (Vec::new(), None),
+        None => (Vec::new(), None, false),
     };
 
     let (action_tx, action_rx) = mpsc::channel();
@@ -1153,6 +1162,23 @@ pub(super) fn run() -> anyhow::Result<()> {
             let mut extract = ExtractController::new();
             let mut drag_out = DragOutController::new();
             let mut pending_recovery = pending_recovery;
+            let mut startup_recovery = None;
+            if recovery_waiting && let Some(journal) = journal.clone() {
+                let events = event_tx.clone();
+                if let Err(error) = thread::Builder::new().name("fyler-host-recovery".into()).spawn(move || {
+                    let result = loop {
+                        match journal.scan_on_startup() {
+                            Err(error) if undo_journal::UndoJournal::is_host_busy(&error) => {
+                                thread::sleep(Duration::from_millis(300));
+                            }
+                            result => break result.map_err(|error| format!("Could not read Operation Host recovery records: {error:#}")),
+                        }
+                    };
+                    let _ = events.send(AppEvent::StartupRecoveryReady(result));
+                }) {
+                    save_host_recovery = Some(format!("Could not start Operation Host recovery: {error}"));
+                }
+            }
             let checkpoint_store = super::config::state_dir()
                 .and_then(|dir| super::dirty_checkpoint::Store::open(dir.join("edit-checkpoints")));
             let mut checkpoint_ticks = HashMap::<PaneId, (PathBuf, u64)>::new();
@@ -1263,6 +1289,17 @@ pub(super) fn run() -> anyhow::Result<()> {
                     || transfer.is_awaiting() || transfer.is_running()
                     || import.is_awaiting() || import.is_running()
                     || extract.is_awaiting() || extract.is_running() || drag_out.is_busy();
+                if !removal_busy && let Some(records) = startup_recovery.take() {
+                    pending_recovery = records;
+                    save_host_recovery = None;
+                    if undo_format::should_show_undo_recovery(&pending_recovery)
+                        && gui_event_tx.send(GuiEvent::ShowUndoRecovery {
+                            descriptions: undo_format::recovery_descriptions(&pending_recovery),
+                        }).is_err()
+                    {
+                        return;
+                    }
+                }
                 if let Some((owner, requested_root)) = waiting_eject.as_ref() {
                     if panes.get(owner).is_none_or(|pane| pane.root != *requested_root) {
                         waiting_eject = None;
@@ -1293,6 +1330,15 @@ pub(super) fn run() -> anyhow::Result<()> {
                     },
                 };
                 match event {
+                    AppEvent::StartupRecoveryReady(result) => match result {
+                        Ok(records) => startup_recovery = Some(records),
+                        Err(error) => {
+                            save_host_recovery = Some(error.clone());
+                            if send_gui_message(&gui_event_tx, active, MessageKind::Warn, error).is_err() {
+                                return;
+                            }
+                        }
+                    },
                     AppEvent::OfferElevation { pane_id, root } => {
                         if elevation_pending {
                             continue;

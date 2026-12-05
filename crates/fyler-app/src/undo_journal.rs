@@ -20,6 +20,7 @@ use fyler_core::undo::{
 const MANIFEST_FILE: &str = "manifest.toml";
 const PAYLOAD_DIR: &str = "payload";
 const REVIEWED_DIR: &str = "reviewed";
+const HOST_RESULT_FILE: &str = "host-stopped";
 
 static TX_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -271,10 +272,78 @@ impl UndoJournal {
         self.scan_entries(true)
     }
 
+    pub(crate) fn is_host_busy(error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref::<fs::TryLockError>(),
+            Some(fs::TryLockError::WouldBlock)
+        )
+    }
+
     /// Call while holding the save Host lock. Another GUI may still be using
     /// its committed receipts, so admission only inspects the records.
     pub(crate) fn has_pending_recovery(&self) -> anyhow::Result<bool> {
         Ok(!self.scan_entries(false)?.is_empty())
+    }
+
+    pub(crate) fn record_host_stopped(&self, id: &str, recovery: bool) -> anyhow::Result<()> {
+        let directory = self.transaction_dir(id);
+        let temp = directory.join("host-stopped.tmp");
+        let mut file = fs::File::create_new(&temp)?;
+        file.write_all(if recovery {
+            b"recovery\n"
+        } else {
+            b"finished\n"
+        })?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(temp, directory.join(HOST_RESULT_FILE)).context("Publish stopped Host result")
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn host_status(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<(JournalEntry, &'static str)>> {
+        let components: Vec<_> = id.split('-').collect();
+        anyhow::ensure!(
+            components.len() == 3
+                && components.iter().all(|part| {
+                    !part.is_empty()
+                        && part.len() <= 20
+                        && part.bytes().all(|byte| byte.is_ascii_digit())
+                }),
+            "Invalid Operation Host request ID"
+        );
+        for (dir, archived) in [
+            (self.transaction_dir(id), false),
+            (self.dir.join(REVIEWED_DIR).join(id), true),
+        ] {
+            match fs::symlink_metadata(&dir) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => anyhow::bail!("Operation Host record is not a directory"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
+            let (recorded, state) = read_manifest_state(&dir)?;
+            anyhow::ensure!(recorded == id, "Operation Host request ID changed");
+            let result = match fs::read_to_string(dir.join(HOST_RESULT_FILE)) {
+                Ok(value) if value == "finished\n" => "finished",
+                Ok(value) if value == "recovery\n" => "recovery-required",
+                Ok(_) => anyhow::bail!("Invalid Operation Host result"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => "incomplete",
+                Err(error) => return Err(error.into()),
+            };
+            let result = if archived { "reviewed" } else { result };
+            return Ok(Some((
+                JournalEntry {
+                    id: id.to_owned(),
+                    state,
+                    dir,
+                },
+                result,
+            )));
+        }
+        Ok(None)
     }
 
     /// Move reviewed records aside without deleting any receipts or payloads.
@@ -433,7 +502,7 @@ impl JournalState {
     }
 }
 
-fn undo_dir() -> anyhow::Result<PathBuf> {
+pub(crate) fn undo_dir() -> anyhow::Result<PathBuf> {
     if let Some(path) = nonempty_env("FYLER_UNDO_DIR") {
         return Ok(PathBuf::from(path));
     }

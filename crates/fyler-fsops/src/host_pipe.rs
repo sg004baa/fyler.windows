@@ -50,8 +50,12 @@ impl Identity {
     }
 
     pub fn pipe_name(&self) -> String {
+        self.scoped_pipe_name("fixture-v1")
+    }
+
+    pub fn scoped_pipe_name(&self, scope: &str) -> String {
         format!(
-            r"\\.\pipe\fyler-fixture-v1-{}-{}",
+            r"\\.\pipe\fyler-{scope}-{}-{}",
             self.auth_high, self.auth_low
         )
     }
