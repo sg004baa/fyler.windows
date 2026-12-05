@@ -1,16 +1,23 @@
 //! Filesystem evidence captured before the transfer confirmation is shown.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, ensure};
-use fyler_core::transfer::{ImportPlan, TransferPlan};
+use fyler_core::id::EntryId;
+use fyler_core::path::TreePath;
+use fyler_core::plan::{FsOperation, OperationPlan};
+use fyler_core::report::{ApplyProgress, CommitReport, OpOutcome, OpResult};
+use fyler_core::transfer::{DropEffect, ImportPlan, TransferKind, TransferPlan};
 use fyler_core::tree::EntryKind;
-use fyler_core::undo::{FileIdentity, Fingerprint};
+use fyler_core::undo::{FileIdentity, Fingerprint, UndoTransaction};
 use fyler_fsops::identity::{capture_fingerprint, capture_identity};
 
 #[derive(Debug)]
 pub(super) struct TransferApproval {
     items: Vec<Result<Item, String>>,
+    pub(super) managed: Option<Box<ManagedTransfer>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -67,9 +74,13 @@ impl Item {
 impl TransferApproval {
     pub(super) fn for_import(plan: &ImportPlan, overwrites: &[PathBuf]) -> Self {
         Self::capture(
-            plan.ops
-                .iter()
-                .map(|op| (op.source.clone(), op.target.clone())),
+            plan.ops.iter().map(|op| {
+                (
+                    op.source.clone(),
+                    op.target.clone(),
+                    plan.effect == DropEffect::Move,
+                )
+            }),
             overwrites,
         )
     }
@@ -80,6 +91,7 @@ impl TransferApproval {
                 (
                     op.from.to_fs_path(&plan.from_root),
                     op.to.to_fs_path(&plan.to_root),
+                    op.kind == TransferKind::Move,
                 )
             }),
             overwrites,
@@ -87,17 +99,21 @@ impl TransferApproval {
     }
 
     fn capture(
-        paths: impl IntoIterator<Item = (PathBuf, PathBuf)>,
+        entries: impl IntoIterator<Item = (PathBuf, PathBuf, bool)>,
         overwrites: &[PathBuf],
     ) -> Self {
-        let items = paths
-            .into_iter()
-            .map(|(source, target)| {
-                let overwrite = overwrites.contains(&target);
-                Item::capture(source, target, overwrite).map_err(|error| format!("{error:#}"))
+        let entries = entries.into_iter().collect::<Vec<_>>();
+        let items = entries
+            .iter()
+            .map(|(source, target, _)| {
+                Item::capture(source.clone(), target.clone(), overwrites.contains(target))
+                    .map_err(|error| format!("{error:#}"))
             })
             .collect();
-        Self { items }
+        Self {
+            items,
+            managed: ManagedTransfer::capture(&entries, overwrites).map(Box::new),
+        }
     }
 
     pub(super) fn verify(&self, index: usize) -> anyhow::Result<()> {
@@ -117,6 +133,185 @@ impl TransferApproval {
     }
 }
 
+/// An approved transfer that can use the same guarded executor and recovery
+/// records as a list save.
+#[derive(Debug)]
+pub(super) struct ManagedTransfer {
+    root: PathBuf,
+    plan: OperationPlan,
+    overwrites: HashSet<TreePath>,
+    approval: crate::save_host::Approval,
+}
+
+#[derive(Debug)]
+pub(super) enum Receipt {
+    Applied(UndoTransaction),
+    RecoveryRequired(String),
+}
+
+impl ManagedTransfer {
+    fn capture(entries: &[(PathBuf, PathBuf, bool)], overwrites: &[PathBuf]) -> Option<Self> {
+        let (source, _, _) = entries.first()?;
+        let root = source.parent()?.ancestors().find(|root| {
+            root.is_absolute()
+                && entries.iter().all(|(from, to, _)| {
+                    from.parent().is_some_and(|parent| parent.starts_with(root))
+                        && to.parent().is_some_and(|parent| parent.starts_with(root))
+                })
+        })?;
+        let volume = fyler_fsops::identity::capture_move_parent(root)
+            .ok()?
+            .volume;
+        for (source, destination, _) in entries {
+            for path in [source, destination] {
+                let parent = fyler_fsops::identity::capture_move_parent(path.parent()?).ok()?;
+                if parent.volume != volume {
+                    return None;
+                }
+            }
+        }
+        let relative = |path: &Path| -> Option<TreePath> {
+            let names = path
+                .strip_prefix(root)
+                .ok()?
+                .components()
+                .map(|part| match part {
+                    Component::Normal(name) => name.to_str(),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(TreePath::from_components(names))
+        };
+        let ops = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (source, target, move_file))| {
+                let id = EntryId(index as u64 + 1);
+                let from = relative(source)?;
+                let to = relative(target)?;
+                Some(if *move_file {
+                    FsOperation::Move { id, from, to }
+                } else {
+                    FsOperation::Copy { src: id, from, to }
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let plan = OperationPlan { ops };
+        let overwrites = overwrites
+            .iter()
+            .map(|path| relative(path))
+            .collect::<Option<HashSet<_>>>()?;
+        let approval = crate::save_host::Approval::capture(root, &plan, &overwrites);
+        Some(Self {
+            root: root.to_owned(),
+            plan,
+            overwrites,
+            approval,
+        })
+    }
+
+    pub(super) fn cleanup(root: &Path, paths: &[TreePath]) -> Self {
+        let plan = OperationPlan {
+            ops: paths
+                .iter()
+                .enumerate()
+                .map(|(index, path)| FsOperation::Delete {
+                    id: EntryId(index as u64 + 1),
+                    path: path.clone(),
+                })
+                .collect(),
+        };
+        let overwrites = HashSet::new();
+        let approval = crate::save_host::Approval::capture(root, &plan, &overwrites);
+        Self {
+            root: root.to_owned(),
+            plan,
+            overwrites,
+            approval,
+        }
+    }
+
+    pub(super) fn apply_cleanup(
+        mut self,
+        existing: &[PathBuf],
+    ) -> (CommitReport<FsOperation>, Option<Receipt>) {
+        self.plan.ops.retain(|op| {
+            matches!(op, FsOperation::Delete { path, .. } if existing.contains(&path.to_fs_path(&self.root)))
+        });
+        let ops = self.plan.ops.clone();
+        self.apply(&ops, &AtomicBool::new(false), |_| true)
+    }
+
+    pub(super) fn apply<O: Clone>(
+        self,
+        operations: &[O],
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(ApplyProgress<O>) -> bool,
+    ) -> (CommitReport<O>, Option<Receipt>) {
+        use crate::save_host::{self, Outcome};
+        let result = save_host::apply(
+            &self.root,
+            &self.plan,
+            self.overwrites,
+            self.approval,
+            cancel,
+            |progress| {
+                on_progress(ApplyProgress {
+                    completed: progress.completed,
+                    total: progress.total,
+                    current: progress
+                        .current
+                        .and_then(|_| operations.get(progress.completed).cloned()),
+                })
+            },
+        );
+        match result {
+            Outcome::Finished(report, transaction) if report.results.len() == operations.len() => {
+                let report = CommitReport {
+                    permission_denied: report.permission_denied,
+                    results: operations
+                        .iter()
+                        .cloned()
+                        .zip(report.results)
+                        .map(|(op, result)| OpResult {
+                            op,
+                            outcome: result.outcome,
+                        })
+                        .collect(),
+                };
+                (report, Some(Receipt::Applied(transaction)))
+            }
+            Outcome::Rejected(reason) => (unavailable(operations, &reason), None),
+            other => {
+                let reason = match other {
+                    Outcome::RecoveryRequired(reason) => reason,
+                    _ => "Operation Host returned an incomplete transfer report".into(),
+                };
+                (
+                    unavailable(operations, &reason),
+                    Some(Receipt::RecoveryRequired(reason)),
+                )
+            }
+        }
+    }
+}
+
+fn unavailable<O: Clone>(operations: &[O], reason: &str) -> CommitReport<O> {
+    CommitReport {
+        permission_denied: false,
+        results: operations
+            .iter()
+            .cloned()
+            .map(|op| OpResult {
+                op,
+                outcome: OpOutcome::Skipped {
+                    reason: reason.to_owned(),
+                },
+            })
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -127,6 +322,31 @@ mod tests {
     use fyler_core::transfer::DropEffect;
 
     use super::*;
+
+    #[test]
+    fn cross_pane_copy_uses_the_common_journal_root() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("src");
+        let destination = fixture.path().join("dst");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(source.join("item.txt"), b"copy").unwrap();
+
+        let import = ImportPlan::build([source.join("item.txt")], destination, DropEffect::Copy);
+        let approval = TransferApproval::for_import(&import, &[]);
+        let managed = approval
+            .managed
+            .expect("ordinary paths on the same test volume");
+        assert_eq!(managed.root, fixture.path());
+        assert_eq!(
+            managed.plan.ops,
+            vec![FsOperation::Copy {
+                src: EntryId(1),
+                from: TreePath::parse("src/item.txt"),
+                to: TreePath::parse("dst/item.txt"),
+            }]
+        );
+    }
 
     #[test]
     fn replacement_of_an_approved_overwrite_preserves_both_files() {

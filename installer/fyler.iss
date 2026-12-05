@@ -36,14 +36,6 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 [Icons]
 Name: "{userprograms}\fyler"; Filename: "{app}\fyler.exe"; WorkingDir: "{app}"; IconFilename: "{app}\fyler.exe"
 
-[Registry]
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\fyler"; ValueType: string; ValueName: ""; ValueData: "Open in fyler"; Flags: uninsdeletekey; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\fyler"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\fyler.exe"; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\fyler\command"; ValueType: string; ValueName: ""; ValueData: """{app}\fyler.exe"" ""%1"""; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\fyler"; ValueType: string; ValueName: ""; ValueData: "Open in fyler"; Flags: uninsdeletekey; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\fyler"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\fyler.exe"; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\fyler\command"; ValueType: string; ValueName: ""; ValueData: """{app}\fyler.exe"" ""%V"""; Tasks: contextmenu
-
 [Code]
 var
   // Flag controlling whether user data is deleted in usPostUninstall.
@@ -68,6 +60,41 @@ begin
   end;
 end;
 
+// The executable owns the recovery record and restores individual values.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('contextmenu') then
+  begin
+    if not Exec(ExpandConstant('{app}\fyler.exe'), '--register-explorer',
+        '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    begin
+      Log('fyler: could not register Explorer integration; see explorer-integration\last-error.txt');
+      if not WizardSilent then
+        MsgBox('Explorer integration could not be enabled. See Local AppData\fyler\explorer-integration.', mbError, MB_OK);
+    end;
+  end;
+end;
+
+function RestoreExplorerRegistration: Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := True;
+  if FileExists(ExpandConstant('{localappdata}\fyler\explorer-integration\explorer-registration.json')) then
+  begin
+    Result := Exec(ExpandConstant('{app}\fyler.exe'), '--restore-explorer',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+    if not Result then
+    begin
+      Log('fyler: Explorer restoration needs attention; keeping the executable and recovery record');
+      if not UninstallSilent then
+        MsgBox('Explorer integration could not be restored. fyler and its recovery record have been kept. See Local AppData\fyler\explorer-integration.', mbError, MB_OK);
+    end;
+  end;
+end;
+
 // Decide once, at uninstall start, whether user data should be deleted.
 // The default is always to delete (opt-out).
 //   - /KEEPDATA keeps data without prompting (argument takes precedence).
@@ -76,7 +103,9 @@ end;
 //     with the first button (Yes) as the default.
 function InitializeUninstall: Boolean;
 begin
-  Result := True;
+  Result := RestoreExplorerRegistration;
+  if not Result then
+    Exit;
   if HasKeepDataParam then
   begin
     DeleteUserData := False;

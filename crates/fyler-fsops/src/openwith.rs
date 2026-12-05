@@ -79,11 +79,11 @@ fn wide_path(path: &Path) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-struct Apartment;
+pub(crate) struct Apartment;
 
 #[cfg(windows)]
 impl Apartment {
-    fn new() -> anyhow::Result<Self> {
+    pub(crate) fn new() -> anyhow::Result<Self> {
         unsafe { windows::Win32::System::Ole::OleInitialize(None) }?;
         Ok(Self)
     }
@@ -97,11 +97,11 @@ impl Drop for Apartment {
 }
 
 #[cfg(windows)]
-struct ItemId(*mut windows::Win32::UI::Shell::Common::ITEMIDLIST);
+pub(crate) struct ItemId(pub(crate) *mut windows::Win32::UI::Shell::Common::ITEMIDLIST);
 
 #[cfg(windows)]
 impl ItemId {
-    fn parse(path: &Path) -> anyhow::Result<Self> {
+    pub(crate) fn parse(path: &Path) -> anyhow::Result<Self> {
         use windows::Win32::UI::Shell::SHParseDisplayName;
         use windows::core::PCWSTR;
 

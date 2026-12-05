@@ -85,3 +85,146 @@ mod tests {
         assert_eq!(for_display_name("LICENSE", false), FILE);
     }
 }
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use fyler_core::shell_menu::{SHELL_ICON_EDGE, ShellIcon};
+
+const CACHE_AGE: Duration = Duration::from_secs(300);
+const RETRY_AGE: Duration = Duration::from_secs(20);
+const MAX_CACHED: usize = 128;
+const MAX_REQUESTS: usize = 8;
+
+#[derive(Clone)]
+struct CachedIcon {
+    texture: Option<egui::TextureHandle>,
+    expires: Instant,
+}
+
+#[derive(Clone, Default)]
+struct NativeIcons {
+    entries: HashMap<ShellIcon, CachedIcon>,
+    requests: Vec<ShellIcon>,
+}
+
+fn icons<T>(ctx: &egui::Context, callback: impl FnOnce(&mut NativeIcons) -> T) -> T {
+    ctx.data_mut(|data| callback(data.get_temp_mut_or_default(egui::Id::new("fyler-native-icons"))))
+}
+
+pub(crate) fn native_texture(
+    ctx: &egui::Context,
+    display: &str,
+    expanded: bool,
+) -> Option<egui::TextureId> {
+    let (name, is_dir) = grammar::split_dir_suffix(display);
+    let key = if is_dir {
+        ShellIcon::Folder { expanded }
+    } else {
+        let extension = Path::new(name)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .filter(|extension| {
+                extension.len() <= 32
+                    && extension
+                        .chars()
+                        .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+            })
+            .unwrap_or_default()
+            .to_lowercase();
+        ShellIcon::FileType(extension)
+    };
+    let now = Instant::now();
+    icons(ctx, |cache| {
+        if let Some(entry) = cache.entries.get(&key).filter(|entry| entry.expires > now) {
+            return entry.texture.as_ref().map(egui::TextureHandle::id);
+        }
+        cache.entries.retain(|_, entry| entry.expires > now);
+        if cache.entries.len() < MAX_CACHED && cache.requests.len() < MAX_REQUESTS {
+            cache.requests.push(key.clone());
+            cache.entries.insert(
+                key,
+                CachedIcon {
+                    texture: None,
+                    expires: now + RETRY_AGE,
+                },
+            );
+        }
+        None
+    })
+}
+
+pub(crate) fn take_requests(ctx: &egui::Context) -> Vec<ShellIcon> {
+    if cfg!(windows) {
+        icons(ctx, |cache| std::mem::take(&mut cache.requests))
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn receive(ctx: &egui::Context, key: ShellIcon, rgba: Option<&[u8]>) {
+    let texture = rgba
+        .filter(|rgba| rgba.len() == SHELL_ICON_EDGE.pow(2) * 4)
+        .map(|rgba| {
+            let image = egui::ColorImage::from_rgba_unmultiplied([SHELL_ICON_EDGE; 2], rgba);
+            ctx.load_texture("Windows Shell icon", image, egui::TextureOptions::LINEAR)
+        });
+    let expires = Instant::now()
+        + if texture.is_some() {
+            CACHE_AGE
+        } else {
+            RETRY_AGE
+        };
+    icons(ctx, |cache| {
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            *entry = CachedIcon { texture, expires };
+        }
+    });
+}
+
+pub(crate) fn draw_native(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    texture: Option<egui::TextureId>,
+    directory: bool,
+    expanded: bool,
+) {
+    if let Some(texture) = texture {
+        painter.image(
+            texture,
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        return;
+    }
+    let rect = rect.shrink(2.0);
+    let color = if directory {
+        crate::theme::BLUE
+    } else {
+        crate::theme::TEXT_MUTED
+    };
+    if directory {
+        let top = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * 0.55, 4.0));
+        painter.rect_filled(top, 1.0, color);
+        let body =
+            egui::Rect::from_min_max(rect.left_top() + egui::vec2(0.0, 3.0), rect.right_bottom());
+        if expanded {
+            painter.rect_stroke(
+                body,
+                1.0,
+                egui::Stroke::new(1.0, color),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            painter.rect_filled(body, 1.0, color);
+        }
+    } else {
+        painter.rect_stroke(
+            rect.shrink2(egui::vec2(1.5, 0.0)),
+            1.0,
+            egui::Stroke::new(1.0, color),
+            egui::StrokeKind::Inside,
+        );
+    }
+}

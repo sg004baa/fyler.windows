@@ -19,6 +19,8 @@ pub mod dirsize;
 pub mod display;
 pub mod drag;
 pub mod drives;
+#[cfg(windows)]
+pub mod explorer_registry;
 pub mod extract;
 pub mod gitstatus;
 #[cfg(windows)]
@@ -35,6 +37,8 @@ pub mod preflight;
 pub mod privilege;
 pub mod recycle;
 pub mod scan;
+pub mod shell_icon;
+pub mod shell_menu;
 pub mod shortcut;
 pub mod terminal;
 pub mod undo;

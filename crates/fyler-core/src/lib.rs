@@ -21,6 +21,7 @@ pub mod options;
 pub mod pane;
 pub mod scanwarn;
 pub mod search;
+pub mod shell_menu;
 pub mod undo;
 
 pub mod path;

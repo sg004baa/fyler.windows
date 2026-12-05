@@ -90,6 +90,23 @@ impl UndoJournal {
         self.write_transaction(transaction, JournalState::Committed)
     }
 
+    pub(crate) fn commit_for_root(
+        &self,
+        transaction: &UndoTransaction,
+        owner: &Path,
+    ) -> anyhow::Result<()> {
+        if owner != transaction.root {
+            let path = self
+                .transaction_dir(&transaction.id)
+                .join("visible-from.json");
+            let bytes = serde_json::to_vec(owner)?;
+            let mut file = fs::File::create(path)?;
+            std::io::Write::write_all(&mut file, &bytes)?;
+            file.sync_all()?;
+        }
+        self.commit(transaction)
+    }
+
     pub(crate) fn checkpoint(&self, transaction: &UndoTransaction) -> anyhow::Result<()> {
         self.write_transaction(transaction, JournalState::Preparing)
     }
@@ -156,11 +173,18 @@ impl UndoJournal {
             }
             let dir = entry.path();
             let (state, transaction) = read_transaction(&dir)?;
-            if state != JournalState::Committed
-                || transaction.root != root
-                || transaction.steps.is_empty()
-            {
+            if state != JournalState::Committed || transaction.steps.is_empty() {
                 continue;
+            }
+            if transaction.root != root {
+                let visible_from = match fs::read(dir.join("visible-from.json")) {
+                    Ok(bytes) => serde_json::from_slice::<PathBuf>(&bytes).ok(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error.into()),
+                };
+                if visible_from.as_deref() != Some(root) {
+                    continue;
+                }
             }
             let order = (
                 fs::metadata(dir.join(MANIFEST_FILE))?.modified()?,
@@ -1164,12 +1188,19 @@ mod tests {
             Some(&mut recorder),
         );
         assert!(apply.all_succeeded());
-        journal.commit(&recorder.into_transaction()).unwrap();
+        let owner = root.join("destination-pane");
+        journal
+            .commit_for_root(&recorder.into_transaction(), &owner)
+            .unwrap();
         drop(journal);
 
         let journal = UndoJournal::at_dir(undo);
         assert!(journal.scan_on_startup().unwrap().is_empty());
-        let transaction = journal.latest_for_root(&root).unwrap().unwrap();
+        let transaction = journal.latest_for_root(&owner).unwrap().unwrap();
+        assert_eq!(
+            journal.latest_for_root(&root).unwrap().as_ref(),
+            Some(&transaction)
+        );
         let _lock = journal.begin_undo(&transaction).unwrap();
         let undo = fyler_fsops::apply_undo_cancellable(&transaction, &cancel, &mut |_| {});
         assert!(undo.all_succeeded());

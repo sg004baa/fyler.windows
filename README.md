@@ -31,6 +31,12 @@ Scoop 版は portable zip をそのまま展開したものです(Neovim 同梱)
 
 アンインストールは Windows の「インストールされているアプリ」から行えます。既定では設定や undo データなどのユーザーデータ(`%APPDATA%\fyler`, `%LOCALAPPDATA%\fyler`)も削除されます。対話アンインストール時は削除確認ダイアログが表示されます(既定は「はい」)。サイレントアンインストール(`/VERYSILENT` 等)ではダイアログは出ず既定で削除されますが、コマンドラインに `/KEEPDATA` を付けた場合はユーザーデータを保持します。確認ダイアログで「はい」を選んだ場合や `/KEEPDATA` を付けなかった場合、これらのフォルダーは自動的に削除されます。
 
+### Explorer 連携
+
+インストーラーの「Open in fyler」タスク、または `fyler.exe --register-explorer` で、現在のユーザーのフォルダー、フォルダー背景、ドライブのコンテキストメニューに「Open in fyler」を追加します。Windows 11 では「その他のオプションを表示」の中に出ることがあります。この登録の対象はパスを持つ項目で、既定の起動先と Win+E は従来の設定を使います。
+
+`fyler.exe --restore-explorer` は登録前の値を復元し、登録後に他のアプリが変更した値を保持します。復元できない場合は `%LOCALAPPDATA%\fyler\explorer-integration` に復元記録とエラーを保持します。`fyler.exe --explorer-status` は状態を標準出力に返します。
+
 ## 起動
 
 - スタートメニューから `fyler` を起動

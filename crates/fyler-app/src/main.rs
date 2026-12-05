@@ -9,6 +9,8 @@
 mod config;
 mod dirty_checkpoint;
 mod drag_flow;
+#[cfg(any(windows, test))]
+mod explorer_registration;
 mod extract_flow;
 mod feedback;
 #[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
@@ -24,6 +26,7 @@ pub mod save_flow;
 mod save_host;
 mod save_recovery;
 mod session;
+mod shell_history;
 mod shell_host;
 mod transfer_approval;
 mod transfer_flow;
@@ -88,6 +91,7 @@ enum AppEvent {
         pane_id: PaneId,
         paths: BTreeSet<PathBuf>,
         result: Result<(), String>,
+        history_error: Option<String>,
     },
     ExternalChange(PaneId, ExternalChange),
     WatchDegraded(PaneId, String),
@@ -165,6 +169,25 @@ enum AppEvent {
         kind: TreeRowClickKind,
     },
     /// ツリーのcontext menu項目実行要求。
+    ManagedTransferReceipt(PaneId, transfer_approval::Receipt),
+    ShellIconRequest(fyler_core::shell_menu::ShellIcon),
+    TreeShellQuery {
+        pane_id: PaneId,
+        line: usize,
+        request: u64,
+    },
+    TreeShellLoaded {
+        pane_id: PaneId,
+        request: u64,
+        path: PathBuf,
+        snapshot: Option<shell_host::MenuSnapshot>,
+    },
+    TreeShellInvoke {
+        pane_id: PaneId,
+        line: usize,
+        request: u64,
+        index: usize,
+    },
     TreeContextAction {
         pane_id: PaneId,
         line: usize,
@@ -182,6 +205,7 @@ enum AppEvent {
         pane_id: PaneId,
         outcome: DragOutcome,
         existing: Vec<PathBuf>,
+        cleanup: transfer_approval::ManagedTransfer,
         /// `perform_drag`自体の失敗(OleInitialize等)。発生時のみSome。
         /// outcomeはCancelled扱いだが、silent fallbackにしないためユーザーへ表示する。
         error: Option<String>,
@@ -280,6 +304,12 @@ fn default_root() -> anyhow::Result<PathBuf> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(argument) = std::env::args_os().nth(1)
+        && let Some(code) = argument.to_str().and_then(explorer_registration::command)
+    {
+        std::process::exit(code);
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(shell_host::ARGUMENT)) {
         if let Err(error) = shell_host::run() {
             eprintln!("fyler Shell dialog: {error:#}");

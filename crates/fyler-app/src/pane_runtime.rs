@@ -993,6 +993,27 @@ pub(super) fn run() -> anyhow::Result<()> {
                         line,
                         kind,
                     },
+                    GuiAction::ShellIconRequest(key) => AppEvent::ShellIconRequest(key),
+                    GuiAction::TreeShellQuery {
+                        pane_id,
+                        line,
+                        request,
+                    } => AppEvent::TreeShellQuery {
+                        pane_id,
+                        line,
+                        request,
+                    },
+                    GuiAction::TreeShellInvoke {
+                        pane_id,
+                        line,
+                        request,
+                        index,
+                    } => AppEvent::TreeShellInvoke {
+                        pane_id,
+                        line,
+                        request,
+                        index,
+                    },
                     GuiAction::TreeContextAction {
                         pane_id,
                         line,
@@ -1079,7 +1100,20 @@ pub(super) fn run() -> anyhow::Result<()> {
                 .and_then(|dir| super::dirty_checkpoint::Store::open(dir.join("edit-checkpoints")));
             let mut checkpoint_ticks = HashMap::<PaneId, (PathBuf, u64)>::new();
             let mut save_before_close = VecDeque::new();
+            let (icon_tx, icon_rx) = mpsc::sync_channel(64);
+            let icon_events = gui_event_tx.clone();
+            let _ = thread::Builder::new().name("fyler-shell-icons".into()).spawn(move || {
+                while let Ok(key) = icon_rx.recv() {
+                    let rgba = shell_host::render_icon(&key).ok();
+                    if icon_events.send(GuiEvent::ShellIcon { key, rgba }).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut drag_cleanup = None;
             let mut shell_dialogs = BTreeSet::new();
+            let mut shell_queries = HashMap::new();
+            let mut shell_menus = HashMap::new();
             let mut pending_shortcut: Option<(PaneId, PathBuf, PathBuf)> = None;
 
             for (pane_id, pane) in &mut panes {
@@ -1512,6 +1546,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         pane_id,
                         outcome,
                         existing,
+                        cleanup,
                         error,
                     } => {
                         if let Some(error) = error
@@ -1527,6 +1562,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                         match drag_out.on_outcome(pane_id, outcome, existing) {
                         DragOutFlowResult::NeedsCleanupConfirm { pane_id, remaining } => {
+                            drag_cleanup = Some(cleanup);
                             dialog_owner = Some(pane_id);
                             if gui_event_tx
                                 .send(GuiEvent::ShowDragCleanupConfirm { paths: remaining })
@@ -1547,6 +1583,14 @@ pub(super) fn run() -> anyhow::Result<()> {
                             if let Err(error) = session.save_controller.reconcile_after_transfer()
                             {
                                 errors.push(format!("pane {pane_id}: {error:#}"));
+                            }
+                            if !session.save_controller.is_offline() {
+                                let _ = session.engine.send(EditorCommand::SetModifiable(true));
+                            }
+                            if send_view_state(
+                                &gui_event_tx, pane_id, &mut session.save_controller, &session.computed_dir_sizes,
+                            ).is_err() {
+                                return;
                             }
                         }
                         if !errors.is_empty()
@@ -1785,9 +1829,12 @@ pub(super) fn run() -> anyhow::Result<()> {
                             );
                             let events = event_tx.clone();
                             thread::Builder::new().name("fyler-shell-dialog".into()).spawn(move || {
-                                let result = shell_host::show(dialog, &paths).map_err(|error| format!("{error:#}"));
+                                let (result, history_error) = super::shell_history::record(
+                                    dialog.argument(), &paths, || shell_host::show(dialog, &paths),
+                                );
                                 let _ = events.send(AppEvent::ShellDialogFinished {
-                                    pane_id, paths: paths.into_iter().collect(), result,
+                                    pane_id, paths: paths.into_iter().collect(),
+                                    result: result.map_err(|error| format!("{error:#}")), history_error,
                                 });
                             })?;
                             Ok(())
@@ -1801,11 +1848,17 @@ pub(super) fn run() -> anyhow::Result<()> {
                             }
                         }
                     }
-                    AppEvent::ShellDialogFinished { pane_id, paths, result } => {
+                    AppEvent::ShellDialogFinished { pane_id, paths, result, history_error } => {
                         shell_dialogs.remove(&pane_id);
                         if panes.contains_key(&pane_id)
                             && let Err(error) = result
                             && send_gui_message(&gui_event_tx, pane_id, MessageKind::Error, error).is_err()
+                        {
+                            return;
+                        }
+                        if panes.contains_key(&pane_id)
+                            && let Some(error) = history_error
+                            && send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn, error).is_err()
                         {
                             return;
                         }
@@ -3166,6 +3219,82 @@ pub(super) fn run() -> anyhow::Result<()> {
                             }
                         }
                     }
+                    AppEvent::ShellIconRequest(key) => {
+                        if let Err(mpsc::TrySendError::Full(key) | mpsc::TrySendError::Disconnected(key)) = icon_tx.try_send(key) {
+                            let _ = gui_event_tx.send(GuiEvent::ShellIcon { key, rgba: None });
+                        }
+                    }
+                    AppEvent::TreeShellQuery { pane_id, line, request } => {
+                        shell_menus.remove(&pane_id);
+                        if shell_queries.contains_key(&pane_id) {
+                            continue;
+                        }
+                        let Some(pane) = panes.get(&pane_id) else { continue; };
+                        let Ok(mut paths) = shell_dialog_targets(pane, Dialog::Properties, line, line) else { continue; };
+                        let path = paths.pop().expect("one resolved row");
+                        let events = event_tx.clone();
+                        if thread::Builder::new().name("fyler-shell-menu".into()).spawn(move || {
+                            let snapshot = shell_host::list_menu(&path).ok();
+                            let _ = events.send(AppEvent::TreeShellLoaded { pane_id, request, path, snapshot });
+                        }).is_ok() {
+                            shell_queries.insert(pane_id, request);
+                        }
+                    }
+                    AppEvent::TreeShellLoaded { pane_id, request, path, snapshot } => {
+                        if shell_queries.remove(&pane_id) != Some(request) || !panes.contains_key(&pane_id) {
+                            continue;
+                        }
+                        let entries = snapshot.as_ref().map(|menu| menu.entries.clone()).unwrap_or_default();
+                        if let Some(snapshot) = snapshot {
+                            shell_menus.insert(pane_id, (request, path, snapshot));
+                        }
+                        if gui_event_tx.send(GuiEvent::TreeShellMenu { pane_id, request, entries }).is_err() {
+                            return;
+                        }
+                    }
+                    AppEvent::TreeShellInvoke { pane_id, line, request, index } => {
+                        let Some((owner, path, menu)) = shell_menus.remove(&pane_id) else { continue; };
+                        let Some(pane) = panes.get(&pane_id) else { continue; };
+                        let Some(item) = menu.entries.get(index).cloned().filter(|item| item.enabled) else {
+                            continue;
+                        };
+                        let busy = shell_dialogs.contains(&pane_id) || dialog_owner.is_some()
+                            || apply_owner.is_some() || loader_owner.is_some()
+                            || transfer.is_awaiting() || transfer.is_running()
+                            || import.is_awaiting() || import.is_running()
+                            || extract.is_awaiting() || extract.is_running() || drag_out.is_busy();
+                        let result = (|| -> anyhow::Result<()> {
+                            anyhow::ensure!(!busy && owner == request, "The Windows Shell menu is no longer current");
+                            let targets = shell_dialog_targets(pane, Dialog::Properties, line, line)?;
+                            anyhow::ensure!(targets.as_slice() == std::slice::from_ref(&path),
+                                "The selected row changed after the Windows Shell menu opened");
+                            anyhow::ensure!(
+                                !panes.values().any(|other| other.id != pane_id && other.engine.snapshot().dirty
+                                    && (path.starts_with(&other.root) || other.root.starts_with(&path))),
+                                "Save or discard edits in the related pane before running a Windows action"
+                            );
+                            let events = event_tx.clone();
+                            thread::Builder::new().name("fyler-shell-action".into()).spawn(move || {
+                                let (result, history_error) = super::shell_history::record(
+                                    &item.verb, std::slice::from_ref(&path),
+                                    || shell_host::invoke_menu(&path, &menu.identity, &item),
+                                );
+                                let _ = events.send(AppEvent::ShellDialogFinished {
+                                    pane_id, paths: BTreeSet::from([path]),
+                                    result: result.map_err(|error| format!("{error:#}")), history_error,
+                                });
+                            })?;
+                            Ok(())
+                        })();
+                        match result {
+                            Ok(()) => { shell_dialogs.insert(pane_id); }
+                            Err(error) => {
+                                if send_gui_message(&gui_event_tx, pane_id, MessageKind::Error, format!("{error:#}")).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     AppEvent::TreeContextAction {
                         pane_id,
                         line,
@@ -3464,6 +3593,23 @@ pub(super) fn run() -> anyhow::Result<()> {
                             }
                             continue;
                         }
+                        if choice == ConfirmChoice::Approve
+                            && (transfer.is_awaiting() || import.is_awaiting())
+                            && (save_host_recovery.is_some() || !pending_recovery.is_empty())
+                        {
+                            if transfer.is_awaiting() {
+                                transfer.on_choice(ConfirmChoice::Cancel);
+                            } else {
+                                import.on_choice(ConfirmChoice::Cancel);
+                            }
+                            if gui_event_tx.send(GuiEvent::CloseDialog).is_err()
+                                || send_gui_message(&gui_event_tx, active, MessageKind::Error,
+                                    "Review the outstanding recovery record before transferring files").is_err()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
                         if transfer.is_awaiting() || transfer.is_running() {
                             match transfer.on_choice(choice) {
                                 TransferFlowResult::StartApply {
@@ -3496,17 +3642,23 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     let spawn_result = thread::Builder::new()
                                         .name("fyler-transfer".to_owned())
                                         .spawn(move || {
-                                            let report = fyler_fsops::apply::apply_transfer_plan_guarded(
-                                                &worker_plan,
-                                                &overwrites,
-                                                &cancel,
-                                                &mut |progress| {
-                                                    let _ = worker_event_tx.send(
-                                                        AppEvent::TransferProgress(progress),
-                                                    );
-                                                },
-                                                |index| approval.verify(index),
-                                            );
+                                            let report = if let Some(managed) = approval.managed {
+                                                let (report, receipt) = managed.apply(&worker_plan.ops, &cancel, |progress| {
+                                                    worker_event_tx.send(AppEvent::TransferProgress(progress)).is_ok()
+                                                });
+                                                if let Some(receipt) = receipt {
+                                                    let _ = worker_event_tx.send(AppEvent::ManagedTransferReceipt(target, receipt));
+                                                }
+                                                report
+                                            } else {
+                                                fyler_fsops::apply::apply_transfer_plan_guarded(
+                                                    &worker_plan, &overwrites, &cancel,
+                                                    &mut |progress| {
+                                                        let _ = worker_event_tx.send(AppEvent::TransferProgress(progress));
+                                                    },
+                                                    |index| approval.verify(index),
+                                                )
+                                            };
                                             let permission_denied = report.permission_denied;
                                             let _ = worker_event_tx
                                                 .send(AppEvent::TransferFinished(report));
@@ -3586,17 +3738,23 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     let spawn_result = thread::Builder::new()
                                         .name("fyler-import".to_owned())
                                         .spawn(move || {
-                                            let report = fyler_fsops::apply::apply_import_plan_guarded(
-                                                &worker_plan,
-                                                &overwrites,
-                                                &cancel,
-                                                &mut |progress| {
-                                                    let _ = worker_event_tx.send(
-                                                        AppEvent::ImportProgress(progress),
-                                                    );
-                                                },
-                                                |index| approval.verify(index),
-                                            );
+                                            let report = if let Some(managed) = approval.managed {
+                                                let (report, receipt) = managed.apply(&worker_plan.ops, &cancel, |progress| {
+                                                    worker_event_tx.send(AppEvent::ImportProgress(progress)).is_ok()
+                                                });
+                                                if let Some(receipt) = receipt {
+                                                    let _ = worker_event_tx.send(AppEvent::ManagedTransferReceipt(pane, receipt));
+                                                }
+                                                report
+                                            } else {
+                                                fyler_fsops::apply::apply_import_plan_guarded(
+                                                    &worker_plan, &overwrites, &cancel,
+                                                    &mut |progress| {
+                                                        let _ = worker_event_tx.send(AppEvent::ImportProgress(progress));
+                                                    },
+                                                    |index| approval.verify(index),
+                                                )
+                                            };
                                             let permission_denied = report.permission_denied;
                                             let _ = worker_event_tx
                                                 .send(AppEvent::ImportFinished(report));
@@ -3737,45 +3895,55 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     if gui_event_tx.send(GuiEvent::CloseDialog).is_err() {
                                         return;
                                     }
+                                    let cleanup = drag_cleanup.take();
+                                    let session = panes.get(&pane_id);
+                                    let blocked = cleanup.is_none() || save_host_recovery.is_some()
+                                        || !pending_recovery.is_empty() || session.is_none_or(|session| {
+                                            session.engine.snapshot().dirty || session.crashed
+                                                || session.save_controller.is_offline()
+                                        });
+                                    if blocked {
+                                        drag_out.finish_cleanup(pane_id);
+                                        if send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
+                                            "The source or recovery state changed. Dragged files were left in place.").is_err() {
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                    discard_all_undo_slots(&mut panes, journal.as_ref());
+                                    if let Some(session) = panes.get(&pane_id) {
+                                        let _ = session.engine.send(EditorCommand::SetModifiable(false));
+                                    }
+                                    let cleanup = cleanup.expect("approved drag cleanup");
                                     let cleanup_event_tx = event_tx.clone();
-                                    // ごみ箱I/Oは再帰深度が読めないため既定stackを維持する。
                                     let spawn_result = thread::Builder::new()
                                         .name("fyler-drag-cleanup".to_owned())
                                         .spawn(move || {
-                                            let mut errors = Vec::new();
-                                            for path in &remaining {
-                                                if let Err(error) =
-                                                    fyler_fsops::recycle::delete_to_recycle_bin(
-                                                        path,
-                                                    )
-                                                {
-                                                    errors.push(format!(
-                                                        "{}: {error:#}",
-                                                        path.display()
-                                                    ));
-                                                }
+                                            let (report, receipt) = cleanup.apply_cleanup(&remaining);
+                                            if let Some(receipt) = receipt {
+                                                let _ = cleanup_event_tx.send(AppEvent::ManagedTransferReceipt(pane_id, receipt));
                                             }
+                                            let errors = report.results.into_iter().filter_map(|result| {
+                                                match result.outcome {
+                                                    OpOutcome::Success => None,
+                                                    OpOutcome::Failed { error, .. } => Some(error),
+                                                    OpOutcome::Skipped { reason } => Some(reason),
+                                                }
+                                            }).collect();
                                             let _ = cleanup_event_tx.send(
-                                                AppEvent::TreeDragCleanupFinished {
-                                                    pane_id,
-                                                    errors,
-                                                },
+                                                AppEvent::TreeDragCleanupFinished { pane_id, errors },
                                             );
                                         });
                                     if spawn_result.is_err()
-                                        && event_tx
-                                            .send(AppEvent::TreeDragCleanupFinished {
-                                                pane_id,
-                                                errors: vec![
-                                                    "Failed to start cleanup worker".to_owned(),
-                                                ],
-                                            })
-                                            .is_err()
+                                        && event_tx.send(AppEvent::TreeDragCleanupFinished {
+                                            pane_id, errors: vec!["Failed to start cleanup worker".to_owned()],
+                                        }).is_err()
                                     {
                                         return;
                                     }
                                 }
                                 CleanupChoiceResult::Cancelled { pane_id } => {
+                                    drag_cleanup = None;
                                     dialog_owner = None;
                                     if gui_event_tx.send(GuiEvent::CloseDialog).is_err() {
                                         return;
@@ -4477,6 +4645,33 @@ pub(super) fn run() -> anyhow::Result<()> {
                             && gui_event_tx
                                 .send(GuiEvent::TransferProgress(progress))
                                 .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    AppEvent::ManagedTransferReceipt(pane_id, receipt) => {
+                        use super::transfer_approval::Receipt;
+                        match receipt {
+                            Receipt::RecoveryRequired(reason) => save_host_recovery = Some(reason),
+                            Receipt::Applied(transaction) => {
+                                let owner_root = panes.get(&pane_id)
+                                    .map_or(transaction.root.as_path(), |pane| pane.root.as_path());
+                                let result = journal.as_ref().context("Undo journal is unavailable")
+                                    .and_then(|journal| journal.commit_for_root(&transaction, owner_root));
+                                match result {
+                                    Ok(()) => {
+                                        if let Some(pane) = panes.get_mut(&pane_id) {
+                                            pane.undo_slot = (!transaction.steps.is_empty()).then_some(transaction);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        save_host_recovery = Some(format!("Transfer receipt could not be finalized: {error:#}"));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(reason) = &save_host_recovery
+                            && send_gui_message(&gui_event_tx, pane_id, MessageKind::Error, reason.clone()).is_err()
                         {
                             return;
                         }
@@ -5814,7 +6009,7 @@ fn handle_tree_drag_out(
     };
     let root = session.root.clone();
     let paths: Vec<PathBuf> = selected
-        .into_iter()
+        .iter()
         .map(|(path, _)| path.to_fs_path(&root))
         .collect();
     if paths.is_empty() {
@@ -5827,6 +6022,13 @@ fn handle_tree_drag_out(
     let spawn_result = thread::Builder::new()
         .name("fyler-drag-out".to_owned())
         .spawn(move || {
+            let cleanup = super::transfer_approval::ManagedTransfer::cleanup(
+                &root,
+                &selected
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .collect::<Vec<_>>(),
+            );
             let (outcome, error) = match fyler_fsops::drag::perform_drag(&paths) {
                 Ok(outcome) => (outcome, None),
                 // 失敗もdrag不成立としてbusyは解除するが、silent fallbackに
@@ -5838,6 +6040,7 @@ fn handle_tree_drag_out(
                 pane_id,
                 outcome,
                 existing,
+                cleanup,
                 error,
             });
         });

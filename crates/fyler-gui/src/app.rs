@@ -138,6 +138,18 @@ pub enum GuiAction {
         kind: TreeRowClickKind,
     },
     /// ツリーのcontext menu項目実行を要求する。
+    ShellIconRequest(fyler_core::shell_menu::ShellIcon),
+    TreeShellQuery {
+        pane_id: PaneId,
+        line: usize,
+        request: u64,
+    },
+    TreeShellInvoke {
+        pane_id: PaneId,
+        line: usize,
+        request: u64,
+        index: usize,
+    },
     TreeContextAction {
         pane_id: PaneId,
         line: usize,
@@ -282,6 +294,15 @@ pub enum GuiEvent {
     },
     /// 指定された表示用パスをクリップボードへコピーする。
     CopyPath(String),
+    ShellIcon {
+        key: fyler_core::shell_menu::ShellIcon,
+        rgba: Option<Vec<u8>>,
+    },
+    TreeShellMenu {
+        pane_id: PaneId,
+        request: u64,
+        entries: Vec<fyler_core::shell_menu::ShellMenuEntry>,
+    },
     /// 保存planと実行前に確認すべき警告を表示する。
     ShowPlan {
         plan: OperationPlan,
@@ -454,6 +475,8 @@ enum DialogState {
     TreeContext {
         pane_id: PaneId,
         line: usize,
+        request: u64,
+        windows: Vec<fyler_core::shell_menu::ShellMenuEntry>,
         /// 表示位置(右clickのscreen座標)。
         pos: egui::Pos2,
         has_id: bool,
@@ -602,6 +625,7 @@ pub struct FylerApp {
     /// GUI window内で進行中のtree行drag(pane間dragを含む)。
     /// windowの境界を離れたら`GuiAction::TreeDragOut`を送って`None`へ戻す。
     tree_drag: Option<TreeDragSession>,
+    next_shell_request: u64,
     pending_font: Option<Option<PathBuf>>,
     viewport_close_requested: bool,
     close_after_discard: bool,
@@ -699,6 +723,7 @@ impl FylerApp {
             window_geometry: Arc::new(Mutex::new(None)),
             position_correction: None,
             tree_drag: None,
+            next_shell_request: 0,
             pending_font: None,
             viewport_close_requested: false,
             close_after_discard: false,
@@ -710,7 +735,12 @@ impl FylerApp {
         })
     }
 
+    #[cfg(test)]
     fn receive_events(&mut self) {
+        self.receive_events_with_context(&egui::Context::default());
+    }
+
+    fn receive_events_with_context(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.event_rx.try_recv() {
             (self.event_dequeued)();
             match event {
@@ -984,6 +1014,26 @@ impl FylerApp {
                     }
                 }
                 GuiEvent::CopyPath(path) => self.pending_copy = Some(path),
+                GuiEvent::ShellIcon { key, rgba } => {
+                    icon::receive(ctx, key, rgba.as_deref());
+                }
+                GuiEvent::TreeShellMenu {
+                    pane_id,
+                    request,
+                    entries,
+                } => {
+                    if let Some(DialogState::TreeContext {
+                        pane_id: active,
+                        request: current,
+                        windows,
+                        ..
+                    }) = &mut self.dialog
+                        && *active == pane_id
+                        && *current == request
+                    {
+                        *windows = entries;
+                    }
+                }
                 GuiEvent::ShowPlan {
                     plan,
                     warnings,
@@ -1190,7 +1240,7 @@ impl FylerApp {
 
 impl eframe::App for FylerApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.receive_events();
+        self.receive_events_with_context(ctx);
         if let Some(font) = self.pending_font.take() {
             if let Some(path) = font.as_deref()
                 && let Err(error) = fs::read(path)
@@ -1549,9 +1599,20 @@ impl eframe::App for FylerApp {
                         .get(&pane_id)
                         .is_some_and(|pane| pane.engine_error.is_none());
                     let offline = self.panes.get(&pane_id).is_some_and(|pane| pane.offline);
+                    self.next_shell_request = self.next_shell_request.wrapping_add(1);
+                    let request = self.next_shell_request;
+                    if cfg!(windows) && engine_ok && !offline && row.has_id {
+                        let _ = self.action_tx.send(GuiAction::TreeShellQuery {
+                            pane_id,
+                            line: row.line,
+                            request,
+                        });
+                    }
                     self.dialog = Some(DialogState::TreeContext {
                         pane_id,
                         line: row.line,
+                        request,
+                        windows: Vec::new(),
                         pos: row.pos,
                         has_id: row.has_id,
                         is_dir: row.is_dir,
@@ -1629,6 +1690,9 @@ impl eframe::App for FylerApp {
             }
         } else {
             self.ime.set_target(None);
+        }
+        for key in icon::take_requests(ui.ctx()) {
+            let _ = self.action_tx.send(GuiAction::ShellIconRequest(key));
         }
         let dropped_paths: Vec<PathBuf> = ui.ctx().input(|input| {
             input
@@ -1860,6 +1924,8 @@ impl eframe::App for FylerApp {
             Some(DialogState::TreeContext {
                 pane_id,
                 line,
+                request,
+                windows,
                 pos,
                 has_id,
                 is_dir,
@@ -1870,8 +1936,9 @@ impl eframe::App for FylerApp {
                 tree_context_result = Some((
                     *pane_id,
                     *line,
+                    *request,
                     draw_tree_context_menu(
-                        ui, *pos, *has_id, *is_dir, *is_zip, *engine_ok, *offline,
+                        ui, *pos, *has_id, *is_dir, *is_zip, *engine_ok, *offline, windows,
                     ),
                 ));
             }
@@ -1944,7 +2011,7 @@ impl eframe::App for FylerApp {
                 }
             }
         }
-        if let Some((pane_id, line, outcome)) = tree_context_result {
+        if let Some((pane_id, line, request, outcome)) = tree_context_result {
             match outcome {
                 TreeContextOutcome::Chosen(item) => {
                     self.dialog = None;
@@ -1959,6 +2026,21 @@ impl eframe::App for FylerApp {
                     {
                         self.fatal_error =
                             Some("Failed to send context menu action to app".to_owned());
+                    }
+                }
+                TreeContextOutcome::Shell(index) => {
+                    self.dialog = None;
+                    if self
+                        .action_tx
+                        .send(GuiAction::TreeShellInvoke {
+                            pane_id,
+                            line,
+                            request,
+                            index,
+                        })
+                        .is_err()
+                    {
+                        self.fatal_error = Some("Failed to send Windows Shell action".to_owned());
                     }
                 }
                 TreeContextOutcome::Dismissed => {
@@ -3042,6 +3124,7 @@ enum TreeContextOutcome {
     Pending,
     /// 項目がクリックされた。
     Chosen(TreeContextItem),
+    Shell(usize),
     /// outside click / Escapeで閉じられた(項目は選ばれていない)。
     Dismissed,
 }
@@ -3133,6 +3216,7 @@ fn context_item_enabled(
 /// gatingは呼び出し側がクリック時点で確定させた `has_id` / `is_dir` /
 /// `engine_ok` / `offline`(GUIが確実に知っている状態)だけで行う。
 /// dirty・保存中などの権威判定はapp層の最終防衛(rejection helper)に委ねる。
+#[allow(clippy::too_many_arguments)]
 fn draw_tree_context_menu(
     ui: &mut egui::Ui,
     pos: egui::Pos2,
@@ -3141,6 +3225,7 @@ fn draw_tree_context_menu(
     is_zip: bool,
     engine_ok: bool,
     offline: bool,
+    windows: &[fyler_core::shell_menu::ShellMenuEntry],
 ) -> TreeContextOutcome {
     let mut chosen = None;
     let popup = egui::Popup::new(
@@ -3171,9 +3256,24 @@ fn draw_tree_context_menu(
                     ))
                 };
                 if response.clicked() {
-                    chosen = Some(item);
+                    chosen = Some(TreeContextOutcome::Chosen(item));
                 }
             }
+        }
+        if !windows.is_empty() {
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    for (index, action) in windows.iter().enumerate() {
+                        if ui
+                            .add_enabled(action.enabled, egui::Button::new(&action.label))
+                            .clicked()
+                        {
+                            chosen = Some(TreeContextOutcome::Shell(index));
+                        }
+                    }
+                });
         }
     });
 
@@ -3181,7 +3281,7 @@ fn draw_tree_context_menu(
         None => TreeContextOutcome::Dismissed,
         Some(response) => {
             if let Some(item) = chosen {
-                TreeContextOutcome::Chosen(item)
+                item
             } else if response.response.should_close() {
                 TreeContextOutcome::Dismissed
             } else {
@@ -3983,6 +4083,7 @@ mod tests {
                 window_geometry: Arc::new(Mutex::new(None)),
                 position_correction: None,
                 tree_drag: None,
+                next_shell_request: 0,
                 pending_font: None,
                 viewport_close_requested: false,
                 close_after_discard: false,
@@ -4847,6 +4948,7 @@ mod tests {
             window_geometry: Arc::new(Mutex::new(None)),
             position_correction: None,
             tree_drag: None,
+            next_shell_request: 0,
             pending_font: None,
             viewport_close_requested: false,
             close_after_discard: false,

@@ -212,22 +212,25 @@ pub fn draw(
             let indent_px = indent_offset(concealed.depth, INDENT_UNIT_PX);
             let painter = ui.painter().clone();
             let (_, is_dir) = fyler_core::grammar::split_dir_suffix(concealed.display);
-            let icon_color = if is_dir {
-                theme::BLUE
+            let expanded = line_is_expanded_dir(&line.text, collapsed_dirs);
+            let native_texture = if cfg!(windows) {
+                icon::native_texture(ui.ctx(), concealed.display, expanded)
             } else {
-                theme::TEXT_MUTED
+                None
             };
-            let icon_galley = painter.layout_no_wrap(
-                format!(
-                    "{} ",
-                    icon::for_display_name(
-                        concealed.display,
-                        line_is_expanded_dir(&line.text, collapsed_dirs),
-                    )
-                ),
-                icon_font_id.clone(),
-                icon_color,
-            );
+            let fallback = (!cfg!(windows)).then(|| {
+                let color = if is_dir {
+                    theme::BLUE
+                } else {
+                    theme::TEXT_MUTED
+                };
+                let galley = painter.layout_no_wrap(
+                    format!("{} ", icon::for_display_name(concealed.display, expanded)),
+                    icon_font_id.clone(),
+                    color,
+                );
+                (galley, color)
+            });
             let badge = badge_for_line(&line.text, git_badges);
             let badge_galley = painter.layout_no_wrap(
                 badge.map(badge_character).unwrap_or(" ").to_owned(),
@@ -265,7 +268,9 @@ pub fn draw(
                 .unwrap_or_default();
             let size_galley =
                 painter.layout_no_wrap(size_text, egui::FontId::monospace(11.0), theme::TEXT_MUTED);
-            let icon_width = icon_galley.size().x;
+            let icon_width = fallback
+                .as_ref()
+                .map_or(22.0, |(galley, _)| galley.size().x);
             let text_width = text_galley.size().x;
             let text_offset = TREE_LEFT_PADDING + indent_px + icon_width;
             let width = ui.available_width().max(
@@ -389,12 +394,17 @@ pub fn draw(
                     text_width,
                 );
             }
-            let icon_y = rect.center().y - icon_galley.size().y / 2.0;
-            painter.galley(
-                egui::pos2(rect.left() + TREE_LEFT_PADDING + indent_px, icon_y),
-                icon_galley,
-                icon_color,
-            );
+            let icon_left = rect.left() + TREE_LEFT_PADDING + indent_px;
+            if let Some((galley, color)) = fallback {
+                let icon_y = rect.center().y - galley.size().y / 2.0;
+                painter.galley(egui::pos2(icon_left, icon_y), galley, color);
+            } else {
+                let icon_rect = egui::Rect::from_min_size(
+                    egui::pos2(icon_left, rect.center().y - 8.0),
+                    egui::vec2(16.0, 16.0),
+                );
+                icon::draw_native(&painter, icon_rect, native_texture, is_dir, expanded);
+            }
             let text_y = rect.center().y - text_galley.size().y / 2.0;
             painter.galley(
                 egui::pos2(rect.left() + text_offset, text_y),
