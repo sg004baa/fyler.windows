@@ -534,7 +534,11 @@ fn step_table(step: &UndoStep) -> anyhow::Result<Option<toml::Table>> {
             table.insert("post".to_owned(), toml::Value::Table(post));
             table.insert("case_only".to_owned(), toml::Value::Boolean(*case_only));
         }
-        UndoStep::RestoreDeleted { path, backup } => {
+        UndoStep::RestoreDeleted {
+            path,
+            backup,
+            recycled_from,
+        } => {
             let Some(path) = path_string_opt(path) else {
                 return Ok(None);
             };
@@ -543,6 +547,12 @@ fn step_table(step: &UndoStep) -> anyhow::Result<Option<toml::Table>> {
                 toml::Value::String("restore_deleted".to_owned()),
             );
             table.insert("path".to_owned(), toml::Value::String(path));
+            if let Some(staged) = recycled_from {
+                let Some(staged) = path_string_opt(staged) else {
+                    return Ok(None);
+                };
+                table.insert("recycled_from".to_owned(), toml::Value::String(staged));
+            }
             table.insert(
                 "backup".to_owned(),
                 toml::Value::Table(backup_table(backup)),
@@ -687,8 +697,17 @@ fn read_transaction(transaction_dir: &Path) -> anyhow::Result<(JournalState, Und
                 UndoStep::MoveBack { from, to, .. } => within_root(from) && within_root(to),
                 UndoStep::RemoveCreated { path, .. } | UndoStep::RemoveCopied { path, .. } =>
                     within_root(path),
-                UndoStep::RestoreDeleted { path, .. }
-                | UndoStep::RestoreOverwritten { path, .. } =>
+                UndoStep::RestoreDeleted {
+                    path,
+                    recycled_from,
+                    ..
+                } =>
+                    within_root(path)
+                        && backup_dir.is_some()
+                        && recycled_from
+                            .as_ref()
+                            .is_none_or(|staged| within_root(staged)),
+                UndoStep::RestoreOverwritten { path, .. } =>
                     within_root(path) && backup_dir.is_some(),
             }),
         "Undo record contains paths outside its recorded scope"
@@ -743,6 +762,7 @@ fn parse_step(value: &toml::Value) -> anyhow::Result<UndoStep> {
         "restore_deleted" => Ok(UndoStep::RestoreDeleted {
             path: PathBuf::from(string_field(table, "path")?),
             backup: parse_backup(table_field(table, "backup")?)?,
+            recycled_from: optional_string_field(table, "recycled_from")?.map(PathBuf::from),
         }),
         "restore_overwritten" => Ok(UndoStep::RestoreOverwritten {
             path: PathBuf::from(string_field(table, "path")?),
@@ -994,6 +1014,7 @@ mod tests {
                 UndoStep::RestoreDeleted {
                     path: root.join("deleted.txt"),
                     backup: backup(EntryKind::File),
+                    recycled_from: Some(root.join(".fyler-staged-test-0/deleted.txt")),
                 },
                 UndoStep::RestoreOverwritten {
                     path: root.join("overwritten.txt"),

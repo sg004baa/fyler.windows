@@ -449,6 +449,8 @@ unaffected and stays bound to `refresh` as described above; a text redo remains 
 
 Use `:FylerSaveAndClose` to review and save the edited panes before closing the window. If you
 cancel a plan or a save fails, the window stays open and the unapplied edits remain available.
+The close dialog also lets you discard the edits or return to the window. Saving is unavailable
+while an edited folder is offline.
 
 While editing, fyler periodically checkpoints the file-list buffer in the local state directory.
 After a crash, open the same folder and run `:FylerRecover`. Fyler verifies the folder and its visible

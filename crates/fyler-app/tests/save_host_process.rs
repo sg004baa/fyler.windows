@@ -190,6 +190,59 @@ fn child_checks_approved_objects_after_requesting_permission_for_the_item() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn child_recycles_approved_files_and_directories_and_undo_restores_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let journal = temp.path().join("undo");
+    fs::create_dir_all(root.join("folder")).unwrap();
+    fs::write(root.join("delete.txt"), b"file content").unwrap();
+    fs::write(root.join("folder/child.txt"), b"child content").unwrap();
+    let plan = ["delete.txt", "folder"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| FsOperation::Delete {
+            id: EntryId(index as u64 + 1),
+            path: TreePath::parse(name),
+        })
+        .collect();
+    let request = request(&root, plan, &[], &["delete.txt", "folder"]);
+    let messages = run_host(&root, &journal, request, None);
+    let report: CommitReport =
+        serde_json::from_value(messages.last().unwrap()["Finished"]["report"].clone())
+            .unwrap_or_else(|error| panic!("{error}: {messages:?}"));
+    assert!(report.all_succeeded(), "{report:?}");
+    assert!(!root.join("delete.txt").exists());
+    assert!(!root.join("folder").exists());
+    let transaction: UndoTransaction =
+        serde_json::from_value(messages.last().unwrap()["Finished"]["transaction"].clone())
+            .unwrap();
+    assert_eq!(transaction.steps.len(), 2);
+    let log = fs::read_to_string(journal.join(&transaction.id).join("save-items.jsonl")).unwrap();
+    for (index, (step, name)) in transaction
+        .steps
+        .iter()
+        .zip(["delete.txt", "folder"])
+        .enumerate()
+    {
+        let staging_directory = format!(".fyler-staged-{}-{index}", transaction.id);
+        assert!(
+            matches!(step, fyler_core::undo::UndoStep::RestoreDeleted { path, recycled_from: Some(staged), .. }
+            if *path == root.join(name) && *staged == root.join(&staging_directory).join(name))
+        );
+        assert!(log.contains(&staging_directory));
+        assert!(!root.join(staging_directory).exists());
+    }
+    let undo = fyler_fsops::apply_undo_cancellable(&transaction, &Default::default(), &mut |_| {});
+    assert!(undo.all_succeeded(), "{undo:?}");
+    assert_eq!(fs::read(root.join("delete.txt")).unwrap(), b"file content");
+    assert_eq!(
+        fs::read(root.join("folder/child.txt")).unwrap(),
+        b"child content"
+    );
+}
+
 #[test]
 fn a_directory_created_by_the_plan_is_verified_from_its_receipt() {
     for replace in [false, true] {

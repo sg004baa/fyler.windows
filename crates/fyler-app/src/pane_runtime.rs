@@ -943,6 +943,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             while let Ok(action) = action_rx.recv() {
                 let event = match action {
                     GuiAction::Confirm(choice) => AppEvent::Confirm(choice),
+                    GuiAction::DiscardAndClose => AppEvent::DiscardAndClose,
                     GuiAction::Editor { pane_id, event } => AppEvent::Editor(pane_id, event),
                     GuiAction::LoaderCancel => AppEvent::LoaderCancel,
                     GuiAction::PickerSelect {
@@ -1717,6 +1718,26 @@ pub(super) fn run() -> anyhow::Result<()> {
                             panes.get(id).is_some_and(|pane| pane.engine.snapshot().dirty)
                         }));
                         pending_events.push_back(AppEvent::ContinueSaveAndClose);
+                    }
+                    AppEvent::DiscardAndClose => {
+                        if apply_owner.is_some() || dialog_owner.is_some() || loader_owner.is_some()
+                            || transfer.is_awaiting() || transfer.is_running() || import.is_awaiting()
+                            || import.is_running() || extract.is_awaiting() || extract.is_running() || drag_out.is_busy()
+                        {
+                            let _ = send_gui_message(&gui_event_tx, active, MessageKind::Info,
+                                "Finish the current operation before discarding edits and closing.");
+                            continue;
+                        }
+                        if let Ok(store) = &checkpoint_store {
+                            let retired = panes.keys().try_for_each(|pane| store.retire(pane.get()));
+                            if let Err(error) = retired {
+                                let _ = send_gui_message(&gui_event_tx, active, MessageKind::Warn,
+                                    format!("Could not discard the window's edit checkpoints: {error:#}"));
+                                continue;
+                            }
+                        }
+                        save_before_close.clear();
+                        if gui_event_tx.send(GuiEvent::CloseAfterDiscard).is_err() { return; }
                     }
                     AppEvent::ContinueSaveAndClose => {
                         let Some(&pane_id) = save_before_close.front() else {

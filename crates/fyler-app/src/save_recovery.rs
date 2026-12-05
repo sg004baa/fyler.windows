@@ -31,6 +31,8 @@ enum Record {
         index: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         move_evidence: Option<MoveEvidence>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        staged: Option<TreePath>,
     },
     Finished {
         index: usize,
@@ -70,6 +72,7 @@ impl ItemLog {
         root: &Path,
         operation: &FsOperation,
         capture_move_evidence: bool,
+        staged: Option<TreePath>,
     ) -> anyhow::Result<()> {
         let move_evidence = capture_move_evidence
             .then(|| MoveEvidence::capture(root, operation))
@@ -77,6 +80,7 @@ impl ItemLog {
         self.append(&Record::Started {
             index,
             move_evidence,
+            staged,
         })
     }
 
@@ -123,7 +127,10 @@ struct History {
 
 enum ItemState {
     NotStarted,
-    Started(Option<MoveEvidence>),
+    Started {
+        move_evidence: Option<MoveEvidence>,
+        staged: Option<TreePath>,
+    },
     Finished {
         outcome: OpOutcome,
         undo_steps: Vec<UndoStep>,
@@ -159,12 +166,16 @@ impl History {
                 Ok(Some(Record::Started {
                     index,
                     move_evidence,
+                    staged,
                 })) if index == next
                     && items
                         .get(next)
                         .is_some_and(|(_, state)| matches!(state, ItemState::NotStarted)) =>
                 {
-                    items[next].1 = ItemState::Started(move_evidence);
+                    items[next].1 = ItemState::Started {
+                        move_evidence,
+                        staged,
+                    };
                 }
                 Ok(Some(Record::Finished {
                     index,
@@ -173,7 +184,7 @@ impl History {
                 })) if index == next
                     && items
                         .get(next)
-                        .is_some_and(|(_, state)| matches!(state, ItemState::Started(_))) =>
+                        .is_some_and(|(_, state)| matches!(state, ItemState::Started { .. })) =>
                 {
                     items[next].1 = ItemState::Finished {
                         outcome,
@@ -206,6 +217,12 @@ impl History {
         }
         for (op, state) in self.items {
             let detail = match &state {
+                ItemState::Started {
+                    staged: Some(path), ..
+                } if root_matches && validate_path(path).is_ok() => Some(format!(
+                    "Recorded staging location: {}",
+                    path.to_fs_path(&self.root).display()
+                )),
                 ItemState::Finished {
                     outcome: OpOutcome::Failed { error, progress },
                     ..
@@ -218,7 +235,7 @@ impl History {
             let label = match state {
                 ItemState::NotStarted if self.damaged => "Unverified",
                 ItemState::NotStarted => "Unstarted",
-                ItemState::Started(evidence) => evidence
+                ItemState::Started { move_evidence, .. } => move_evidence
                     .filter(|_| root_matches)
                     .and_then(|evidence| evidence.interrupted_label(&self.root, &op))
                     .unwrap_or("Result unknown; check the files"),
@@ -322,7 +339,7 @@ fn checkable_file_step(root: &Path, step: &UndoStep) -> bool {
             identity,
             ..
         } => post.kind == EntryKind::File && identity.is_some() && within(path),
-        UndoStep::RestoreDeleted { path, backup }
+        UndoStep::RestoreDeleted { path, backup, .. }
         | UndoStep::RestoreOverwritten { path, backup } => {
             let mut components = Path::new(&backup.payload_rel).components();
             backup.kind == EntryKind::File
@@ -421,7 +438,7 @@ mod tests {
                 .collect(),
         };
         let mut log = ItemLog::create(&dir, &root, &capture_root(&root).unwrap(), &plan).unwrap();
-        log.start(0, &root, &plan.ops[0], false).unwrap();
+        log.start(0, &root, &plan.ops[0], false, None).unwrap();
         let first = root.join("first");
         fs::write(&first, b"original").unwrap();
         log.finish(
@@ -434,7 +451,7 @@ mod tests {
             }],
         )
         .unwrap();
-        log.start(1, &root, &plan.ops[1], false).unwrap();
+        log.start(1, &root, &plan.ops[1], false, None).unwrap();
         log.0.write_all(b"{\"Finished\":{\"index\":1").unwrap();
         drop(log);
 

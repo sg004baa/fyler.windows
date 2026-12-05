@@ -95,6 +95,7 @@ pub enum TreeContextItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuiAction {
     Confirm(ConfirmChoice),
+    DiscardAndClose,
     Editor {
         pane_id: PaneId,
         event: EditorEvent,
@@ -373,12 +374,14 @@ pub enum GuiEvent {
         descriptions: Vec<String>,
     },
     CloseAfterSave,
+    CloseAfterDiscard,
     FatalError(String),
     CloseDialog,
 }
 
 #[derive(Debug, Clone)]
 enum DialogState {
+    CloseUnsaved,
     Plan {
         plan: OperationPlan,
         warnings: Vec<String>,
@@ -610,6 +613,7 @@ pub struct FylerApp {
     tree_drag: Option<TreeDragSession>,
     pending_font: Option<Option<PathBuf>>,
     viewport_close_requested: bool,
+    close_after_discard: bool,
     close_after_save: Option<std::time::Instant>,
     viewport_maximize_requested: bool,
     viewport_minimize_requested: bool,
@@ -706,6 +710,7 @@ impl FylerApp {
             tree_drag: None,
             pending_font: None,
             viewport_close_requested: false,
+            close_after_discard: false,
             close_after_save: None,
             viewport_maximize_requested: false,
             viewport_minimize_requested: false,
@@ -1185,6 +1190,11 @@ impl FylerApp {
                     self.close_after_save =
                         Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
                 }
+                GuiEvent::CloseAfterDiscard => {
+                    self.close_after_discard = true;
+                    self.viewport_close_requested = true;
+                    self.dialog = None;
+                }
                 GuiEvent::FatalError(error) => {
                     self.fatal_error = Some(error);
                 }
@@ -1233,15 +1243,27 @@ impl eframe::App for FylerApp {
                 Some(
                     DialogState::Plan { .. }
                         | DialogState::UndoPlan { .. }
+                        | DialogState::TransferPlan { .. }
+                        | DialogState::ImportPlan { .. }
+                        | DialogState::DragCleanupConfirm { .. }
+                        | DialogState::ActionConfirm { .. }
+                        | DialogState::LoaderProgress { .. }
                         | DialogState::Progress { .. }
                 )
             );
-            if saving || self.panes.values().any(|pane| pane.engine.snapshot().dirty) {
+            let dirty = self.panes.values().any(|pane| pane.engine.snapshot().dirty);
+            if !self.close_after_discard && (saving || dirty) {
                 if native_close {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
-                self.message = Some(EditorMessage { kind: fyler_core::editor::MessageKind::Warn,
-                    text: "Window kept open while changes are pending. Use :FylerSaveAndClose to save and close.".to_owned() });
+                if saving {
+                    self.message = Some(EditorMessage {
+                        kind: fyler_core::editor::MessageKind::Warn,
+                        text: "Finish the current operation before closing the window.".to_owned(),
+                    });
+                } else {
+                    self.dialog = Some(DialogState::CloseUnsaved);
+                }
             } else if self.viewport_close_requested && !native_close {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -1716,7 +1738,14 @@ impl eframe::App for FylerApp {
         let mut picker_owner = None;
         let mut feedback_result = None;
         let mut tree_context_result = None;
+        let mut close_choice = None;
         match &mut self.dialog {
+            Some(DialogState::CloseUnsaved) => {
+                let can_save = !self.panes.values().any(|pane| {
+                    (pane.offline || pane.engine_error.is_some()) && pane.engine.snapshot().dirty
+                });
+                close_choice = confirm::draw_unsaved_close(ui, can_save);
+            }
             Some(DialogState::Plan {
                 plan,
                 warnings,
@@ -1880,6 +1909,22 @@ impl eframe::App for FylerApp {
 
         if dismiss_errors {
             self.dialog = None;
+        }
+        if let Some(choice) = close_choice {
+            self.dialog = None;
+            let action = match choice {
+                confirm::UnsavedCloseChoice::Save => self.active.map(|pane_id| GuiAction::Editor {
+                    pane_id,
+                    event: EditorEvent::SaveAndCloseRequested,
+                }),
+                confirm::UnsavedCloseChoice::Discard => Some(GuiAction::DiscardAndClose),
+                confirm::UnsavedCloseChoice::Cancel => None,
+            };
+            if let Some(action) = action
+                && self.action_tx.send(action).is_err()
+            {
+                self.fatal_error = Some("Failed to send the window close choice".to_owned());
+            }
         }
         if dismiss_report {
             self.dialog = None;
@@ -3972,6 +4017,7 @@ mod tests {
                 tree_drag: None,
                 pending_font: None,
                 viewport_close_requested: false,
+                close_after_discard: false,
                 close_after_save: None,
                 viewport_maximize_requested: false,
                 viewport_minimize_requested: false,
@@ -4835,6 +4881,7 @@ mod tests {
             tree_drag: None,
             pending_font: None,
             viewport_close_requested: false,
+            close_after_discard: false,
             close_after_save: None,
             viewport_maximize_requested: false,
             viewport_minimize_requested: false,

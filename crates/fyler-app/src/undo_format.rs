@@ -149,6 +149,7 @@ mod tests {
             UndoStep::RestoreDeleted {
                 path: root.join("deleted.txt"),
                 backup: backup(),
+                recycled_from: None,
             },
             UndoStep::RestoreOverwritten {
                 path: root.join("target.txt"),
@@ -207,6 +208,7 @@ mod tests {
         let step = UndoStep::RestoreDeleted {
             path: PathBuf::from("/root/deleted.txt"),
             backup: backup(),
+            recycled_from: None,
         };
         let report = CommitReport {
             permission_denied: false,

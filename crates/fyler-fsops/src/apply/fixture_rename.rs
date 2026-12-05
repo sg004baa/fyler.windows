@@ -1,7 +1,7 @@
-//! A no-replace, same-directory rename for an identified generated fixture on local NTFS.
+//! Handle-bound namespace changes on fixed local NTFS.
 
 use std::{
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     mem::{align_of, offset_of, size_of},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
@@ -33,6 +33,7 @@ const DELETE_ACCESS: u32 = 0x0001_0000;
 
 /// Holds each path component open without delete sharing so the path cannot be redirected
 /// by renaming a parent. Reparse points are opened for inspection and rejected.
+#[derive(Debug)]
 pub struct LocalDirectory {
     path: PathBuf,
     handles: Vec<File>,
@@ -102,6 +103,15 @@ impl LocalDirectory {
 
     pub fn identity(&self) -> anyhow::Result<FileIdentity> {
         capture_handle_identity(self.handle())
+    }
+
+    pub fn open_approved(path: &Path, identity: &FileIdentity) -> anyhow::Result<Self> {
+        let directory = Self::open(&long_path::from_fs(path))?;
+        ensure!(
+            directory.identity()? == *identity,
+            "Approved directory changed"
+        );
+        Ok(directory)
     }
 
     pub fn create_fixture(&self) -> anyhow::Result<FixtureIdentity> {
@@ -217,6 +227,7 @@ pub struct PinnedRename {
     source: File,
     destination: PathBuf,
     evidence: (FileIdentity, Fingerprint),
+    case_only: bool,
 }
 
 impl PinnedRename {
@@ -240,29 +251,24 @@ impl PinnedRename {
                     .all(|volume| volume == approved.0.volume),
             "Approved rename parents changed"
         );
-        let source = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES.0 | DELETE_ACCESS)
-            .share_mode(FILE_SHARE_READ.0)
-            .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
-            .open(long_path::to_fs(source))
-            .context("Open approved rename source")?;
-        let metadata = source.metadata()?;
-        let kind = crate::scan::kind_from_metadata(&metadata);
-        ensure!(
-            &capture_handle_identity(handle(&source))? == approved.0
-                && kind == approved.1.kind
-                && (kind == EntryKind::Dir
-                    || (kind == EntryKind::File
-                        && Some(metadata.len()) == approved.1.size
-                        && metadata.modified().ok() == approved.1.mtime)),
-            "Approved rename source changed"
-        );
+        let case_only = source.parent() == destination.parent()
+            && source
+                .file_name()
+                .zip(destination.file_name())
+                .is_some_and(|(from, to)| {
+                    from != to
+                        && from.to_string_lossy().to_lowercase()
+                            == to.to_string_lossy().to_lowercase()
+                });
+        let source =
+            open_verified_entry(source, approved, true).context("Open approved rename source")?;
         Ok(Self {
             _source_parent: source_parent,
             _destination_parent: destination_parent,
             source,
             destination: destination.to_path_buf(),
             evidence: (approved.0.clone(), approved.1.clone()),
+            case_only,
         })
     }
 
@@ -271,6 +277,145 @@ impl PinnedRename {
             .with_context(|| format!("Rename approved object to {}", self.destination.display()))?;
         Ok(self.evidence)
     }
+
+    pub(super) fn is_case_only(&self) -> bool {
+        self.case_only
+    }
+}
+
+/// Hold the parent chain and an approved source open while a path-based reader
+/// uses it. Opening for read access makes Windows enforce sharing for this
+/// handle while other readers can still copy or enumerate the entry.
+pub struct PinnedRead {
+    parent: LocalDirectory,
+    entry: File,
+    path: PathBuf,
+    evidence: (FileIdentity, Fingerprint),
+}
+
+impl PinnedRead {
+    pub fn open(
+        path: &Path,
+        parent: &FileIdentity,
+        approved: (&FileIdentity, &Fingerprint),
+    ) -> anyhow::Result<Self> {
+        let directory = LocalDirectory::open(&long_path::from_fs(
+            path.parent().context("Missing approved parent")?,
+        ))?;
+        ensure!(
+            directory.identity()? == *parent && parent.volume == approved.0.volume,
+            "Approved parent changed"
+        );
+        let entry = open_verified_entry(path, approved, false)?;
+        Ok(Self {
+            parent: directory,
+            entry,
+            path: path.to_path_buf(),
+            evidence: (approved.0.clone(), approved.1.clone()),
+        })
+    }
+
+    pub(super) fn stage(self, destination: &Path) -> anyhow::Result<PinnedStage> {
+        let Self {
+            parent,
+            entry,
+            path,
+            evidence,
+        } = self;
+        let staging_dir = destination.parent().context("Missing staging directory")?;
+        ensure!(
+            staging_dir.parent() == path.parent() && destination.file_name() == path.file_name(),
+            "The staging path must be next to the approved entry"
+        );
+        let directory = LocalDirectory::open(&long_path::from_fs(staging_dir))?;
+        ensure!(
+            directory.identity()?.volume == evidence.0.volume,
+            "The staging directory changed volumes"
+        );
+        // Acquiring DELETE requires releasing the backup/read handle. Compare
+        // evidence again on the handle which will perform the actual rename.
+        drop(entry);
+        super::fault_point("pin_for_staging", &path)?;
+        let source = open_verified_entry(&path, (&evidence.0, &evidence.1), true)?;
+        rename_by_handle(handle(&source), destination)
+            .context("Stage the approved object by its handle")?;
+        Ok(PinnedStage {
+            _parent: parent,
+            _directory: directory,
+            source,
+            evidence,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PinnedStage {
+    _parent: LocalDirectory,
+    _directory: LocalDirectory,
+    source: File,
+    evidence: (FileIdentity, Fingerprint),
+}
+
+impl PinnedStage {
+    pub(super) fn restore(&self, original: &Path) -> anyhow::Result<()> {
+        rename_by_handle(handle(&self.source), original)
+            .context("Return the approved object by its handle")
+    }
+
+    pub(super) fn recycle(self, staged: &Path) -> anyhow::Result<()> {
+        let Self {
+            _parent,
+            _directory,
+            source,
+            evidence,
+        } = self;
+        // Shell recycling needs its own DELETE handle. Keep the generated
+        // staging directory pinned throughout the handoff.
+        drop(source);
+        drop(open_verified_entry(
+            staged,
+            (&evidence.0, &evidence.1),
+            false,
+        )?);
+        crate::recycle::delete_to_recycle_bin(staged)
+    }
+}
+
+fn open_verified_entry(
+    path: &Path,
+    approved: (&FileIdentity, &Fingerprint),
+    delete: bool,
+) -> anyhow::Result<File> {
+    let access = if delete {
+        FILE_READ_ATTRIBUTES.0 | DELETE_ACCESS
+    } else {
+        GENERIC_READ.0
+    };
+    let entry = OpenOptions::new()
+        .access_mode(access)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
+        .open(long_path::to_fs(path))
+        .with_context(|| format!("Open approved entry {}", path.display()))?;
+    let metadata = entry.metadata()?;
+    let kind = crate::scan::kind_from_metadata(&metadata);
+    let matches_attributes = match kind {
+        EntryKind::Dir => true,
+        EntryKind::File => {
+            Some(metadata.len()) == approved.1.size && metadata.modified().ok() == approved.1.mtime
+        }
+        EntryKind::Symlink => {
+            fs::read_link(long_path::to_fs(path)).ok().as_ref() == approved.1.link_target.as_ref()
+        }
+    };
+    ensure!(
+        &capture_handle_identity(handle(&entry))? == approved.0
+            && kind == approved.1.kind
+            && matches_attributes,
+        "Approved entry changed: {}",
+        path.display()
+    );
+    Ok(entry)
 }
 
 fn open_directory(path: &Path) -> anyhow::Result<File> {
@@ -365,6 +510,113 @@ mod tests {
     use fyler_core::operation_host::{Action, Plan, VERSION};
 
     use super::*;
+
+    #[test]
+    fn the_approved_entry_stays_fixed_from_backup_to_staged_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("entry.txt");
+        let staging = temp.path().join(".fyler-staged-test");
+        fs::create_dir(&staging).unwrap();
+        let staged = staging.join("entry.txt");
+        fs::write(&original, b"approved bytes").unwrap();
+        let parent = LocalDirectory::open(temp.path())
+            .unwrap()
+            .identity()
+            .unwrap();
+        let (identity, attributes) = crate::identity::observe_move_file(&original)
+            .unwrap()
+            .unwrap();
+        let pinned = PinnedRead::open(&original, &parent, (&identity, &attributes)).unwrap();
+        assert!(fs::rename(&original, temp.path().join("substitute.txt")).is_err());
+        assert!(fs::write(&original, b"changed").is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"approved bytes");
+
+        let pinned = pinned.stage(&staged).unwrap();
+        assert!(!original.exists());
+        assert_eq!(
+            crate::identity::capture_identity(&staged).unwrap(),
+            identity
+        );
+        assert!(fs::rename(&staged, temp.path().join("substitute.txt")).is_err());
+        fs::write(&original, b"external bytes").unwrap();
+        assert!(pinned.restore(&original).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"external bytes");
+        assert_eq!(
+            crate::identity::capture_identity(&staged).unwrap(),
+            identity
+        );
+    }
+
+    #[test]
+    fn the_approved_handle_can_perform_a_case_only_rename() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("case.txt");
+        let renamed = temp.path().join("CASE.txt");
+        fs::write(&original, b"case-only bytes").unwrap();
+        let parent = LocalDirectory::open(temp.path())
+            .unwrap()
+            .identity()
+            .unwrap();
+        let (identity, attributes) = crate::identity::observe_move_file(&original)
+            .unwrap()
+            .unwrap();
+        let pinned = PinnedRename::open(
+            &original,
+            &renamed,
+            (&parent, &parent),
+            (&identity, &attributes),
+        )
+        .unwrap();
+        assert!(pinned.is_case_only());
+        pinned.execute().unwrap();
+        assert_eq!(
+            fs::read_dir(temp.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .file_name(),
+            "CASE.txt"
+        );
+        assert_eq!(
+            crate::identity::capture_identity(&renamed).unwrap(),
+            identity
+        );
+    }
+
+    #[test]
+    fn staging_rechecks_the_entry_after_releasing_the_backup_handle() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("entry.txt");
+        let saved = temp.path().join("saved.txt");
+        let staging = temp.path().join(".fyler-staged-test");
+        fs::create_dir(&staging).unwrap();
+        fs::write(&original, b"approved").unwrap();
+        let parent = LocalDirectory::open(temp.path())
+            .unwrap()
+            .identity()
+            .unwrap();
+        let (identity, attributes) = crate::identity::observe_move_file(&original)
+            .unwrap()
+            .unwrap();
+        let pinned = PinnedRead::open(&original, &parent, (&identity, &attributes)).unwrap();
+        let park = saved.clone();
+        super::super::FAULT_INJECTION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |event, path| {
+                if event == "pin_for_staging" {
+                    fs::rename(path, &park).unwrap();
+                    fs::write(path, b"external").unwrap();
+                }
+                None
+            }));
+        });
+        let result = pinned.stage(&staging.join("entry.txt"));
+        super::super::FAULT_INJECTION.with(|hook| drop(hook.borrow_mut().take()));
+        assert!(result.is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"external");
+        assert_eq!(fs::read(&saved).unwrap(), b"approved");
+        assert!(!staging.join("entry.txt").exists());
+    }
 
     #[test]
     fn pinned_rename_holds_the_sources_and_parents_and_never_replaces_a_new_target() {

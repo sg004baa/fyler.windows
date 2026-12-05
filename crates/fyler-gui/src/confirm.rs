@@ -694,6 +694,31 @@ pub fn draw_undo_recovery(ui: &mut egui::Ui, descriptions: &[String]) -> Option<
         .inner
 }
 
+pub(super) enum UnsavedCloseChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+pub(super) fn draw_unsaved_close(ui: &mut egui::Ui, can_save: bool) -> Option<UnsavedCloseChoice> {
+    crate::app::caption_modal(ui.ctx(), egui::Id::new("close-unsaved"))
+        .show(ui.ctx(), |ui| {
+            ui.heading("Close with unsaved edits?");
+            if !can_save {
+                ui.label("An edited folder is unavailable. Reconnect it to save, or discard the edits to close now.");
+            }
+            ui.horizontal(|ui| {
+                let save = ui.add_enabled(can_save, egui::Button::new("Save and close"));
+                if save.clicked() { return Some(UnsavedCloseChoice::Save); }
+                if ui.button("Discard edits and close").clicked() { return Some(UnsavedCloseChoice::Discard); }
+                if ui.button("Cancel (Esc)").clicked() || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    return Some(UnsavedCloseChoice::Cancel);
+                }
+                None
+            }).inner
+        }).inner
+}
+
 /// OLE drag-out完了後、Move報告でsourceが残存している場合の後始末確認。
 ///
 /// **絶対ルール1**: 承認なしにsourceを消さない。承認 = ごみ箱へ退避

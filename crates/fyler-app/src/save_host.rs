@@ -255,12 +255,22 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                         && guard
                             .verify(&request.root, operation, &request.overwrites)
                             .is_ok();
-                    log.start(index, &request.root, operation, capture_move_evidence)
+                    #[cfg(windows)]
+                    let stage = approval::staging_path(operation, &request.overwrites, &id, index);
+                    #[cfg(not(windows))]
+                    let stage = None;
+                    log.start(
+                        index,
+                        &request.root,
+                        operation,
+                        capture_move_evidence,
+                        stage,
+                    )
                 }
                 ApplyEvent::BeforeChange {
                     index,
                     #[cfg(windows)]
-                    pinned_rename,
+                    protection,
                 } => {
                     if capture_root(&request.root).ok().as_ref() != Some(&root_identity) {
                         let error = format!("The save root changed during {id}");
@@ -274,12 +284,15 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                         .map_err(skipped)?;
                     #[cfg(windows)]
                     {
-                        *pinned_rename = guard
-                            .pin_rename(
+                        let stage =
+                            approval::staging_path(operation, &request.overwrites, &id, index);
+                        *protection = guard
+                            .protect(
                                 &request.root,
                                 &root_identity,
                                 operation,
                                 &request.overwrites,
+                                stage.as_ref(),
                             )
                             .map_err(skipped)?;
                     }

@@ -87,6 +87,7 @@ enum AppEvent {
     WatchDegraded(PaneId, String),
     OfflineRetryTick,
     ContinueSaveAndClose,
+    DiscardAndClose,
     GitStatus {
         pane_id: PaneId,
         root: PathBuf,

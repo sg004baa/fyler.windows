@@ -149,32 +149,30 @@ impl Guard {
     }
 
     #[cfg(windows)]
-    pub(super) fn pin_rename(
+    pub(super) fn protect(
         &self,
         root: &Path,
         root_identity: &FileIdentity,
         operation: &FsOperation,
         overwrites: &HashSet<TreePath>,
-    ) -> anyhow::Result<Option<fyler_fsops::apply::fixture_rename::PinnedRename>> {
+        staged: Option<&TreePath>,
+    ) -> anyhow::Result<fyler_fsops::apply::ChangeProtection> {
         use fyler_fsops::apply::{
-            fixture_rename::{LocalDirectory, PinnedRename},
-            is_case_only_rename,
+            ChangeProtection, PinnedRemoval,
+            fixture_rename::{LocalDirectory, PinnedRead, PinnedRename},
         };
 
-        let FsOperation::Move { from, to, .. } = operation else {
-            return Ok(None);
-        };
-        if overwrites.contains(to) || is_case_only_rename(from, to) {
-            return Ok(None);
-        }
-        let source = self
-            .expected(from, false)
-            .context("Missing approved rename source")?;
-        if !matches!(source.attributes.kind, EntryKind::File | EntryKind::Dir) {
-            return Ok(None);
+        let mut protection = ChangeProtection::default();
+        let removal = removal_target(operation, overwrites);
+        if !LocalDirectory::supports_volume(root)? {
+            ensure!(
+                removal.is_none() && !matches!(operation, FsOperation::Move { .. }),
+                "This media does not support verified move, overwrite or recycling"
+            );
+            return Ok(protection);
         }
         let parent_identity = |path: &TreePath| {
-            let parent = path.parent().context("Missing approved rename parent")?;
+            let parent = path.parent().context("Missing approved parent")?;
             if parent.is_root() {
                 Ok(root_identity)
             } else {
@@ -183,20 +181,59 @@ impl Guard {
                     .with_context(|| format!("Missing approved identity for {parent}"))
             }
         };
-        let parents = (parent_identity(from)?, parent_identity(to)?);
-        if parents.0.volume != root_identity.volume
-            || parents.1.volume != root_identity.volume
-            || !LocalDirectory::supports_volume(root)?
-        {
-            return Ok(None);
+        let evidence = |path: &TreePath| {
+            self.expected(path, false)
+                .with_context(|| format!("Missing approved identity for {path}"))
+        };
+        if let Some(path) = removal {
+            let approved = evidence(path)?;
+            ensure!(
+                matches!(operation, FsOperation::Delete { .. })
+                    || approved.attributes.kind != EntryKind::Dir,
+                "An overwrite cannot replace a directory"
+            );
+            protection.removal = Some(PinnedRemoval {
+                entry: PinnedRead::open(
+                    &path.to_fs_path(root),
+                    parent_identity(path)?,
+                    (&approved.identity, &approved.attributes),
+                )?,
+                staging_path: staged
+                    .context("Missing recorded staging path")?
+                    .to_fs_path(root),
+            });
         }
-        PinnedRename::open(
-            &from.to_fs_path(root),
-            &to.to_fs_path(root),
-            parents,
-            (&source.identity, &source.attributes),
-        )
-        .map(Some)
+        match operation {
+            FsOperation::Move { from, to, .. } => {
+                let source = evidence(from)?;
+                protection.rename = Some(PinnedRename::open(
+                    &from.to_fs_path(root),
+                    &to.to_fs_path(root),
+                    (parent_identity(from)?, parent_identity(to)?),
+                    (&source.identity, &source.attributes),
+                )?);
+            }
+            FsOperation::Copy { from, .. } => {
+                let source = evidence(from)?;
+                protection.reading = Some(PinnedRead::open(
+                    &from.to_fs_path(root),
+                    parent_identity(from)?,
+                    (&source.identity, &source.attributes),
+                )?);
+            }
+            _ => {}
+        }
+        if let Some(to) = endpoints(operation).1
+            && protection.rename.is_none()
+            && protection.removal.is_none()
+        {
+            let parent = to.parent().context("Missing destination parent")?;
+            protection.destination_parent = Some(LocalDirectory::open_approved(
+                &parent.to_fs_path(root),
+                parent_identity(to)?,
+            )?);
+        }
+        Ok(protection)
     }
 
     pub(super) fn record(&mut self, operation: &FsOperation, receipts: &[UndoStep]) {
@@ -226,6 +263,29 @@ impl Guard {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn removal_target<'a>(op: &'a FsOperation, overwrites: &HashSet<TreePath>) -> Option<&'a TreePath> {
+    match op {
+        FsOperation::Delete { path, .. } => Some(path),
+        _ => endpoints(op).1.filter(|to| overwrites.contains(*to)),
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn staging_path(
+    op: &FsOperation,
+    overwrites: &HashSet<TreePath>,
+    transaction: &str,
+    index: usize,
+) -> Option<TreePath> {
+    let path = removal_target(op, overwrites)?;
+    Some(
+        path.parent()?
+            .child(format!(".fyler-staged-{transaction}-{index}"))
+            .child(path.name()?),
+    )
 }
 
 fn endpoints(op: &FsOperation) -> (Option<&TreePath>, Option<&TreePath>) {

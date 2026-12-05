@@ -108,6 +108,9 @@ pub enum UndoStep {
         path: PathBuf,
         /// transaction dir内のbackup payload参照。
         backup: BackupRef,
+        /// Location passed to the Recycle Bin after a handle-bound delete.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recycled_from: Option<PathBuf>,
     },
     /// overwrite退避の逆操作。上書き前backupをtargetへ復元する。
     RestoreOverwritten {
