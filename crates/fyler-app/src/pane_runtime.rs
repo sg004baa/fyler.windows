@@ -759,7 +759,10 @@ pub(super) fn run() -> anyhow::Result<()> {
     let (config, config_warnings) = super::config::load();
     let mut startup_warnings = Vec::new();
     let loaded_session = match session::load() {
-        Ok(session) => session,
+        Ok(session) => {
+            startup_warnings.extend(session.warning);
+            session.state
+        }
         Err(error) => {
             startup_warnings.push(format!(
                 "Could not restore the previous session; starting with one pane: {error:#}"

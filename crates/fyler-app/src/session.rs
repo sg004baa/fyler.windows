@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, bail};
 use fyler_core::WindowGeometry;
@@ -18,9 +19,10 @@ use fyler_fsops::scan::ScanOptions;
 use crate::config;
 
 const SESSION_FILE: &str = "session.toml";
-const SESSION_TEMP_FILE: &str = "session.toml.tmp";
+const RECOVERED_SESSION_FILE: &str = "session.recovered.toml";
 const SESSION_VERSION: i64 = 1;
 pub const MAX_SESSION_PANES: usize = 4;
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionState {
@@ -41,26 +43,77 @@ pub struct SessionPane {
     pub scan_options: ScanOptions,
 }
 
-pub fn load() -> anyhow::Result<Option<SessionState>> {
-    let path = config::config_dir()?.join(SESSION_FILE);
-    let source = match fs::read_to_string(&path) {
-        Ok(source) => source,
+pub struct LoadedSession {
+    pub state: Option<SessionState>,
+    pub warning: Option<String>,
+}
+
+pub fn load() -> anyhow::Result<LoadedSession> {
+    load_from(&config::config_dir()?)
+}
+
+fn load_from(directory: &Path) -> anyhow::Result<LoadedSession> {
+    let primary = directory.join(SESSION_FILE);
+    match load_session_file(&primary)? {
+        Some(Ok(state)) => Ok(LoadedSession {
+            state: Some(state),
+            warning: None,
+        }),
+        Some(Err(error)) => {
+            let recovery = directory.join(RECOVERED_SESSION_FILE);
+            match load_session_file(&recovery)? {
+                Some(Ok(state)) => Ok(LoadedSession {
+                    state: Some(state),
+                    warning: Some(format!("Restored the session from {}. The unreadable session was preserved at {}.", recovery.display(), primary.display())),
+                }),
+                Some(Err(recovery_error)) => Err(recovery_error).context(format!("Both session files were preserved. The primary session could not be read ({error:#})")),
+                None => Err(error).context(format!("The original session was preserved at {}. New sessions will use {}.", primary.display(), recovery.display())),
+            }
+        }
+        None => Ok(LoadedSession {
+            state: None,
+            warning: None,
+        }),
+    }
+}
+
+fn load_session_file(path: &Path) -> anyhow::Result<Option<anyhow::Result<SessionState>>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(error).with_context(|| format!("Failed to read {}", path.display()));
         }
     };
-    parse(&source)
-        .with_context(|| format!("Invalid session file {}", path.display()))
-        .map(Some)
+    let session = std::str::from_utf8(&bytes)
+        .context("Session is not UTF-8")
+        .and_then(parse)
+        .with_context(|| format!("Invalid session file {}", path.display()));
+    Ok(Some(session))
 }
 
 pub fn save(state: &SessionState) -> anyhow::Result<()> {
+    save_to(&config::config_dir()?, state)
+}
+
+fn save_to(directory: &Path, state: &SessionState) -> anyhow::Result<()> {
     validate(state)?;
-    let directory = config::config_dir()?;
-    fs::create_dir_all(&directory)
+    fs::create_dir_all(directory)
         .with_context(|| format!("Failed to create {}", directory.display()))?;
-    let destination = directory.join(SESSION_FILE);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("session.lock"))?;
+    lock.lock().context("Lock session storage")?;
+    let mut destination = directory.join(SESSION_FILE);
+    if load_session_file(&destination)?.is_some_and(|session| session.is_err()) {
+        destination = directory.join(RECOVERED_SESSION_FILE);
+        if let Some(Err(error)) = load_session_file(&destination)? {
+            return Err(error).context("Preserved both unreadable session files");
+        }
+    }
     let contents = encode(state)?.to_string();
     atomic_write(&destination, &contents)
 }
@@ -69,14 +122,16 @@ fn atomic_write(destination: &Path, contents: &str) -> anyhow::Result<()> {
     let directory = destination
         .parent()
         .context("session destination has no parent directory")?;
-    let temporary = directory.join(SESSION_TEMP_FILE);
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = directory.join(format!("session.{}-{sequence}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&temporary)
+        .with_context(|| format!("Failed to create {}", temporary.display()))?;
     let result = (|| -> anyhow::Result<()> {
-        let mut file = fs::File::create(&temporary)
-            .with_context(|| format!("Failed to create {}", temporary.display()))?;
         file.write_all(contents.as_bytes())
             .with_context(|| format!("Failed to write {}", temporary.display()))?;
         file.sync_all()
             .with_context(|| format!("Failed to sync {}", temporary.display()))?;
+        drop(file);
         fs::rename(&temporary, destination).with_context(|| {
             format!(
                 "Failed to atomically replace {} with {}",
@@ -702,11 +757,41 @@ root = "{root}"
     fn failed_atomic_replace_preserves_previous_session() {
         let directory = tempdir().unwrap();
         let destination = directory.path().join(SESSION_FILE);
-        fs::write(&destination, "previous").unwrap();
-        let temporary_as_directory = directory.path().join(SESSION_TEMP_FILE);
-        fs::create_dir(&temporary_as_directory).unwrap();
+        fs::create_dir(&destination).unwrap();
+        let original = destination.join("previous");
+        fs::write(&original, b"previous").unwrap();
         let result = atomic_write(&destination, "replacement");
         assert!(result.is_err());
-        assert_eq!(fs::read_to_string(destination).unwrap(), "previous");
+        assert_eq!(fs::read(&original).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn fallback_session_preserves_and_does_not_replace_unreadable_state() {
+        let directory = tempdir().unwrap();
+        let primary = directory.path().join(SESSION_FILE);
+        let fallback = directory.path().join(RECOVERED_SESSION_FILE);
+        let corrupt = [0xff, 0xfe, 0x00];
+        fs::write(&primary, corrupt).unwrap();
+        assert!(load_from(directory.path()).is_err());
+
+        let id = PaneId::new(1);
+        let root = absolute_root("recovered");
+        let state = SessionState {
+            layout: PaneLayout::Leaf(id),
+            active: id,
+            panes: BTreeMap::from([(id, pane(root.to_str().unwrap()))]),
+            window: None,
+        };
+        save_to(directory.path(), &state).unwrap();
+        assert_eq!(fs::read(&primary).unwrap(), corrupt);
+        let loaded = load_from(directory.path()).unwrap();
+        assert_eq!(loaded.state, Some(state.clone()));
+        assert!(loaded.warning.unwrap().contains(RECOVERED_SESSION_FILE));
+
+        fs::write(&fallback, b"invalid as well").unwrap();
+        assert!(save_to(directory.path(), &state).is_err());
+        assert_eq!(fs::read(primary).unwrap(), corrupt);
+        assert_eq!(fs::read(fallback).unwrap(), b"invalid as well");
     }
 }
