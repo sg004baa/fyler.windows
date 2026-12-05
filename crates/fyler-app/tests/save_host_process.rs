@@ -66,10 +66,20 @@ fn run_host(
     request: Value,
     interrupt: Option<(usize, Interrupt)>,
 ) -> Vec<Value> {
+    run_host_command("--internal-save-host", root, journal, request, interrupt)
+}
+
+fn run_host_command(
+    argument: &str,
+    root: &Path,
+    journal: &Path,
+    request: Value,
+    interrupt: Option<(usize, Interrupt)>,
+) -> Vec<Value> {
     let exe = std::env::var_os("FYLER_TEST_APP_EXE")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_fyler").into());
     let mut child = Command::new(exe)
-        .arg("--internal-save-host")
+        .arg(argument)
         .env("FYLER_UNDO_DIR", journal)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -415,5 +425,77 @@ fn child_stops_at_the_next_operation_on_cancellation_or_lost_input() {
         let retry = host(&root, &journal, vec![create("second")], None);
         assert!(retry[0].get("Rejected").is_some());
         assert!(!root.join("second").exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn media_copy_publishes_without_replacement_and_marks_interrupted_batch() {
+    for existing_target in [false, true] {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        let targets = fixture.path().join("targets");
+        let journal = fixture.path().join("journal");
+        fs::create_dir(&targets).unwrap();
+        fs::write(&source, b"approved data").unwrap();
+        let target = targets.join("target");
+        if existing_target {
+            fs::write(&target, b"third-party data").unwrap();
+        }
+        let approval = json!({
+            "source": capture_identity(&source).unwrap(),
+            "source_parent": capture_identity(fixture.path()).unwrap(),
+            "target_parent": capture_identity(&targets).unwrap(),
+            "fingerprint": capture_fingerprint(&source).unwrap(),
+        });
+        let request = json!({
+            "version": 1,
+            "root": targets,
+            "items": [
+                { "from": source, "to": target, "approval": {"Ok": approval} },
+                { "from": source, "to": targets.join("after"), "approval": {"Ok": approval} },
+            ],
+        });
+        let messages = run_host_command(
+            "--internal-media-copy-host",
+            &targets,
+            &journal,
+            request.clone(),
+            None,
+        );
+        let last = messages.last().unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"approved data");
+        let candidate = fs::read_dir(&journal)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        let media_log = fs::read_to_string(candidate.join("media-copy.jsonl")).unwrap();
+        assert!(media_log.contains("Started"));
+        assert!(media_log.contains("Finished"));
+        if existing_target {
+            assert!(last.get("TransferInterrupted").is_some(), "{last}");
+            assert_eq!(fs::read(&target).unwrap(), b"third-party data");
+            assert!(!targets.join("after").exists());
+            assert_eq!(fs::read_dir(&targets).unwrap().count(), 2);
+            let retry = run_host_command(
+                "--internal-media-copy-host",
+                &targets,
+                &journal,
+                request,
+                None,
+            );
+            assert!(
+                retry.last().unwrap()["Rejected"]
+                    .as_str()
+                    .unwrap()
+                    .contains("recovery")
+            );
+        } else {
+            assert!(last.get("Finished").is_some(), "{last}");
+            assert_eq!(fs::read(&target).unwrap(), b"approved data");
+            assert_eq!(fs::read(targets.join("after")).unwrap(), b"approved data");
+            assert_eq!(fs::read_dir(&targets).unwrap().count(), 2);
+        }
     }
 }

@@ -1,0 +1,509 @@
+//! New-file transfers across media, using the save Host lock and recovery UI.
+
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, ensure};
+use fyler_core::report::{ApplyProgress, CommitReport, OpOutcome, OpResult};
+use fyler_core::undo::{FileIdentity, Fingerprint, UndoTransaction};
+use fyler_fsops::copy_to_new_file::{CopyToNewFile, PublishError};
+use serde::{Deserialize, Serialize};
+
+use super::{Reply, exchange, read_line, send};
+use crate::undo_journal::{UndoJournal, new_transaction_id};
+
+pub(crate) const ARGUMENT: &str = "--internal-media-copy-host";
+const LOG: &str = "media-copy.jsonl";
+const VERSION: u32 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Request {
+    version: u32,
+    root: PathBuf,
+    items: Vec<CopyItem>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct CopyItem {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub approval: Result<CopyEvidence, String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct CopyEvidence {
+    pub source_parent: FileIdentity,
+    pub target_parent: FileIdentity,
+    pub source: FileIdentity,
+    pub fingerprint: Fingerprint,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Record {
+    Plan {
+        version: u32,
+        items: Vec<(PathBuf, PathBuf)>,
+    },
+    Started {
+        index: usize,
+        staging: PathBuf,
+    },
+    Finished {
+        index: usize,
+        result: OpOutcome,
+        published: Option<FileIdentity>,
+        #[serde(default)]
+        publication_uncertain: bool,
+    },
+}
+
+pub(crate) enum Outcome {
+    Rejected(String),
+    Interrupted(String, Option<CommitReport<usize>>),
+    Completed(CommitReport<usize>, UndoTransaction),
+}
+
+impl Request {
+    pub(crate) fn new(root: &Path, items: Vec<CopyItem>) -> Self {
+        Self {
+            version: VERSION,
+            root: root.to_owned(),
+            items,
+        }
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.version == VERSION && self.root.is_absolute() && !self.items.is_empty(),
+            "Invalid media copy request"
+        );
+        for item in &self.items {
+            let target = item
+                .to
+                .strip_prefix(&self.root)
+                .context("Copy destination escaped its root")?;
+            ensure!(
+                item.from.is_absolute()
+                    && item.to.is_absolute()
+                    && item
+                        .from
+                        .components()
+                        .all(|part| part != Component::ParentDir)
+                    && target.file_name().is_some()
+                    && target
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_))),
+                "Invalid path in media copy request"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply(
+        self,
+        cancel: &AtomicBool,
+        on_progress: impl FnMut(ApplyProgress<usize>) -> bool,
+    ) -> Outcome {
+        let mut bytes = match serde_json::to_vec(&self) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Outcome::Rejected(format!(
+                    "Could not record the approved transfer: {error}"
+                ));
+            }
+        };
+        bytes.push(b'\n');
+        let (reply, status) = match exchange(ARGUMENT, &bytes, cancel, on_progress) {
+            Ok(pair) => pair,
+            Err(error) => {
+                return Outcome::Rejected(format!("Could not start the transfer Host: {error:#}"));
+            }
+        };
+        let report_matches = |report: &CommitReport<usize>| {
+            report.results.len() == self.items.len()
+                && report
+                    .results
+                    .iter()
+                    .enumerate()
+                    .all(|(index, entry)| entry.op == index)
+        };
+        match (reply, status) {
+            (Ok(Reply::Rejected(reason)), Ok(status)) if status.success() => {
+                Outcome::Rejected(reason)
+            }
+            (Ok(Reply::TransferInterrupted { report, reason }), Ok(status))
+                if status.success() && report_matches(&report) =>
+            {
+                Outcome::Interrupted(reason, Some(report))
+            }
+            (
+                Ok(Reply::Finished {
+                    report,
+                    transaction,
+                }),
+                Ok(status),
+            ) if status.success() && report_matches(&report) && transaction.root == self.root => {
+                Outcome::Completed(report, transaction)
+            }
+            (Ok(Reply::RecoveryRequired(reason)), Ok(status)) if status.success() => {
+                Outcome::Interrupted(reason, None)
+            }
+            (Err(error), _) => {
+                Outcome::Interrupted(format!("Transfer Host reply lost: {error:#}"), None)
+            }
+            _ => Outcome::Interrupted(
+                "Transfer Host stopped without a verified result".into(),
+                None,
+            ),
+        }
+    }
+}
+
+pub(crate) fn run() -> anyhow::Result<()> {
+    serve(BufReader::new(io::stdin()), &mut io::stdout().lock())
+}
+
+fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()> {
+    let mut frame = String::new();
+    read_line(&mut input, &mut frame)?;
+    let prepared = (|| {
+        let request: Request = serde_json::from_str(&frame)?;
+        request.validate()?;
+        let journal = UndoJournal::open()?;
+        let lock = journal.lock_save_host()?;
+        ensure!(
+            !journal.has_pending_recovery()?,
+            "Review the existing recovery records before transferring files"
+        );
+        let id = new_transaction_id();
+        let dir = journal.begin(&id, &request.root)?;
+        let begin_log = || {
+            let mut log = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(LOG))?;
+            append(
+                &mut log,
+                &Record::Plan {
+                    version: VERSION,
+                    items: request
+                        .items
+                        .iter()
+                        .map(|item| (item.from.clone(), item.to.clone()))
+                        .collect(),
+                },
+            )?;
+            Ok::<_, anyhow::Error>(log)
+        };
+        let log = match begin_log() {
+            Ok(log) => log,
+            Err(error) => {
+                journal
+                    .discard(&id)
+                    .context("Clean up the transfer that failed to prepare")?;
+                return Err(error);
+            }
+        };
+        Ok((request, journal, lock, id, log))
+    })();
+    let (request, journal, _lock, id, mut log) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return send(output, &Reply::<usize>::Rejected(format!("{error:#}"))),
+    };
+    let mut report = CommitReport {
+        results: Vec::with_capacity(request.items.len()),
+        permission_denied: false,
+    };
+    let mut stop: Option<String> = None;
+    let mut recovery = None;
+    for (index, item) in request.items.iter().enumerate() {
+        let mut published = None;
+        let mut publication_uncertain = false;
+        let result = if let Some(reason) = &stop {
+            OpOutcome::Skipped {
+                reason: reason.clone(),
+            }
+        } else {
+            if !continue_item(&mut input, output, index, request.items.len())? {
+                let reason = "Cancelled by user".to_owned();
+                stop = Some(reason.clone());
+                OpOutcome::Skipped { reason }
+            } else {
+                match prepare(item) {
+                    Err(error) => OpOutcome::Skipped {
+                        reason: format!("{error:#}"),
+                    },
+                    Ok(copy) => {
+                        let stage = format!(".fyler-{id}-{index}.partial");
+                        append(
+                            &mut log,
+                            &Record::Started {
+                                index,
+                                staging: item.to.with_file_name(&stage),
+                            },
+                        )?;
+                        let target = item
+                            .to
+                            .file_name()
+                            .context("Missing approved target name")?;
+                        let mut last_checked = Instant::now();
+                        match copy.publish(OsStr::new(&stage), target, || {
+                            if last_checked.elapsed() < Duration::from_millis(250) {
+                                return false;
+                            }
+                            last_checked = Instant::now();
+                            !continue_item(&mut input, output, index, request.items.len())
+                                .unwrap_or(false)
+                        }) {
+                            Ok(identity) => {
+                                published = Some(identity);
+                                OpOutcome::Success
+                            }
+                            Err(failure) => {
+                                let (detail, error) = match failure {
+                                    PublishError::Staging(error) => {
+                                        ("Copy stopped before publication", error)
+                                    }
+                                    PublishError::TargetOccupied(error) => {
+                                        ("The existing destination was kept", error)
+                                    }
+                                    PublishError::Unconfirmed(error) => {
+                                        publication_uncertain = true;
+                                        ("Windows did not confirm publication", error)
+                                    }
+                                };
+                                recovery = Some(format!(
+                                    "Transfer {id} needs review before retrying. {detail}."
+                                ));
+                                stop = Some("Stopped so the staged copy can be reviewed".into());
+                                OpOutcome::Failed {
+                                    error: format!("{error:#}"),
+                                    progress: Some(format!("{detail}. Staging path: {stage}")),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        append(
+            &mut log,
+            &Record::Finished {
+                index,
+                result: result.clone(),
+                published,
+                publication_uncertain,
+            },
+        )?;
+        report.results.push(OpResult {
+            op: index,
+            outcome: result,
+        });
+    }
+    if let Some(reason) = recovery {
+        return send(output, &Reply::TransferInterrupted { report, reason });
+    }
+    let transaction = UndoTransaction {
+        id,
+        root: request.root,
+        steps: Vec::new(),
+        backup_dir: None,
+    };
+    if let Err(error) = journal.checkpoint(&transaction) {
+        return send(
+            output,
+            &Reply::TransferInterrupted {
+                report,
+                reason: format!("Could not finalize the transfer record: {error:#}"),
+            },
+        );
+    }
+    send(
+        output,
+        &Reply::Finished {
+            report,
+            transaction,
+        },
+    )
+}
+
+fn continue_item(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    index: usize,
+    total: usize,
+) -> anyhow::Result<bool> {
+    send(
+        output,
+        &Reply::Progress(ApplyProgress {
+            completed: index,
+            total,
+            current: Some(index),
+        }),
+    )?;
+    let mut decision = [0];
+    input.read_exact(&mut decision)?;
+    Ok(decision == *b"R")
+}
+
+fn prepare(item: &CopyItem) -> anyhow::Result<CopyToNewFile> {
+    let evidence = item
+        .approval
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    CopyToNewFile::prepare(
+        &item.from,
+        &item.to,
+        &evidence.source_parent,
+        &evidence.target_parent,
+        (&evidence.source, &evidence.fingerprint),
+    )
+}
+
+fn append(file: &mut File, record: &Record) -> anyhow::Result<()> {
+    let mut bytes = serde_json::to_vec(record)?;
+    bytes.push(b'\n');
+    file.write_all(&bytes).context("Write media copy record")?;
+    file.sync_all().context("Sync media copy record")
+}
+
+pub(crate) fn recovery_descriptions(dir: &Path) -> Vec<String> {
+    match File::open(dir.join(LOG)) {
+        Ok(file) => describe_log(BufReader::new(file))
+            .unwrap_or_else(|error| vec![format!("Could not read media copy record: {error:#}")]),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => vec![format!("Could not open media copy record: {error}")],
+    }
+}
+
+fn describe_log(mut input: impl BufRead) -> anyhow::Result<Vec<String>> {
+    let mut line = String::new();
+    read_line(&mut input, &mut line)?;
+    let Record::Plan {
+        version: VERSION,
+        items,
+    } = serde_json::from_str(&line)?
+    else {
+        anyhow::bail!("Unsupported media copy record");
+    };
+    let mut state: Vec<_> = items
+        .into_iter()
+        .map(|(from, to)| {
+            (
+                format!("{} → {}", from.display(), to.display()),
+                "Not started".to_owned(),
+                None,
+            )
+        })
+        .collect();
+    let mut next = 0;
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            break;
+        }
+        let valid = line.ends_with('\n')
+            && match serde_json::from_str::<Record>(&line) {
+                Ok(Record::Started { index, staging })
+                    if index == next && index < state.len() && state[index].2.is_none() =>
+                {
+                    state[index].1 = "Outcome unknown".into();
+                    state[index].2 = Some(staging);
+                    true
+                }
+                Ok(Record::Finished {
+                    index,
+                    result,
+                    published,
+                    publication_uncertain,
+                }) if index == next
+                    && index < state.len()
+                    && (matches!(&result, OpOutcome::Success) == published.is_some())
+                    && (!matches!(&result, OpOutcome::Success) || state[index].2.is_some()) =>
+                {
+                    state[index].1 = match result {
+                        OpOutcome::Success => "Copied".into(),
+                        OpOutcome::Skipped { reason } => format!("Not started ({reason})"),
+                        OpOutcome::Failed { error, progress } => format!(
+                            "{} ({error})",
+                            if publication_uncertain {
+                                "Outcome unknown"
+                            } else if progress.is_some() {
+                                "Staged copy requires review"
+                            } else {
+                                "Failed"
+                            }
+                        ),
+                    };
+                    next += 1;
+                    true
+                }
+                _ => false,
+            };
+        if !valid {
+            let mut result = format_descriptions(state);
+            result.push("The media copy record ends with an incomplete or invalid entry".into());
+            return Ok(result);
+        }
+    }
+    Ok(format_descriptions(state))
+}
+
+fn format_descriptions(items: Vec<(String, String, Option<PathBuf>)>) -> Vec<String> {
+    items
+        .into_iter()
+        .map(|(item, outcome, stage)| {
+            if let Some(stage) = stage.filter(|_| {
+                outcome.starts_with("Outcome unknown")
+                    || outcome.starts_with("Staged copy requires review")
+            }) {
+                format!("{item}: {outcome}. Staging path: {}", stage.display())
+            } else {
+                format!("{item}: {outcome}")
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_during_publication_is_unknown_and_remaining_items_are_unstarted() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let dir = root.path().join("journal");
+        std::fs::create_dir(&dir).unwrap();
+        let mut file = File::create(dir.join(LOG)).unwrap();
+        append(
+            &mut file,
+            &Record::Plan {
+                version: VERSION,
+                items: vec![(first.clone(), first), (second.clone(), second)],
+            },
+        )
+        .unwrap();
+        let stage = root.path().join(".first.partial");
+        append(
+            &mut file,
+            &Record::Started {
+                index: 0,
+                staging: stage.clone(),
+            },
+        )
+        .unwrap();
+        file.write_all(br#"{"Finished":"#).unwrap();
+        file.sync_all().unwrap();
+        let lines = recovery_descriptions(&dir);
+        assert!(lines[0].contains("Outcome unknown") && lines[0].contains(".first.partial"));
+        assert!(lines[1].contains("Not started"));
+        assert!(lines[2].contains("incomplete"));
+        assert!(!stage.exists());
+    }
+}

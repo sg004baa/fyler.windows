@@ -16,15 +16,20 @@ use fyler_fsops::identity::{capture_fingerprint, capture_identity};
 
 #[derive(Debug)]
 pub(super) struct TransferApproval {
+    #[cfg(any(not(windows), test))]
     items: Vec<Result<Item, String>>,
+    #[cfg(windows)]
+    media_copy: Box<super::save_host::media_copy::Request>,
     pub(super) managed: Option<Box<ManagedTransfer>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct Item {
+    #[cfg(any(not(windows), test))]
     source_path: PathBuf,
     source: Evidence,
     source_parent: FileIdentity,
+    #[cfg(any(not(windows), test))]
     target_path: PathBuf,
     target_parent: FileIdentity,
     overwritten: Option<Evidence>,
@@ -65,7 +70,9 @@ impl Item {
             source_parent: parent(&source)?,
             target_parent: parent(&target)?,
             overwritten: overwrite.then(|| Evidence::capture(&target)).transpose()?,
+            #[cfg(any(not(windows), test))]
             source_path: source,
+            #[cfg(any(not(windows), test))]
             target_path: target,
         })
     }
@@ -82,6 +89,7 @@ impl TransferApproval {
                 )
             }),
             overwrites,
+            &plan.destination,
         )
     }
 
@@ -95,12 +103,14 @@ impl TransferApproval {
                 )
             }),
             overwrites,
+            &plan.to_root,
         )
     }
 
     fn capture(
         entries: impl IntoIterator<Item = (PathBuf, PathBuf, bool)>,
         overwrites: &[PathBuf],
+        _target_root: &Path,
     ) -> Self {
         let entries = entries.into_iter().collect::<Vec<_>>();
         let items = entries
@@ -109,13 +119,81 @@ impl TransferApproval {
                 Item::capture(source.clone(), target.clone(), overwrites.contains(target))
                     .map_err(|error| format!("{error:#}"))
             })
-            .collect();
+            .collect::<Vec<_>>();
+        #[cfg(windows)]
+        let media_copy = {
+            use super::save_host::media_copy::{CopyEvidence, CopyItem, Request};
+            let copies = entries.iter().zip(&items).map(|((from, to, is_move), item)| {
+                let approval = item.as_ref().map_err(Clone::clone).and_then(|item| {
+                    if *is_move || item.overwritten.is_some() {
+                        return Err("Move and replacement require a verified same-volume Operation Host".into());
+                    }
+                    if item.source.attributes.as_ref().is_none_or(|attributes| attributes.kind != EntryKind::File) {
+                        return Err("This transfer path supports new regular files only".into());
+                    }
+                    let fingerprint = item.source.attributes.clone().expect("file evidence was checked");
+                    Ok(CopyEvidence {
+                        source: item.source.identity.clone(),
+                        fingerprint,
+                        source_parent: item.source_parent.clone(),
+                        target_parent: item.target_parent.clone(),
+                    })
+                });
+                CopyItem { from: from.clone(), to: to.clone(), approval }
+            }).collect();
+            Box::new(Request::new(_target_root, copies))
+        };
         Self {
+            #[cfg(any(not(windows), test))]
             items,
+            #[cfg(windows)]
+            media_copy,
             managed: ManagedTransfer::capture(&entries, overwrites).map(Box::new),
         }
     }
 
+    #[cfg(windows)]
+    pub(super) fn apply_media_copy<O: Clone>(
+        self,
+        operations: &[O],
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(ApplyProgress<O>) -> bool,
+    ) -> (CommitReport<O>, Option<Receipt>) {
+        use super::save_host::media_copy::Outcome;
+        let outcome = self.media_copy.apply(cancel, |progress| {
+            on_progress(ApplyProgress {
+                completed: progress.completed,
+                total: progress.total,
+                current: progress
+                    .current
+                    .and_then(|index| operations.get(index).cloned()),
+            })
+        });
+        let adapt = |report: CommitReport<usize>| CommitReport {
+            permission_denied: report.permission_denied,
+            results: operations
+                .iter()
+                .cloned()
+                .zip(report.results)
+                .map(|(op, result)| OpResult {
+                    op,
+                    outcome: result.outcome,
+                })
+                .collect(),
+        };
+        match outcome {
+            Outcome::Completed(report, transaction) => {
+                (adapt(report), Some(Receipt::Applied(transaction)))
+            }
+            Outcome::Interrupted(reason, report) => (
+                report.map_or_else(|| unavailable(operations, &reason), adapt),
+                Some(Receipt::RecoveryRequired(reason)),
+            ),
+            Outcome::Rejected(reason) => (unavailable(operations, &reason), None),
+        }
+    }
+
+    #[cfg(any(not(windows), test))]
     pub(super) fn verify(&self, index: usize) -> anyhow::Result<()> {
         let approved = self.items[index].as_ref().map_err(|error| {
             anyhow::anyhow!("Transfer could not verify the original selection: {error}")

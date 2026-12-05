@@ -12,7 +12,7 @@ use fyler_core::plan::{FsOperation, OperationPlan};
 use fyler_core::report::{ApplyProgress, CommitReport, OpOutcome};
 use fyler_core::undo::UndoTransaction;
 use fyler_fsops::apply::{ApplyEvent, apply_plan_guarded};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::save_recovery::{ItemLog, capture_root, validate_path};
 use crate::undo_journal::{self, UndoJournal};
@@ -22,6 +22,8 @@ const VERSION: u32 = 2;
 
 mod approval;
 pub(crate) use approval::Approval;
+#[cfg(windows)]
+pub(crate) mod media_copy;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,14 +36,19 @@ struct Request {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Reply {
+enum Reply<O = FsOperation> {
     Rejected(String),
-    Progress(ApplyProgress),
+    Progress(ApplyProgress<O>),
     Finished {
-        report: CommitReport,
+        report: CommitReport<O>,
         transaction: UndoTransaction,
     },
     RecoveryRequired(String),
+    #[cfg(windows)]
+    TransferInterrupted {
+        report: CommitReport<O>,
+        reason: String,
+    },
 }
 
 pub(crate) enum Outcome {
@@ -69,38 +76,16 @@ pub(crate) fn apply(
         };
         let mut bytes = serde_json::to_vec(&request)?;
         bytes.push(b'\n');
-        Ok((std::env::current_exe()?, request.root, bytes))
+        Ok((request.root, bytes))
     })();
-    let (exe, root, bytes) = match prepared {
+    let (root, bytes) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => return Outcome::Rejected(format!("Could not prepare save Host: {error:#}")),
     };
-    let mut command = Command::new(exe);
-    command
-        .arg(ARGUMENT)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => return Outcome::Rejected(format!("Could not start save Host: {error}")),
+    let (result, status) = match exchange(ARGUMENT, &bytes, cancel, on_progress) {
+        Ok(pair) => pair,
+        Err(error) => return Outcome::Rejected(format!("Could not start save Host: {error:#}")),
     };
-    let mut input = child.stdin.take().expect("save Host stdin is piped");
-    let output = child.stdout.take().expect("save Host stdout is piped");
-
-    let result = (|| -> anyhow::Result<Reply> {
-        input.write_all(&bytes).context("Send approved save plan")?;
-        read_result(BufReader::new(output), &mut input, cancel, on_progress)
-    })();
-    drop(input);
-    // EOF/cancellation is requested before waiting. Status is released only
-    // after the child has really stopped, including any in-flight operation.
-    let status = child.wait();
     match (result, status) {
         (Ok(Reply::Rejected(reason)), Ok(status)) if status.success() => Outcome::Rejected(reason),
         (Ok(Reply::RecoveryRequired(reason)), Ok(status)) if status.success() => {
@@ -131,12 +116,50 @@ pub(crate) fn apply(
     }
 }
 
-fn read_result(
+type ChildExchange<O> = (
+    anyhow::Result<Reply<O>>,
+    io::Result<std::process::ExitStatus>,
+);
+
+fn exchange<O: DeserializeOwned>(
+    argument: &str,
+    request: &[u8],
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(ApplyProgress<O>) -> bool,
+) -> anyhow::Result<ChildExchange<O>> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg(argument)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command.spawn()?;
+    let mut input = child.stdin.take().expect("save Host stdin is piped");
+    let output = child.stdout.take().expect("save Host stdout is piped");
+
+    let result = (|| -> anyhow::Result<Reply<O>> {
+        input
+            .write_all(request)
+            .context("Send approved save plan")?;
+        read_result(BufReader::new(output), &mut input, cancel, on_progress)
+    })();
+    drop(input);
+    // EOF/cancellation is requested before waiting. Status is released only
+    // after the child has really stopped, including any in-flight operation.
+    Ok((result, child.wait()))
+}
+
+fn read_result<O: DeserializeOwned>(
     mut input: impl BufRead,
     output: &mut impl Write,
     cancel: &AtomicBool,
-    mut on_progress: impl FnMut(ApplyProgress) -> bool,
-) -> anyhow::Result<Reply> {
+    mut on_progress: impl FnMut(ApplyProgress<O>) -> bool,
+) -> anyhow::Result<Reply<O>> {
     let mut line = String::new();
     loop {
         read_line(&mut input, &mut line)?;
@@ -170,7 +193,7 @@ fn read_line(input: &mut impl BufRead, line: &mut String) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn send(output: &mut impl Write, reply: &Reply) -> anyhow::Result<()> {
+fn send<O: Serialize>(output: &mut impl Write, reply: &Reply<O>) -> anyhow::Result<()> {
     serde_json::to_writer(&mut *output, reply)?;
     output.write_all(b"\n")?;
     output.flush()?;
@@ -215,7 +238,12 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
     })();
     let (request, root_identity, journal, _lock, id, dir, mut log) = match prepared {
         Ok(prepared) => prepared,
-        Err(error) => return send(output, &Reply::Rejected(format!("{error:#}"))),
+        Err(error) => {
+            return send(
+                output,
+                &Reply::<FsOperation>::Rejected(format!("{error:#}")),
+            );
+        }
     };
 
     let cancel = AtomicBool::new(false);
@@ -347,13 +375,17 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
     if let Err(error) = journal.checkpoint(&transaction) {
         return send(
             output,
-            &Reply::RecoveryRequired(format!("Could not record result for save {id}: {error:#}")),
+            &Reply::<FsOperation>::RecoveryRequired(format!(
+                "Could not record result for save {id}: {error:#}"
+            )),
         );
     }
     if let Some(problem) = recovery_problem {
         return send(
             output,
-            &Reply::RecoveryRequired(format!("{problem}. Its recovery data was preserved.")),
+            &Reply::<FsOperation>::RecoveryRequired(format!(
+                "{problem}. Its recovery data was preserved."
+            )),
         );
     }
     send(

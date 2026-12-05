@@ -59,9 +59,12 @@ pub(super) fn recovery_descriptions(entries: &[JournalEntry]) -> Vec<String> {
                 journal_state_label(entry.state),
                 entry.dir.display()
             );
-            std::iter::once(header).chain(crate::save_recovery::recovery_descriptions(
-                &entry.id, &entry.dir,
-            ))
+            let descriptions = crate::save_recovery::recovery_descriptions(&entry.id, &entry.dir);
+            #[cfg(windows)]
+            let descriptions = descriptions.into_iter().chain(
+                crate::save_host::media_copy::recovery_descriptions(&entry.dir),
+            );
+            std::iter::once(header).chain(descriptions)
         })
         .collect()
 }

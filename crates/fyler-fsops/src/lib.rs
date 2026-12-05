@@ -13,6 +13,8 @@ pub mod case;
 pub mod catalog;
 pub mod classify;
 pub mod clipboard;
+#[cfg(windows)]
+pub mod copy_to_new_file;
 pub mod dialog;
 pub mod dirsize;
 #[cfg(windows)]

@@ -3768,7 +3768,12 @@ pub(super) fn run() -> anyhow::Result<()> {
                             let events = event_tx.clone();
                             match thread::Builder::new().name("fyler-device-eject".into()).spawn(move || {
                                 drop(watchers);
-                                let result = plan.device.request().map_err(|error| format!("{error:#}"));
+                                let result = (|| {
+                                    let journal = crate::undo_journal::UndoJournal::open()?;
+                                    let _operations = journal.lock_save_host()
+                                        .context("Another window is using the Operation Host")?;
+                                    plan.device.request()
+                                })().map_err(|error| format!("{error:#}"));
                                 let _ = events.send(AppEvent::EjectFinished { owner, result });
                             }) {
                                 Ok(_) => eject_running = true,
@@ -3846,7 +3851,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     source,
                                     target,
                                     plan,
-                                    overwrites,
+                                    overwrites: _overwrites,
                                     approval,
                                     cancel,
                                 } => {
@@ -3881,8 +3886,19 @@ pub(super) fn run() -> anyhow::Result<()> {
                                                 }
                                                 report
                                             } else {
+                                                #[cfg(windows)]
+                                                {
+                                                    let (report, receipt) = approval.apply_media_copy(&worker_plan.ops, &cancel, |progress| {
+                                                        worker_event_tx.send(AppEvent::TransferProgress(progress)).is_ok()
+                                                    });
+                                                    if let Some(receipt) = receipt {
+                                                        let _ = worker_event_tx.send(AppEvent::ManagedTransferReceipt(target, receipt));
+                                                    }
+                                                    report
+                                                }
+                                                #[cfg(not(windows))]
                                                 fyler_fsops::apply::apply_transfer_plan_guarded(
-                                                    &worker_plan, &overwrites, &cancel,
+                                                    &worker_plan, &_overwrites, &cancel,
                                                     &mut |progress| {
                                                         let _ = worker_event_tx.send(AppEvent::TransferProgress(progress));
                                                     },
@@ -3944,7 +3960,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 ImportFlowResult::StartApply {
                                     pane,
                                     plan,
-                                    overwrites,
+                                    overwrites: _overwrites,
                                     approval,
                                     cancel,
                                 } => {
@@ -3977,8 +3993,19 @@ pub(super) fn run() -> anyhow::Result<()> {
                                                 }
                                                 report
                                             } else {
+                                                #[cfg(windows)]
+                                                {
+                                                    let (report, receipt) = approval.apply_media_copy(&worker_plan.ops, &cancel, |progress| {
+                                                        worker_event_tx.send(AppEvent::ImportProgress(progress)).is_ok()
+                                                    });
+                                                    if let Some(receipt) = receipt {
+                                                        let _ = worker_event_tx.send(AppEvent::ManagedTransferReceipt(pane, receipt));
+                                                    }
+                                                    report
+                                                }
+                                                #[cfg(not(windows))]
                                                 fyler_fsops::apply::apply_import_plan_guarded(
-                                                    &worker_plan, &overwrites, &cancel,
+                                                    &worker_plan, &_overwrites, &cancel,
                                                     &mut |progress| {
                                                         let _ = worker_event_tx.send(AppEvent::ImportProgress(progress));
                                                     },
