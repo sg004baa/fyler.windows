@@ -24,6 +24,8 @@ pub mod save_flow;
 mod save_host;
 mod save_recovery;
 mod session;
+mod shell_host;
+mod transfer_approval;
 mod transfer_flow;
 mod undo_format;
 mod undo_journal;
@@ -51,7 +53,6 @@ use fyler_core::tree::EntryKind;
 use fyler_core::undo::{UndoStep, UndoTransaction};
 use fyler_fsops::dirsize::DirSizeOutcome;
 use fyler_fsops::extract::ExtractOp;
-use fyler_fsops::openwith::OpenWithHandler;
 use fyler_fsops::watch::ExternalChange;
 use fyler_gui::app::{GuiEvent, PickerAction, TreeContextItem, TreeRowClickKind};
 use fyler_gui::confirm::ConfirmChoice;
@@ -83,9 +84,20 @@ enum AppEvent {
     },
     FeedbackClosed,
     FeedbackFinished(feedback::FeedbackOutcome),
+    ShellDialogFinished {
+        pane_id: PaneId,
+        paths: BTreeSet<PathBuf>,
+        result: Result<(), String>,
+    },
     ExternalChange(PaneId, ExternalChange),
     WatchDegraded(PaneId, String),
     OfflineRetryTick,
+    OfflineScanFinished {
+        pane_id: PaneId,
+        request: Arc<()>,
+        result: anyhow::Result<fyler_core::tree::BaselineTree>,
+        watcher: Option<fyler_fsops::watch::FsWatcher>,
+    },
     ContinueSaveAndClose,
     DiscardAndClose,
     GitStatus {
@@ -268,6 +280,13 @@ fn default_root() -> anyhow::Result<PathBuf> {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(shell_host::ARGUMENT)) {
+        if let Err(error) = shell_host::run() {
+            eprintln!("fyler Shell dialog: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(save_host::ARGUMENT)) {
         if let Err(error) = save_host::run() {
             eprintln!("fyler save Host: {error:#}");
@@ -701,100 +720,6 @@ fn handle_activate_line(
         }
     }
     Ok(ActivateOutcome::Done)
-}
-
-fn handle_open_with(
-    pane_id: PaneId,
-    save_controller: &SaveController,
-    engine: &dyn EditorEngine,
-    root: &Path,
-    line: usize,
-    gui_event_tx: &CountingSender<GuiEvent>,
-) -> Result<Option<(PathBuf, Vec<OpenWithHandler>)>, mpsc::SendError<GuiEvent>> {
-    let snapshot = engine.snapshot();
-    let Some(editor_line) = snapshot.lines.get(line) else {
-        send_gui_message(
-            gui_event_tx,
-            pane_id,
-            MessageKind::Error,
-            "Line for open-with was not found",
-        )?;
-        return Ok(None);
-    };
-
-    match fyler_core::grammar::split_id_prefix(&editor_line.text) {
-        PrefixParse::NoId { .. } => {
-            send_gui_message(
-                gui_event_tx,
-                pane_id,
-                MessageKind::Info,
-                "This line has not been saved",
-            )?;
-            return Ok(None);
-        }
-        PrefixParse::Broken => {
-            send_gui_message(
-                gui_event_tx,
-                pane_id,
-                MessageKind::Error,
-                "Cannot use open-with on a line with a broken ID prefix",
-            )?;
-            return Ok(None);
-        }
-        PrefixParse::WithId { .. } => {}
-    }
-
-    let Some((path, kind)) = save_controller.resolve_line(&snapshot.lines, line) else {
-        send_gui_message(
-            gui_event_tx,
-            pane_id,
-            MessageKind::Error,
-            "File for this line was not found in the current tree",
-        )?;
-        return Ok(None);
-    };
-
-    if kind == EntryKind::Dir {
-        send_gui_message(
-            gui_event_tx,
-            pane_id,
-            MessageKind::Info,
-            "Open-with is for files only",
-        )?;
-        return Ok(None);
-    }
-
-    let path = path.to_fs_path(root);
-    let handlers = match fyler_fsops::openwith::enumerate_handlers(&path) {
-        Ok(handlers) => handlers,
-        Err(error) => {
-            send_gui_message(
-                gui_event_tx,
-                pane_id,
-                MessageKind::Error,
-                format!("Failed to enumerate open-with candidates: {error:#}"),
-            )?;
-            return Ok(None);
-        }
-    };
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
-    gui_event_tx.send(GuiEvent::ShowOpenWith {
-        file_name,
-        choices: open_with_choices(&handlers),
-    })?;
-    Ok(Some((path, handlers)))
-}
-
-fn open_with_choices(handlers: &[OpenWithHandler]) -> Vec<String> {
-    let mut choices = handlers
-        .iter()
-        .map(|handler| handler.display_name.clone())
-        .collect::<Vec<_>>();
-    choices.push("Open with... (Windows dialog)".to_owned());
-    choices
 }
 
 fn handle_yank_path(
@@ -1880,31 +1805,6 @@ mod tests {
         assert_eq!(
             sort_state_message(SortKey::Size, true),
             "sort: size (reverse)"
-        );
-    }
-
-    #[test]
-    fn open_with_choices_always_appends_system_dialog() {
-        assert_eq!(
-            open_with_choices(&[]),
-            ["Open with... (Windows dialog)".to_owned()]
-        );
-        assert_eq!(
-            open_with_choices(&[
-                OpenWithHandler {
-                    display_name: "Editor".to_owned(),
-                    key: "editor.exe".to_owned(),
-                },
-                OpenWithHandler {
-                    display_name: "Viewer".to_owned(),
-                    key: "viewer.exe".to_owned(),
-                },
-            ]),
-            [
-                "Editor".to_owned(),
-                "Viewer".to_owned(),
-                "Open with... (Windows dialog)".to_owned(),
-            ]
         );
     }
 

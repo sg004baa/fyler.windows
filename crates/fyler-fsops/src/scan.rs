@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use anyhow::{Context, anyhow, bail};
 use fyler_core::fileinfo::EntryMeta;
-use fyler_core::id::IdAllocator;
+use fyler_core::id::{EntryId, IdAllocator};
 use fyler_core::options::{SortKey, SortOrder};
 use fyler_core::path::TreePath;
 use fyler_core::scanwarn::{ScanErrorKind, ScanStage, ScanWarning};
@@ -246,11 +246,22 @@ pub fn rescan_preserving_ids_with(
     previous: &BaselineTree,
     options: &ScanOptions,
 ) -> anyhow::Result<BaselineTree> {
+    rescan_with_allocator(root, previous, options, || ids.allocate())
+}
+
+/// Allows an asynchronous rescan to allocate IDs without holding a shared
+/// allocator lock while the filesystem responds.
+pub fn rescan_with_allocator(
+    root: &Path,
+    previous: &BaselineTree,
+    options: &ScanOptions,
+    mut allocate: impl FnMut() -> EntryId,
+) -> anyhow::Result<BaselineTree> {
     scan_with_coverage_id_resolver(root, options, previous, |path| {
         previous
             .get_by_path(path)
             .map(|entry| entry.id)
-            .unwrap_or_else(|| ids.allocate())
+            .unwrap_or_else(&mut allocate)
     })
 }
 

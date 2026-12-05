@@ -19,7 +19,7 @@ use fyler_core::plan::{FsOperation, OperationPlan};
 use fyler_core::report::{CommitReport, OpOutcome};
 use fyler_core::save::{self, SaveEffect, SaveEvent, SaveState};
 use fyler_core::tree::{BaselineEntry, BaselineTree, EditContext, EntryKind};
-use fyler_core::undo::{UndoStep, UndoStepStatus, UndoTransaction};
+use fyler_core::undo::{FileIdentity, UndoStep, UndoStepStatus, UndoTransaction};
 use fyler_core::validate::ValidateError;
 use fyler_fsops::scan::ScanOptions;
 use fyler_gui::confirm::ConfirmChoice;
@@ -278,9 +278,69 @@ pub enum RevealResult {
     Busy,
 }
 
+pub(super) struct OfflineScan {
+    root: PathBuf,
+    identity: Option<FileIdentity>,
+    #[cfg(windows)]
+    volume: Option<fyler_fsops::drives::VolumeLocation>,
+    baseline: BaselineTree,
+    options: ScanOptions,
+    ids: Arc<Mutex<IdAllocator>>,
+}
+
+impl OfflineScan {
+    pub(super) fn run(self) -> anyhow::Result<BaselineTree> {
+        let root = self.resolve_root()?;
+        let baseline =
+            fyler_fsops::scan::rescan_with_allocator(&root, &self.baseline, &self.options, || {
+                self.ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .allocate()
+            })?;
+        verify_root_identity(&root, self.identity.as_ref())?;
+        Ok(baseline)
+    }
+
+    fn resolve_root(&self) -> anyhow::Result<PathBuf> {
+        let identity = self
+            .identity
+            .as_ref()
+            .context("The original folder identity was not available")?;
+        let original = verify_root_identity(&self.root, Some(identity));
+        if original.is_ok() {
+            return Ok(self.root.clone());
+        }
+        #[cfg(windows)]
+        if let Some(volume) = &self.volume {
+            for candidate in volume.mounted_paths().unwrap_or_default() {
+                if verify_root_identity(&candidate, Some(identity)).is_ok() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        original.map(|()| self.root.clone())
+    }
+}
+
+fn verify_root_identity(root: &Path, expected: Option<&FileIdentity>) -> anyhow::Result<()> {
+    if let Some(expected) = expected {
+        let actual = super::save_recovery::capture_root(root)
+            .context("The original folder is offline or unreachable")?;
+        anyhow::ensure!(
+            &actual == expected,
+            "The mounted folder has a different identity"
+        );
+    }
+    Ok(())
+}
+
 pub struct SaveController {
     state: SaveState,
     root: PathBuf,
+    root_identity: Option<FileIdentity>,
+    #[cfg(windows)]
+    volume: Option<fyler_fsops::drives::VolumeLocation>,
     ids: Arc<Mutex<IdAllocator>>,
     baseline: BaselineTree,
     context: EditContext,
@@ -399,6 +459,9 @@ impl SaveController {
         let context = context_with_unloaded_dirs(EditContext::default(), &baseline);
         Self {
             state: SaveState::Idle,
+            root_identity: super::save_recovery::capture_root(&root).ok(),
+            #[cfg(windows)]
+            volume: fyler_fsops::drives::VolumeLocation::capture(&root).ok(),
             root,
             ids,
             baseline,
@@ -1132,6 +1195,11 @@ impl SaveController {
             );
         }
         let was_offline = self.is_offline();
+        self.root_identity = super::save_recovery::capture_root(&root).ok();
+        #[cfg(windows)]
+        {
+            self.volume = fyler_fsops::drives::VolumeLocation::capture(&root).ok();
+        }
         self.root = root;
         self.baseline = baseline;
         self.pending_cursor = None;
@@ -1151,6 +1219,11 @@ impl SaveController {
                 "The folder is offline or unreachable. Reconnect and it will refresh automatically."
                     .to_owned(),
             );
+        }
+        if self.is_idle()
+            && let Err(error) = self.verify_root_identity()
+        {
+            return self.enter_offline(error.to_string());
         }
         let effects = self.apply_event(SaveEvent::CommitRequested { changedtick });
         if !effects
@@ -1293,7 +1366,6 @@ impl SaveController {
                     SaveFlowResult::UndoCancelled { transaction }
                 }
                 ConfirmChoice::Approve => self.approve_and_undo(),
-                ConfirmChoice::OpenWithSelected(_) => SaveFlowResult::Ignored,
             };
         }
 
@@ -1309,7 +1381,6 @@ impl SaveController {
                 SaveFlowResult::Cancelled
             }
             ConfirmChoice::Approve => self.approve_and_apply(),
-            ConfirmChoice::OpenWithSelected(_) => SaveFlowResult::Ignored,
         }
     }
 
@@ -1400,6 +1471,12 @@ impl SaveController {
     }
 
     pub fn on_external_change(&mut self, changed_paths: &BTreeSet<PathBuf>) -> SaveFlowResult {
+        if self.is_offline() {
+            return SaveFlowResult::Ignored;
+        }
+        if let Err(error) = self.verify_root_identity() {
+            return self.enter_offline(error.to_string());
+        }
         let mut ids = match self.ids.lock() {
             Ok(ids) => ids,
             Err(_) => {
@@ -1422,6 +1499,9 @@ impl SaveController {
             Err(error) => return self.enter_offline(error.to_string()),
         };
 
+        if let Err(error) = self.verify_root_identity() {
+            return self.enter_offline(error.to_string());
+        }
         if baseline == self.baseline {
             // 構造とIDが同一なら表示中planの前提は変わらない。メタデータだけは
             // 最新スキャン結果へ差し替え、サイズ・更新日時の表示を鮮度維持する。
@@ -1499,33 +1579,37 @@ impl SaveController {
         SaveFlowResult::ExternalChanged
     }
 
-    /// 5秒retry tickからoffline rootをフル再スキャンする。
-    pub fn retry_offline(&mut self) -> SaveFlowResult {
-        if !self.is_offline() {
+    pub(super) fn offline_scan(&self) -> OfflineScan {
+        OfflineScan {
+            root: self.root.clone(),
+            identity: self.root_identity.clone(),
+            #[cfg(windows)]
+            volume: self.volume.clone(),
+            baseline: self.baseline.clone(),
+            options: self.scan_options,
+            ids: Arc::clone(&self.ids),
+        }
+    }
+
+    #[cfg(test)]
+    fn retry_offline(&mut self) -> SaveFlowResult {
+        self.finish_offline_scan(self.offline_scan().run())
+    }
+
+    pub(super) fn finish_offline_scan(
+        &mut self,
+        result: anyhow::Result<BaselineTree>,
+    ) -> SaveFlowResult {
+        if !self.is_offline() || !self.is_idle() {
             return SaveFlowResult::Ignored;
         }
-        let mut ids = match self.ids.lock() {
-            Ok(ids) => ids,
-            Err(_) => {
-                return SaveFlowResult::ExternalChangeFailed(
-                    "ID allocator lock is poisoned".to_owned(),
-                );
-            }
-        };
-        let baseline = match fyler_fsops::scan::rescan_preserving_ids_with(
-            &self.root,
-            &mut ids,
-            &self.baseline,
-            &self.scan_options,
-        ) {
+        let baseline = match result {
             Ok(baseline) => baseline,
             Err(error) => {
-                self.offline = Some(error.to_string());
+                self.offline = Some(format!("{error:#}"));
                 return SaveFlowResult::Ignored;
             }
         };
-        drop(ids);
-
         let snapshot = self.engine.snapshot();
         let (selected_id, snapshot_line) = self.snapshot_selection(&snapshot);
         if selected_id.is_some()
@@ -1560,6 +1644,7 @@ impl SaveController {
             }
             self.remember_pending_cursor(&baseline, &context, cursor_line, snapshot.revision);
         }
+        self.root = baseline.root.clone();
         self.baseline = baseline;
         self.context = context;
         self.offline = None;
@@ -1671,7 +1756,15 @@ impl SaveController {
     pub fn refresh(&mut self, cursor_hint: Option<&TreePath>) -> anyhow::Result<()> {
         debug_assert!(self.is_idle());
         debug_assert!(!self.is_offline());
+        if let Err(error) = self.verify_root_identity() {
+            let _ = self.enter_offline(error.to_string());
+            return Err(error);
+        }
         self.reconcile_from_fs_preserving_state(cursor_hint, None)
+    }
+
+    fn verify_root_identity(&self) -> anyhow::Result<()> {
+        verify_root_identity(&self.root, self.root_identity.as_ref())
     }
 
     fn reconcile_from_fs_preserving_state(
@@ -1707,6 +1800,11 @@ impl SaveController {
                 return Err(error);
             }
         };
+        if let Err(error) = self.verify_root_identity() {
+            drop(ids);
+            let _ = self.enter_offline(error.to_string());
+            return Err(error);
+        }
         for dir in creation_retry
             .verified_directories(&self.root)
             .chain(&moved_retry_dirs)
@@ -4991,6 +5089,42 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_refuses_a_replacement_at_the_same_path() {
+        let parent = tempdir().unwrap();
+        let root = parent.path().join("root");
+        let parked = parent.path().join("parked");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.txt"), b"approved").unwrap();
+        let (mut controller, engine) = scanned_controller(&root, ScanOptions::default());
+        let before = controller.visible_lines();
+        engine.set_dirty(true);
+
+        fs::rename(&root, &parked).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.txt"), b"replacement").unwrap();
+        assert!(matches!(
+            controller.on_commit(1, &before),
+            SaveFlowResult::WentOffline(_)
+        ));
+        assert!(matches!(
+            controller.retry_offline(),
+            SaveFlowResult::Ignored
+        ));
+        assert!(controller.is_offline());
+        assert_eq!(controller.visible_lines(), before);
+        assert!(engine.snapshot().dirty);
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"replacement");
+
+        fs::rename(&root, parent.path().join("replacement")).unwrap();
+        fs::rename(&parked, &root).unwrap();
+        assert!(matches!(
+            controller.retry_offline(),
+            SaveFlowResult::Reconnected(_)
+        ));
+        assert!(engine.snapshot().dirty);
+    }
+
+    #[test]
     fn dirty_reconnect_updates_baseline_without_replacing_buffer() {
         let parent = tempdir().unwrap();
         let root = parent.path().join("root");
@@ -5677,13 +5811,14 @@ mod tests {
             baseline,
             Arc::new(RecordingEngine::default()),
         );
-        fs::remove_dir_all(&root).unwrap();
+        let parked = temp.path().join("parked");
+        fs::rename(&root, &parked).unwrap();
         assert!(matches!(
             controller.on_external_change(&BTreeSet::new()),
             SaveFlowResult::WentOffline(_)
         ));
-        fs::create_dir_all(root.join("lazy")).unwrap();
-        fs::write(root.join("lazy").join("new-child.txt"), b"child").unwrap();
+        fs::write(parked.join("lazy").join("new-child.txt"), b"child").unwrap();
+        fs::rename(&parked, &root).unwrap();
 
         assert!(matches!(
             controller.retry_offline(),

@@ -69,6 +69,7 @@ pub enum TreeContextItem {
     /// Open / Enter directory。
     Open,
     OpenWith,
+    Properties,
     /// 管理者権限(elevated)でfileを開く(UAC確認はOS側)。
     OpenAsAdmin,
     /// buffer上で名前編集を開始するだけ(実FSは変更しない)。
@@ -281,11 +282,6 @@ pub enum GuiEvent {
     },
     /// 指定された表示用パスをクリップボードへコピーする。
     CopyPath(String),
-    /// open-with候補を表示する。
-    ShowOpenWith {
-        file_name: String,
-        choices: Vec<String>,
-    },
     /// 保存planと実行前に確認すべき警告を表示する。
     ShowPlan {
         plan: OperationPlan,
@@ -433,11 +429,6 @@ enum DialogState {
         effect: DropEffect,
     },
     ValidationErrors(Vec<ValidateError>),
-    OpenWith {
-        file_name: String,
-        choices: Vec<String>,
-        selected: usize,
-    },
     UndoRecovery {
         descriptions: Vec<String>,
     },
@@ -800,7 +791,7 @@ impl FylerApp {
                             pane.center_line = Some(line);
                         }
                     }
-                    EditorEvent::OpenWith { .. } => {}
+                    EditorEvent::OpenWith { .. } | EditorEvent::Properties { .. } => {}
                     EditorEvent::YankPath { .. } => {}
                     EditorEvent::NavigateInto { .. } => {}
                     EditorEvent::OpenTerminal { .. } => {}
@@ -993,13 +984,6 @@ impl FylerApp {
                     }
                 }
                 GuiEvent::CopyPath(path) => self.pending_copy = Some(path),
-                GuiEvent::ShowOpenWith { file_name, choices } => {
-                    self.dialog = Some(DialogState::OpenWith {
-                        file_name,
-                        choices,
-                        selected: 0,
-                    });
-                }
                 GuiEvent::ShowPlan {
                     plan,
                     warnings,
@@ -1733,7 +1717,6 @@ impl eframe::App for FylerApp {
         let mut cancel_loader = false;
         let mut dismiss_errors = false;
         let mut dismiss_report = false;
-        let mut open_with_choice = None;
         let mut picker_result = None;
         let mut picker_owner = None;
         let mut feedback_result = None;
@@ -1841,18 +1824,6 @@ impl eframe::App for FylerApp {
                     })
                     .inner;
             }
-            Some(DialogState::OpenWith {
-                file_name,
-                choices,
-                selected,
-            }) => {
-                let (choice, next_selected) =
-                    confirm::draw_open_with(ui, file_name, choices, *selected);
-                if let Some(next_selected) = next_selected {
-                    *selected = next_selected;
-                }
-                open_with_choice = choice;
-            }
             Some(DialogState::FilePicker {
                 pane_id,
                 request_id,
@@ -1933,12 +1904,6 @@ impl eframe::App for FylerApp {
             && self.action_tx.send(GuiAction::Confirm(choice)).is_err()
         {
             self.fatal_error = Some("Failed to send confirmation result to app".to_owned());
-        }
-        if let Some(choice) = open_with_choice {
-            self.dialog = None;
-            if self.action_tx.send(GuiAction::Confirm(choice)).is_err() {
-                self.fatal_error = Some("Failed to send open-with result to app".to_owned());
-            }
         }
         if cancel_apply
             && self
@@ -3087,6 +3052,7 @@ const TREE_CONTEXT_GROUPS: [&[TreeContextItem]; 4] = [
     &[
         TreeContextItem::Open,
         TreeContextItem::OpenWith,
+        TreeContextItem::Properties,
         TreeContextItem::OpenAsAdmin,
     ],
     &[
@@ -3117,6 +3083,7 @@ fn context_item_label(item: TreeContextItem, is_dir: bool) -> &'static str {
             }
         }
         TreeContextItem::OpenWith => "Open with...",
+        TreeContextItem::Properties => "Properties",
         TreeContextItem::OpenAsAdmin => "Open as administrator",
         TreeContextItem::Rename => "Rename",
         TreeContextItem::MarkForDeletion => "Mark for deletion",
@@ -3149,6 +3116,7 @@ fn context_item_enabled(
     }
     match item {
         TreeContextItem::Open | TreeContextItem::Rename | TreeContextItem::CopyPath => has_id,
+        TreeContextItem::Properties => has_id && !offline,
         TreeContextItem::OpenWith | TreeContextItem::OpenAsAdmin => has_id && !is_dir && !offline,
         TreeContextItem::MarkForDeletion => true,
         TreeContextItem::ClipboardCopy | TreeContextItem::ClipboardCut => has_id && !offline,

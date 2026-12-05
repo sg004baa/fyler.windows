@@ -709,6 +709,16 @@ pub fn apply_transfer_plan_cancellable(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(ApplyProgress<TransferOp>),
 ) -> CommitReport<TransferOp> {
+    apply_transfer_plan_guarded(plan, overwrites, cancel, on_progress, |_| Ok(()))
+}
+
+pub fn apply_transfer_plan_guarded(
+    plan: &TransferPlan,
+    overwrites: &HashSet<PathBuf>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(ApplyProgress<TransferOp>),
+    mut verify: impl FnMut(usize) -> anyhow::Result<()>,
+) -> CommitReport<TransferOp> {
     let from_root = absolute_path(&plan.from_root);
     let to_root = absolute_path(&plan.to_root);
     let mut results = Vec::with_capacity(plan.ops.len());
@@ -734,8 +744,10 @@ pub fn apply_transfer_plan_cancellable(
         });
         attempted += 1;
 
-        let outcome = match execute_transfer_operation(&from_root, &to_root, operation, overwrites)
-        {
+        let result = verify(index)
+            .map_err(OpFailure::from)
+            .and_then(|()| execute_transfer_operation(&from_root, &to_root, operation, overwrites));
+        let outcome = match result {
             Ok(()) => OpOutcome::Success,
             Err(failure) => {
                 permission_denied |= failure.permission_denied;
@@ -905,6 +917,16 @@ pub fn apply_import_plan_cancellable(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(ApplyProgress<ImportOp>),
 ) -> CommitReport<ImportOp> {
+    apply_import_plan_guarded(plan, overwrites, cancel, on_progress, |_| Ok(()))
+}
+
+pub fn apply_import_plan_guarded(
+    plan: &ImportPlan,
+    overwrites: &HashSet<PathBuf>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(ApplyProgress<ImportOp>),
+    mut verify: impl FnMut(usize) -> anyhow::Result<()>,
+) -> CommitReport<ImportOp> {
     let mut results = Vec::with_capacity(plan.ops.len());
     let mut permission_denied = false;
     let mut attempted = 0;
@@ -928,7 +950,10 @@ pub fn apply_import_plan_cancellable(
         });
         attempted += 1;
 
-        let outcome = match execute_import_operation(plan.effect, operation, overwrites) {
+        let result = verify(index)
+            .map_err(OpFailure::from)
+            .and_then(|()| execute_import_operation(plan.effect, operation, overwrites));
+        let outcome = match result {
             Ok(()) => OpOutcome::Success,
             Err(failure) => {
                 permission_denied |= failure.permission_denied;

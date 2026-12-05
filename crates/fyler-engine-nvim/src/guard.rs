@@ -455,6 +455,20 @@ vim.api.nvim_buf_create_user_command(buffer, "FylerUndo", function()
   vim.rpcnotify(channel, "fyler_undo")
 end, {})
 
+vim.api.nvim_buf_create_user_command(buffer, "FylerOpenWith", function()
+  vim.rpcnotify(channel, "fyler_open_with", vim.api.nvim_win_get_cursor(0)[1] - 1)
+end, {})
+
+vim.api.nvim_buf_create_user_command(buffer, "FylerProperties", function(opts)
+  vim.rpcnotify(channel, "fyler_properties", opts.line1 - 1, opts.line2 - 1)
+end, { range = true })
+
+vim.keymap.set({"n", "x"}, "<A-CR>", function()
+  local cursor = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local anchor = vim.fn.mode() == "n" and cursor or vim.fn.line("v") - 1
+  vim.rpcnotify(channel, "fyler_properties", math.min(cursor, anchor), math.max(cursor, anchor))
+end, { buffer = buffer, silent = true })
+
 vim.api.nvim_buf_create_user_command(buffer, "FylerRecover", function()
   vim.rpcnotify(channel, "fyler_recover_edits")
 end, {})

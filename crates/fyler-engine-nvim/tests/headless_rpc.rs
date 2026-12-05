@@ -123,6 +123,52 @@ async fn commit_lock_checks_the_live_revision_and_leaves_the_other_pane_editable
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
+async fn windows_properties_requests_include_the_visual_range() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![
+        EditorLine::new("/001 alpha"),
+        EditorLine::new("/002 beta"),
+    ])?;
+    wait_for(&engine, |line| line == "/001 alpha").await?;
+
+    engine.send(key_command(Key::Char('V')))?;
+    engine.send(key_command(Key::Char('j')))?;
+    engine.send(EditorCommand::Key(KeyInput {
+        key: Key::Enter,
+        mods: Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        },
+    }))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::Properties { first: 0, last: 1 })
+    })
+    .await
+    .context("Alt+Enter did not request properties for the selection")?;
+
+    engine.send(key_command(Key::Esc))?;
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::CmdlineShow(_))
+    })
+    .await?;
+    engine.send(EditorCommand::Text("1,2FylerProperties".to_owned()))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::Properties { first: 0, last: 1 })
+    })
+    .await
+    .context(":FylerProperties did not pass its range")?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
 async fn spawn_attach_and_edit_updates_snapshot() -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;
     let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")

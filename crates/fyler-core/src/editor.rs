@@ -434,6 +434,10 @@ pub enum EditorEvent {
     OpenWith {
         line: usize,
     },
+    Properties {
+        first: usize,
+        last: usize,
+    },
     /// ユーザーが指定行のエントリの絶対パスをコピーするよう要求した。
     /// `line`は0始まり。行の解釈とパス解決はapp層が行う。
     YankPath {
