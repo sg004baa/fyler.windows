@@ -95,7 +95,9 @@ enum AppEvent {
     },
     ExternalChange(PaneId, ExternalChange),
     WatchDegraded(PaneId, String),
-    OfflineRetryTick,
+    OfflineRetryTick {
+        storage_changed: bool,
+    },
     EjectPrepared {
         owner: PaneId,
         result: Result<pane_runtime::EjectPlan, String>,
@@ -109,6 +111,7 @@ enum AppEvent {
         request: Arc<()>,
         result: anyhow::Result<fyler_core::tree::BaselineTree>,
         watcher: Option<fyler_fsops::watch::FsWatcher>,
+        interactive: bool,
     },
     ContinueSaveAndClose,
     DiscardAndClose,

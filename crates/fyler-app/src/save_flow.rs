@@ -289,8 +289,24 @@ pub(super) struct OfflineScan {
 }
 
 impl OfflineScan {
-    pub(super) fn run(self) -> anyhow::Result<BaselineTree> {
-        let root = self.resolve_root()?;
+    pub(super) fn run(self, interactive: bool) -> anyhow::Result<BaselineTree> {
+        let resolved = self.resolve_root();
+        #[cfg(windows)]
+        let resolved = resolved.or_else(|error| {
+            if !fyler_fsops::network::requires_credentials(&error) {
+                return Err(error);
+            }
+            if !interactive {
+                return Err(error.context("Network authentication required. Refresh to sign in"));
+            }
+            if fyler_fsops::network::reconnect(&self.root)? {
+                return self.resolve_root();
+            }
+            Err(error)
+        });
+        #[cfg(not(windows))]
+        let _ = interactive;
+        let root = resolved?;
         let baseline =
             fyler_fsops::scan::rescan_with_allocator(&root, &self.baseline, &self.options, || {
                 self.ids
@@ -1602,7 +1618,7 @@ impl SaveController {
 
     #[cfg(test)]
     fn retry_offline(&mut self) -> SaveFlowResult {
-        self.finish_offline_scan(self.offline_scan().run())
+        self.finish_offline_scan(self.offline_scan().run(false))
     }
 
     pub(super) fn finish_offline_scan(
@@ -1615,7 +1631,15 @@ impl SaveController {
         let baseline = match result {
             Ok(baseline) => baseline,
             Err(error) => {
-                self.offline = Some(format!("{error:#}"));
+                let reason = format!("{error:#}");
+                #[cfg(windows)]
+                if self.offline.as_deref() != Some(&reason)
+                    && fyler_fsops::network::requires_credentials(&error)
+                {
+                    self.offline = Some(reason.clone());
+                    return SaveFlowResult::OfflineRejected(reason);
+                }
+                self.offline = Some(reason);
                 return SaveFlowResult::Ignored;
             }
         };

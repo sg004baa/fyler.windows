@@ -33,6 +33,8 @@ pub mod info;
 pub mod known_folders;
 pub mod link;
 pub mod long_path;
+#[cfg(windows)]
+pub mod network;
 pub mod onedrive;
 pub mod open;
 pub mod openwith;

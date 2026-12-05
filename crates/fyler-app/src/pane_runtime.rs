@@ -105,6 +105,8 @@ struct PaneSession {
     watch_tx: mpsc::Sender<WatchEvent>,
     watch_degraded: bool,
     offline_scan: Option<Arc<()>>,
+    next_offline_retry: Option<std::time::Instant>,
+    offline_retry_delay: Duration,
     git_badges: HashMap<EntryId, GitBadge>,
     raw_git_statuses: HashMap<PathBuf, GitBadge>,
     git_branch: Option<String>,
@@ -507,6 +509,8 @@ fn create_pane(
         watch_tx,
         watch_degraded: false,
         offline_scan: None,
+        next_offline_retry: None,
+        offline_retry_delay: Duration::from_secs(5),
         git_badges: HashMap::new(),
         raw_git_statuses: HashMap::new(),
         git_branch: None,
@@ -832,7 +836,12 @@ pub(super) fn run() -> anyhow::Result<()> {
         .spawn(move || {
             loop {
                 thread::sleep(Duration::from_secs(5));
-                if retry_event_tx.send(AppEvent::OfflineRetryTick).is_err() {
+                if retry_event_tx
+                    .send(AppEvent::OfflineRetryTick {
+                        storage_changed: false,
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -1104,7 +1113,9 @@ pub(super) fn run() -> anyhow::Result<()> {
 
     let storage_events = app_event_tx.clone();
     let _volume_notifications = fyler_fsops::eject::VolumeNotifications::register(move || {
-        let _ = storage_events.send(AppEvent::OfflineRetryTick);
+        let _ = storage_events.send(AppEvent::OfflineRetryTick {
+            storage_changed: true,
+        });
     })
     .ok();
     let event_tx = app_event_tx.clone();
@@ -2950,7 +2961,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     }
                                     RefreshGate::RetryOffline => {
                                         if !eject_running {
-                                            start_offline_scan(session, &event_tx);
+                                            start_offline_scan(session, &event_tx, true);
                                         }
                                     }
                                     RefreshGate::Allow => {
@@ -5332,7 +5343,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             }
                         }
                     }
-                    AppEvent::OfflineScanFinished { pane_id, request, result, watcher } => {
+                    AppEvent::OfflineScanFinished { pane_id, request, result, watcher, interactive } => {
                         let Some(session) = panes.get_mut(&pane_id) else {
                             continue;
                         };
@@ -5344,6 +5355,18 @@ pub(super) fn run() -> anyhow::Result<()> {
                             .map(|baseline| &baseline.root)
                             .filter(|root| **root != session.root)
                             .cloned();
+                        if let Err(error) = &result {
+                            let wait = session.offline_retry_delay;
+                            session.next_offline_retry = Some(std::time::Instant::now() + wait);
+                            session.offline_retry_delay = (wait * 2).min(Duration::from_secs(60));
+                            if interactive && send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
+                                format!("Could not reconnect: {error:#}")).is_err() {
+                                return;
+                            }
+                        } else {
+                            session.next_offline_retry = None;
+                            session.offline_retry_delay = Duration::from_secs(5);
+                        }
                         let result = session.save_controller.finish_offline_scan(result);
                         let reconnected = matches!(result, SaveFlowResult::Reconnected(_));
                         if send_save_result(&gui_event_tx, pane_id, result).is_err() {
@@ -5380,7 +5403,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             git.request(pane_id, session.root.clone());
                         }
                     }
-                    AppEvent::OfflineRetryTick => {
+                    AppEvent::OfflineRetryTick { storage_changed } => {
                         if eject_running || apply_owner.is_some()
                             || transfer.is_running()
                             || import.is_running()
@@ -5423,7 +5446,10 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 continue;
                             };
                             if session.save_controller.is_offline() {
-                                start_offline_scan(session, &event_tx);
+                                if storage_changed {
+                                    session.next_offline_retry = None;
+                                }
+                                start_offline_scan(session, &event_tx, false);
                             } else if session.watch_degraded {
                                 let Ok(watcher) = fyler_fsops::watch::watch(
                                     &session.root,
@@ -5931,9 +5957,19 @@ fn handle_transfer_request(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn start_offline_scan(session: &mut PaneSession, events: &CountingSender<AppEvent>) {
-    if session.offline_scan.is_some() || session.crashed || !session.save_controller.is_idle() {
+fn start_offline_scan(
+    session: &mut PaneSession,
+    events: &CountingSender<AppEvent>,
+    interactive: bool,
+) {
+    if session.offline_scan.is_some()
+        || session.crashed
+        || !session.save_controller.is_idle()
+        || (!interactive
+            && session
+                .next_offline_retry
+                .is_some_and(|next| next > std::time::Instant::now()))
+    {
         return;
     }
     let scan = session.save_controller.offline_scan();
@@ -5945,7 +5981,7 @@ fn start_offline_scan(session: &mut PaneSession, events: &CountingSender<AppEven
     match thread::Builder::new()
         .name("fyler-offline-scan".into())
         .spawn(move || {
-            let result = scan.run();
+            let result = scan.run(interactive);
             let watcher = result
                 .as_ref()
                 .ok()
@@ -5955,6 +5991,7 @@ fn start_offline_scan(session: &mut PaneSession, events: &CountingSender<AppEven
                 request: token,
                 result,
                 watcher,
+                interactive,
             });
         }) {
         Ok(_) => session.offline_scan = Some(request),
@@ -7203,6 +7240,8 @@ fn finish_session_root_change(
         cursor_target.and_then(|name| session.save_controller.find_top_level_line(name));
     let new_lines = session.save_controller.visible_lines();
     session.offline_scan = None;
+    session.next_offline_retry = None;
+    session.offline_retry_delay = Duration::from_secs(5);
     session.root = new_root;
     session.watcher = Some(new_watcher);
     session.watch_degraded = false;

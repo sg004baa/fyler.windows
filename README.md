@@ -37,6 +37,8 @@ Scoop 版は portable zip をそのまま展開したものです(Neovim 同梱)
 
 `fyler.exe --restore-explorer` は登録前の値を復元し、登録後に他のアプリが変更した値を保持します。復元できない場合は `%LOCALAPPDATA%\fyler\explorer-integration` に復元記録とエラーを保持します。`fyler.exe --explorer-status` は状態を標準出力に返します。
 
+開いていた UNC 共有やネットワークドライブが切断されると、直前の一覧を保持して自動で再試行します。Windows が資格情報を要求した場合は、対象ペインで更新を実行すると Windows のサインイン画面を開けます。再接続後は元のフォルダーの同一性を照合します。
+
 ## 起動
 
 - スタートメニューから `fyler` を起動
