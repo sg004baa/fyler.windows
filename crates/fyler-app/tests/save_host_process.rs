@@ -24,6 +24,8 @@ enum Interrupt {
     Cancel,
     Disconnect,
     Kill,
+    #[cfg(windows)]
+    KillOnProgress(usize),
     Replace(&'static str),
 }
 
@@ -90,18 +92,29 @@ fn run_host_command(
     writeln!(input.as_mut().unwrap(), "{request}").unwrap();
     let output = BufReader::new(child.stdout.take().unwrap());
     let mut messages = Vec::new();
+    #[cfg(windows)]
+    let mut progress_count = 0;
     for line in output.lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         if let Some(progress) = message.get("Progress")
             && !progress["current"].is_null()
         {
             let index = progress["completed"].as_u64().unwrap() as usize;
+            #[cfg(windows)]
+            {
+                progress_count += 1;
+            }
             match interrupt {
                 Some((boundary, Interrupt::Disconnect)) if boundary == index => drop(input.take()),
                 Some((boundary, Interrupt::Cancel)) if boundary == index => {
                     input.as_mut().unwrap().write_all(b"C").unwrap();
                 }
                 Some((boundary, Interrupt::Kill)) if boundary == index => {
+                    child.kill().unwrap();
+                    drop(input.take());
+                }
+                #[cfg(windows)]
+                Some((_, Interrupt::KillOnProgress(expected))) if progress_count == expected => {
                     child.kill().unwrap();
                     drop(input.take());
                 }
@@ -118,9 +131,15 @@ fn run_host_command(
     }
     drop(input);
     let output = child.wait_with_output().unwrap();
+    let killed = match interrupt {
+        Some((_, Interrupt::Kill)) => true,
+        #[cfg(windows)]
+        Some((_, Interrupt::KillOnProgress(_))) => true,
+        _ => false,
+    };
     assert_eq!(
         output.status.success(),
-        !matches!(interrupt, Some((_, Interrupt::Kill))),
+        !killed,
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -498,4 +517,102 @@ fn media_copy_publishes_without_replacement_and_marks_interrupted_batch() {
             assert_eq!(fs::read_dir(&targets).unwrap().count(), 2);
         }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn media_move_replaces_only_approved_file_and_undo_restores_both() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("target");
+    let source = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(&source, b"source data").unwrap();
+    fs::write(root.join("item"), b"original target data").unwrap();
+    let request = approved_media_move(&source, &root);
+    let journal = fixture.path().join("journal");
+    let lines = run_host_command("--internal-media-copy-host", &root, &journal, request, None);
+    let last = &lines.last().unwrap()["Finished"];
+    let report: CommitReport<usize> = serde_json::from_value(last["report"].clone()).unwrap();
+    assert!(report.all_succeeded(), "{last}");
+    let transaction: UndoTransaction = serde_json::from_value(last["transaction"].clone()).unwrap();
+    assert_eq!(transaction.steps.len(), 1);
+    assert!(!source.exists());
+    assert_eq!(fs::read(root.join("item")).unwrap(), b"source data");
+    assert_eq!(
+        fyler_fsops::preflight_undo(&transaction),
+        [fyler_core::undo::UndoStepStatus::Ready]
+    );
+    let undone = fyler_fsops::apply_undo_cancellable(
+        &transaction,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_| {},
+    );
+    assert!(undone.all_succeeded(), "{undone:?}");
+    assert_eq!(fs::read(&source).unwrap(), b"source data");
+    assert_eq!(
+        fs::read(root.join("item")).unwrap(),
+        b"original target data"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn media_move_owner_loss_preserves_approved_source_and_replacement() {
+    for checkpoint in [3, 4] {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("target");
+        let source = fixture.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::write(&source, b"source data").unwrap();
+        fs::write(root.join("item"), b"original target data").unwrap();
+        let request = approved_media_move(&source, &root);
+        let journal = fixture.path().join("journal");
+        run_host_command(
+            "--internal-media-copy-host",
+            &root,
+            &journal,
+            request.clone(),
+            Some((0, Interrupt::KillOnProgress(checkpoint))),
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"source data");
+        let previous = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "previous"))
+            .unwrap();
+        assert_eq!(fs::read(previous).unwrap(), b"original target data");
+        if checkpoint == 3 {
+            assert!(!root.join("item").exists());
+        } else {
+            assert_eq!(fs::read(root.join("item")).unwrap(), b"source data");
+        }
+        let retry = run_host_command("--internal-media-copy-host", &root, &journal, request, None);
+        assert!(
+            retry.last().unwrap()["Rejected"]
+                .as_str()
+                .unwrap()
+                .contains("recovery")
+        );
+    }
+}
+
+#[cfg(windows)]
+fn approved_media_move(source: &Path, root: &Path) -> Value {
+    let target = root.join("item");
+    json!({
+        "version": 1,
+        "root": root,
+        "items": [{
+            "from": source,
+            "to": target,
+            "moving": true,
+            "approval": {"Ok": {
+                "source": capture_identity(source).unwrap(),
+                "source_parent": capture_identity(source.parent().unwrap()).unwrap(),
+                "target_parent": capture_identity(root).unwrap(),
+                "fingerprint": capture_fingerprint(source).unwrap(),
+                "previous": [capture_identity(&target).unwrap(), capture_fingerprint(&target).unwrap()],
+            }}
+        }]
+    })
 }

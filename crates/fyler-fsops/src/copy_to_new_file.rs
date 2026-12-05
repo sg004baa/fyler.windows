@@ -1,4 +1,4 @@
-//! Copy a regular file to a vacant name relative to the verified directory.
+//! Transfer a regular file with handle-relative staging and publication.
 
 use std::ffi::OsStr;
 use std::fs::{File, FileTimes, OpenOptions};
@@ -13,7 +13,8 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use anyhow::{Context, ensure};
-use fyler_core::undo::{FileIdentity, Fingerprint};
+use fyler_core::tree::EntryKind;
+use fyler_core::undo::{FileIdentity, Fingerprint, MediaFile, MediaTransferUndo};
 use windows::Win32::Foundation::HANDLE;
 use windows_sys::Wdk::{
     Foundation::OBJECT_ATTRIBUTES,
@@ -28,10 +29,11 @@ use windows_sys::Win32::{
     Foundation::{GENERIC_READ, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING},
     Storage::FileSystem::{
         DELETE, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE,
-        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
         FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STREAM_INFO, FILE_TRAVERSE,
-        FileStreamInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW, SYNCHRONIZE,
+        FileDispositionInfo, FileStreamInfo, GetFileInformationByHandleEx,
+        GetVolumeInformationByHandleW, SYNCHRONIZE, SetFileInformationByHandle,
     },
     System::IO::IO_STATUS_BLOCK,
 };
@@ -39,91 +41,117 @@ use windows_sys::Win32::{
 /// Opens both parents and the source before doing anything that can modify disk.
 pub struct CopyToNewFile {
     source: File,
+    source_parent: File,
     destination: File,
+    previous: Option<File>,
+}
+
+pub struct TransferNames<'a> {
+    pub staging: &'a OsStr,
+    pub target: &'a OsStr,
+    pub previous_target: Option<&'a OsStr>,
+    pub previous_source: Option<&'a OsStr>,
+}
+
+pub enum TransferEvent {
+    Poll,
+    Recorded(TransferMilestone),
+}
+
+pub enum TransferMilestone {
+    Staged(FileIdentity),
+    PreviousTargetRetained,
+    Published(FileIdentity),
+    SourceRetained,
+}
+
+pub struct ApprovedFile<'a> {
+    pub parent: &'a FileIdentity,
+    pub identity: &'a FileIdentity,
+    pub attributes: &'a Fingerprint,
 }
 
 pub enum PublishError {
     Staging(anyhow::Error),
     TargetOccupied(anyhow::Error),
     Unconfirmed(anyhow::Error),
+    Recording(anyhow::Error),
 }
 
 impl CopyToNewFile {
     pub fn prepare(
         from: &Path,
         to: &Path,
-        source_parent: &FileIdentity,
+        source: ApprovedFile<'_>,
         target_parent: &FileIdentity,
-        source: (&FileIdentity, &Fingerprint),
+        overwrite: Option<(&FileIdentity, &Fingerprint)>,
+        moving: bool,
     ) -> anyhow::Result<Self> {
-        let parent = |path: &Path| -> anyhow::Result<File> {
-            let path = path.parent().context("Missing file parent")?;
-            let file = OpenOptions::new()
-                .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(crate::long_path::to_fs(path))?;
-            let metadata = file.metadata()?;
-            ensure!(
-                metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-                "File parent is not an ordinary directory"
-            );
-            Ok(file)
-        };
-        let from_directory = parent(from).context("Open approved source parent")?;
-        let destination = parent(to).context("Open approved destination parent")?;
+        let from_directory = open_parent(from).context("Open approved source parent")?;
+        let destination = open_parent(to).context("Open approved destination parent")?;
         ensure!(
-            identity(&from_directory)? == *source_parent
+            identity(&from_directory)? == *source.parent
                 && identity(&destination)? == *target_parent,
             "An approved directory changed"
         );
-        let source_file = open_relative(
+        let source_file = open_approved_file(
             &from_directory,
             from.file_name().context("Missing source name")?,
-            GENERIC_READ | SYNCHRONIZE,
+            (source.identity, source.attributes),
+            moving,
             FILE_SHARE_READ,
-            FILE_OPEN,
         )
-        .context("Open approved copy source")?;
-        let metadata = source_file.metadata()?;
-        ensure!(
-            metadata.is_file()
-                && metadata.file_attributes()
-                    & (FILE_ATTRIBUTE_REPARSE_POINT
-                        | FILE_ATTRIBUTE_OFFLINE
-                        | FILE_ATTRIBUTE_ENCRYPTED
-                        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
-                    == 0
-                && identity(&source_file)? == *source.0
-                && Some(metadata.len()) == source.1.size
-                && metadata.modified().ok() == source.1.mtime,
-            "The copy source changed or is not a regular online file"
-        );
+        .context("Open approved transfer source")?;
         require_default_stream(&source_file)?;
-        leaf_name(to.file_name().context("Missing destination name")?)?;
+        let name = to.file_name().context("Missing destination name")?;
+        leaf_name(name)?;
+        let previous = overwrite
+            .map(|evidence| {
+                ensure!(
+                    source.identity != evidence.0,
+                    "Source and destination are the same file"
+                );
+                open_approved_file(&destination, name, evidence, true, FILE_SHARE_READ)
+                    .context("Open the approved replacement target")
+            })
+            .transpose()?;
         Ok(Self {
             source: source_file,
+            source_parent: from_directory,
             destination,
+            previous,
         })
     }
 
-    /// Must be called after the Host has durably recorded the staging name.
-    /// Any failure after starting leaves the staging name for recovery.
+    /// The Host records every name before creating anything. Once namespace
+    /// changes begin, the Host preserves each retained object on failure.
     pub fn publish(
         mut self,
-        staged: &OsStr,
-        target: &OsStr,
-        mut cancelled: impl FnMut() -> bool,
-    ) -> Result<FileIdentity, PublishError> {
+        names: TransferNames<'_>,
+        mut event: impl FnMut(TransferEvent) -> anyhow::Result<()>,
+    ) -> Result<(FileIdentity, Fingerprint), PublishError> {
         let (output, id) = self
-            .stage(staged, &mut cancelled)
+            .stage(names.staging, &mut || event(TransferEvent::Poll).is_err())
             .map_err(PublishError::Staging)?;
-        if cancelled() {
-            return Err(PublishError::Staging(anyhow::anyhow!(
-                "Copy cancelled before publication"
-            )));
+        let attributes = regular_fingerprint(&output).map_err(PublishError::Staging)?;
+        event(TransferEvent::Recorded(TransferMilestone::Staged(
+            id.clone(),
+        )))
+        .map_err(PublishError::Recording)?;
+        if let Some(previous) = self.previous {
+            let retention = names
+                .previous_target
+                .context("Replacement requires a recorded retention name")
+                .map_err(PublishError::Staging)?;
+            rename_relative(&previous, &self.destination, retention)
+                .context("Retain the approved replacement target")
+                .map_err(PublishError::Unconfirmed)?;
+            event(TransferEvent::Recorded(
+                TransferMilestone::PreviousTargetRetained,
+            ))
+            .map_err(PublishError::Recording)?;
         }
-        rename_relative(&output, &self.destination, target)
+        rename_relative(&output, &self.destination, names.target)
             .context("Publish without replacing the destination")
             .map_err(|error| {
                 if error.chain().any(|cause| {
@@ -136,7 +164,18 @@ impl CopyToNewFile {
                     PublishError::Unconfirmed(error)
                 }
             })?;
-        Ok(id)
+        event(TransferEvent::Recorded(TransferMilestone::Published(
+            id.clone(),
+        )))
+        .map_err(PublishError::Recording)?;
+        if let Some(retention) = names.previous_source {
+            rename_relative(&self.source, &self.source_parent, retention)
+                .context("Retain the approved move source")
+                .map_err(PublishError::Unconfirmed)?;
+            event(TransferEvent::Recorded(TransferMilestone::SourceRetained))
+                .map_err(PublishError::Recording)?;
+        }
+        Ok((id, attributes))
     }
 
     fn stage(
@@ -177,6 +216,172 @@ impl CopyToNewFile {
         let id = identity(&output)?;
         Ok((output, id))
     }
+}
+
+fn open_parent(path: &Path) -> anyhow::Result<File> {
+    let path = path.parent().context("Missing file parent")?;
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(crate::long_path::to_fs(path))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "File parent is not an ordinary directory"
+    );
+    Ok(file)
+}
+
+fn regular_fingerprint(file: &File) -> anyhow::Result<Fingerprint> {
+    let metadata = file.metadata()?;
+    Ok(Fingerprint {
+        kind: EntryKind::File,
+        size: Some(metadata.len()),
+        mtime: Some(metadata.modified()?),
+        link_target: None,
+    })
+}
+
+struct ReverseTransfer {
+    destination_parent: File,
+    published: File,
+    retained_target: Option<File>,
+    retained_source: Option<(File, File)>,
+}
+
+pub fn check_transfer_undo(receipt: &MediaTransferUndo) -> anyhow::Result<()> {
+    prepare_transfer_undo(receipt).map(|_| ())
+}
+
+pub fn execute_transfer_undo(receipt: &MediaTransferUndo) -> anyhow::Result<()> {
+    let undo = prepare_transfer_undo(receipt)?;
+    if let Some((parent, retained)) = undo.retained_source {
+        rename_relative(&retained, &parent, name(&receipt.source)?)
+            .context("Restore the retained source without replacement")?;
+    }
+    let information = FILE_DISPOSITION_INFO { DeleteFile: true };
+    if unsafe {
+        SetFileInformationByHandle(
+            undo.published.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const information).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error()).context("Remove the verified published copy");
+    }
+    drop(undo.published);
+    let destination_name = name(&receipt.published.path)?;
+    require_vacant(&undo.destination_parent, destination_name)?;
+    if let Some(retained) = undo.retained_target {
+        rename_relative(&retained, &undo.destination_parent, destination_name)
+            .context("Restore the retained destination without replacement")?;
+    }
+    Ok(())
+}
+
+fn prepare_transfer_undo(receipt: &MediaTransferUndo) -> anyhow::Result<ReverseTransfer> {
+    let destination_parent = open_parent(&receipt.published.path)?;
+    let published = lock_receipt(&destination_parent, &receipt.published)?;
+    require_default_stream(&published)?;
+    let retained_target = receipt
+        .previous_target
+        .as_ref()
+        .map(|retained| {
+            ensure!(
+                retained.path.parent() == receipt.published.path.parent(),
+                "Retained target changed scope"
+            );
+            lock_receipt(&destination_parent, retained)
+        })
+        .transpose()?;
+    let retained_source = receipt
+        .previous_source
+        .as_ref()
+        .map(|retained| {
+            ensure!(
+                retained.path.parent() == receipt.source.parent(),
+                "Retained source changed scope"
+            );
+            let parent = open_parent(&retained.path)?;
+            let file = lock_receipt(&parent, retained)?;
+            require_vacant(&parent, name(&receipt.source)?)?;
+            Ok::<_, anyhow::Error>((parent, file))
+        })
+        .transpose()?;
+    Ok(ReverseTransfer {
+        destination_parent,
+        published,
+        retained_target,
+        retained_source,
+    })
+}
+
+fn lock_receipt(parent: &File, receipt: &MediaFile) -> anyhow::Result<File> {
+    ensure!(
+        identity(parent)? == receipt.parent,
+        "The recorded transfer parent changed"
+    );
+    open_approved_file(
+        parent,
+        name(&receipt.path)?,
+        (&receipt.identity, &receipt.attributes),
+        true,
+        0,
+    )
+}
+
+fn name(path: &Path) -> anyhow::Result<&OsStr> {
+    path.file_name()
+        .context("The recorded transfer path has no file name")
+}
+
+fn require_vacant(parent: &File, name: &OsStr) -> anyhow::Result<()> {
+    match open_relative(
+        parent,
+        name,
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_OPEN,
+    ) {
+        Ok(_) => anyhow::bail!("The restore name is occupied"),
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|cause| cause.raw_os_error() == Some(2)) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error).context("Could not confirm that the restore name is vacant"),
+    }
+}
+
+fn open_approved_file(
+    parent: &File,
+    name: &OsStr,
+    evidence: (&FileIdentity, &Fingerprint),
+    rename: bool,
+    share: u32,
+) -> anyhow::Result<File> {
+    let access = GENERIC_READ | SYNCHRONIZE | if rename { DELETE } else { 0 };
+    let file = open_relative(parent, name, access, share, FILE_OPEN)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file()
+            && metadata.file_attributes()
+                & (FILE_ATTRIBUTE_REPARSE_POINT
+                    | FILE_ATTRIBUTE_OFFLINE
+                    | FILE_ATTRIBUTE_ENCRYPTED
+                    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+                == 0
+            && identity(&file)? == *evidence.0
+            && Some(metadata.len()) == evidence.1.size
+            && metadata.modified().ok() == evidence.1.mtime,
+        "The approved item changed or is not a regular online file"
+    );
+    Ok(file)
 }
 
 fn identity(file: &File) -> anyhow::Result<FileIdentity> {

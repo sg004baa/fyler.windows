@@ -123,24 +123,55 @@ impl TransferApproval {
         #[cfg(windows)]
         let media_copy = {
             use super::save_host::media_copy::{CopyEvidence, CopyItem, Request};
-            let copies = entries.iter().zip(&items).map(|((from, to, is_move), item)| {
-                let approval = item.as_ref().map_err(Clone::clone).and_then(|item| {
-                    if *is_move || item.overwritten.is_some() {
-                        return Err("Move and replacement require a verified same-volume Operation Host".into());
+            let copies = entries
+                .iter()
+                .zip(&items)
+                .map(|((from, to, is_move), item)| {
+                    let approval = item.as_ref().map_err(Clone::clone).and_then(|item| {
+                        if item
+                            .source
+                            .attributes
+                            .as_ref()
+                            .is_none_or(|attributes| attributes.kind != EntryKind::File)
+                        {
+                            return Err("This transfer path supports ordinary files only".into());
+                        }
+                        let fingerprint = item
+                            .source
+                            .attributes
+                            .clone()
+                            .expect("file evidence was checked");
+                        let previous = item
+                            .overwritten
+                            .as_ref()
+                            .map(|previous| {
+                                previous
+                                    .attributes
+                                    .as_ref()
+                                    .filter(|attributes| attributes.kind == EntryKind::File)
+                                    .cloned()
+                                    .map(|attributes| (previous.identity.clone(), attributes))
+                                    .ok_or_else(|| {
+                                        "Replacement requires an approved ordinary file".to_owned()
+                                    })
+                            })
+                            .transpose()?;
+                        Ok(CopyEvidence {
+                            source: item.source.identity.clone(),
+                            fingerprint,
+                            source_parent: item.source_parent.clone(),
+                            target_parent: item.target_parent.clone(),
+                            previous,
+                        })
+                    });
+                    CopyItem {
+                        from: from.clone(),
+                        to: to.clone(),
+                        moving: *is_move,
+                        approval,
                     }
-                    if item.source.attributes.as_ref().is_none_or(|attributes| attributes.kind != EntryKind::File) {
-                        return Err("This transfer path supports new regular files only".into());
-                    }
-                    let fingerprint = item.source.attributes.clone().expect("file evidence was checked");
-                    Ok(CopyEvidence {
-                        source: item.source.identity.clone(),
-                        fingerprint,
-                        source_parent: item.source_parent.clone(),
-                        target_parent: item.target_parent.clone(),
-                    })
-                });
-                CopyItem { from: from.clone(), to: to.clone(), approval }
-            }).collect();
+                })
+                .collect();
             Box::new(Request::new(_target_root, copies))
         };
         Self {

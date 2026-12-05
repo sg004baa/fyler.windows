@@ -233,7 +233,22 @@ impl UndoJournal {
             recorded == id && state == JournalState::Committed,
             "Undo record is no longer committed"
         );
-        self.discard(id)
+        if dir.join("media-copy.jsonl").try_exists()? {
+            let archive = self.dir.join(REVIEWED_DIR);
+            fs::create_dir_all(&archive)?;
+            anyhow::ensure!(
+                fs::symlink_metadata(&archive)?.is_dir(),
+                "Reviewed path is not a directory"
+            );
+            let destination = archive.join(id);
+            anyhow::ensure!(
+                !destination.try_exists()?,
+                "Reviewed transfer already exists"
+            );
+            fs::rename(dir, destination).context("Archive the retained media transfer record")
+        } else {
+            self.discard(id)
+        }
     }
 
     /// 起動時にjournalを走査し、手動判断が必要なPreparing/Undoingだけを返す。
@@ -582,6 +597,16 @@ fn step_table(step: &UndoStep) -> anyhow::Result<Option<toml::Table>> {
                 toml::Value::Table(backup_table(backup)),
             );
         }
+        UndoStep::RestoreMediaTransfer(receipt) => {
+            table.insert(
+                "type".into(),
+                toml::Value::String("restore_media_transfer".into()),
+            );
+            table.insert(
+                "receipt".into(),
+                toml::Value::String(serde_json::to_string(receipt)?),
+            );
+        }
         UndoStep::RestoreOverwritten { path, backup } => {
             let Some(path) = path_string_opt(path) else {
                 return Ok(None);
@@ -733,6 +758,41 @@ fn read_transaction(transaction_dir: &Path) -> anyhow::Result<(JournalState, Und
                             .is_none_or(|staged| within_root(staged)),
                 UndoStep::RestoreOverwritten { path, .. } =>
                     within_root(path) && backup_dir.is_some(),
+                UndoStep::RestoreMediaTransfer(receipt) => {
+                    let normal_absolute = |path: &Path| {
+                        path.is_absolute()
+                            && path.file_name().is_some()
+                            && !path
+                                .components()
+                                .any(|part| part == std::path::Component::ParentDir)
+                    };
+                    let retained = |entry: &fyler_core::undo::MediaFile,
+                                    original: &Path,
+                                    suffix: &str| {
+                        entry.path.parent() == original.parent()
+                            && entry
+                                .path
+                                .file_name()
+                                .and_then(std::ffi::OsStr::to_str)
+                                .is_some_and(|name| {
+                                    name.strip_prefix(&format!(".fyler-{id}-"))
+                                        .and_then(|name| name.strip_suffix(suffix))
+                                        .is_some_and(|number| {
+                                            !number.is_empty()
+                                                && number.bytes().all(|byte| byte.is_ascii_digit())
+                                        })
+                                })
+                    };
+                    within_root(&receipt.published.path)
+                        && normal_absolute(&receipt.source)
+                        && receipt
+                            .previous_source
+                            .as_ref()
+                            .is_none_or(|entry| retained(entry, &receipt.source, ".source"))
+                        && receipt.previous_target.as_ref().is_none_or(|entry| {
+                            retained(entry, &receipt.published.path, ".previous")
+                        })
+                }
             }),
         "Undo record contains paths outside its recorded scope"
     );
@@ -788,6 +848,9 @@ fn parse_step(value: &toml::Value) -> anyhow::Result<UndoStep> {
             backup: parse_backup(table_field(table, "backup")?)?,
             recycled_from: optional_string_field(table, "recycled_from")?.map(PathBuf::from),
         }),
+        "restore_media_transfer" => Ok(UndoStep::RestoreMediaTransfer(serde_json::from_str(
+            string_field(table, "receipt")?,
+        )?)),
         "restore_overwritten" => Ok(UndoStep::RestoreOverwritten {
             path: PathBuf::from(string_field(table, "path")?),
             backup: parse_backup(table_field(table, "backup")?)?,

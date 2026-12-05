@@ -253,6 +253,12 @@ pub fn apply_undo_cancellable(
 fn execute_undo_step(transaction: &UndoTransaction, step: &UndoStep) -> anyhow::Result<()> {
     validate_undo_step(transaction, step)?;
     match step {
+        UndoStep::RestoreMediaTransfer(_receipt) => {
+            #[cfg(windows)]
+            return crate::copy_to_new_file::execute_transfer_undo(_receipt);
+            #[cfg(not(windows))]
+            anyhow::bail!("This transfer can only be reversed on Windows");
+        }
         UndoStep::RemoveCreated { path, .. } | UndoStep::RemoveCopied { path, .. } => {
             crate::recycle::delete_to_recycle_bin(&crate::long_path::to_fs(path))
                 .context("Failed to move undo target to the recycle bin")
@@ -336,6 +342,12 @@ fn move_back_requires_vacancy(
 
 fn validate_undo_step(transaction: &UndoTransaction, step: &UndoStep) -> anyhow::Result<()> {
     match step {
+        UndoStep::RestoreMediaTransfer(_receipt) => {
+            #[cfg(windows)]
+            return crate::copy_to_new_file::check_transfer_undo(_receipt);
+            #[cfg(not(windows))]
+            anyhow::bail!("This transfer can only be reversed on Windows");
+        }
         UndoStep::RemoveCreated {
             path,
             identity,

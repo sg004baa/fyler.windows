@@ -339,6 +339,7 @@ fn checkable_file_step(root: &Path, step: &UndoStep) -> bool {
             identity,
             ..
         } => post.kind == EntryKind::File && identity.is_some() && within(path),
+        UndoStep::RestoreMediaTransfer(_) => false,
         UndoStep::RestoreDeleted { path, backup, .. }
         | UndoStep::RestoreOverwritten { path, backup } => {
             let mut components = Path::new(&backup.payload_rel).components();

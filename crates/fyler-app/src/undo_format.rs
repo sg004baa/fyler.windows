@@ -20,6 +20,9 @@ pub(super) fn undo_step_label(step: &UndoStep) -> String {
         UndoStep::RestoreOverwritten { path, .. } => {
             format!("UNDO OVERWRITE {}", path.display())
         }
+        UndoStep::RestoreMediaTransfer(receipt) => {
+            format!("UNDO TRANSFER {}", receipt.published.path.display())
+        }
     }
 }
 

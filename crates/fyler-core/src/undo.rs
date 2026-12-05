@@ -119,6 +119,24 @@ pub enum UndoStep {
         /// transaction dir内のbackup payload参照。
         backup: BackupRef,
     },
+    /// Reverses a transfer by using the exact files retained by the operation.
+    RestoreMediaTransfer(Box<MediaTransferUndo>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MediaTransferUndo {
+    pub source: PathBuf,
+    pub published: MediaFile,
+    pub previous_source: Option<MediaFile>,
+    pub previous_target: Option<MediaFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MediaFile {
+    pub path: PathBuf,
+    pub parent: FileIdentity,
+    pub identity: FileIdentity,
+    pub attributes: Fingerprint,
 }
 
 /// transaction dir 内の payload 相対パス参照。

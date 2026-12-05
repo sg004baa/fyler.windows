@@ -1146,6 +1146,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             let mut eject_preparing = false;
             let mut eject_running = false;
             let mut pending_eject: Option<(PaneId, EjectPlan)> = None;
+            let mut waiting_eject: Option<(PaneId, PathBuf)> = None;
             let mut transfer = TransferController::new();
             let mut import = ImportController::new();
             let mut preflight = TransferPreflight { pending: false, events: event_tx.clone() };
@@ -1253,6 +1254,25 @@ pub(super) fn run() -> anyhow::Result<()> {
             }
 
             loop {
+                if pending_eject.as_ref().is_some_and(|(owner, _)| dialog_owner != Some(*owner)) {
+                    pending_eject = None;
+                }
+                let removal_busy = preflight.pending || eject_preparing || eject_running
+                    || pending_eject.is_some() || apply_owner.is_some() || dialog_owner.is_some()
+                    || loader_owner.is_some() || feedback_open || active_picker.is_some()
+                    || transfer.is_awaiting() || transfer.is_running()
+                    || import.is_awaiting() || import.is_running()
+                    || extract.is_awaiting() || extract.is_running() || drag_out.is_busy();
+                if let Some((owner, requested_root)) = waiting_eject.as_ref() {
+                    if panes.get(owner).is_none_or(|pane| pane.root != *requested_root) {
+                        waiting_eject = None;
+                    } else if !removal_busy
+                        && panes.get(owner).is_some_and(|pane| pane.save_controller.is_idle())
+                    {
+                        pending_events.push_front(AppEvent::Editor(*owner, EditorEvent::EjectRequested));
+                        waiting_eject = None;
+                    }
+                }
                 if !preflight.pending && !import.is_awaiting() && !import.is_running()
                     && let Some(id) = native_drop.take()
                     && gui_event_tx.send(GuiEvent::NativeDropFinished { id, success: false }).is_err()
@@ -1893,18 +1913,27 @@ pub(super) fn run() -> anyhow::Result<()> {
                         if send_save_result(&gui_event_tx, pane_id, result).is_err() { return; }
                     }
                     AppEvent::Editor(pane_id, EditorEvent::EjectRequested) => {
-                        if pending_eject.as_ref().is_some_and(|(owner, _)| dialog_owner != Some(*owner)) {
-                            pending_eject = None;
-                        }
-                        let busy = preflight.pending || eject_preparing || eject_running || pending_eject.is_some()
-                            || apply_owner.is_some() || dialog_owner.is_some() || loader_owner.is_some()
-                            || transfer.is_awaiting() || transfer.is_running()
-                            || import.is_awaiting() || import.is_running()
-                            || extract.is_awaiting() || extract.is_running() || drag_out.is_busy();
-                        if busy {
-                            if send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
-                                "Wait for the current operation or cancel it before safely removing a device").is_err() {
+                        if waiting_eject.as_ref().is_some_and(|(owner, _)| *owner == pane_id) {
+                            waiting_eject = None;
+                            if send_gui_message(&gui_event_tx, pane_id, MessageKind::Info,
+                                "Cancelled the pending safe removal request").is_err() {
                                 return;
+                            }
+                            continue;
+                        }
+                        let Some(pane) = panes.get(&pane_id) else { continue; };
+                        if removal_busy || !pane.save_controller.is_idle() {
+                            if waiting_eject.is_some() {
+                                if send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
+                                    "Another device is already waiting for safe removal").is_err() {
+                                    return;
+                                }
+                            } else {
+                                waiting_eject = Some((pane_id, pane.root.clone()));
+                                if send_gui_message(&gui_event_tx, pane_id, MessageKind::Info,
+                                    "Safe removal will ask for confirmation after operations stop. Cancel the current operation to stop sooner, or request removal again to cancel the wait.").is_err() {
+                                    return;
+                                }
                             }
                             continue;
                         }
@@ -1929,8 +1958,8 @@ pub(super) fn run() -> anyhow::Result<()> {
                             continue;
                         }
                         let result = result.and_then(|plan| {
-                            if !plan.matches(&panes) || apply_owner.is_some() || dialog_owner.is_some()
-                                || loader_owner.is_some() || transfer.is_running() || import.is_running()
+                            if preflight.pending || !plan.matches(&panes) || apply_owner.is_some()
+                                || dialog_owner.is_some() || loader_owner.is_some() || transfer.is_running() || import.is_running()
                                 || extract.is_running() || drag_out.is_busy()
                             {
                                 Err("The device scope or pending operations changed. Retry safe removal when idle.".to_owned())
@@ -5422,6 +5451,12 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                     }
                     AppEvent::OfflineRetryTick { storage_changed } => {
+                        if storage_changed && let Some((owner, _)) = waiting_eject.take()
+                            && send_gui_message(&gui_event_tx, owner, MessageKind::Info,
+                                "Storage changed while removal was waiting. Request removal again.").is_err()
+                        {
+                            return;
+                        }
                         if eject_running || apply_owner.is_some()
                             || transfer.is_running()
                             || import.is_running()

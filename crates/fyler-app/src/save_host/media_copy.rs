@@ -1,4 +1,4 @@
-//! New-file transfers across media, using the save Host lock and recovery UI.
+//! Handle-bound file transfers across media, using the save Host lock and recovery UI.
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
@@ -9,8 +9,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
 use fyler_core::report::{ApplyProgress, CommitReport, OpOutcome, OpResult};
-use fyler_core::undo::{FileIdentity, Fingerprint, UndoTransaction};
-use fyler_fsops::copy_to_new_file::{CopyToNewFile, PublishError};
+use fyler_core::undo::{
+    FileIdentity, Fingerprint, MediaFile, MediaTransferUndo, UndoStep, UndoTransaction,
+};
+use fyler_fsops::copy_to_new_file::{
+    ApprovedFile, CopyToNewFile, PublishError, TransferEvent, TransferMilestone, TransferNames,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{Reply, exchange, read_line, send};
@@ -31,6 +35,8 @@ pub(crate) struct Request {
 pub(crate) struct CopyItem {
     pub from: PathBuf,
     pub to: PathBuf,
+    #[serde(default)]
+    pub moving: bool,
     pub approval: Result<CopyEvidence, String>,
 }
 
@@ -40,6 +46,8 @@ pub(crate) struct CopyEvidence {
     pub target_parent: FileIdentity,
     pub source: FileIdentity,
     pub fingerprint: Fingerprint,
+    #[serde(default)]
+    pub previous: Option<(FileIdentity, Fingerprint)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,6 +59,14 @@ enum Record {
     Started {
         index: usize,
         staging: PathBuf,
+        #[serde(default)]
+        previous_target: Option<PathBuf>,
+        #[serde(default)]
+        previous_source: Option<PathBuf>,
+    },
+    Progress {
+        index: usize,
+        operation: Milestone,
     },
     Finished {
         index: usize,
@@ -58,7 +74,17 @@ enum Record {
         published: Option<FileIdentity>,
         #[serde(default)]
         publication_uncertain: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undo: Option<UndoStep>,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+enum Milestone {
+    Staged(FileIdentity),
+    PreviousTargetRetained,
+    Published(FileIdentity),
+    SourceRetained,
 }
 
 pub(crate) enum Outcome {
@@ -218,10 +244,12 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
         results: Vec::with_capacity(request.items.len()),
         permission_denied: false,
     };
+    let mut steps = Vec::new();
     let mut stop: Option<String> = None;
     let mut recovery = None;
     for (index, item) in request.items.iter().enumerate() {
         let mut published = None;
+        let mut undo = None;
         let mut publication_uncertain = false;
         let result = if let Some(reason) = &stop {
             OpOutcome::Skipped {
@@ -239,11 +267,25 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                     },
                     Ok(copy) => {
                         let stage = format!(".fyler-{id}-{index}.partial");
+                        let previous_target = item
+                            .approval
+                            .as_ref()
+                            .ok()
+                            .and_then(|approved| approved.previous.as_ref())
+                            .map(|_| format!(".fyler-{id}-{index}.previous"));
+                        let previous_source =
+                            item.moving.then(|| format!(".fyler-{id}-{index}.source"));
                         append(
                             &mut log,
                             &Record::Started {
                                 index,
                                 staging: item.to.with_file_name(&stage),
+                                previous_target: previous_target
+                                    .as_ref()
+                                    .map(|name| item.to.with_file_name(name)),
+                                previous_source: previous_source
+                                    .as_ref()
+                                    .map(|name| item.from.with_file_name(name)),
                             },
                         )?;
                         let target = item
@@ -251,15 +293,86 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                             .file_name()
                             .context("Missing approved target name")?;
                         let mut last_checked = Instant::now();
-                        match copy.publish(OsStr::new(&stage), target, || {
-                            if last_checked.elapsed() < Duration::from_millis(250) {
-                                return false;
+                        let names = TransferNames {
+                            staging: OsStr::new(&stage),
+                            target,
+                            previous_target: previous_target.as_deref().map(OsStr::new),
+                            previous_source: previous_source.as_deref().map(OsStr::new),
+                        };
+                        match copy.publish(names, |event| {
+                            let TransferEvent::Recorded(step) = event else {
+                                if last_checked.elapsed() >= Duration::from_millis(250) {
+                                    last_checked = Instant::now();
+                                    ensure!(
+                                        continue_item(
+                                            &mut input,
+                                            output,
+                                            index,
+                                            request.items.len()
+                                        )?,
+                                        "Transfer cancelled while staging"
+                                    );
+                                }
+                                return Ok(());
+                            };
+                            let operation = match step {
+                                TransferMilestone::Staged(identity) => Milestone::Staged(identity),
+                                TransferMilestone::PreviousTargetRetained => {
+                                    Milestone::PreviousTargetRetained
+                                }
+                                TransferMilestone::Published(identity) => {
+                                    published = Some(identity.clone());
+                                    Milestone::Published(identity)
+                                }
+                                TransferMilestone::SourceRetained => Milestone::SourceRetained,
+                            };
+                            let has_more_changes = match &operation {
+                                Milestone::Staged(_) | Milestone::PreviousTargetRetained => true,
+                                Milestone::Published(_) => item.moving,
+                                Milestone::SourceRetained => false,
+                            };
+                            append(&mut log, &Record::Progress { index, operation })?;
+                            if has_more_changes {
+                                ensure!(
+                                    continue_item(&mut input, output, index, request.items.len())?,
+                                    "Transfer cancelled before the next change"
+                                );
                             }
-                            last_checked = Instant::now();
-                            !continue_item(&mut input, output, index, request.items.len())
-                                .unwrap_or(false)
+                            Ok(())
                         }) {
-                            Ok(identity) => {
+                            Ok((identity, attributes)) => {
+                                let evidence = item
+                                    .approval
+                                    .as_ref()
+                                    .expect("prepared transfer has evidence");
+                                undo = Some(UndoStep::RestoreMediaTransfer(Box::new(
+                                    MediaTransferUndo {
+                                        source: item.from.clone(),
+                                        published: MediaFile {
+                                            path: item.to.clone(),
+                                            parent: evidence.target_parent.clone(),
+                                            identity: identity.clone(),
+                                            attributes,
+                                        },
+                                        previous_source: previous_source.as_ref().map(|name| {
+                                            MediaFile {
+                                                path: item.from.with_file_name(name),
+                                                parent: evidence.source_parent.clone(),
+                                                identity: evidence.source.clone(),
+                                                attributes: evidence.fingerprint.clone(),
+                                            }
+                                        }),
+                                        previous_target: previous_target
+                                            .as_ref()
+                                            .zip(evidence.previous.as_ref())
+                                            .map(|(name, (identity, attributes))| MediaFile {
+                                                path: item.to.with_file_name(name),
+                                                parent: evidence.target_parent.clone(),
+                                                identity: identity.clone(),
+                                                attributes: attributes.clone(),
+                                            }),
+                                    },
+                                )));
                                 published = Some(identity);
                                 OpOutcome::Success
                             }
@@ -273,7 +386,11 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                                     }
                                     PublishError::Unconfirmed(error) => {
                                         publication_uncertain = true;
-                                        ("Windows did not confirm publication", error)
+                                        ("Windows did not confirm the last transfer step", error)
+                                    }
+                                    PublishError::Recording(error) => {
+                                        publication_uncertain = true;
+                                        ("The Host could not record the last transfer step", error)
                                     }
                                 };
                                 recovery = Some(format!(
@@ -297,20 +414,19 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                 result: result.clone(),
                 published,
                 publication_uncertain,
+                undo: undo.clone(),
             },
         )?;
+        steps.extend(undo);
         report.results.push(OpResult {
             op: index,
             outcome: result,
         });
     }
-    if let Some(reason) = recovery {
-        return send(output, &Reply::TransferInterrupted { report, reason });
-    }
     let transaction = UndoTransaction {
         id,
         root: request.root,
-        steps: Vec::new(),
+        steps,
         backup_dir: None,
     };
     if let Err(error) = journal.checkpoint(&transaction) {
@@ -321,6 +437,9 @@ fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow::Result<()>
                 reason: format!("Could not finalize the transfer record: {error:#}"),
             },
         );
+    }
+    if let Some(reason) = recovery {
+        return send(output, &Reply::TransferInterrupted { report, reason });
     }
     send(
         output,
@@ -358,9 +477,17 @@ fn prepare(item: &CopyItem) -> anyhow::Result<CopyToNewFile> {
     CopyToNewFile::prepare(
         &item.from,
         &item.to,
-        &evidence.source_parent,
+        ApprovedFile {
+            parent: &evidence.source_parent,
+            identity: &evidence.source,
+            attributes: &evidence.fingerprint,
+        },
         &evidence.target_parent,
-        (&evidence.source, &evidence.fingerprint),
+        evidence
+            .previous
+            .as_ref()
+            .map(|(identity, fingerprint)| (identity, fingerprint)),
+        item.moving,
     )
 }
 
@@ -408,11 +535,31 @@ fn describe_log(mut input: impl BufRead) -> anyhow::Result<Vec<String>> {
         }
         let valid = line.ends_with('\n')
             && match serde_json::from_str::<Record>(&line) {
-                Ok(Record::Started { index, staging })
-                    if index == next && index < state.len() && state[index].2.is_none() =>
-                {
+                Ok(Record::Started {
+                    index,
+                    staging,
+                    previous_target,
+                    previous_source,
+                }) if index == next && index < state.len() && state[index].2.is_none() => {
                     state[index].1 = "Outcome unknown".into();
-                    state[index].2 = Some(staging);
+                    state[index].2 = Some(
+                        [Some(staging), previous_target, previous_source]
+                            .into_iter()
+                            .flatten()
+                            .collect(),
+                    );
+                    true
+                }
+                Ok(Record::Progress { index, operation })
+                    if index == next && index < state.len() && state[index].2.is_some() =>
+                {
+                    let milestone = match operation {
+                        Milestone::Staged(_) => "Staging completed",
+                        Milestone::PreviousTargetRetained => "Previous target retained",
+                        Milestone::Published(_) => "Destination published",
+                        Milestone::SourceRetained => "Move source retained",
+                    };
+                    state[index].1 = format!("Outcome unknown. {milestone}");
                     true
                 }
                 Ok(Record::Finished {
@@ -420,13 +567,14 @@ fn describe_log(mut input: impl BufRead) -> anyhow::Result<Vec<String>> {
                     result,
                     published,
                     publication_uncertain,
+                    ..
                 }) if index == next
                     && index < state.len()
-                    && (matches!(&result, OpOutcome::Success) == published.is_some())
+                    && (!matches!(&result, OpOutcome::Success) || published.is_some())
                     && (!matches!(&result, OpOutcome::Success) || state[index].2.is_some()) =>
                 {
                     state[index].1 = match result {
-                        OpOutcome::Success => "Copied".into(),
+                        OpOutcome::Success => "Forward transfer completed".into(),
                         OpOutcome::Skipped { reason } => format!("Not started ({reason})"),
                         OpOutcome::Failed { error, progress } => format!(
                             "{} ({error})",
@@ -453,15 +601,27 @@ fn describe_log(mut input: impl BufRead) -> anyhow::Result<Vec<String>> {
     Ok(format_descriptions(state))
 }
 
-fn format_descriptions(items: Vec<(String, String, Option<PathBuf>)>) -> Vec<String> {
+fn format_descriptions(items: Vec<(String, String, Option<Vec<PathBuf>>)>) -> Vec<String> {
     items
         .into_iter()
         .map(|(item, outcome, stage)| {
-            if let Some(stage) = stage.filter(|_| {
+            if let Some(paths) = stage.filter(|_| {
                 outcome.starts_with("Outcome unknown")
                     || outcome.starts_with("Staged copy requires review")
+                    || outcome == "Forward transfer completed"
             }) {
-                format!("{item}: {outcome}. Staging path: {}", stage.display())
+                format!(
+                    "{item}: {outcome}. Retained paths: {}",
+                    paths
+                        .iter()
+                        .filter(|path| outcome != "Forward transfer completed"
+                            || path
+                                .extension()
+                                .is_some_and(|extension| extension != "partial"))
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
             } else {
                 format!("{item}: {outcome}")
             }
@@ -495,6 +655,8 @@ mod tests {
             &Record::Started {
                 index: 0,
                 staging: stage.clone(),
+                previous_target: None,
+                previous_source: None,
             },
         )
         .unwrap();
