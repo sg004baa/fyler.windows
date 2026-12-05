@@ -154,6 +154,7 @@ pub fn draw(
     pane_id: PaneId,
     is_active: bool,
     drag_active: bool,
+    native_drop_position: Option<egui::Pos2>,
     // GUI window内で開始したtree行drag(pane間dragを含む)が進行中か。
     // trueの間、全行が`contains_pointer()`ベースでdrop先候補を判定する。
     internal_drag_active: bool,
@@ -337,7 +338,10 @@ pub fn draw(
             // GUI内tree drag中は、drag元の行がpointer/press captureを保持するため
             // 他行の`hovered()`は立たない。`contains_pointer()`はdrag中でも
             // hit-testされるため、drop先候補の判定にはこちらを使う。
-            if internal_drag_active && response.contains_pointer() {
+            if native_drop_position
+                .is_some_and(|position| rect.intersect(ui.clip_rect()).contains(position))
+                || (internal_drag_active && response.contains_pointer())
+            {
                 hovered_line = Some(line_index);
             }
             if snapshot.cursor.line == line_index {

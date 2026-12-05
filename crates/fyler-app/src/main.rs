@@ -163,6 +163,7 @@ enum AppEvent {
         line: Option<usize>,
         paths: Vec<PathBuf>,
         effect: DropEffect,
+        native_id: Option<u64>,
     },
     Shutdown {
         save_session: bool,

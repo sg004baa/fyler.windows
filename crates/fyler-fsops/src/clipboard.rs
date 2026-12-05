@@ -45,6 +45,7 @@ pub struct ClipboardFiles {
     pub paths: Vec<PathBuf>,
     /// `Preferred DropEffect` 形式が無ければ [`DropEffect::Copy`] を既定とする。
     pub effect: DropEffect,
+    pub sequence: u32,
 }
 
 // ---------------------------------------------------------------------
@@ -204,7 +205,59 @@ pub fn read() -> anyhow::Result<Option<ClipboardFiles>> {
     } else {
         DropEffect::Copy
     };
-    Ok(Some(ClipboardFiles { paths, effect }))
+    let sequence = unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+    Ok(Some(ClipboardFiles {
+        paths,
+        effect,
+        sequence,
+    }))
+}
+
+/// Tell the original Shell data object that an approved cut completed as a
+/// target-side move. A newer clipboard selection is left alone.
+#[cfg(windows)]
+pub fn complete_move(sequence: u32) -> anyhow::Result<()> {
+    use windows::Win32::System::DataExchange::{
+        GetClipboardSequenceNumber, RegisterClipboardFormatW,
+    };
+    use windows::Win32::System::Ole::{DROPEFFECT_MOVE, DROPEFFECT_NONE, OleGetClipboard};
+    use windows::core::w;
+
+    if sequence == 0 || unsafe { GetClipboardSequenceNumber() } != sequence {
+        return Ok(());
+    }
+    let _apartment = crate::openwith::Apartment::new()?;
+    let object = unsafe { OleGetClipboard() }?;
+    if unsafe { GetClipboardSequenceNumber() } != sequence {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        crate::drop_target::set_effect(
+            &object,
+            unsafe { RegisterClipboardFormatW(w!("Performed DropEffect")) },
+            DROPEFFECT_NONE
+        ),
+        "The clipboard provider did not accept the performed effect"
+    );
+    let _ = crate::drop_target::set_effect(
+        &object,
+        unsafe { RegisterClipboardFormatW(w!("Logical Performed DropEffect")) },
+        DROPEFFECT_MOVE,
+    );
+    anyhow::ensure!(
+        crate::drop_target::set_effect(
+            &object,
+            unsafe { RegisterClipboardFormatW(w!("Paste Succeeded")) },
+            DROPEFFECT_MOVE
+        ),
+        "The clipboard provider did not accept the completed cut"
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn complete_move(_sequence: u32) -> anyhow::Result<()> {
+    Ok(())
 }
 
 #[cfg(windows)]

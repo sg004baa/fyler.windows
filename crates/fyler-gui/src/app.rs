@@ -25,7 +25,8 @@ use fyler_core::shell_menu::ShellSelection;
 use fyler_core::transfer::{DropEffect, ImportOp, ImportPlan, TransferOp, TransferPlan};
 use fyler_core::validate::ValidateError;
 use fyler_core::window::{
-    NativeCaptionLayout, NativeWindowCaption, NativeWindowCaptionFactory, PhysicalRect,
+    NativeCaptionLayout, NativeFileDrop, NativeFileDropFactory, NativeWindowCaption,
+    NativeWindowCaptionFactory, PhysicalRect,
 };
 use fyler_core::{StartupWindow, WindowGeometry};
 #[cfg(windows)]
@@ -127,6 +128,7 @@ pub enum GuiAction {
         line: Option<usize>,
         paths: Vec<PathBuf>,
         effect: DropEffect,
+        native_id: Option<u64>,
     },
     /// ユーザーがpaneのツリー領域(行または空白部分)をクリックしてfocusを
     /// 要求した。pane_runtimeが`active`/`last_active`を更新する。
@@ -296,6 +298,10 @@ pub enum GuiEvent {
     },
     /// 指定された表示用パスをクリップボードへコピーする。
     CopyPath(String),
+    NativeDropFinished {
+        id: u64,
+        success: bool,
+    },
     ShellIcon {
         key: fyler_core::shell_menu::ShellIcon,
         rgba: Option<Vec<u8>>,
@@ -636,6 +642,7 @@ pub struct FylerApp {
     viewport_maximize_requested: bool,
     viewport_minimize_requested: bool,
     native_caption: Option<Box<dyn NativeWindowCaption>>,
+    native_drop: Option<Box<dyn NativeFileDrop>>,
     native_caption_layout: Option<NativeCaptionLayout>,
 }
 
@@ -734,6 +741,7 @@ impl FylerApp {
             viewport_maximize_requested: false,
             viewport_minimize_requested: false,
             native_caption,
+            native_drop: None,
             native_caption_layout: None,
         })
     }
@@ -1057,6 +1065,11 @@ impl FylerApp {
                     }
                 }
                 GuiEvent::CopyPath(path) => self.pending_copy = Some(path),
+                GuiEvent::NativeDropFinished { id, success } => {
+                    if let Some(drop) = &mut self.native_drop {
+                        drop.finish(id, success);
+                    }
+                }
                 GuiEvent::ShellIcon { key, rgba } => {
                     icon::receive(ctx, key, rgba.as_deref());
                 }
@@ -1566,6 +1579,14 @@ impl eframe::App for FylerApp {
         let fatal_error = self.fatal_error.clone();
 
         let dragging_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        let native_drop_position = self
+            .native_drop
+            .as_ref()
+            .and_then(|drop| drop.client_position())
+            .map(|(x, y)| {
+                let scale = ui.ctx().pixels_per_point();
+                egui::pos2(x as f32 / scale, y as f32 / scale)
+            });
         let internal_drag_active = self.tree_drag.is_some();
         let mut drag_collect = DragCollect::default();
         let (ime, navigation_clicked, tree_click, drop_target_line) = egui::CentralPanel::default()
@@ -1588,6 +1609,7 @@ impl eframe::App for FylerApp {
                         &self.statusline_left,
                         &self.statusline_right,
                         dragging_files,
+                        native_drop_position,
                         internal_drag_active,
                         &mut drag_collect,
                     )
@@ -1731,6 +1753,34 @@ impl eframe::App for FylerApp {
         for key in icon::take_requests(ui.ctx()) {
             let _ = self.action_tx.send(GuiAction::ShellIconRequest(key));
         }
+        if let Some(request) = self
+            .native_drop
+            .as_mut()
+            .and_then(|drop| drop.take_request())
+        {
+            let target = native_drop_position.and_then(|position| {
+                drag_collect
+                    .rects
+                    .iter()
+                    .find(|(_, rect, _)| rect.contains(position))
+            });
+            let sent = target.is_some_and(|&(pane_id, _, line)| {
+                self.dialog.is_none()
+                    && self
+                        .action_tx
+                        .send(GuiAction::FilesDropped {
+                            pane_id,
+                            line,
+                            paths: request.paths,
+                            effect: request.effect,
+                            native_id: Some(request.id),
+                        })
+                        .is_ok()
+            });
+            if !sent && let Some(drop) = &mut self.native_drop {
+                drop.finish(request.id, false);
+            }
+        }
         let dropped_paths: Vec<PathBuf> = ui.ctx().input(|input| {
             input
                 .raw
@@ -1754,6 +1804,7 @@ impl eframe::App for FylerApp {
                     line: drop_target_line,
                     paths: dropped_paths,
                     effect,
+                    native_id: None,
                 })
                 .is_err()
             {
@@ -2383,6 +2434,7 @@ fn draw_layout(
     statusline_left: &[StatusItem],
     statusline_right: &[StatusItem],
     drag_active: bool,
+    native_drop_position: Option<egui::Pos2>,
     internal_drag_active: bool,
     drag_collect: &mut DragCollect,
 ) -> (
@@ -2426,6 +2478,7 @@ fn draw_layout(
         statusline_left,
         statusline_right,
         drag_active,
+        native_drop_position,
         internal_drag_active,
         &mut drop_target_line,
         drag_collect,
@@ -2444,6 +2497,7 @@ fn draw_layout_in_rect(
     statusline_left: &[StatusItem],
     statusline_right: &[StatusItem],
     drag_active: bool,
+    native_drop_position: Option<egui::Pos2>,
     internal_drag_active: bool,
     drop_target_line: &mut Option<usize>,
     drag_collect: &mut DragCollect,
@@ -2493,6 +2547,7 @@ fn draw_layout_in_rect(
                             *id,
                             *id == active,
                             *id == active && drag_active,
+                            native_drop_position.filter(|position| tree_rect.contains(*position)),
                             internal_drag_active,
                         ))
                     }
@@ -2523,7 +2578,7 @@ fn draw_layout_in_rect(
             if let Some(started) = output.drag_started {
                 drag_collect.started.get_or_insert((*id, started));
             }
-            if internal_drag_active {
+            if internal_drag_active || native_drop_position.is_some() {
                 drag_collect
                     .rects
                     .push((*id, output.tree_rect, output.drop_target_line));
@@ -2593,6 +2648,7 @@ fn draw_layout_in_rect(
                 statusline_left,
                 statusline_right,
                 drag_active,
+                native_drop_position,
                 internal_drag_active,
                 drop_target_line,
                 drag_collect,
@@ -2607,6 +2663,7 @@ fn draw_layout_in_rect(
                 statusline_left,
                 statusline_right,
                 drag_active,
+                native_drop_position,
                 internal_drag_active,
                 drop_target_line,
                 drag_collect,
@@ -3560,6 +3617,11 @@ fn native_options(window: Option<StartupWindow>) -> eframe::NativeOptions {
 /// - `eframe::run_native` で [`FylerApp`] を起動する
 /// - エンジンのイベント(`EditorEvent`)受信で `ctx.request_repaint()` を呼び、
 ///   ポーリングなしで再描画されるようにする
+pub struct NativeWindowFactories {
+    pub caption: Option<NativeWindowCaptionFactory>,
+    pub file_drop: Option<NativeFileDropFactory>,
+}
+
 pub fn run(
     event_rx: mpsc::Receiver<GuiEvent>,
     action_tx: mpsc::Sender<GuiAction>,
@@ -3567,9 +3629,16 @@ pub fn run(
     event_dequeued: Arc<dyn Fn() + Send + Sync>,
     initial_window: Option<StartupWindow>,
     window_geometry: Arc<Mutex<Option<WindowGeometry>>>,
-    native_caption_factory: Option<NativeWindowCaptionFactory>,
+    native: NativeWindowFactories,
 ) -> anyhow::Result<()> {
-    let native_options = native_options(initial_window);
+    let NativeWindowFactories {
+        caption: native_caption_factory,
+        file_drop: native_drop_factory,
+    } = native;
+    let mut native_options = native_options(initial_window);
+    if native_drop_factory.is_some() {
+        native_options.viewport = native_options.viewport.with_drag_and_drop(false);
+    }
     eframe::run_native(
         "fyler",
         native_options,
@@ -3624,6 +3693,36 @@ pub fn run(
                 let _ = native_caption_factory;
                 None
             };
+            let native_drop = {
+                #[cfg(windows)]
+                let drop = if let Some(factory) = native_drop_factory {
+                    let hwnd = match creation_context.window_handle()?.as_raw() {
+                        RawWindowHandle::Win32(handle) => handle.hwnd.get(),
+                        _ => {
+                            return Err(anyhow::anyhow!(
+                                "Windows GUI did not provide a drop window"
+                            )
+                            .into());
+                        }
+                    };
+                    let context = creation_context.egui_ctx.clone();
+                    match factory(hwnd, Arc::new(move || context.request_repaint())) {
+                        Ok(drop) => Some(drop),
+                        Err(error) => {
+                            eprintln!("Windows native drop target is unavailable: {error:#}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                #[cfg(not(windows))]
+                let drop = {
+                    let _ = native_drop_factory;
+                    None
+                };
+                drop
+            };
             theme::install(&creation_context.egui_ctx);
             install_fallback_font(&creation_context.egui_ctx, font_path.as_deref());
             let mut app = FylerApp::new(
@@ -3644,6 +3743,7 @@ pub fn run(
                 native_caption,
             )
             .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
+            app.native_drop = native_drop;
             app.resize_to_monitor_on_first_frame = resize_to_monitor_on_first_frame;
             app.position_correction = position_correction;
             app.window_geometry = window_geometry;
@@ -4187,6 +4287,7 @@ mod tests {
                 viewport_maximize_requested: false,
                 viewport_minimize_requested: false,
                 native_caption: None,
+                native_drop: None,
                 native_caption_layout: None,
             },
             event_tx,
@@ -5052,6 +5153,7 @@ mod tests {
             viewport_maximize_requested: false,
             viewport_minimize_requested: false,
             native_caption: None,
+            native_drop: None,
             native_caption_layout: None,
         };
         let (tx, rx) = mpsc::channel();

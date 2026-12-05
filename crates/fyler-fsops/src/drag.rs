@@ -60,6 +60,8 @@ const DVASPECT_CONTENT_BIT: u32 = 1;
 /// targetが`IDataObject::SetData`で書き込む「実際に行われた効果」の形式名。
 #[cfg(windows)]
 const PERFORMED_DROPEFFECT_FORMAT: &str = "Performed DropEffect";
+#[cfg(windows)]
+const LOGICAL_DROPEFFECT_FORMAT: &str = "Logical Performed DropEffect";
 
 // ---------------------------------------------------------------------
 // 純粋関数層(cfg非依存)
@@ -109,14 +111,16 @@ fn resolve_outcome(
     dropped: bool,
     returned_effect: u32,
     performed_effect: Option<u32>,
+    logical_effect: Option<u32>,
 ) -> DragOutcome {
     if !dropped {
         return DragOutcome::Cancelled;
     }
-    let move_reported = returned_effect & DROPEFFECT_MOVE_BIT != 0
+    let physical_move = returned_effect & DROPEFFECT_MOVE_BIT != 0
         || performed_effect.is_some_and(|effect| effect & DROPEFFECT_MOVE_BIT != 0);
+    let move_reported = physical_move && logical_effect != Some(DROPEFFECT_COPY_BIT);
     DragOutcome::Dropped {
-        effect: if move_reported {
+        effect: if move_reported || logical_effect == Some(DROPEFFECT_MOVE_BIT) {
             DropEffect::Move
         } else {
             DropEffect::Copy
@@ -210,6 +214,8 @@ mod win {
         preferred_format: u16,
         performed_format: u16,
         performed_effect: Arc<Mutex<Option<u32>>>,
+        logical_format: u16,
+        logical_effect: Arc<Mutex<Option<u32>>>,
     }
 
     impl IDataObject_Impl for DragDataObject_Impl {
@@ -303,11 +309,16 @@ mod win {
                     .ok_or_else(|| windows::core::Error::from_hresult(DV_E_FORMATETC))?;
                 let medium = unsafe { pmedium.as_ref() }
                     .ok_or_else(|| windows::core::Error::from_hresult(DV_E_FORMATETC))?;
-                if format.cfFormat != self.performed_format
-                    || medium.tymed != TYMED_HGLOBAL.0 as u32
-                {
+                if medium.tymed != TYMED_HGLOBAL.0 as u32 {
                     return Err(windows::core::Error::from_hresult(DV_E_FORMATETC));
                 }
+                let effect = if format.cfFormat == self.performed_format {
+                    &self.performed_effect
+                } else if format.cfFormat == self.logical_format {
+                    &self.logical_effect
+                } else {
+                    return Err(windows::core::Error::from_hresult(DV_E_FORMATETC));
+                };
                 // SAFETY: tymed=HGLOBALを確認済みのunion field。targetが確保した
                 // 有効なhandleで、所有権はここでは移らない(コピーのみ)。
                 let bytes = unsafe { clip_win::read_hglobal_bytes(medium.u.hGlobal) }
@@ -316,10 +327,7 @@ mod win {
                     .get(..4)
                     .and_then(|head| head.try_into().ok())
                     .ok_or_else(|| windows::core::Error::from_hresult(DV_E_FORMATETC))?;
-                *self
-                    .performed_effect
-                    .lock()
-                    .expect("performed effect lock poisoned") = Some(u32::from_le_bytes(raw));
+                *effect.lock().expect("drop result lock poisoned") = Some(u32::from_le_bytes(raw));
                 Ok(())
             })();
             // fRelease=TRUEで成功した場合のみ所有権が移る(MSDN IDataObject::SetData)。
@@ -401,7 +409,9 @@ mod win {
         let performed_format =
             clip_win::register_clipboard_format(super::PERFORMED_DROPEFFECT_FORMAT)?;
 
+        let logical_format = clip_win::register_clipboard_format(super::LOGICAL_DROPEFFECT_FORMAT)?;
         let _ole = OleApartment::initialize()?;
+        let logical_effect = Arc::new(Mutex::new(None));
         let performed_effect = Arc::new(Mutex::new(None));
         let data: IDataObject = DragDataObject {
             hdrop_payload,
@@ -410,6 +420,8 @@ mod win {
             preferred_format: preferred_format as u16,
             performed_format: performed_format as u16,
             performed_effect: Arc::clone(&performed_effect),
+            logical_format: logical_format as u16,
+            logical_effect: Arc::clone(&logical_effect),
         }
         .into();
         let source: IDropSource = DragDropSource.into();
@@ -439,7 +451,10 @@ mod win {
         let performed = *performed_effect
             .lock()
             .expect("performed effect lock poisoned");
-        Ok(super::resolve_outcome(dropped, effect.0, performed))
+        let logical = *logical_effect.lock().expect("logical effect lock poisoned");
+        Ok(super::resolve_outcome(
+            dropped, effect.0, performed, logical,
+        ))
     }
 }
 
@@ -497,7 +512,7 @@ mod tests {
     #[test]
     fn cancelled_drag_ignores_effects() {
         assert_eq!(
-            resolve_outcome(false, DROPEFFECT_MOVE_BIT, Some(DROPEFFECT_MOVE_BIT)),
+            resolve_outcome(false, DROPEFFECT_MOVE_BIT, Some(DROPEFFECT_MOVE_BIT), None),
             DragOutcome::Cancelled
         );
     }
@@ -505,7 +520,7 @@ mod tests {
     #[test]
     fn copy_drop_reports_no_move() {
         assert_eq!(
-            resolve_outcome(true, DROPEFFECT_COPY_BIT, None),
+            resolve_outcome(true, DROPEFFECT_COPY_BIT, None, None),
             DragOutcome::Dropped {
                 effect: DropEffect::Copy,
                 move_reported: false,
@@ -513,10 +528,33 @@ mod tests {
         );
         // link等、後始末不要な効果もCopyへ畳む。
         assert_eq!(
-            resolve_outcome(true, DROPEFFECT_LINK_BIT, Some(DROPEFFECT_LINK_BIT)),
+            resolve_outcome(true, DROPEFFECT_LINK_BIT, Some(DROPEFFECT_LINK_BIT), None),
             DragOutcome::Dropped {
                 effect: DropEffect::Copy,
                 move_reported: false,
+            }
+        );
+    }
+
+    #[test]
+    fn optimized_move_reports_move_without_requesting_source_cleanup() {
+        assert_eq!(
+            resolve_outcome(true, 0, Some(0), Some(DROPEFFECT_MOVE_BIT)),
+            DragOutcome::Dropped {
+                effect: DropEffect::Move,
+                move_reported: false
+            }
+        );
+        assert_eq!(
+            resolve_outcome(
+                true,
+                DROPEFFECT_MOVE_BIT,
+                Some(DROPEFFECT_MOVE_BIT),
+                Some(DROPEFFECT_COPY_BIT)
+            ),
+            DragOutcome::Dropped {
+                effect: DropEffect::Copy,
+                move_reported: false
             }
         );
     }
@@ -525,7 +563,7 @@ mod tests {
     fn move_is_reported_from_return_value_or_performed_effect() {
         // 戻り値のみで報告(unoptimized move)。
         assert_eq!(
-            resolve_outcome(true, DROPEFFECT_MOVE_BIT, None),
+            resolve_outcome(true, DROPEFFECT_MOVE_BIT, None, None),
             DragOutcome::Dropped {
                 effect: DropEffect::Move,
                 move_reported: true,
@@ -533,7 +571,7 @@ mod tests {
         );
         // 戻り値はNONEでも"Performed DropEffect"で報告(Explorerの最適化move)。
         assert_eq!(
-            resolve_outcome(true, 0, Some(DROPEFFECT_MOVE_BIT)),
+            resolve_outcome(true, 0, Some(DROPEFFECT_MOVE_BIT), None),
             DragOutcome::Dropped {
                 effect: DropEffect::Move,
                 move_reported: true,
@@ -544,7 +582,7 @@ mod tests {
     #[test]
     fn drop_without_any_effect_report_folds_to_copy() {
         assert_eq!(
-            resolve_outcome(true, 0, Some(0)),
+            resolve_outcome(true, 0, Some(0), None),
             DragOutcome::Dropped {
                 effect: DropEffect::Copy,
                 move_reported: false,

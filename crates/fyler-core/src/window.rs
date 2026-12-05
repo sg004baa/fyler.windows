@@ -114,6 +114,26 @@ pub struct StartupWindow {
     pub apply_position: bool,
 }
 
+/// A real-file drop that is still pending in the Windows Shell.
+pub struct NativeDropRequest {
+    pub id: u64,
+    pub paths: Vec<std::path::PathBuf>,
+    pub effect: crate::transfer::DropEffect,
+}
+
+pub trait NativeFileDrop {
+    fn client_position(&self) -> Option<(i32, i32)>;
+    fn take_request(&mut self) -> Option<NativeDropRequest>;
+    fn finish(&mut self, id: u64, success: bool);
+}
+
+pub type NativeFileDropFactory = Box<
+    dyn FnOnce(
+        isize,
+        std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> anyhow::Result<Box<dyn NativeFileDrop>>,
+>;
+
 #[cfg(test)]
 mod tests {
     use super::*;

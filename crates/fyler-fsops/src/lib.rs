@@ -19,6 +19,8 @@ pub mod dirsize;
 pub mod display;
 pub mod drag;
 pub mod drives;
+#[cfg(windows)]
+pub mod drop_target;
 pub mod eject;
 #[cfg(windows)]
 pub mod explorer_registry;

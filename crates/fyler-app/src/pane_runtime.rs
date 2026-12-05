@@ -1011,11 +1011,13 @@ pub(super) fn run() -> anyhow::Result<()> {
                         line,
                         paths,
                         effect,
+                        native_id,
                     } => AppEvent::FilesDropped {
                         pane_id,
                         line,
                         paths,
                         effect,
+                        native_id,
                     },
                     GuiAction::RequestPaneFocus { pane_id } => AppEvent::RequestPaneFocus(pane_id),
                     GuiAction::TreeRowClicked {
@@ -1153,6 +1155,8 @@ pub(super) fn run() -> anyhow::Result<()> {
                 }
             });
             let mut drag_cleanup = None;
+            let mut native_drop = None;
+            let mut cut_clipboard = None;
             let mut shell_dialogs = BTreeSet::new();
             let mut shell_queries = HashMap::new();
             let mut shell_menus = HashMap::new();
@@ -1237,6 +1241,15 @@ pub(super) fn run() -> anyhow::Result<()> {
             }
 
             loop {
+                if !import.is_awaiting() && !import.is_running()
+                    && let Some(id) = native_drop.take()
+                    && gui_event_tx.send(GuiEvent::NativeDropFinished { id, success: false }).is_err()
+                {
+                    return;
+                }
+                if !import.is_awaiting() && !import.is_running() {
+                    cut_clipboard = None;
+                }
                 let event = match pending_events.pop_front() {
                     Some(event) => event,
                     None => match app_event_rx.recv() {
@@ -1532,6 +1545,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 || import.is_running() || extract.is_running()
                                 || drag_out.is_busy(),
                             &mut import,
+                            &mut cut_clipboard,
                             &gui_event_tx,
                         )
                         .is_err()
@@ -1544,7 +1558,9 @@ pub(super) fn run() -> anyhow::Result<()> {
                         line,
                         paths,
                         effect,
+                        native_id,
                     } => {
+                        let already_importing = import.is_awaiting() || import.is_running();
                         if handle_files_dropped(
                             pane_id,
                             line,
@@ -1565,6 +1581,13 @@ pub(super) fn run() -> anyhow::Result<()> {
                         .is_err()
                         {
                             return;
+                        }
+                        if let Some(id) = native_id {
+                            if !already_importing && import.is_awaiting() {
+                                native_drop = Some(id);
+                            } else if gui_event_tx.send(GuiEvent::NativeDropFinished { id, success: false }).is_err() {
+                                return;
+                            }
                         }
                     }
                     AppEvent::TreeDragOut { pane_id, line } => {
@@ -4969,6 +4992,22 @@ pub(super) fn run() -> anyhow::Result<()> {
                         else {
                             continue;
                         };
+                        if let Some(id) = native_drop.take()
+                            && gui_event_tx.send(GuiEvent::NativeDropFinished { id, success: report.all_succeeded() && save_host_recovery.is_none() }).is_err()
+                        {
+                            return;
+                        }
+                        if let Some(sequence) = cut_clipboard.take()
+                            && report.all_succeeded() && save_host_recovery.is_none()
+                        {
+                            let notices = gui_event_tx.clone();
+                            let _ = thread::Builder::new().name("fyler-clipboard-completion".into()).spawn(move || {
+                                if let Err(error) = fyler_fsops::clipboard::complete_move(sequence) {
+                                    let _ = send_gui_message(&notices, pane, MessageKind::Warn,
+                                        format!("Files moved, but Windows clipboard completion failed: {error:#}"));
+                                }
+                            });
+                        }
                         let mut reconcile_error = None;
                         if let Some(session) = panes.get_mut(&pane) {
                             if let Err(error) = session.save_controller.reconcile_after_transfer()
@@ -5548,6 +5587,11 @@ pub(super) fn run() -> anyhow::Result<()> {
         }));
     #[cfg(not(windows))]
     let native_caption_factory = None;
+    #[cfg(windows)]
+    let native_drop_factory: Option<fyler_core::window::NativeFileDropFactory> =
+        Some(Box::new(fyler_fsops::drop_target::attach));
+    #[cfg(not(windows))]
+    let native_drop_factory = None;
     let gui_result = fyler_gui::app::run(
         gui_event_rx,
         action_tx,
@@ -5555,7 +5599,10 @@ pub(super) fn run() -> anyhow::Result<()> {
         Arc::new(move || gui_dequeue_gauge.dequeue()),
         startup_window,
         Arc::clone(&window_geometry),
-        native_caption_factory,
+        fyler_gui::app::NativeWindowFactories {
+            caption: native_caption_factory,
+            file_drop: native_drop_factory,
+        },
     );
     let final_window = window_geometry.lock().ok().and_then(|window| *window);
     let _ = app_event_tx.send(AppEvent::Shutdown {
@@ -5965,6 +6012,7 @@ fn handle_clipboard_paste_request(
     panes: &BTreeMap<PaneId, PaneSession>,
     globally_busy: bool,
     import: &mut ImportController,
+    cut_clipboard: &mut Option<u32>,
     gui_event_tx: &CountingSender<GuiEvent>,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
     let Some(session) = panes.get(&pane_id) else {
@@ -6006,7 +6054,11 @@ fn handle_clipboard_paste_request(
         &session.root,
         import,
         gui_event_tx,
-    )
+    )?;
+    if import.is_awaiting() && clipboard.effect == DropEffect::Move {
+        *cut_clipboard = Some(clipboard.sequence);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
