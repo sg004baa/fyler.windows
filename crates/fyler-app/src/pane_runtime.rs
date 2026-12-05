@@ -20,6 +20,7 @@ use fyler_core::pane::{FocusDirection, PaneAction, PaneId, PaneLayout, SplitDire
 use fyler_core::path::TreePath;
 use fyler_core::plan::OperationPlan;
 use fyler_core::report::{ApplyProgress, CommitReport, OpOutcome, OpResult};
+use fyler_core::shell_menu::ShellSelection;
 use fyler_core::transfer::{DragOutcome, DropEffect, ImportPlan, TransferKind};
 use fyler_core::tree::{BaselineTree, EntryKind};
 use fyler_core::undo::UndoTransaction;
@@ -61,13 +62,46 @@ use crate::queue_stats::{CountingSender, QueueGauge};
 
 const MAX_PANES: usize = 4;
 
+pub(super) struct EjectPlan {
+    device: fyler_fsops::eject::Removal,
+    roots: BTreeMap<PaneId, PathBuf>,
+    affected: BTreeSet<PaneId>,
+}
+
+impl EjectPlan {
+    fn prepare(owner: PaneId, roots: BTreeMap<PaneId, PathBuf>) -> anyhow::Result<Self> {
+        let root = roots.get(&owner).context("The source pane has closed")?;
+        let device = fyler_fsops::eject::Removal::capture(root)?;
+        let affected = roots
+            .iter()
+            .map(|(&id, root)| Ok(device.affects(root)?.then_some(id)))
+            .collect::<anyhow::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<BTreeSet<_>>();
+        anyhow::ensure!(affected.contains(&owner), "The source pane changed storage");
+        Ok(Self {
+            device,
+            roots,
+            affected,
+        })
+    }
+
+    fn matches(&self, panes: &BTreeMap<PaneId, PaneSession>) -> bool {
+        panes.len() == self.roots.len()
+            && panes
+                .iter()
+                .all(|(id, pane)| self.roots.get(id) == Some(&pane.root))
+    }
+}
+
 /// 1 paneが独立所有する実行状態。
 struct PaneSession {
     id: PaneId,
     root: PathBuf,
     engine: Arc<dyn EditorEngine>,
     save_controller: SaveController,
-    watcher: FsWatcher,
+    watcher: Option<FsWatcher>,
     watch_tx: mpsc::Sender<WatchEvent>,
     watch_degraded: bool,
     offline_scan: Option<Arc<()>>,
@@ -469,7 +503,7 @@ fn create_pane(
         root,
         engine: save_engine,
         save_controller,
-        watcher,
+        watcher: Some(watcher),
         watch_tx,
         watch_degraded: false,
         offline_scan: None,
@@ -996,21 +1030,21 @@ pub(super) fn run() -> anyhow::Result<()> {
                     GuiAction::ShellIconRequest(key) => AppEvent::ShellIconRequest(key),
                     GuiAction::TreeShellQuery {
                         pane_id,
-                        line,
+                        selection,
                         request,
                     } => AppEvent::TreeShellQuery {
                         pane_id,
-                        line,
+                        selection,
                         request,
                     },
                     GuiAction::TreeShellInvoke {
                         pane_id,
-                        line,
+                        selection,
                         request,
                         index,
                     } => AppEvent::TreeShellInvoke {
                         pane_id,
-                        line,
+                        selection,
                         request,
                         index,
                     },
@@ -1066,6 +1100,11 @@ pub(super) fn run() -> anyhow::Result<()> {
         active: initial_active,
     })?;
 
+    let storage_events = app_event_tx.clone();
+    let _volume_notifications = fyler_fsops::eject::VolumeNotifications::register(move || {
+        let _ = storage_events.send(AppEvent::OfflineRetryTick);
+    })
+    .ok();
     let event_tx = app_event_tx.clone();
     let event_loop_gauge = Arc::clone(&app_event_gauge);
     let (shutdown_result_tx, shutdown_result_rx) = mpsc::sync_channel(1);
@@ -1091,6 +1130,9 @@ pub(super) fn run() -> anyhow::Result<()> {
             let mut save_host_recovery = recovery_warning.clone().or_else(|| journal_warning.clone());
             let mut elevation_pending = false;
             let mut loader_owner: Option<LoaderOwner> = None;
+            let mut eject_preparing = false;
+            let mut eject_running = false;
+            let mut pending_eject: Option<(PaneId, EjectPlan)> = None;
             let mut transfer = TransferController::new();
             let mut import = ImportController::new();
             let mut extract = ExtractController::new();
@@ -1100,11 +1142,11 @@ pub(super) fn run() -> anyhow::Result<()> {
                 .and_then(|dir| super::dirty_checkpoint::Store::open(dir.join("edit-checkpoints")));
             let mut checkpoint_ticks = HashMap::<PaneId, (PathBuf, u64)>::new();
             let mut save_before_close = VecDeque::new();
-            let (icon_tx, icon_rx) = mpsc::sync_channel(64);
+            let (icon_tx, icon_rx) = mpsc::sync_channel::<(_, Option<PathBuf>)>(64);
             let icon_events = gui_event_tx.clone();
             let _ = thread::Builder::new().name("fyler-shell-icons".into()).spawn(move || {
-                while let Ok(key) = icon_rx.recv() {
-                    let rgba = shell_host::render_icon(&key).ok();
+                while let Ok((key, path)) = icon_rx.recv() {
+                    let rgba = shell_host::render_icon(&key, path.as_deref()).ok();
                     if icon_events.send(GuiEvent::ShellIcon { key, rgba }).is_err() {
                         break;
                     }
@@ -1470,10 +1512,14 @@ pub(super) fn run() -> anyhow::Result<()> {
                             return;
                         }
                     }
-                    AppEvent::Editor(pane_id, EditorEvent::ClipboardPasteRequested { line }) => {
+                    AppEvent::Editor(pane_id, request @ (EditorEvent::ClipboardPasteRequested { .. } | EditorEvent::ClipboardPasteIntoRootRequested)) => {
                         if pane_id != active {
                             continue;
                         }
+                        let line = match request {
+                            EditorEvent::ClipboardPasteRequested { line } => Some(line),
+                            _ => None,
+                        };
                         if handle_clipboard_paste_request(
                             pane_id,
                             line,
@@ -1744,7 +1790,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                     }
                     AppEvent::Editor(pane_id, EditorEvent::SaveAndCloseRequested) => {
-                        if !save_before_close.is_empty() || dialog_owner.is_some() || apply_owner.is_some()
+                        if eject_running || !save_before_close.is_empty() || dialog_owner.is_some() || apply_owner.is_some()
                             || loader_owner.is_some() || transfer.is_awaiting() || transfer.is_running()
                             || import.is_awaiting() || import.is_running() || extract.is_awaiting()
                             || extract.is_running() || drag_out.is_busy() {
@@ -1764,6 +1810,13 @@ pub(super) fn run() -> anyhow::Result<()> {
                         pending_events.push_back(AppEvent::ContinueSaveAndClose);
                     }
                     AppEvent::DiscardAndClose => {
+                        if eject_running {
+                            if send_gui_message(&gui_event_tx, active, MessageKind::Info,
+                                "Wait for Windows to finish safe removal before closing").is_err() {
+                                return;
+                            }
+                            continue;
+                        }
                         if apply_owner.is_some() || dialog_owner.is_some() || loader_owner.is_some()
                             || transfer.is_awaiting() || transfer.is_running() || import.is_awaiting()
                             || import.is_running() || extract.is_awaiting() || extract.is_running() || drag_out.is_busy()
@@ -1804,13 +1857,92 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                         if send_save_result(&gui_event_tx, pane_id, result).is_err() { return; }
                     }
-                    AppEvent::Editor(pane_id, request @ (EditorEvent::OpenWith { .. } | EditorEvent::Properties { .. })) => {
+                    AppEvent::Editor(pane_id, EditorEvent::EjectRequested) => {
+                        if pending_eject.as_ref().is_some_and(|(owner, _)| dialog_owner != Some(*owner)) {
+                            pending_eject = None;
+                        }
+                        let busy = eject_preparing || eject_running || pending_eject.is_some()
+                            || apply_owner.is_some() || dialog_owner.is_some() || loader_owner.is_some()
+                            || transfer.is_awaiting() || transfer.is_running()
+                            || import.is_awaiting() || import.is_running()
+                            || extract.is_awaiting() || extract.is_running() || drag_out.is_busy();
+                        if busy {
+                            if send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
+                                "Wait for the current operation or cancel it before safely removing a device").is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        let roots = panes.iter().map(|(&id, pane)| (id, pane.root.clone())).collect();
+                        let events = event_tx.clone();
+                        match thread::Builder::new().name("fyler-device-probe".into()).spawn(move || {
+                            let result = EjectPlan::prepare(pane_id, roots).map_err(|error| format!("{error:#}"));
+                            let _ = events.send(AppEvent::EjectPrepared { owner: pane_id, result });
+                        }) {
+                            Ok(_) => eject_preparing = true,
+                            Err(error) => {
+                                if send_gui_message(&gui_event_tx, pane_id, MessageKind::Error,
+                                    format!("Could not inspect the storage device: {error}")).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    AppEvent::EjectPrepared { owner, result } => {
+                        eject_preparing = false;
+                        if !panes.contains_key(&owner) {
+                            continue;
+                        }
+                        let result = result.and_then(|plan| {
+                            if !plan.matches(&panes) || apply_owner.is_some() || dialog_owner.is_some()
+                                || loader_owner.is_some() || transfer.is_running() || import.is_running()
+                                || extract.is_running() || drag_out.is_busy()
+                            {
+                                Err("The device scope or pending operations changed. Retry safe removal when idle.".to_owned())
+                            } else {
+                                Ok(plan)
+                            }
+                        });
+                        match result {
+                            Ok(plan) => {
+                                let lines = plan.affected.iter().map(|id| plan.roots[id].display().to_string()).collect();
+                                if gui_event_tx.send(GuiEvent::ShowActionConfirm {
+                                    title: "Safely remove device".to_owned(),
+                                    approve_label: "Remove device".to_owned(),
+                                    lines,
+                                }).is_err() {
+                                    return;
+                                }
+                                pending_eject = Some((owner, plan));
+                                dialog_owner = Some(owner);
+                            }
+                            Err(error) => {
+                                if send_gui_message(&gui_event_tx, owner, MessageKind::Warn, error).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    AppEvent::EjectFinished { owner, result } => {
+                        eject_running = false;
+                        let (kind, message) = match result {
+                            Ok(()) => (MessageKind::Info, "Windows confirmed safe removal".to_owned()),
+                            Err(error) => (MessageKind::Warn, error),
+                        };
+                        if panes.contains_key(&owner)
+                            && send_gui_message(&gui_event_tx, owner, kind, message).is_err()
+                        {
+                            return;
+                        }
+                    }
+                    AppEvent::Editor(pane_id, request @ (EditorEvent::OpenWith { .. } | EditorEvent::Properties { .. } | EditorEvent::RootProperties)) => {
                         let Some(pane) = panes.get(&pane_id) else {
                             continue;
                         };
-                        let (dialog, first, last) = match request {
-                            EditorEvent::OpenWith { line } => (Dialog::OpenWith, line, line),
-                            EditorEvent::Properties { first, last } => (Dialog::Properties, first, last),
+                        let (dialog, selection) = match request {
+                            EditorEvent::OpenWith { line } => (Dialog::OpenWith, ShellSelection::Rows { first: line, last: line }),
+                            EditorEvent::Properties { first, last } => (Dialog::Properties, ShellSelection::Rows { first, last }),
+                            EditorEvent::RootProperties => (Dialog::Properties, ShellSelection::Background),
                             _ => unreachable!(),
                         };
                         let busy = shell_dialogs.contains(&pane_id)
@@ -1820,11 +1952,11 @@ pub(super) fn run() -> anyhow::Result<()> {
                             || extract.is_awaiting() || extract.is_running() || drag_out.is_busy();
                         let result = (|| -> anyhow::Result<()> {
                             anyhow::ensure!(!busy, "Another operation is in progress");
-                            let paths = shell_dialog_targets(pane, dialog, first, last)?;
+                            let paths = shell_dialog_targets(pane, dialog, selection)?;
                             anyhow::ensure!(
                                 !panes.values().any(|other| other.id != pane_id
                                     && other.engine.snapshot().dirty
-                                    && paths.iter().any(|path| path.starts_with(&other.root) || other.root.starts_with(path))),
+                                    && paths.iter().any(|path| shell_paths_related(path, &other.root))),
                                 "Save or discard edits in the related pane before opening a Windows dialog"
                             );
                             let events = event_tx.clone();
@@ -1864,7 +1996,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                         for (id, pane) in &panes {
                             let paths = paths.iter()
-                                .filter(|path| path.starts_with(&pane.root) || pane.root.starts_with(path))
+                                .filter(|path| shell_paths_related(path, &pane.root))
                                 .cloned().collect::<BTreeSet<_>>();
                             if !paths.is_empty() {
                                 pending_events.push_back(AppEvent::ExternalChange(*id, fyler_fsops::watch::ExternalChange { paths }));
@@ -2794,7 +2926,9 @@ pub(super) fn run() -> anyhow::Result<()> {
                                         }
                                     }
                                     RefreshGate::RetryOffline => {
-                                        start_offline_scan(session, &event_tx);
+                                        if !eject_running {
+                                            start_offline_scan(session, &event_tx);
+                                        }
                                     }
                                     RefreshGate::Allow => {
                                         match session.save_controller.refresh(cursor_target.as_ref())
@@ -2806,7 +2940,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                                         session.watch_tx.clone(),
                                                     ) {
                                                         Ok(watcher) => {
-                                                            session.watcher = watcher;
+                                                            session.watcher = Some(watcher);
                                                             session.watch_degraded = false;
                                                         }
                                                         Err(error) => {
@@ -3220,40 +3354,44 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                     }
                     AppEvent::ShellIconRequest(key) => {
-                        if let Err(mpsc::TrySendError::Full(key) | mpsc::TrySendError::Disconnected(key)) = icon_tx.try_send(key) {
+                        let path = match &key {
+                            fyler_core::shell_menu::ShellIcon::Individual { pane, entry, .. } =>
+                                panes.get(&PaneId::new(*pane)).and_then(|pane| pane.save_controller.icon_path(*entry)),
+                            _ => None,
+                        };
+                        if let Err(mpsc::TrySendError::Full((key, _)) | mpsc::TrySendError::Disconnected((key, _))) = icon_tx.try_send((key, path)) {
                             let _ = gui_event_tx.send(GuiEvent::ShellIcon { key, rgba: None });
                         }
                     }
-                    AppEvent::TreeShellQuery { pane_id, line, request } => {
+                    AppEvent::TreeShellQuery { pane_id, selection, request } => {
                         shell_menus.remove(&pane_id);
                         if shell_queries.contains_key(&pane_id) {
                             continue;
                         }
                         let Some(pane) = panes.get(&pane_id) else { continue; };
-                        let Ok(mut paths) = shell_dialog_targets(pane, Dialog::Properties, line, line) else { continue; };
-                        let path = paths.pop().expect("one resolved row");
+                        let Ok(paths) = shell_dialog_targets(pane, Dialog::Properties, selection) else { continue; };
                         let events = event_tx.clone();
                         if thread::Builder::new().name("fyler-shell-menu".into()).spawn(move || {
-                            let snapshot = shell_host::list_menu(&path).ok();
-                            let _ = events.send(AppEvent::TreeShellLoaded { pane_id, request, path, snapshot });
+                            let snapshot = shell_host::list_menu(&paths, selection == ShellSelection::Background).ok();
+                            let _ = events.send(AppEvent::TreeShellLoaded { pane_id, request, paths, snapshot });
                         }).is_ok() {
                             shell_queries.insert(pane_id, request);
                         }
                     }
-                    AppEvent::TreeShellLoaded { pane_id, request, path, snapshot } => {
+                    AppEvent::TreeShellLoaded { pane_id, request, paths, snapshot } => {
                         if shell_queries.remove(&pane_id) != Some(request) || !panes.contains_key(&pane_id) {
                             continue;
                         }
                         let entries = snapshot.as_ref().map(|menu| menu.entries.clone()).unwrap_or_default();
                         if let Some(snapshot) = snapshot {
-                            shell_menus.insert(pane_id, (request, path, snapshot));
+                            shell_menus.insert(pane_id, (request, paths, snapshot));
                         }
                         if gui_event_tx.send(GuiEvent::TreeShellMenu { pane_id, request, entries }).is_err() {
                             return;
                         }
                     }
-                    AppEvent::TreeShellInvoke { pane_id, line, request, index } => {
-                        let Some((owner, path, menu)) = shell_menus.remove(&pane_id) else { continue; };
+                    AppEvent::TreeShellInvoke { pane_id, selection, request, index } => {
+                        let Some((owner, paths, menu)) = shell_menus.remove(&pane_id) else { continue; };
                         let Some(pane) = panes.get(&pane_id) else { continue; };
                         let Some(item) = menu.entries.get(index).cloned().filter(|item| item.enabled) else {
                             continue;
@@ -3265,22 +3403,22 @@ pub(super) fn run() -> anyhow::Result<()> {
                             || extract.is_awaiting() || extract.is_running() || drag_out.is_busy();
                         let result = (|| -> anyhow::Result<()> {
                             anyhow::ensure!(!busy && owner == request, "The Windows Shell menu is no longer current");
-                            let targets = shell_dialog_targets(pane, Dialog::Properties, line, line)?;
-                            anyhow::ensure!(targets.as_slice() == std::slice::from_ref(&path),
+                            let targets = shell_dialog_targets(pane, Dialog::Properties, selection)?;
+                            anyhow::ensure!(targets == paths,
                                 "The selected row changed after the Windows Shell menu opened");
                             anyhow::ensure!(
                                 !panes.values().any(|other| other.id != pane_id && other.engine.snapshot().dirty
-                                    && (path.starts_with(&other.root) || other.root.starts_with(&path))),
+                                    && paths.iter().any(|path| shell_paths_related(path, &other.root))),
                                 "Save or discard edits in the related pane before running a Windows action"
                             );
                             let events = event_tx.clone();
                             thread::Builder::new().name("fyler-shell-action".into()).spawn(move || {
                                 let (result, history_error) = super::shell_history::record(
-                                    &item.verb, std::slice::from_ref(&path),
-                                    || shell_host::invoke_menu(&path, &menu.identity, &item),
+                                    &item.verb, &paths,
+                                    || shell_host::invoke_menu(&paths, selection == ShellSelection::Background, &menu.identities, &item),
                                 );
                                 let _ = events.send(AppEvent::ShellDialogFinished {
-                                    pane_id, paths: BTreeSet::from([path]),
+                                    pane_id, paths: paths.into_iter().collect(),
                                     result: result.map_err(|error| format!("{error:#}")), history_error,
                                 });
                             })?;
@@ -3317,6 +3455,9 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 pane_id,
                                 EditorEvent::Properties { first: line, last: line },
                             ));
+                        }
+                        TreeContextItem::Eject => {
+                            pending_events.push_front(AppEvent::Editor(pane_id, EditorEvent::EjectRequested));
                         }
                         TreeContextItem::OpenAsAdmin => {
                             pending_events.push_front(AppEvent::Editor(
@@ -3551,6 +3692,61 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                     }
                     AppEvent::Confirm(choice) => {
+                        if pending_eject.as_ref().is_some_and(|(owner, _)| dialog_owner == Some(*owner))
+                            && let Some((owner, plan)) = pending_eject.take()
+                        {
+                            dialog_owner = None;
+                            if gui_event_tx.send(GuiEvent::CloseDialog).is_err() {
+                                return;
+                            }
+                            if choice != ConfirmChoice::Approve {
+                                continue;
+                            }
+                            let busy = !plan.matches(&panes) || apply_owner.is_some() || loader_owner.is_some()
+                                || transfer.is_awaiting() || transfer.is_running()
+                                || import.is_awaiting() || import.is_running()
+                                || extract.is_awaiting() || extract.is_running() || drag_out.is_busy()
+                                || plan.affected.iter().any(|id| {
+                                    let pane = &panes[id];
+                                    pane.offline_scan.is_some() || pane.dir_size_job.is_some()
+                                        || !pane.save_controller.is_idle() || shell_dialogs.contains(id)
+                                });
+                            if busy {
+                                if send_gui_message(&gui_event_tx, owner, MessageKind::Warn,
+                                    "The device is still in use. Wait for current operations or cancel them, then retry.").is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            let mut watchers = Vec::new();
+                            for id in &plan.affected {
+                                let pane = panes.get_mut(id).expect("the approved pane scope was verified");
+                                if let Some(watcher) = pane.watcher.take() {
+                                    watchers.push(watcher);
+                                }
+                                let result = pane.save_controller.enter_offline("Preparing the device for safe removal".into());
+                                if send_save_result(&gui_event_tx, *id, result).is_err()
+                                    || send_view_state(&gui_event_tx, *id, &mut pane.save_controller, &pane.computed_dir_sizes).is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            let events = event_tx.clone();
+                            match thread::Builder::new().name("fyler-device-eject".into()).spawn(move || {
+                                drop(watchers);
+                                let result = plan.device.request().map_err(|error| format!("{error:#}"));
+                                let _ = events.send(AppEvent::EjectFinished { owner, result });
+                            }) {
+                                Ok(_) => eject_running = true,
+                                Err(error) => {
+                                    if send_gui_message(&gui_event_tx, owner, MessageKind::Error,
+                                        format!("Could not start safe removal: {error}")).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         if choice == ConfirmChoice::Cancel
                             && save_before_close.front().is_some_and(|pane| dialog_owner == Some(*pane) || apply_owner == Some(*pane)) {
                             save_before_close.clear();
@@ -5118,7 +5314,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             session.computed_dir_sizes.clear();
                             session.watch_degraded = watcher.is_none();
                             if let Some(watcher) = watcher {
-                                session.watcher = watcher;
+                                session.watcher = Some(watcher);
                             }
                             if let Some(root) = moved_root {
                                 session.root = root;
@@ -5146,7 +5342,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                     }
                     AppEvent::OfflineRetryTick => {
-                        if apply_owner.is_some()
+                        if eject_running || apply_owner.is_some()
                             || transfer.is_running()
                             || import.is_running()
                             || extract.is_running()
@@ -5196,7 +5392,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 ) else {
                                     continue;
                                 };
-                                session.watcher = watcher;
+                                session.watcher = Some(watcher);
                                 session.watch_degraded = false;
                                 let outcome = handle_external_change(
                                     pane_id,
@@ -5719,11 +5915,18 @@ fn start_offline_scan(session: &mut PaneSession, events: &CountingSender<AppEven
     }
 }
 
+fn shell_paths_related(path: &Path, root: &Path) -> bool {
+    path.ancestors()
+        .any(|ancestor| root_paths_equal(ancestor, root))
+        || root
+            .ancestors()
+            .any(|ancestor| root_paths_equal(ancestor, path))
+}
+
 fn shell_dialog_targets(
     pane: &PaneSession,
     dialog: Dialog,
-    first: usize,
-    last: usize,
+    selection: ShellSelection,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let snapshot = pane.engine.snapshot();
     anyhow::ensure!(
@@ -5733,6 +5936,9 @@ fn shell_dialog_targets(
             && pane.save_controller.is_idle(),
         "Windows dialogs require a clean, online pane"
     );
+    let ShellSelection::Rows { first, last } = selection else {
+        return Ok(vec![pane.root.clone()]);
+    };
     anyhow::ensure!(
         last >= first && last - first < dialog.max_targets(),
         "Select up to {} saved entries",
@@ -5755,7 +5961,7 @@ fn shell_dialog_targets(
 
 fn handle_clipboard_paste_request(
     pane_id: PaneId,
-    line: usize,
+    line: Option<usize>,
     panes: &BTreeMap<PaneId, PaneSession>,
     globally_busy: bool,
     import: &mut ImportController,
@@ -5788,8 +5994,9 @@ fn handle_clipboard_paste_request(
             );
         }
     };
-    let target_is_empty = session.save_controller.visible_lines().is_empty();
-    let resolved = session.save_controller.resolve_line(&snapshot.lines, line);
+    let target_is_empty = line.is_none() || session.save_controller.visible_lines().is_empty();
+    let resolved =
+        line.and_then(|line| session.save_controller.resolve_line(&snapshot.lines, line));
     start_import(
         pane_id,
         clipboard.paths,
@@ -6945,7 +7152,7 @@ fn finish_session_root_change(
     let new_lines = session.save_controller.visible_lines();
     session.offline_scan = None;
     session.root = new_root;
-    session.watcher = new_watcher;
+    session.watcher = Some(new_watcher);
     session.watch_degraded = false;
     session.raw_git_statuses.clear();
     session.git_branch = None;

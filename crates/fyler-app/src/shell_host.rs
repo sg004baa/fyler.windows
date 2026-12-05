@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,20 +56,32 @@ pub(super) fn show(dialog: Dialog, paths: &[PathBuf]) -> anyhow::Result<()> {
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct MenuSnapshot {
-    pub identity: FileIdentity,
+    pub identities: Vec<FileIdentity>,
     pub entries: Vec<ShellMenuEntry>,
 }
 
-pub(super) fn list_menu(path: &Path) -> anyhow::Result<MenuSnapshot> {
-    let bytes = query_shell([OsString::from("list-menu"), path.as_os_str().to_owned()])?;
+pub(super) fn list_menu(paths: &[PathBuf], background: bool) -> anyhow::Result<MenuSnapshot> {
+    let mode = if background { "background" } else { "items" };
+    let bytes = query_shell(
+        [OsString::from("list-menu"), OsString::from(mode)]
+            .into_iter()
+            .chain(paths.iter().map(|path| path.as_os_str().to_owned())),
+    )?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-pub(super) fn render_icon(key: &fyler_core::shell_menu::ShellIcon) -> anyhow::Result<Vec<u8>> {
-    let bytes = query_shell([
+pub(super) fn render_icon(
+    key: &fyler_core::shell_menu::ShellIcon,
+    path: Option<&std::path::Path>,
+) -> anyhow::Result<Vec<u8>> {
+    let args = [
         OsString::from("render-icon"),
         serde_json::to_string(key)?.into(),
-    ])?;
+    ];
+    let bytes = query_shell(
+        args.into_iter()
+            .chain(path.map(|path| path.as_os_str().to_owned())),
+    )?;
     ensure!(
         bytes.len() == fyler_core::shell_menu::SHELL_ICON_EDGE.pow(2) * 4,
         "Invalid Windows icon size"
@@ -139,16 +151,18 @@ fn query_shell(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Vec<u
 }
 
 pub(super) fn invoke_menu(
-    path: &Path,
-    identity: &FileIdentity,
+    paths: &[PathBuf],
+    background: bool,
+    identities: &[FileIdentity],
     item: &ShellMenuEntry,
 ) -> anyhow::Result<()> {
+    let mode = if background { "background" } else { "items" };
     let status = Command::new(std::env::current_exe()?)
-        .args([ARGUMENT, "invoke-menu"])
-        .arg(serde_json::to_string(identity)?)
+        .args([ARGUMENT, "invoke-menu", mode])
+        .arg(serde_json::to_string(identities)?)
         .arg(&item.verb)
         .arg(&item.label)
-        .arg(path)
+        .args(paths)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -167,10 +181,27 @@ fn required_text(value: Option<OsString>) -> anyhow::Result<String> {
         .context("Missing Windows Shell menu argument")
 }
 
-fn menu_path(value: Option<OsString>) -> anyhow::Result<PathBuf> {
-    let path = PathBuf::from(value.context("Missing Windows Shell path")?);
-    ensure!(path.is_absolute(), "Shell targets must be absolute");
-    Ok(path)
+fn background_mode(value: Option<OsString>) -> anyhow::Result<bool> {
+    match value.as_deref().and_then(OsStr::to_str) {
+        Some("background") => Ok(true),
+        Some("items") => Ok(false),
+        _ => anyhow::bail!("Missing Windows Shell selection mode"),
+    }
+}
+
+fn menu_paths(args: impl Iterator<Item = OsString>) -> anyhow::Result<Vec<PathBuf>> {
+    let paths = args.map(PathBuf::from).collect::<Vec<_>>();
+    ensure!(
+        !paths.is_empty()
+            && paths.len() <= Dialog::Properties.max_targets()
+            && paths.iter().all(|path| path.is_absolute()),
+        "Invalid Windows Shell selection"
+    );
+    Ok(paths)
+}
+
+fn identities(paths: &[PathBuf]) -> anyhow::Result<Vec<FileIdentity>> {
+    paths.iter().map(|path| capture_identity(path)).collect()
 }
 
 pub(crate) fn run() -> anyhow::Result<()> {
@@ -181,44 +212,42 @@ pub(crate) fn run() -> anyhow::Result<()> {
         Some("render-icon") => {
             use std::io::Write;
             let key = serde_json::from_str(&required_text(args.next())?)?;
+            let path = args.next().map(PathBuf::from);
             ensure!(args.next().is_none(), "Unexpected Windows icon arguments");
             std::io::stdout()
                 .lock()
-                .write_all(&fyler_fsops::shell_icon::render(&key)?)?;
+                .write_all(&fyler_fsops::shell_icon::render(&key, path.as_deref())?)?;
             return Ok(());
         }
         Some("list-menu") => {
-            let path = menu_path(args.next())?;
+            let background = background_mode(args.next())?;
+            let paths = menu_paths(args)?;
+            let before = identities(&paths)?;
+            let entries = fyler_fsops::shell_menu::list(&paths, background)?;
             ensure!(
-                args.next().is_none(),
-                "Unexpected Windows Shell menu arguments"
-            );
-            let identity = capture_identity(&path)?;
-            let entries = fyler_fsops::shell_menu::list(&path)?;
-            ensure!(
-                capture_identity(&path)? == identity,
-                "Shell menu target changed during query"
+                identities(&paths)? == before,
+                "Shell menu targets changed during query"
             );
             serde_json::to_writer(
                 std::io::stdout().lock(),
-                &MenuSnapshot { identity, entries },
+                &MenuSnapshot {
+                    identities: before,
+                    entries,
+                },
             )?;
             return Ok(());
         }
         Some("invoke-menu") => {
-            let identity: FileIdentity = serde_json::from_str(&required_text(args.next())?)?;
+            let background = background_mode(args.next())?;
+            let before: Vec<FileIdentity> = serde_json::from_str(&required_text(args.next())?)?;
             let verb = required_text(args.next())?;
             let label = required_text(args.next())?;
-            let path = menu_path(args.next())?;
+            let paths = menu_paths(args)?;
             ensure!(
-                args.next().is_none(),
-                "Unexpected Windows Shell menu arguments"
+                identities(&paths)? == before,
+                "Shell menu targets changed after query"
             );
-            ensure!(
-                capture_identity(&path)? == identity,
-                "Shell menu target changed after query"
-            );
-            return fyler_fsops::shell_menu::invoke(&path, &verb, &label);
+            return fyler_fsops::shell_menu::invoke(&paths, background, &verb, &label);
         }
         _ => anyhow::bail!("Unknown Windows Shell dialog"),
     };
@@ -228,7 +257,7 @@ pub(crate) fn run() -> anyhow::Result<()> {
         "Invalid Shell selection"
     );
     ensure!(
-        paths.iter().all(|path| Path::is_absolute(path)),
+        paths.iter().all(|path| path.is_absolute()),
         "Shell targets must be absolute"
     );
     match dialog {

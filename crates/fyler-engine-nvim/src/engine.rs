@@ -456,6 +456,12 @@ impl NvimEngine {
                                     ),
                                 }
                             }
+                            "fyler_eject" => {
+                                let _ = event_tx.send(EditorEvent::EjectRequested);
+                            }
+                            "fyler_root_properties" => {
+                                let _ = event_tx.send(EditorEvent::RootProperties);
+                            }
                             "fyler_properties" => {
                                 let mut lines = notification.args.iter().map(|value| {
                                     value_as_u64(value).and_then(|line| usize::try_from(line).ok())

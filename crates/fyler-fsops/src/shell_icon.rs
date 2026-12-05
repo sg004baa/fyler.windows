@@ -1,19 +1,20 @@
 //! Rasterizes a Windows type icon without opening a filesystem entry.
 
 use fyler_core::shell_menu::ShellIcon;
+use std::path::Path;
 
 #[cfg(not(windows))]
-pub fn render(_key: &ShellIcon) -> anyhow::Result<Vec<u8>> {
+pub fn render(_key: &ShellIcon, _path: Option<&Path>) -> anyhow::Result<Vec<u8>> {
     anyhow::bail!("Windows icons are unavailable on this platform")
 }
 
 #[cfg(windows)]
-pub fn render(key: &ShellIcon) -> anyhow::Result<Vec<u8>> {
+pub fn render(key: &ShellIcon, individual: Option<&Path>) -> anyhow::Result<Vec<u8>> {
     use std::mem::size_of;
     use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
     use windows::Win32::UI::Shell::{
-        SHFILEINFOW, SHGFI_ICON, SHGFI_LINKOVERLAY, SHGFI_OPENICON, SHGFI_USEFILEATTRIBUTES,
-        SHGetFileInfoW,
+        SHFILEINFOW, SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_LINKOVERLAY, SHGFI_OPENICON,
+        SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
     };
     use windows::core::PCWSTR;
 
@@ -27,7 +28,7 @@ pub fn render(key: &ShellIcon) -> anyhow::Result<Vec<u8>> {
             }
             ("folder", FILE_ATTRIBUTE_DIRECTORY)
         }
-        ShellIcon::FileType(extension) => {
+        ShellIcon::FileType(extension) | ShellIcon::Individual { extension, .. } => {
             anyhow::ensure!(
                 extension.len() <= 32
                     && extension
@@ -46,7 +47,18 @@ pub fn render(key: &ShellIcon) -> anyhow::Result<Vec<u8>> {
             (path.as_str(), FILE_ATTRIBUTE_NORMAL)
         }
     };
-    let filename = filename.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let filename = match (key, individual) {
+        (ShellIcon::Individual { extension, .. }, Some(path)) if can_read_icon(path, extension) => {
+            use std::os::windows::ffi::OsStrExt;
+            flags = SHGFI_ICON | SHGFI_ADDOVERLAYS;
+            crate::long_path::from_fs(path)
+                .as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect::<Vec<_>>()
+        }
+        _ => filename.encode_utf16().chain([0]).collect::<Vec<_>>(),
+    };
     let mut info = SHFILEINFOW::default();
     let status = unsafe {
         SHGetFileInfoW(
@@ -63,6 +75,27 @@ pub fn render(key: &ShellIcon) -> anyhow::Result<Vec<u8>> {
         "Windows returned no type icon"
     );
     raster::render(&icon)
+}
+
+#[cfg(windows)]
+fn can_read_icon(path: &Path, extension: &str) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    let skip = FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_REPARSE_POINT;
+    path.is_absolute()
+        && matches!(extension, "exe" | "ico")
+        && path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+        && std::fs::symlink_metadata(crate::long_path::to_fs(path))
+            .is_ok_and(|info| info.is_file() && info.file_attributes() & skip.0 == 0)
 }
 
 #[cfg(windows)]
@@ -202,7 +235,7 @@ mod tests {
 
     #[test]
     fn windows_type_icon_has_visible_pixels() {
-        let pixels = render(&ShellIcon::FileType("txt".into())).unwrap();
+        let pixels = render(&ShellIcon::FileType("txt".into()), None).unwrap();
         assert_eq!(
             pixels.len(),
             fyler_core::shell_menu::SHELL_ICON_EDGE.pow(2) * 4

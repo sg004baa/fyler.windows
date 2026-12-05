@@ -1,28 +1,33 @@
 //! Query and invoke Shell extension actions in the isolated Shell process.
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use fyler_core::shell_menu::ShellMenuEntry;
 
 #[cfg(windows)]
-pub fn list(path: &Path) -> anyhow::Result<Vec<ShellMenuEntry>> {
-    windows_menu::with_actions(path, |_, actions| {
+pub fn list(paths: &[PathBuf], background: bool) -> anyhow::Result<Vec<ShellMenuEntry>> {
+    windows_menu::with_actions(paths, background, |_, actions| {
         Ok(actions.into_iter().map(|action| action.entry).collect())
     })
 }
 
 #[cfg(windows)]
-pub fn invoke(path: &Path, verb: &str, label: &str) -> anyhow::Result<()> {
-    windows_menu::invoke(path, verb, label)
+pub fn invoke(paths: &[PathBuf], background: bool, verb: &str, label: &str) -> anyhow::Result<()> {
+    windows_menu::invoke(paths, background, verb, label)
 }
 
 #[cfg(not(windows))]
-pub fn list(_path: &Path) -> anyhow::Result<Vec<ShellMenuEntry>> {
+pub fn list(_paths: &[PathBuf], _background: bool) -> anyhow::Result<Vec<ShellMenuEntry>> {
     Ok(Vec::new())
 }
 
 #[cfg(not(windows))]
-pub fn invoke(_path: &Path, _verb: &str, _label: &str) -> anyhow::Result<()> {
+pub fn invoke(
+    _paths: &[PathBuf],
+    _background: bool,
+    _verb: &str,
+    _label: &str,
+) -> anyhow::Result<()> {
     anyhow::bail!("Windows Shell actions are unavailable on this platform")
 }
 
@@ -79,16 +84,16 @@ fn external_verb(verb: &str) -> bool {
 #[cfg(windows)]
 mod windows_menu {
     use std::mem::size_of;
-    use std::path::Path;
+    use std::path::PathBuf;
 
     use anyhow::{Context, ensure};
     use fyler_core::shell_menu::ShellMenuEntry;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
         CMF_NORMAL, CMF_SYNCCASCADEMENU, CMINVOKECOMMANDINFO, GCS_VERBW, IContextMenu,
         IContextMenu2, IContextMenu3, IShellFolder, SEE_MASK_NOASYNC, SHBindToParent,
     };
+    use windows::Win32::UI::Shell::{ILFindLastID, SHGetDesktopFolder};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, HMENU, MENUITEMINFOW,
         MFS_DISABLED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
@@ -117,20 +122,38 @@ mod windows_menu {
     }
 
     pub(super) fn with_actions<T>(
-        path: &Path,
+        paths: &[PathBuf],
+        background: bool,
         callback: impl FnOnce(&IContextMenu, Vec<Action>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        let first = paths.first().context("Empty Windows Shell selection")?;
         let _apartment = Apartment::new()?;
-        let id = ItemId::parse(path)?;
-        let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
-        let parent: IShellFolder = unsafe { SHBindToParent(id.0, Some(&mut child)) }?;
-        ensure!(
-            !child.is_null(),
-            "Windows Shell did not identify the selected item"
-        );
-        // The child PIDL points into id, which stays alive through the callback.
-        let menu: IContextMenu =
-            unsafe { parent.GetUIObjectOf(HWND::default(), &[child.cast_const()], None) }?;
+        let ids = paths
+            .iter()
+            .map(|path| ItemId::parse(path))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let menu: IContextMenu = if background {
+            ensure!(ids.len() == 1, "A background menu requires one folder");
+            let desktop = unsafe { SHGetDesktopFolder() }?;
+            let folder: IShellFolder = unsafe { desktop.BindToObject(ids[0].0, None) }?;
+            unsafe { folder.CreateViewObject(HWND::default()) }?
+        } else {
+            ensure!(
+                paths.iter().all(|path| path.parent() == first.parent()),
+                "Windows Shell actions for this selection require a common parent"
+            );
+            let parent: IShellFolder = unsafe { SHBindToParent(ids[0].0, None) }?;
+            let children = ids
+                .iter()
+                .map(|id| unsafe { ILFindLastID(id.0) }.cast_const())
+                .collect::<Vec<_>>();
+            ensure!(
+                children.iter().all(|child| !child.is_null()),
+                "Windows Shell did not identify all selected items"
+            );
+            // Child pointers refer to the PIDLs that are owned by ids.
+            unsafe { parent.GetUIObjectOf(HWND::default(), &children, None) }?
+        };
         let popup = Popup(unsafe { CreatePopupMenu() }?);
         unsafe {
             menu.QueryContextMenu(
@@ -147,12 +170,17 @@ mod windows_menu {
         callback(&menu, actions)
     }
 
-    pub(super) fn invoke(path: &Path, verb: &str, label: &str) -> anyhow::Result<()> {
+    pub(super) fn invoke(
+        paths: &[PathBuf],
+        background: bool,
+        verb: &str,
+        label: &str,
+    ) -> anyhow::Result<()> {
         ensure!(
             super::external_verb(verb),
             "This action must use fyler's operation flow"
         );
-        with_actions(path, |menu, actions| {
+        with_actions(paths, background, |menu, actions| {
             let mut matches = actions.iter().filter(|action| {
                 action.entry.enabled && action.entry.verb == verb && action.entry.label == label
             });

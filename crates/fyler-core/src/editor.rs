@@ -438,6 +438,8 @@ pub enum EditorEvent {
         first: usize,
         last: usize,
     },
+    RootProperties,
+    EjectRequested,
     /// ユーザーが指定行のエントリの絶対パスをコピーするよう要求した。
     /// `line`は0始まり。行の解釈とパス解決はapp層が行う。
     YankPath {
@@ -550,6 +552,7 @@ pub enum EditorEvent {
     },
     /// ユーザーがclipboardの内容をカーソル行の位置へ貼り付けるよう要求した。
     /// `line`は0始まり。destination解決(dir/file/empty root)はapp層が行う。
+    ClipboardPasteIntoRootRequested,
     ClipboardPasteRequested {
         line: usize,
     },

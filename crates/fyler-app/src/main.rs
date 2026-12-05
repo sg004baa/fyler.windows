@@ -96,6 +96,14 @@ enum AppEvent {
     ExternalChange(PaneId, ExternalChange),
     WatchDegraded(PaneId, String),
     OfflineRetryTick,
+    EjectPrepared {
+        owner: PaneId,
+        result: Result<pane_runtime::EjectPlan, String>,
+    },
+    EjectFinished {
+        owner: PaneId,
+        result: Result<(), String>,
+    },
     OfflineScanFinished {
         pane_id: PaneId,
         request: Arc<()>,
@@ -173,18 +181,18 @@ enum AppEvent {
     ShellIconRequest(fyler_core::shell_menu::ShellIcon),
     TreeShellQuery {
         pane_id: PaneId,
-        line: usize,
+        selection: fyler_core::shell_menu::ShellSelection,
         request: u64,
     },
     TreeShellLoaded {
         pane_id: PaneId,
         request: u64,
-        path: PathBuf,
+        paths: Vec<PathBuf>,
         snapshot: Option<shell_host::MenuSnapshot>,
     },
     TreeShellInvoke {
         pane_id: PaneId,
-        line: usize,
+        selection: fyler_core::shell_menu::ShellSelection,
         request: u64,
         index: usize,
     },

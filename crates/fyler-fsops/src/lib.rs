@@ -19,6 +19,7 @@ pub mod dirsize;
 pub mod display;
 pub mod drag;
 pub mod drives;
+pub mod eject;
 #[cfg(windows)]
 pub mod explorer_registry;
 pub mod extract;

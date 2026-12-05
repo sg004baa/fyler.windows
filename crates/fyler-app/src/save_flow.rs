@@ -1006,6 +1006,15 @@ impl SaveController {
     /// バッファの`line`に埋め込まれたIDを現在のbaselineへ解決し、`id`込みの
     /// エントリを返す。[`resolve_line`](Self::resolve_line)と異なりIDも必要な
     /// 呼び出し元(dir sizeのcursor行解決等)向け。
+    pub(super) fn icon_path(&self, id: EntryId) -> Option<PathBuf> {
+        if self.is_offline() {
+            return None;
+        }
+        self.baseline
+            .get(id)
+            .map(|entry| entry.path.to_fs_path(&self.root))
+    }
+
     pub fn resolve_line_entry(&self, lines: &[EditorLine], line: usize) -> Option<BaselineEntry> {
         let editor_line = lines.get(line)?;
         let PrefixParse::WithId { id, .. } =
@@ -2089,7 +2098,7 @@ impl SaveController {
         }
     }
 
-    fn enter_offline(&mut self, message: String) -> SaveFlowResult {
+    pub(super) fn enter_offline(&mut self, message: String) -> SaveFlowResult {
         let transitioned = self.offline.is_none();
         self.offline = Some(message.clone());
         if transitioned

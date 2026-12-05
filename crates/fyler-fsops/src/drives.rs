@@ -79,6 +79,19 @@ impl VolumeLocation {
         Ok(Self { name, relative })
     }
 
+    pub(crate) fn volume_device(&self) -> PathBuf {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let name = self
+            .name
+            .split(|&unit| unit == 0)
+            .next()
+            .unwrap_or_default();
+        let name = name.strip_suffix(&[u16::from(b'\\')]).unwrap_or(name);
+        PathBuf::from(OsString::from_wide(name))
+    }
+
     pub fn mounted_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;

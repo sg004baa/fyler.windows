@@ -21,6 +21,7 @@ use fyler_core::pane::{PaneId, PaneLayout, SplitDirection};
 use fyler_core::path::TreePath;
 use fyler_core::plan::OperationPlan;
 use fyler_core::report::{ApplyProgress, CommitReport};
+use fyler_core::shell_menu::ShellSelection;
 use fyler_core::transfer::{DropEffect, ImportOp, ImportPlan, TransferOp, TransferPlan};
 use fyler_core::validate::ValidateError;
 use fyler_core::window::{
@@ -70,6 +71,7 @@ pub enum TreeContextItem {
     Open,
     OpenWith,
     Properties,
+    Eject,
     /// 管理者権限(elevated)でfileを開く(UAC確認はOS側)。
     OpenAsAdmin,
     /// buffer上で名前編集を開始するだけ(実FSは変更しない)。
@@ -141,12 +143,12 @@ pub enum GuiAction {
     ShellIconRequest(fyler_core::shell_menu::ShellIcon),
     TreeShellQuery {
         pane_id: PaneId,
-        line: usize,
+        selection: fyler_core::shell_menu::ShellSelection,
         request: u64,
     },
     TreeShellInvoke {
         pane_id: PaneId,
-        line: usize,
+        selection: fyler_core::shell_menu::ShellSelection,
         request: u64,
         index: usize,
     },
@@ -474,7 +476,8 @@ enum DialogState {
     /// ツリーの右click context menu(GUI local。app層の往復を待たず即表示する)。
     TreeContext {
         pane_id: PaneId,
-        line: usize,
+        line: Option<usize>,
+        selection: ShellSelection,
         request: u64,
         windows: Vec<fyler_core::shell_menu::ShellMenuEntry>,
         /// 表示位置(右clickのscreen座標)。
@@ -740,6 +743,42 @@ impl FylerApp {
         self.receive_events_with_context(&egui::Context::default());
     }
 
+    fn open_tree_context(
+        &mut self,
+        pane_id: PaneId,
+        row: Option<tree_view::RowClick>,
+        pos: egui::Pos2,
+        selection: ShellSelection,
+    ) {
+        let engine_ok = self
+            .panes
+            .get(&pane_id)
+            .is_some_and(|pane| pane.engine_error.is_none());
+        let offline = self.panes.get(&pane_id).is_some_and(|pane| pane.offline);
+        self.next_shell_request = self.next_shell_request.wrapping_add(1);
+        let request = self.next_shell_request;
+        if cfg!(windows) && engine_ok && !offline && row.is_none_or(|row| row.has_id) {
+            let _ = self.action_tx.send(GuiAction::TreeShellQuery {
+                pane_id,
+                selection,
+                request,
+            });
+        }
+        self.dialog = Some(DialogState::TreeContext {
+            pane_id,
+            line: row.map(|row| row.line),
+            selection,
+            request,
+            pos,
+            windows: Vec::new(),
+            has_id: row.is_none_or(|row| row.has_id),
+            is_dir: row.is_none_or(|row| row.is_dir),
+            is_zip: row.is_some_and(|row| row.is_zip),
+            engine_ok,
+            offline,
+        });
+    }
+
     fn receive_events_with_context(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.event_rx.try_recv() {
             (self.event_dequeued)();
@@ -821,7 +860,10 @@ impl FylerApp {
                             pane.center_line = Some(line);
                         }
                     }
-                    EditorEvent::OpenWith { .. } | EditorEvent::Properties { .. } => {}
+                    EditorEvent::OpenWith { .. }
+                    | EditorEvent::Properties { .. }
+                    | EditorEvent::RootProperties
+                    | EditorEvent::EjectRequested => {}
                     EditorEvent::YankPath { .. } => {}
                     EditorEvent::NavigateInto { .. } => {}
                     EditorEvent::OpenTerminal { .. } => {}
@@ -848,7 +890,8 @@ impl FylerApp {
                     EditorEvent::TransferRequested { .. } => {}
                     EditorEvent::ClipboardCopyRequested { .. } => {}
                     EditorEvent::ClipboardCutRequested { .. } => {}
-                    EditorEvent::ClipboardPasteRequested { .. } => {}
+                    EditorEvent::ClipboardPasteRequested { .. }
+                    | EditorEvent::ClipboardPasteIntoRootRequested => {}
                     EditorEvent::OpenAsAdmin { .. } => {}
                     EditorEvent::CreateShortcut { .. } => {}
                     EditorEvent::ExtractArchive { .. } => {}
@@ -1594,33 +1637,23 @@ impl eframe::App for FylerApp {
             ime_interrupted |= self.ime.set_target(None);
             match click {
                 TreeClickEventKind::Row(row) if row.kind == tree_view::RowClickKind::Secondary => {
-                    let engine_ok = self
-                        .panes
+                    let selection = snapshots
                         .get(&pane_id)
-                        .is_some_and(|pane| pane.engine_error.is_none());
-                    let offline = self.panes.get(&pane_id).is_some_and(|pane| pane.offline);
-                    self.next_shell_request = self.next_shell_request.wrapping_add(1);
-                    let request = self.next_shell_request;
-                    if cfg!(windows) && engine_ok && !offline && row.has_id {
-                        let _ = self.action_tx.send(GuiAction::TreeShellQuery {
-                            pane_id,
-                            line: row.line,
-                            request,
+                        .and_then(|snapshot| {
+                            let start = snapshot.visual_start?.line;
+                            let first = start.min(snapshot.cursor.line);
+                            let last = start.max(snapshot.cursor.line);
+                            (first <= row.line && row.line <= last && last - first < 128)
+                                .then_some(ShellSelection::Rows { first, last })
+                        })
+                        .unwrap_or(ShellSelection::Rows {
+                            first: row.line,
+                            last: row.line,
                         });
-                    }
-                    self.dialog = Some(DialogState::TreeContext {
-                        pane_id,
-                        line: row.line,
-                        request,
-                        windows: Vec::new(),
-                        pos: row.pos,
-                        has_id: row.has_id,
-                        is_dir: row.is_dir,
-                        is_zip: row.is_zip,
-                        engine_ok,
-                        offline,
-                    });
-                    if self
+                    self.open_tree_context(pane_id, Some(row), row.pos, selection);
+                    if matches!(selection, ShellSelection::Rows { first, last } if first != last) {
+                        let _ = self.action_tx.send(GuiAction::RequestPaneFocus { pane_id });
+                    } else if self
                         .action_tx
                         .send(GuiAction::TreeRowClicked {
                             pane_id,
@@ -1631,6 +1664,10 @@ impl eframe::App for FylerApp {
                     {
                         self.fatal_error = Some("Failed to send tree click to app".to_owned());
                     }
+                }
+                TreeClickEventKind::BackgroundContext(pos) => {
+                    self.open_tree_context(pane_id, None, pos, ShellSelection::Background);
+                    let _ = self.action_tx.send(GuiAction::RequestPaneFocus { pane_id });
                 }
                 TreeClickEventKind::Row(row) => {
                     let kind = match row.kind {
@@ -1924,6 +1961,7 @@ impl eframe::App for FylerApp {
             Some(DialogState::TreeContext {
                 pane_id,
                 line,
+                selection,
                 request,
                 windows,
                 pos,
@@ -1936,9 +1974,11 @@ impl eframe::App for FylerApp {
                 tree_context_result = Some((
                     *pane_id,
                     *line,
+                    *selection,
                     *request,
                     draw_tree_context_menu(
                         ui, *pos, *has_id, *is_dir, *is_zip, *engine_ok, *offline, windows,
+                        *selection,
                     ),
                 ));
             }
@@ -2011,18 +2051,12 @@ impl eframe::App for FylerApp {
                 }
             }
         }
-        if let Some((pane_id, line, request, outcome)) = tree_context_result {
+        if let Some((pane_id, line, selection, request, outcome)) = tree_context_result {
             match outcome {
                 TreeContextOutcome::Chosen(item) => {
                     self.dialog = None;
-                    if self
-                        .action_tx
-                        .send(GuiAction::TreeContextAction {
-                            pane_id,
-                            line,
-                            item,
-                        })
-                        .is_err()
+                    if let Some(action) = tree_context_action(pane_id, line, selection, item)
+                        && self.action_tx.send(action).is_err()
                     {
                         self.fatal_error =
                             Some("Failed to send context menu action to app".to_owned());
@@ -2034,7 +2068,7 @@ impl eframe::App for FylerApp {
                         .action_tx
                         .send(GuiAction::TreeShellInvoke {
                             pane_id,
-                            line,
+                            selection,
                             request,
                             index,
                         })
@@ -2331,6 +2365,7 @@ struct TreeClickEvent {
 
 enum TreeClickEventKind {
     Row(tree_view::RowClick),
+    BackgroundContext(egui::Pos2),
     Blank,
 }
 
@@ -2500,6 +2535,11 @@ fn draw_layout_in_rect(
                 Some(TreeClickEvent {
                     pane_id: *id,
                     click: TreeClickEventKind::Row(row),
+                })
+            } else if let Some(pos) = output.blank_context {
+                Some(TreeClickEvent {
+                    pane_id: *id,
+                    click: TreeClickEventKind::BackgroundContext(pos),
                 })
             } else if output.blank_clicked {
                 Some(TreeClickEvent {
@@ -3167,6 +3207,7 @@ fn context_item_label(item: TreeContextItem, is_dir: bool) -> &'static str {
         }
         TreeContextItem::OpenWith => "Open with...",
         TreeContextItem::Properties => "Properties",
+        TreeContextItem::Eject => "Safely remove device",
         TreeContextItem::OpenAsAdmin => "Open as administrator",
         TreeContextItem::Rename => "Rename",
         TreeContextItem::MarkForDeletion => "Mark for deletion",
@@ -3200,6 +3241,7 @@ fn context_item_enabled(
     match item {
         TreeContextItem::Open | TreeContextItem::Rename | TreeContextItem::CopyPath => has_id,
         TreeContextItem::Properties => has_id && !offline,
+        TreeContextItem::Eject => cfg!(windows) && !offline,
         TreeContextItem::OpenWith | TreeContextItem::OpenAsAdmin => has_id && !is_dir && !offline,
         TreeContextItem::MarkForDeletion => true,
         TreeContextItem::ClipboardCopy | TreeContextItem::ClipboardCut => has_id && !offline,
@@ -3216,6 +3258,43 @@ fn context_item_enabled(
 /// gatingは呼び出し側がクリック時点で確定させた `has_id` / `is_dir` /
 /// `engine_ok` / `offline`(GUIが確実に知っている状態)だけで行う。
 /// dirty・保存中などの権威判定はapp層の最終防衛(rejection helper)に委ねる。
+fn tree_context_action(
+    pane_id: PaneId,
+    line: Option<usize>,
+    selection: ShellSelection,
+    item: TreeContextItem,
+) -> Option<GuiAction> {
+    let event = match (selection, item) {
+        (ShellSelection::Background, TreeContextItem::Properties) => EditorEvent::RootProperties,
+        (ShellSelection::Background, TreeContextItem::Eject) => EditorEvent::EjectRequested,
+        (ShellSelection::Background, TreeContextItem::ClipboardPaste) => {
+            EditorEvent::ClipboardPasteIntoRootRequested
+        }
+        (ShellSelection::Background, TreeContextItem::Refresh) => EditorEvent::RefreshRequested,
+        (ShellSelection::Rows { first, last }, TreeContextItem::Properties) => {
+            EditorEvent::Properties { first, last }
+        }
+        (ShellSelection::Rows { first, last }, TreeContextItem::ClipboardCopy) => {
+            EditorEvent::ClipboardCopyRequested {
+                lines: (first..=last).collect(),
+            }
+        }
+        (ShellSelection::Rows { first, last }, TreeContextItem::ClipboardCut) => {
+            EditorEvent::ClipboardCutRequested {
+                lines: (first..=last).collect(),
+            }
+        }
+        _ => {
+            return line.map(|line| GuiAction::TreeContextAction {
+                pane_id,
+                line,
+                item,
+            });
+        }
+    };
+    Some(GuiAction::Editor { pane_id, event })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_tree_context_menu(
     ui: &mut egui::Ui,
@@ -3226,6 +3305,7 @@ fn draw_tree_context_menu(
     engine_ok: bool,
     offline: bool,
     windows: &[fyler_core::shell_menu::ShellMenuEntry],
+    selection: ShellSelection,
 ) -> TreeContextOutcome {
     let mut chosen = None;
     let popup = egui::Popup::new(
@@ -3239,7 +3319,23 @@ fn draw_tree_context_menu(
     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
     .open(true)
     .show(|ui| {
-        for (group_index, group) in TREE_CONTEXT_GROUPS.iter().enumerate() {
+        const BACKGROUND: &[&[TreeContextItem]] = &[&[
+            TreeContextItem::Properties,
+            TreeContextItem::ClipboardPaste,
+            TreeContextItem::Refresh,
+            TreeContextItem::Eject,
+        ]];
+        const MULTIPLE: &[&[TreeContextItem]] = &[&[
+            TreeContextItem::Properties,
+            TreeContextItem::ClipboardCopy,
+            TreeContextItem::ClipboardCut,
+        ]];
+        let groups = match selection {
+            ShellSelection::Background => BACKGROUND,
+            ShellSelection::Rows { first, last } if first != last => MULTIPLE,
+            _ => &TREE_CONTEXT_GROUPS,
+        };
+        for (group_index, group) in groups.iter().enumerate() {
             if group_index > 0 {
                 ui.separator();
             }

@@ -116,6 +116,7 @@ pub(crate) fn native_texture(
     ctx: &egui::Context,
     display: &str,
     expanded: bool,
+    entry: Option<(fyler_core::pane::PaneId, fyler_core::id::EntryId)>,
 ) -> Option<egui::TextureId> {
     let (name, is_dir) = grammar::split_dir_suffix(display);
     let key = if is_dir {
@@ -132,7 +133,16 @@ pub(crate) fn native_texture(
             })
             .unwrap_or_default()
             .to_lowercase();
-        ShellIcon::FileType(extension)
+        match entry {
+            Some((pane, entry)) if matches!(extension.as_str(), "exe" | "ico") => {
+                ShellIcon::Individual {
+                    pane: pane.get(),
+                    entry,
+                    extension,
+                }
+            }
+            _ => ShellIcon::FileType(extension),
+        }
     };
     let now = Instant::now();
     icons(ctx, |cache| {

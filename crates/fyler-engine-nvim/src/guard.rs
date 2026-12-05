@@ -469,6 +469,14 @@ vim.keymap.set({"n", "x"}, "<A-CR>", function()
   vim.rpcnotify(channel, "fyler_properties", math.min(cursor, anchor), math.max(cursor, anchor))
 end, { buffer = buffer, silent = true })
 
+vim.api.nvim_buf_create_user_command(buffer, "FylerEject", function()
+  vim.rpcnotify(channel, "fyler_eject")
+end, {})
+
+vim.api.nvim_buf_create_user_command(buffer, "FylerRootProperties", function()
+  vim.rpcnotify(channel, "fyler_root_properties")
+end, {})
+
 vim.api.nvim_buf_create_user_command(buffer, "FylerRecover", function()
   vim.rpcnotify(channel, "fyler_recover_edits")
 end, {})

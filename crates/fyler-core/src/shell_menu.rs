@@ -9,8 +9,21 @@ pub struct ShellMenuEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ShellIcon {
-    Folder { expanded: bool },
+    Folder {
+        expanded: bool,
+    },
     FileType(String),
+    Individual {
+        pane: u64,
+        entry: crate::id::EntryId,
+        extension: String,
+    },
 }
 
 pub const SHELL_ICON_EDGE: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellSelection {
+    Rows { first: usize, last: usize },
+    Background,
+}

@@ -94,6 +94,7 @@ pub struct TreeViewOutput {
     /// 行の外(ツリー領域内の空白)がクリックされたか(pane focus要求のみ、
     /// カーソルは変えない)。スクロールバー領域のクリックは含まない。
     pub blank_clicked: bool,
+    pub blank_context: Option<egui::Pos2>,
 }
 
 /// egui responseフラグから行クリックの種別を決める純ロジック(unit test対象)。
@@ -214,7 +215,11 @@ pub fn draw(
             let (_, is_dir) = fyler_core::grammar::split_dir_suffix(concealed.display);
             let expanded = line_is_expanded_dir(&line.text, collapsed_dirs);
             let native_texture = if cfg!(windows) {
-                icon::native_texture(ui.ctx(), concealed.display, expanded)
+                let entry = match fyler_core::grammar::split_id_prefix(&line.text) {
+                    PrefixParse::WithId { id, .. } => Some((pane_id, id)),
+                    _ => None,
+                };
+                icon::native_texture(ui.ctx(), concealed.display, expanded, entry)
             } else {
                 None
             };
@@ -501,6 +506,17 @@ pub fn draw(
         drag_started,
         click,
         blank_clicked,
+        blank_context: blank_clicked
+            .then(|| {
+                ui.input(|input| {
+                    input
+                        .pointer
+                        .secondary_clicked()
+                        .then(|| input.pointer.interact_pos())
+                        .flatten()
+                })
+            })
+            .flatten(),
     }
 }
 

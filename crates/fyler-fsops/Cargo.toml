@@ -21,6 +21,11 @@ zip.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Security",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_SystemInformation",
     "Win32_System_Com",
     "Win32_System_Registry",
     "Win32_System_Com_StructuredStorage",
