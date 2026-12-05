@@ -86,9 +86,20 @@ impl ImportController {
         }
     }
 
+    #[cfg(test)]
     pub fn begin(&mut self, pane: PaneId, plan: ImportPlan, overwrites: Vec<PathBuf>) {
-        debug_assert!(matches!(self.state, ImportState::Idle));
         let approval = TransferApproval::for_import(&plan, &overwrites);
+        self.begin_prepared(pane, plan, overwrites, approval);
+    }
+
+    pub fn begin_prepared(
+        &mut self,
+        pane: PaneId,
+        plan: ImportPlan,
+        overwrites: Vec<PathBuf>,
+        approval: TransferApproval,
+    ) {
+        debug_assert!(matches!(self.state, ImportState::Idle));
         self.state = ImportState::Awaiting {
             pane,
             plan,

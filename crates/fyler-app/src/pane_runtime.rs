@@ -1148,6 +1148,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             let mut pending_eject: Option<(PaneId, EjectPlan)> = None;
             let mut transfer = TransferController::new();
             let mut import = ImportController::new();
+            let mut preflight = TransferPreflight { pending: false, events: event_tx.clone() };
             let mut extract = ExtractController::new();
             let mut drag_out = DragOutController::new();
             let mut pending_recovery = pending_recovery;
@@ -1252,13 +1253,13 @@ pub(super) fn run() -> anyhow::Result<()> {
             }
 
             loop {
-                if !import.is_awaiting() && !import.is_running()
+                if !preflight.pending && !import.is_awaiting() && !import.is_running()
                     && let Some(id) = native_drop.take()
                     && gui_event_tx.send(GuiEvent::NativeDropFinished { id, success: false }).is_err()
                 {
                     return;
                 }
-                if !import.is_awaiting() && !import.is_running() {
+                if !preflight.pending && !import.is_awaiting() && !import.is_running() {
                     cut_clipboard = None;
                 }
                 let event = match pending_events.pop_front() {
@@ -1431,14 +1432,14 @@ pub(super) fn run() -> anyhow::Result<()> {
                             &lines,
                             last_active,
                             &panes,
-                            apply_owner.is_some()
+                            preflight.pending || apply_owner.is_some()
                                 || dialog_owner.is_some()
                                 || transfer.is_awaiting()
                                 || transfer.is_running()
                                 || import.is_awaiting() || extract.is_awaiting()
                                 || import.is_running() || extract.is_running()
                                 || drag_out.is_busy(),
-                            &mut transfer,
+                            &mut preflight,
                             &gui_event_tx,
                         )
                         .is_err()
@@ -1548,14 +1549,14 @@ pub(super) fn run() -> anyhow::Result<()> {
                             pane_id,
                             line,
                             &panes,
-                            apply_owner.is_some()
+                            preflight.pending || apply_owner.is_some()
                                 || dialog_owner.is_some()
                                 || transfer.is_awaiting()
                                 || transfer.is_running()
                                 || import.is_awaiting() || extract.is_awaiting()
                                 || import.is_running() || extract.is_running()
                                 || drag_out.is_busy(),
-                            &mut import,
+                            &mut preflight,
                             &mut cut_clipboard,
                             &gui_event_tx,
                         )
@@ -1571,14 +1572,14 @@ pub(super) fn run() -> anyhow::Result<()> {
                         effect,
                         native_id,
                     } => {
-                        let already_importing = import.is_awaiting() || import.is_running();
+                        let already_preparing = preflight.pending;
                         if handle_files_dropped(
                             pane_id,
                             line,
                             paths,
                             effect,
                             &panes,
-                            apply_owner.is_some()
+                            preflight.pending || apply_owner.is_some()
                                 || dialog_owner.is_some()
                                 || transfer.is_awaiting()
                                 || transfer.is_running()
@@ -1586,7 +1587,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 || import.is_running() || extract.is_running()
                                 || drag_out.is_busy(),
                             active_picker.is_some(),
-                            &mut import,
+                            &mut preflight,
                             &gui_event_tx,
                         )
                         .is_err()
@@ -1594,7 +1595,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             return;
                         }
                         if let Some(id) = native_id {
-                            if !already_importing && import.is_awaiting() {
+                            if !already_preparing && preflight.pending {
                                 native_drop = Some(id);
                             } else if gui_event_tx.send(GuiEvent::NativeDropFinished { id, success: false }).is_err() {
                                 return;
@@ -1702,14 +1703,14 @@ pub(super) fn run() -> anyhow::Result<()> {
                             target_line,
                             copy,
                             &panes,
-                            apply_owner.is_some()
+                            preflight.pending || apply_owner.is_some()
                                 || dialog_owner.is_some()
                                 || transfer.is_awaiting()
                                 || transfer.is_running()
                                 || import.is_awaiting()
                                 || import.is_running()
                                 || drag_out.is_busy(),
-                            &mut transfer,
+                            &mut preflight,
                             &gui_event_tx,
                         )
                         .is_err()
@@ -1895,7 +1896,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         if pending_eject.as_ref().is_some_and(|(owner, _)| dialog_owner != Some(*owner)) {
                             pending_eject = None;
                         }
-                        let busy = eject_preparing || eject_running || pending_eject.is_some()
+                        let busy = preflight.pending || eject_preparing || eject_running || pending_eject.is_some()
                             || apply_owner.is_some() || dialog_owner.is_some() || loader_owner.is_some()
                             || transfer.is_awaiting() || transfer.is_running()
                             || import.is_awaiting() || import.is_running()
@@ -2961,7 +2962,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     }
                                     RefreshGate::RetryOffline => {
                                         if !eject_running {
-                                            start_offline_scan(session, &event_tx, true);
+                                            start_folder_scan(session, &event_tx, FolderScanReason::Retry { interactive: true });
                                         }
                                     }
                                     RefreshGate::Allow => {
@@ -3736,7 +3737,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             if choice != ConfirmChoice::Approve {
                                 continue;
                             }
-                            let busy = !plan.matches(&panes) || apply_owner.is_some() || loader_owner.is_some()
+                            let busy = preflight.pending || !plan.matches(&panes) || apply_owner.is_some() || loader_owner.is_some()
                                 || transfer.is_awaiting() || transfer.is_running()
                                 || import.is_awaiting() || import.is_running()
                                 || extract.is_awaiting() || extract.is_running() || drag_out.is_busy()
@@ -4906,6 +4907,53 @@ pub(super) fn run() -> anyhow::Result<()> {
                             return;
                         }
                     }
+                    AppEvent::TransferPrepared(prepared) => {
+                        preflight.pending = false;
+                        let PreparedTransfer { owner, draft, result } = *prepared;
+                        let pane_matches = |id, root: &Path| panes.get(&id).is_some_and(|pane| {
+                            pane.root == root && pane.save_controller.is_idle()
+                                && !pane.save_controller.is_offline() && !pane.crashed
+                                && !pane.engine.snapshot().dirty
+                        });
+                        let stale = match &draft {
+                            TransferDraft::Between { source, target, plan } =>
+                                !pane_matches(*source, &plan.from_root) || !pane_matches(*target, &plan.to_root),
+                            TransferDraft::Import { pane, pane_root, .. } => !pane_matches(*pane, pane_root),
+                        };
+                        if stale || active_picker.is_some() || feedback_open || apply_owner.is_some()
+                            || dialog_owner.is_some() || loader_owner.is_some() || eject_preparing || eject_running
+                            || transfer.is_awaiting() || transfer.is_running() || import.is_awaiting()
+                            || import.is_running() || extract.is_awaiting() || extract.is_running() || drag_out.is_busy()
+                        {
+                            if send_gui_message(&gui_event_tx, owner, MessageKind::Info,
+                                "The transfer preparation expired. Request the transfer again.").is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        let (overwrites, approval) = match result {
+                            Ok(result) => result,
+                            Err(error) => {
+                                if send_gui_message(&gui_event_tx, owner, MessageKind::Error, error).is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                        };
+                        let shown = match draft {
+                            TransferDraft::Between { source, target, plan } => {
+                                transfer.begin_prepared(source, target, plan.clone(), overwrites.clone(), approval);
+                                GuiEvent::ShowTransferPlan { plan, target, overwrites }
+                            }
+                            TransferDraft::Import { pane, plan, .. } => {
+                                import.begin_prepared(pane, plan.clone(), overwrites.clone(), approval);
+                                GuiEvent::ShowImportPlan { pane_id: pane, plan, overwrites }
+                            }
+                        };
+                        if gui_event_tx.send(shown).is_err() {
+                            return;
+                        }
+                    }
                     AppEvent::ManagedTransferReceipt(pane_id, receipt) => {
                         use super::transfer_approval::Receipt;
                         match receipt {
@@ -4942,50 +4990,13 @@ pub(super) fn run() -> anyhow::Result<()> {
                         else {
                             continue;
                         };
-                        let mut reconcile_errors = Vec::new();
                         for pane_id in [source, target] {
-                            let Some(session) = panes.get_mut(&pane_id) else {
-                                continue;
-                            };
-                            if let Err(error) = session.save_controller.reconcile_after_transfer() {
-                                reconcile_errors.push(format!("pane {pane_id}: {error:#}"));
+                            if let Some(session) = panes.get_mut(&pane_id) {
+                                session.deferred_changes.clear();
+                                start_folder_scan(session, &event_tx, FolderScanReason::Transfer);
                             }
-                            // transferはreconcileでbaselineが変わり得るため、カーソル行dir
-                            // サイズのoverlayを破棄する(issue #38フォローアップ、案B)。
-                            session.computed_dir_sizes.clear();
-                            if !session.save_controller.is_offline() {
-                                let _ = session.engine.send(EditorCommand::SetModifiable(true));
-                            }
-                            if send_view_state(
-                                &gui_event_tx,
-                                pane_id,
-                                &mut session.save_controller,
-                                &session.computed_dir_sizes,
-                            )
-                            .is_err()
-                            {
-                                return;
-                            }
-                            git.request(pane_id, session.root.clone());
                         }
-                        if gui_event_tx
-                            .send(GuiEvent::ShowTransferReport(report))
-                            .is_err()
-                        {
-                            return;
-                        }
-                        if !reconcile_errors.is_empty()
-                            && send_gui_message(
-                                &gui_event_tx,
-                                source,
-                                MessageKind::Error,
-                                format!(
-                                    "A folder became offline or unreachable after transfer and will retry automatically: {}",
-                                    reconcile_errors.join(" / ")
-                                ),
-                            )
-                            .is_err()
-                        {
+                        if gui_event_tx.send(GuiEvent::ShowTransferReport(report)).is_err() {
                             return;
                         }
                         let pane_ids = panes.keys().copied().collect::<Vec<_>>();
@@ -5046,48 +5057,11 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 }
                             });
                         }
-                        let mut reconcile_error = None;
                         if let Some(session) = panes.get_mut(&pane) {
-                            if let Err(error) = session.save_controller.reconcile_after_transfer()
-                            {
-                                reconcile_error = Some(format!("pane {pane}: {error:#}"));
-                            }
-                            // importはreconcileでbaselineが変わり得るため、カーソル行dir
-                            // サイズのoverlayを破棄する(issue #38フォローアップ、案B)。
-                            session.computed_dir_sizes.clear();
-                            if !session.save_controller.is_offline() {
-                                let _ =
-                                    session.engine.send(EditorCommand::SetModifiable(true));
-                            }
-                            if send_view_state(
-                                &gui_event_tx,
-                                pane,
-                                &mut session.save_controller,
-                                &session.computed_dir_sizes,
-                            )
-                            .is_err()
-                            {
-                                return;
-                            }
-                            git.request(pane, session.root.clone());
+                            session.deferred_changes.clear();
+                            start_folder_scan(session, &event_tx, FolderScanReason::Transfer);
                         }
-                        if gui_event_tx
-                            .send(GuiEvent::ShowImportReport { report, effect })
-                            .is_err()
-                        {
-                            return;
-                        }
-                        if let Some(error) = reconcile_error
-                            && send_gui_message(
-                                &gui_event_tx,
-                                pane,
-                                MessageKind::Error,
-                                format!(
-                                    "A folder became offline or unreachable after import and will retry automatically: {error}"
-                                ),
-                            )
-                            .is_err()
-                        {
+                        if gui_event_tx.send(GuiEvent::ShowImportReport { report, effect }).is_err() {
                             return;
                         }
                         let pane_ids = panes.keys().copied().collect::<Vec<_>>();
@@ -5246,7 +5220,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             let Some(session) = panes.get_mut(&changed_id) else {
                                 continue;
                             };
-                            if should_defer_external_change(
+                            if session.offline_scan.is_some() || should_defer_external_change(
                                 apply_owner.is_some(),
                                 transfer.is_running() || import.is_running() || extract.is_running() || drag_out.is_busy(),
                                 loader_owner.as_ref().is_some_and(|owner| {
@@ -5370,7 +5344,9 @@ pub(super) fn run() -> anyhow::Result<()> {
                             }
                         }
                     }
-                    AppEvent::OfflineScanFinished { pane_id, request, result, watcher, interactive } => {
+                    AppEvent::OfflineScanFinished { pane_id, request, result, watcher, reason } => {
+                        let after_transfer = matches!(reason, FolderScanReason::Transfer);
+                        let interactive = matches!(reason, FolderScanReason::Retry { interactive: true });
                         let Some(session) = panes.get_mut(&pane_id) else {
                             continue;
                         };
@@ -5394,16 +5370,23 @@ pub(super) fn run() -> anyhow::Result<()> {
                             session.next_offline_retry = None;
                             session.offline_retry_delay = Duration::from_secs(5);
                         }
-                        let result = session.save_controller.finish_offline_scan(result);
+                        let result = if after_transfer {
+                            session.save_controller.finish_transfer_rescan(result)
+                        } else {
+                            session.save_controller.finish_offline_scan(result)
+                        };
                         let reconnected = matches!(result, SaveFlowResult::Reconnected(_));
+                        let updated = reconnected || matches!(result, SaveFlowResult::ExternalChanged);
                         if send_save_result(&gui_event_tx, pane_id, result).is_err() {
                             return;
                         }
-                        if reconnected {
+                        if updated {
                             session.computed_dir_sizes.clear();
-                            session.watch_degraded = watcher.is_none();
-                            if let Some(watcher) = watcher {
-                                session.watcher = Some(watcher);
+                            if reconnected || moved_root.is_some() || session.watcher.is_none() || session.watch_degraded {
+                                session.watch_degraded = watcher.is_none();
+                                if watcher.is_some() || moved_root.is_some() {
+                                    session.watcher = watcher;
+                                }
                             }
                             if let Some(root) = moved_root {
                                 session.root = root;
@@ -5428,6 +5411,14 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 return;
                             }
                             git.request(pane_id, session.root.clone());
+                            if !session.deferred_changes.is_empty() && !eject_running {
+                                session.deferred_changes.clear();
+                                start_folder_scan(session, &event_tx, FolderScanReason::Transfer);
+                            }
+                        } else if after_transfer && send_view_state(
+                            &gui_event_tx, pane_id, &mut session.save_controller, &session.computed_dir_sizes,
+                        ).is_err() {
+                            return;
                         }
                     }
                     AppEvent::OfflineRetryTick { storage_changed } => {
@@ -5472,11 +5463,14 @@ pub(super) fn run() -> anyhow::Result<()> {
                             let Some(session) = panes.get_mut(&pane_id) else {
                                 continue;
                             };
+                            if session.offline_scan.is_some() {
+                                continue;
+                            }
                             if session.save_controller.is_offline() {
                                 if storage_changed {
                                     session.next_offline_retry = None;
                                 }
-                                start_offline_scan(session, &event_tx, false);
+                                start_folder_scan(session, &event_tx, FolderScanReason::Retry { interactive: false });
                             } else if session.watch_degraded {
                                 let Ok(watcher) = fyler_fsops::watch::watch(
                                     &session.root,
@@ -5849,6 +5843,101 @@ fn handle_pane_action(
     Ok(())
 }
 
+struct TransferPreflight {
+    pending: bool,
+    events: CountingSender<AppEvent>,
+}
+
+enum TransferDraft {
+    Between {
+        source: PaneId,
+        target: PaneId,
+        plan: fyler_core::transfer::TransferPlan,
+    },
+    Import {
+        pane: PaneId,
+        pane_root: PathBuf,
+        plan: ImportPlan,
+    },
+}
+
+pub(super) struct PreparedTransfer {
+    owner: PaneId,
+    draft: TransferDraft,
+    result: Result<(Vec<PathBuf>, super::transfer_approval::TransferApproval), String>,
+}
+
+impl TransferPreflight {
+    fn start(
+        &mut self,
+        owner: PaneId,
+        draft: TransferDraft,
+        gui: &CountingSender<GuiEvent>,
+    ) -> Result<(), mpsc::SendError<GuiEvent>> {
+        if self.pending {
+            return send_gui_message(
+                gui,
+                owner,
+                MessageKind::Info,
+                "Another transfer is being prepared",
+            );
+        }
+        let events = self.events.clone();
+        let worker = thread::Builder::new()
+            .name("fyler-transfer-preflight".into())
+            .spawn(move || {
+                use super::transfer_approval::TransferApproval;
+                let check =
+                    |blocked: Vec<PathBuf>,
+                     overwrites: Vec<PathBuf>,
+                     evidence: &dyn Fn(&[PathBuf]) -> TransferApproval| {
+                        if blocked.is_empty() {
+                            let approval = evidence(&overwrites);
+                            Ok((overwrites, approval))
+                        } else {
+                            let blocked = blocked
+                                .iter()
+                                .map(|path| path.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            Err(format!("Some paths cannot be transferred: {blocked}"))
+                        }
+                    };
+                let result = match &draft {
+                    TransferDraft::Between { plan, .. } => {
+                        let paths = fyler_fsops::preflight_transfer(plan);
+                        check(paths.blocked, paths.overwritable, &|paths| {
+                            TransferApproval::for_transfer(plan, paths)
+                        })
+                    }
+                    TransferDraft::Import { plan, .. } => {
+                        let paths = fyler_fsops::preflight_import(plan);
+                        check(paths.blocked, paths.overwritable, &|paths| {
+                            TransferApproval::for_import(plan, paths)
+                        })
+                    }
+                };
+                let _ = events.send(AppEvent::TransferPrepared(Box::new(PreparedTransfer {
+                    owner,
+                    draft,
+                    result,
+                })));
+            });
+        match worker {
+            Ok(_) => {
+                self.pending = true;
+                send_gui_message(gui, owner, MessageKind::Info, "Preparing transfer")
+            }
+            Err(error) => send_gui_message(
+                gui,
+                owner,
+                MessageKind::Error,
+                format!("Could not start transfer preparation: {error}"),
+            ),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_transfer_request(
     source: PaneId,
@@ -5857,7 +5946,7 @@ fn handle_transfer_request(
     last_active: PaneId,
     panes: &BTreeMap<PaneId, PaneSession>,
     globally_busy: bool,
-    transfer: &mut TransferController,
+    preflight: &mut TransferPreflight,
     gui_event_tx: &CountingSender<GuiEvent>,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
     let Some(target) = resolve_target(source, last_active, panes.keys().copied()) else {
@@ -5959,40 +6048,35 @@ fn handle_transfer_request(
             "No transfer targets",
         );
     }
-    let preflight = fyler_fsops::preflight_transfer(&plan);
-    if !preflight.blocked.is_empty() {
-        return send_gui_message(
-            gui_event_tx,
+    preflight.start(
+        source,
+        TransferDraft::Between {
             source,
-            MessageKind::Error,
-            format!(
-                "Some paths cannot be transferred: {}",
-                preflight
-                    .blocked
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        );
-    }
-    transfer.begin(source, target, plan.clone(), preflight.overwritable.clone());
-    gui_event_tx.send(GuiEvent::ShowTransferPlan {
-        plan,
-        target,
-        overwrites: preflight.overwritable,
-    })
+            target,
+            plan,
+        },
+        gui_event_tx,
+    )
 }
 
-fn start_offline_scan(
+#[derive(Clone, Copy)]
+pub(super) enum FolderScanReason {
+    Retry { interactive: bool },
+    Transfer,
+}
+
+fn start_folder_scan(
     session: &mut PaneSession,
     events: &CountingSender<AppEvent>,
-    interactive: bool,
+    reason: FolderScanReason,
 ) {
+    let after_transfer = matches!(reason, FolderScanReason::Transfer);
+    let interactive = matches!(reason, FolderScanReason::Retry { interactive: true });
     if session.offline_scan.is_some()
         || session.crashed
         || !session.save_controller.is_idle()
-        || (!interactive
+        || (!after_transfer
+            && !interactive
             && session
                 .next_offline_retry
                 .is_some_and(|next| next > std::time::Instant::now()))
@@ -6004,25 +6088,40 @@ fn start_offline_scan(
     let token = Arc::clone(&request);
     let pane_id = session.id;
     let watch_tx = session.watch_tx.clone();
+    let keep_watcher = after_transfer && session.watcher.is_some() && !session.watch_degraded;
+    let original_root = session.root.clone();
     let events = events.clone();
     match thread::Builder::new()
-        .name("fyler-offline-scan".into())
+        .name("fyler-folder-scan".into())
         .spawn(move || {
             let result = scan.run(interactive);
             let watcher = result
                 .as_ref()
                 .ok()
+                .filter(|baseline| !keep_watcher || baseline.root != original_root)
                 .and_then(|baseline| fyler_fsops::watch::watch(&baseline.root, watch_tx).ok());
             let _ = events.send(AppEvent::OfflineScanFinished {
                 pane_id,
                 request: token,
                 result,
                 watcher,
-                interactive,
+                reason,
             });
         }) {
-        Ok(_) => session.offline_scan = Some(request),
-        Err(error) => eprintln!("Could not start offline scan: {error}"),
+        Ok(_) => {
+            session.offline_scan = Some(request);
+            if after_transfer {
+                session.save_controller.mark_transfer_rescan_started();
+            }
+        }
+        Err(error) => {
+            eprintln!("Could not start folder scan: {error}");
+            if after_transfer {
+                session
+                    .save_controller
+                    .enter_offline(format!("Could not start transfer rescan: {error}"));
+            }
+        }
     }
 }
 
@@ -6075,7 +6174,7 @@ fn handle_clipboard_paste_request(
     line: Option<usize>,
     panes: &BTreeMap<PaneId, PaneSession>,
     globally_busy: bool,
-    import: &mut ImportController,
+    preflight: &mut TransferPreflight,
     cut_clipboard: &mut Option<u32>,
     gui_event_tx: &CountingSender<GuiEvent>,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
@@ -6116,10 +6215,10 @@ fn handle_clipboard_paste_request(
         target_is_empty,
         resolved,
         &session.root,
-        import,
+        preflight,
         gui_event_tx,
     )?;
-    if import.is_awaiting() && clipboard.effect == DropEffect::Move {
+    if preflight.pending && clipboard.effect == DropEffect::Move {
         *cut_clipboard = Some(clipboard.sequence);
     }
     Ok(())
@@ -6134,7 +6233,7 @@ fn handle_files_dropped(
     panes: &BTreeMap<PaneId, PaneSession>,
     globally_busy: bool,
     picker_open: bool,
-    import: &mut ImportController,
+    preflight: &mut TransferPreflight,
     gui_event_tx: &CountingSender<GuiEvent>,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
     if paths.is_empty() {
@@ -6171,7 +6270,7 @@ fn handle_files_dropped(
         target_is_empty,
         resolved,
         &session.root,
-        import,
+        preflight,
         gui_event_tx,
     )
 }
@@ -6184,7 +6283,7 @@ fn start_import(
     target_is_empty: bool,
     resolved: Option<(TreePath, EntryKind)>,
     root: &Path,
-    import: &mut ImportController,
+    preflight: &mut TransferPreflight,
     gui_event_tx: &CountingSender<GuiEvent>,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
     let Some(destination_tp) = destination_directory(target_is_empty, resolved) else {
@@ -6200,29 +6299,15 @@ fn start_import(
     if plan.is_empty() {
         return send_gui_message(gui_event_tx, pane_id, MessageKind::Info, "Nothing to paste");
     }
-    let preflight = fyler_fsops::preflight_import(&plan);
-    if !preflight.blocked.is_empty() {
-        return send_gui_message(
-            gui_event_tx,
-            pane_id,
-            MessageKind::Error,
-            format!(
-                "Some paths cannot be pasted: {}",
-                preflight
-                    .blocked
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        );
-    }
-    import.begin(pane_id, plan.clone(), preflight.overwritable.clone());
-    gui_event_tx.send(GuiEvent::ShowImportPlan {
+    preflight.start(
         pane_id,
-        plan,
-        overwrites: preflight.overwritable,
-    })
+        TransferDraft::Import {
+            pane: pane_id,
+            pane_root: root.to_owned(),
+            plan,
+        },
+        gui_event_tx,
+    )
 }
 
 /// zip展開の確認前段。行→archive解決(.zip Fileのみ)・dest_dir算出・preflightまでを
@@ -6390,7 +6475,7 @@ fn handle_tree_drag_drop(
     copy: bool,
     panes: &BTreeMap<PaneId, PaneSession>,
     globally_busy: bool,
-    transfer: &mut TransferController,
+    preflight: &mut TransferPreflight,
     gui_event_tx: &CountingSender<GuiEvent>,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
     if source_pane == target_pane {
@@ -6453,34 +6538,15 @@ fn handle_tree_drag_drop(
     if plan.is_empty() {
         return Ok(());
     }
-    let preflight = fyler_fsops::preflight_transfer(&plan);
-    if !preflight.blocked.is_empty() {
-        return send_gui_message(
-            gui_event_tx,
-            source_pane,
-            MessageKind::Error,
-            format!(
-                "Some paths cannot be transferred: {}",
-                preflight
-                    .blocked
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        );
-    }
-    transfer.begin(
+    preflight.start(
         source_pane,
-        target_pane,
-        plan.clone(),
-        preflight.overwritable.clone(),
-    );
-    gui_event_tx.send(GuiEvent::ShowTransferPlan {
-        plan,
-        target: target_pane,
-        overwrites: preflight.overwritable,
-    })
+        TransferDraft::Between {
+            source: source_pane,
+            target: target_pane,
+            plan,
+        },
+        gui_event_tx,
+    )
 }
 
 fn cycle_focus(layout: &PaneLayout, active: PaneId, forward: bool) -> Option<PaneId> {
@@ -7540,6 +7606,45 @@ mod tests {
     use super::*;
 
     use fyler_core::options::SortOrder;
+
+    #[test]
+    fn transfer_preflight_hands_off_only_one_prepared_plan_at_a_time() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        let destination = fixture.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(&source, b"source").unwrap();
+        let pane = PaneId::new(1);
+        let draft = || TransferDraft::Import {
+            pane,
+            pane_root: destination.clone(),
+            plan: ImportPlan::build([source.clone()], destination.clone(), DropEffect::Copy),
+        };
+        let (events, work) = mpsc::channel();
+        let event_gauge = Arc::new(QueueGauge::new());
+        let (ui, notices) = mpsc::channel();
+        let gui = CountingSender::new(ui, Arc::new(QueueGauge::new()));
+        let mut preparation = TransferPreflight {
+            pending: false,
+            events: CountingSender::new(events, Arc::clone(&event_gauge)),
+        };
+        preparation.start(pane, draft(), &gui).unwrap();
+        assert!(preparation.pending);
+        preparation.start(pane, draft(), &gui).unwrap();
+
+        let AppEvent::TransferPrepared(prepared) =
+            work.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected the prepared transfer");
+        };
+        assert_eq!(prepared.owner, pane);
+        let (overwrites, approval) = prepared.result.unwrap();
+        assert!(overwrites.is_empty());
+        assert!(approval.verify(0).is_ok());
+        assert_eq!(event_gauge.depth(), 1);
+        assert_eq!(notices.try_iter().count(), 2);
+        assert!(!destination.join("source").exists());
+    }
 
     #[test]
     fn downloads_root_defaults_to_date_descending() {

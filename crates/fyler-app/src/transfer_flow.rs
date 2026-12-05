@@ -203,6 +203,7 @@ impl TransferController {
         }
     }
 
+    #[cfg(test)]
     pub fn begin(
         &mut self,
         source: PaneId,
@@ -210,8 +211,19 @@ impl TransferController {
         plan: TransferPlan,
         overwrites: Vec<PathBuf>,
     ) {
-        debug_assert!(matches!(self.state, TransferState::Idle));
         let approval = TransferApproval::for_transfer(&plan, &overwrites);
+        self.begin_prepared(source, target, plan, overwrites, approval);
+    }
+
+    pub fn begin_prepared(
+        &mut self,
+        source: PaneId,
+        target: PaneId,
+        plan: TransferPlan,
+        overwrites: Vec<PathBuf>,
+        approval: TransferApproval,
+    ) {
+        debug_assert!(matches!(self.state, TransferState::Idle));
         self.state = TransferState::Awaiting {
             source,
             target,

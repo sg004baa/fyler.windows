@@ -368,6 +368,7 @@ pub struct SaveController {
     pending_edits: retry::PendingEdits,
     apply_cancel: Option<Arc<AtomicBool>>,
     offline: Option<String>,
+    transfer_rescan_pending: bool,
     reported_incomplete: BTreeSet<TreePath>,
     engine: Arc<dyn EditorEngine>,
 }
@@ -490,6 +491,7 @@ impl SaveController {
             pending_edits: retry::PendingEdits::default(),
             apply_cancel: None,
             offline: None,
+            transfer_rescan_pending: false,
             reported_incomplete: BTreeSet::new(),
             engine,
         }
@@ -530,7 +532,7 @@ impl SaveController {
     /// 確認ダイアログ表示中やapply/reconcile中のナビゲーションは、この判定で
     /// 副作用を起こす前に拒否すること。
     pub fn is_idle(&self) -> bool {
-        matches!(self.state, SaveState::Idle)
+        !self.transfer_rescan_pending && matches!(self.state, SaveState::Idle)
     }
 
     /// rootの再スキャンが失敗し、最後の成功表示を保持しているかを返す。
@@ -1643,6 +1645,36 @@ impl SaveController {
                 return SaveFlowResult::Ignored;
             }
         };
+        self.install_rescan(baseline, true)
+    }
+
+    pub(super) fn mark_transfer_rescan_started(&mut self) {
+        debug_assert!(self.is_idle());
+        self.transfer_rescan_pending = true;
+        if let Err(error) = self.engine.send(EditorCommand::SetModifiable(false)) {
+            eprintln!("Failed to freeze the transferred buffer: {error:#}");
+        }
+    }
+
+    pub(super) fn finish_transfer_rescan(
+        &mut self,
+        result: anyhow::Result<BaselineTree>,
+    ) -> SaveFlowResult {
+        self.transfer_rescan_pending = false;
+        match result {
+            Ok(baseline) => {
+                let was_offline = self.is_offline();
+                let result = self.install_rescan(baseline, was_offline);
+                if let SaveFlowResult::ExternalChangeFailed(reason) = result {
+                    return self.enter_offline(reason);
+                }
+                result
+            }
+            Err(error) => self.enter_offline(format!("{error:#}")),
+        }
+    }
+
+    fn install_rescan(&mut self, baseline: BaselineTree, reconnected: bool) -> SaveFlowResult {
         let snapshot = self.engine.snapshot();
         let (selected_id, snapshot_line) = self.snapshot_selection(&snapshot);
         if selected_id.is_some()
@@ -1684,7 +1716,11 @@ impl SaveController {
         if let Err(error) = self.engine.send(EditorCommand::SetModifiable(true)) {
             eprintln!("Failed to restore buffer modifiable setting after reconnect: {error:#}");
         }
-        SaveFlowResult::Reconnected(format!("Reconnected: {}", self.root.display()))
+        if reconnected {
+            SaveFlowResult::Reconnected(format!("Reconnected: {}", self.root.display()))
+        } else {
+            SaveFlowResult::ExternalChanged
+        }
     }
 
     #[cfg(test)]
@@ -6726,9 +6762,17 @@ mod tests {
         let (mut controller, _) = lazy_controller(root.path());
         fs::write(root.path().join("lazy-00/transferred.txt"), b"moved").unwrap();
 
-        let (result, enumerated) = enumerate_dirs(|| controller.reconcile_after_transfer());
-
-        result.unwrap();
+        let scan = controller.offline_scan();
+        controller.mark_transfer_rescan_started();
+        assert!(!controller.is_idle());
+        assert!(!controller.is_offline());
+        let (result, enumerated) = enumerate_dirs(|| scan.run(false));
+        assert!(matches!(
+            controller.finish_transfer_rescan(result),
+            SaveFlowResult::ExternalChanged
+        ));
+        assert!(controller.is_idle());
+        assert!(!controller.is_offline());
         assert_eq!(
             enumerated,
             [root.path().to_path_buf(), root.path().join("loaded")]
