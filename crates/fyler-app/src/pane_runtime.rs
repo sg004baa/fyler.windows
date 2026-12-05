@@ -3800,9 +3800,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 drop(watchers);
                                 let result = (|| {
                                     let journal = crate::undo_journal::UndoJournal::open()?;
-                                    let _operations = journal.lock_save_host()
-                                        .context("Another window is using the Operation Host")?;
-                                    plan.device.request()
+                                    journal.request_safe_removal(|| plan.device.request())
                                 })().map_err(|error| format!("{error:#}"));
                                 let _ = events.send(AppEvent::EjectFinished { owner, result });
                             }) {

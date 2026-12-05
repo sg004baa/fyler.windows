@@ -557,6 +557,86 @@ fn media_move_replaces_only_approved_file_and_undo_restores_both() {
 
 #[cfg(windows)]
 #[test]
+fn media_move_preserves_hidden_and_system_attributes_and_undo() {
+    use std::os::windows::fs::MetadataExt;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("target");
+    let source = fixture.path().join("source");
+    let target = root.join("item");
+    fs::create_dir(&root).unwrap();
+    fs::write(&source, b"source data").unwrap();
+    fs::write(&target, b"original target data").unwrap();
+    let attributes = Command::new("attrib.exe")
+        .args(["+H", "+S"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(attributes.status.success(), "{attributes:?}");
+    let original = fs::metadata(&source).unwrap().file_attributes();
+    assert_eq!(original & 0x6, 0x6);
+
+    let lines = run_host_command(
+        "--internal-media-copy-host",
+        &root,
+        &fixture.path().join("journal"),
+        approved_media_move(&source, &root),
+        None,
+    );
+    let last = &lines.last().unwrap()["Finished"];
+    let report: CommitReport<usize> = serde_json::from_value(last["report"].clone()).unwrap();
+    assert!(report.all_succeeded(), "{last}");
+    assert_eq!(fs::metadata(&target).unwrap().file_attributes(), original);
+    assert!(!source.exists());
+
+    let transaction: UndoTransaction = serde_json::from_value(last["transaction"].clone()).unwrap();
+    let result = fyler_fsops::apply_undo_cancellable(
+        &transaction,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_| {},
+    );
+    assert!(result.all_succeeded(), "{result:?}");
+    assert_eq!(fs::metadata(&source).unwrap().file_attributes(), original);
+    assert_eq!(fs::read(&target).unwrap(), b"original target data");
+}
+
+#[cfg(windows)]
+#[test]
+fn media_move_rejects_readonly_source_before_staging_or_replacing() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("target");
+    let source = fixture.path().join("source");
+    let target = root.join("item");
+    fs::create_dir(&root).unwrap();
+    fs::write(&source, b"source data").unwrap();
+    fs::write(&target, b"original target data").unwrap();
+    let original = fs::metadata(&source).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&source, readonly).unwrap();
+
+    let lines = run_host_command(
+        "--internal-media-copy-host",
+        &root,
+        &fixture.path().join("journal"),
+        approved_media_move(&source, &root),
+        None,
+    );
+    assert!(fs::metadata(&source).unwrap().permissions().readonly());
+    fs::set_permissions(&source, original).unwrap();
+    let last = &lines.last().unwrap()["Finished"];
+    let report: CommitReport<usize> = serde_json::from_value(last["report"].clone()).unwrap();
+    assert!(matches!(
+        &report.results[0].outcome,
+        OpOutcome::Skipped { reason } if reason.contains("cannot preserve")
+    ));
+    assert_eq!(fs::read(&source).unwrap(), b"source data");
+    assert_eq!(fs::read(&target).unwrap(), b"original target data");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+}
+
+#[cfg(windows)]
+#[test]
 fn media_move_owner_loss_preserves_approved_source_and_replacement() {
     for checkpoint in [3, 4] {
         let fixture = tempfile::tempdir().unwrap();

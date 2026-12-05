@@ -28,19 +28,27 @@ use windows_sys::Wdk::{
 use windows_sys::Win32::{
     Foundation::{GENERIC_READ, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING},
     Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE,
-        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STREAM_INFO, FILE_TRAVERSE,
-        FileDispositionInfo, FileStreamInfo, GetFileInformationByHandleEx,
-        GetVolumeInformationByHandleW, SYNCHRONIZE, SetFileInformationByHandle,
+        DELETE, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_OFFLINE,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_STREAM_INFO, FILE_TRAVERSE, FileBasicInfo, FileDispositionInfo,
+        FileStreamInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW, SYNCHRONIZE,
+        SetFileInformationByHandle,
     },
     System::IO::IO_STATUS_BLOCK,
 };
 
+const TRANSFER_ATTRIBUTES: u32 = FILE_ATTRIBUTE_ARCHIVE
+    | FILE_ATTRIBUTE_HIDDEN
+    | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+    | FILE_ATTRIBUTE_SYSTEM;
+
 /// Opens both parents and the source before doing anything that can modify disk.
 pub struct CopyToNewFile {
     source: File,
+    source_attributes: u32,
     source_parent: File,
     destination: File,
     previous: Option<File>,
@@ -102,6 +110,13 @@ impl CopyToNewFile {
             FILE_SHARE_READ,
         )
         .context("Open approved transfer source")?;
+        let source_attributes = source_file.metadata()?.file_attributes();
+        let unsupported = source_attributes & !(TRANSFER_ATTRIBUTES | FILE_ATTRIBUTE_NORMAL);
+        // Read-only copies would also prevent the existing handle-based Undo deletion.
+        ensure!(
+            unsupported == 0,
+            "Transfer cannot preserve these source file attributes: 0x{unsupported:08x}"
+        );
         require_default_stream(&source_file)?;
         let name = to.file_name().context("Missing destination name")?;
         leaf_name(name)?;
@@ -117,6 +132,7 @@ impl CopyToNewFile {
             .transpose()?;
         Ok(Self {
             source: source_file,
+            source_attributes,
             source_parent: from_directory,
             destination,
             previous,
@@ -212,7 +228,26 @@ impl CopyToNewFile {
                 .set_modified(metadata.modified()?)
                 .set_accessed(metadata.accessed()?),
         )?;
+        let attributes = FILE_BASIC_INFO {
+            FileAttributes: self.source_attributes,
+            ..Default::default()
+        };
+        if unsafe {
+            SetFileInformationByHandle(
+                output.as_raw_handle(),
+                FileBasicInfo,
+                (&raw const attributes).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error()).context("Set the staged file attributes");
+        }
         output.sync_all().context("Flush staged copy")?;
+        ensure!(
+            output.metadata()?.file_attributes() == self.source_attributes,
+            "The destination filesystem did not preserve the source file attributes"
+        );
         let id = identity(&output)?;
         Ok((output, id))
     }

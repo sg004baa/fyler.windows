@@ -135,6 +135,20 @@ impl UndoJournal {
         Ok(lock)
     }
 
+    pub(crate) fn request_safe_removal<T>(
+        &self,
+        request: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let _lock = self
+            .lock_save_host()
+            .context("Another window is using the Operation Host")?;
+        anyhow::ensure!(
+            !self.has_pending_recovery()?,
+            "Review the existing recovery records before safely removing a device"
+        );
+        request()
+    }
+
     /// Hold the same lock as the save Host until undo has stopped and recorded its result.
     pub(crate) fn begin_undo(&self, transaction: &UndoTransaction) -> anyhow::Result<fs::File> {
         let lock = self.lock_save_host()?;
@@ -1113,6 +1127,34 @@ mod tests {
             ],
             backup_dir: Some(dir.to_path_buf()),
         }
+    }
+
+    #[test]
+    fn safe_removal_waits_for_recovery_even_after_the_host_lock_is_released() {
+        let undo = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let journal = UndoJournal::at_dir(undo.path().to_path_buf());
+        let host = journal.lock_save_host().unwrap();
+        journal.begin("interrupted-transfer", root.path()).unwrap();
+        let eject = || panic!("The OS removal callback must not run");
+        assert!(journal.request_safe_removal::<()>(eject).is_err());
+        drop(host);
+        assert!(
+            journal
+                .request_safe_removal::<()>(eject)
+                .unwrap_err()
+                .to_string()
+                .contains("recovery")
+        );
+
+        let pending = journal.scan_on_startup().unwrap();
+        journal.archive_recovery(&pending).unwrap();
+        journal
+            .request_safe_removal(|| {
+                assert!(journal.lock_save_host().is_err());
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
