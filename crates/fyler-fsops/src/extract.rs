@@ -7,19 +7,25 @@
 //!   zipは preflight でエラーになる。silent lossy 変換で文字化けした
 //!   パスを作るよりも明示的に失敗する方針
 //! - 実FS APIへ渡す直前のパスは必ず [`crate::long_path::to_fs`] を通す
-//! - preflight は読み取り専用(FS書き込みゼロ)。dest_dir の作成は apply が行い、
+//! - preflight は読み取り専用。承認したエントリの構成と CRC を再照合してから dest_dir を作る。
+//!   宛先の作成は apply が行い、
 //!   dest_dir の作成に失敗した場合は全opを [`OpOutcome::Failed`] として報告する
 //!   (zipファイル自体を開けない場合も同様)
-//! - このモジュールは cfg 非依存(std + zipクレートのみ)で、非Windowsでも
-//!   そのままunit testできる
+//! - ファイルはサイズと CRC の検証後にだけ最終名に公開する。
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, anyhow, bail, ensure};
 use fyler_core::report::{ApplyProgress, CommitReport, OpOutcome, OpResult};
+use fyler_core::undo::FileIdentity;
+use fyler_core::win_naming::{find_reserved_char, has_invalid_trailing, is_reserved_name};
 use zip::ZipArchive;
+
+mod output;
 
 /// zip内の1エントリの展開操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +39,7 @@ pub struct ExtractOp {
 }
 
 /// preflight済みのzip展開計画。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ExtractPlan {
     pub archive: PathBuf,
     pub dest_dir: PathBuf,
@@ -41,6 +47,9 @@ pub struct ExtractPlan {
     pub ops: Vec<ExtractOp>,
     /// 宣言された合計展開サイズ(bytes)。
     pub total_bytes: u64,
+    /// Declared uncompressed size and CRC, in the same order as the operations.
+    pub signatures: Vec<(u64, u32)>,
+    pub parent_identity: Option<FileIdentity>,
 }
 
 /// zip展開のpreflight。**読み取り専用**でFSへは一切書き込まない。
@@ -48,22 +57,33 @@ pub struct ExtractPlan {
 /// エラー条件(いずれも計画全体を拒否する):
 /// - `dest_dir` が既に存在する(ファイル・symlinkを含む)
 /// - zipを開けない・壊れている
-/// - エントリ名がzip-slip(`../`)・絶対パスを含む([`enclosed_name`]がNone)
+/// - エントリ名が親参照・絶対パス・Windows の予約名を含む
+/// - 展開先が重複する、またはエントリに通常ファイルとディレクトリ以外の種別がある
 /// - エントリ名が非UTF-8(生バイトがUTF-8でない、またはUTF-8宣言なしの
 ///   非ASCII名。cp437へのsilent lossy変換は許さない)
-///
-/// [`enclosed_name`]: zip::read::ZipFile::enclosed_name
 pub fn preflight_extract(archive: &Path, dest_dir: &Path) -> anyhow::Result<ExtractPlan> {
-    if fs::symlink_metadata(crate::long_path::to_fs(dest_dir)).is_ok() {
-        bail!("Extract destination already exists: {}", dest_dir.display());
+    match fs::symlink_metadata(crate::long_path::to_fs(dest_dir)) {
+        Ok(_) => bail!("Extract destination already exists: {}", dest_dir.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Check whether the extract destination is vacant"),
     }
+    let mut plan = inspect_archive(&mut open_archive(archive)?, archive, dest_dir)?;
+    let parent = dest_dir
+        .parent()
+        .context("Missing ZIP destination parent")?;
+    plan.parent_identity = Some(crate::identity::capture_identity(parent)?);
+    Ok(plan)
+}
 
-    let file = fs::File::open(crate::long_path::to_fs(archive))
-        .with_context(|| format!("Failed to open zip archive: {}", archive.display()))?;
-    let mut zip = ZipArchive::new(file)
-        .with_context(|| format!("Failed to read zip archive: {}", archive.display()))?;
-
+fn inspect_archive(
+    zip: &mut ZipArchive<fs::File>,
+    archive: &Path,
+    dest_dir: &Path,
+) -> anyhow::Result<ExtractPlan> {
     let mut ops = Vec::with_capacity(zip.len());
+    let mut signatures = Vec::with_capacity(zip.len());
+    let mut directories = HashMap::new();
+    let mut entries = HashSet::new();
     let mut total_bytes: u64 = 0;
     for index in 0..zip.len() {
         let entry = zip
@@ -87,10 +107,40 @@ pub fn preflight_extract(archive: &Path, dest_dir: &Path) -> anyhow::Result<Extr
                 archive.display()
             );
         }
-        let relative = entry.enclosed_name().ok_or_else(|| {
-            anyhow!("Unsafe zip entry name (path traversal or absolute path): {raw_name}")
-        })?;
-        total_bytes += entry.size();
+        let relative = safe_entry_path(raw_name)?;
+        ensure!(!entry.encrypted(), "ZIP entry is encrypted: {raw_name}");
+        let expected_type = if entry.is_dir() { 0o040000 } else { 0o100000 };
+        let kind = entry.unix_mode().unwrap_or_default() & 0o170000;
+        ensure!(
+            kind == 0 || kind == expected_type,
+            "Unsupported ZIP entry type: {raw_name}"
+        );
+        let key = normalized_entry_name(&relative).to_uppercase();
+        ensure!(
+            entries.insert(key.clone()),
+            "Duplicate zip entry: {raw_name}"
+        );
+        for parent in relative
+            .ancestors()
+            .skip(1)
+            .take_while(|path| !path.as_os_str().is_empty())
+        {
+            let parent_key = normalized_entry_name(parent).to_uppercase();
+            ensure!(
+                *directories.entry(parent_key).or_insert(true),
+                "Zip entry has a file as its parent: {raw_name}"
+            );
+        }
+        if let Some(previous) = directories.insert(key, entry.is_dir()) {
+            ensure!(
+                previous == entry.is_dir(),
+                "Conflicting file and directory entries: {raw_name}"
+            );
+        }
+        total_bytes = total_bytes
+            .checked_add(entry.size())
+            .context("ZIP expansion size exceeds the supported range")?;
+        signatures.push((entry.size(), entry.crc32()));
         ops.push(ExtractOp {
             name: normalized_entry_name(&relative),
             target: dest_dir.join(&relative),
@@ -103,7 +153,33 @@ pub fn preflight_extract(archive: &Path, dest_dir: &Path) -> anyhow::Result<Extr
         dest_dir: dest_dir.to_path_buf(),
         ops,
         total_bytes,
+        signatures,
+        parent_identity: None,
     })
+}
+
+fn safe_entry_path(raw: &str) -> anyhow::Result<PathBuf> {
+    let mut relative = PathBuf::new();
+    let components = raw.trim_end_matches(['/', '\\']).split(['/', '\\']);
+    for component in components {
+        ensure!(
+            !component.is_empty()
+                && component != "."
+                && component != ".."
+                && find_reserved_char(component).is_none()
+                && !is_reserved_name(component)
+                && !has_invalid_trailing(component),
+            "Unsafe zip entry name: {raw}"
+        );
+        relative.push(component);
+    }
+    ensure!(
+        relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_))),
+        "Unsafe zip entry name: {raw}"
+    );
+    Ok(relative)
 }
 
 /// 承認済みの[`ExtractPlan`]を実行する。
@@ -111,7 +187,7 @@ pub fn preflight_extract(archive: &Path, dest_dir: &Path) -> anyhow::Result<Extr
 /// 実装契約([`crate::apply::apply_import_plan_cancellable`]の様式を踏襲):
 /// - `plan.ops`を並べ替えず、`CommitReport.results`を同順・同数で返す
 /// - zipを開けない・`dest_dir`を作成できない場合は全opを[`OpOutcome::Failed`]にする
-/// - キャンセルは操作間だけで反映し、残りを[`OpOutcome::Skipped`]にする
+/// - キャンセルは項目間と展開中に反映し、未公開項目を残す
 /// - 個別エントリの失敗は[`OpOutcome::Failed`]として記録し、後続を継続する
 /// - FS APIの直前には必ず[`crate::long_path::to_fs`]を通す
 pub fn apply_extract_cancellable(
@@ -121,15 +197,14 @@ pub fn apply_extract_cancellable(
 ) -> CommitReport<ExtractOp> {
     let total = plan.ops.len();
 
-    let mut zip = match open_archive(&plan.archive).and_then(|zip| {
-        fs::create_dir_all(crate::long_path::to_fs(&plan.dest_dir))
-            .with_context(|| {
-                format!(
-                    "Failed to create extract destination: {}",
-                    plan.dest_dir.display()
-                )
-            })
-            .map(|_| zip)
+    let mut zip = match open_archive(&plan.archive).and_then(|mut zip| {
+        let mut observed = inspect_archive(&mut zip, &plan.archive, &plan.dest_dir)?;
+        observed.parent_identity = plan.parent_identity.clone();
+        ensure!(
+            observed == *plan,
+            "ZIP archive changed since review. Build a new plan before extracting."
+        );
+        Ok(zip)
     }) {
         Ok(zip) => zip,
         Err(error) => {
@@ -162,6 +237,7 @@ pub fn apply_extract_cancellable(
     let mut results = Vec::with_capacity(total);
     let mut permission_denied = false;
     let mut attempted = 0;
+    let mut destination = None;
 
     for (index, operation) in plan.ops.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -181,13 +257,36 @@ pub fn apply_extract_cancellable(
         });
         attempted += 1;
 
-        let outcome = match execute_extract_operation(&mut zip, index, operation) {
+        let outcome = match (|| -> anyhow::Result<()> {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled.into());
+            }
+            if destination.is_none() {
+                let parent = plan
+                    .parent_identity
+                    .as_ref()
+                    .context("ZIP destination was not approved")?;
+                destination = Some(output::Destination::create(&plan.dest_dir, parent)?);
+            }
+            execute_extract_operation(
+                &mut zip,
+                index,
+                operation,
+                destination.as_ref().unwrap(),
+                cancel,
+            )
+        })() {
             Ok(()) => OpOutcome::Success,
+            Err(error) if error.downcast_ref::<Cancelled>().is_some() => OpOutcome::Skipped {
+                reason: "Cancelled before publishing this entry".to_owned(),
+            },
             Err(error) => {
                 permission_denied |= crate::privilege::is_permission_denied(&error);
                 OpOutcome::Failed {
-                    error: error.to_string(),
-                    progress: None,
+                    progress: error
+                        .downcast_ref::<output::PublicationUnconfirmed>()
+                        .map(ToString::to_string),
+                    error: format!("{error:#}"),
                 }
             }
         };
@@ -195,6 +294,23 @@ pub fn apply_extract_cancellable(
             op: operation.clone(),
             outcome,
         });
+        if results.last().is_some_and(|result| {
+            matches!(
+                result.outcome,
+                OpOutcome::Failed {
+                    progress: Some(_),
+                    ..
+                }
+            )
+        }) {
+            results.extend(plan.ops[index + 1..].iter().cloned().map(|op| OpResult {
+                op,
+                outcome: OpOutcome::Skipped {
+                    reason: "Stopped after an unconfirmed ZIP publication".into(),
+                },
+            }));
+            break;
+        }
     }
 
     on_progress(ApplyProgress {
@@ -209,9 +325,18 @@ pub fn apply_extract_cancellable(
     }
 }
 
-/// [`zip::read::ZipFile::enclosed_name`]が返す相対パスを、OSセパレータに
-/// 依存しない`/`区切りの表示用文字列へ正規化する(WindowsのPath Displayは
-/// `\`区切りになるため、そのままではLinuxとplan内容が食い違う)。
+#[derive(Debug)]
+struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ZIP extraction cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// 検証済みの相対パスを、OS に依存しない `/` 区切りの名前へ変換する。
 fn normalized_entry_name(relative: &Path) -> String {
     let mut name = String::new();
     for component in relative.components() {
@@ -224,8 +349,24 @@ fn normalized_entry_name(relative: &Path) -> String {
 }
 
 fn open_archive(archive: &Path) -> anyhow::Result<ZipArchive<fs::File>> {
-    let file = fs::File::open(crate::long_path::to_fs(archive))
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+        options
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let file = options
+        .open(crate::long_path::to_fs(archive))
         .with_context(|| format!("Failed to open zip archive: {}", archive.display()))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && !crate::scan::is_link_or_reparse(&metadata),
+        "ZIP archive is not an ordinary file"
+    );
     ZipArchive::new(file)
         .with_context(|| format!("Failed to read zip archive: {}", archive.display()))
 }
@@ -236,36 +377,55 @@ fn execute_extract_operation(
     zip: &mut ZipArchive<fs::File>,
     index: usize,
     operation: &ExtractOp,
+    destination: &output::Destination,
+    cancel: &AtomicBool,
 ) -> anyhow::Result<()> {
     let mut entry = zip
         .by_index(index)
         .with_context(|| format!("Failed to read zip entry: {}", operation.name))?;
-    let relative = entry
-        .enclosed_name()
-        .filter(|relative| normalized_entry_name(relative) == operation.name);
-    if relative.is_none() {
-        bail!(
-            "Zip archive changed since preflight (entry #{index} is no longer {})",
-            operation.name
-        );
+    let relative = safe_entry_path(std::str::from_utf8(entry.name_raw())?)?;
+    ensure!(
+        normalized_entry_name(&relative) == operation.name && entry.is_dir() == operation.is_dir,
+        "ZIP archive changed since preflight (entry #{index} is no longer {})",
+        operation.name
+    );
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Cancelled.into());
     }
 
     if operation.is_dir {
-        fs::create_dir_all(crate::long_path::to_fs(&operation.target)).with_context(|| {
-            format!("Failed to create directory: {}", operation.target.display())
-        })?;
+        destination.directory(&relative)?;
         return Ok(());
     }
 
-    if let Some(parent) = operation.target.parent() {
-        fs::create_dir_all(crate::long_path::to_fs(parent))
-            .with_context(|| format!("Failed to create parent directory: {}", parent.display()))?;
-    }
-    let mut output = fs::File::create(crate::long_path::to_fs(&operation.target))
-        .with_context(|| format!("Failed to create file: {}", operation.target.display()))?;
-    std::io::copy(&mut entry, &mut output)
-        .with_context(|| format!("Failed to extract: {}", operation.name))?;
-    Ok(())
+    let size = entry.size();
+    destination.file(&relative, cancel, |output| {
+        let mut remaining = size;
+        let mut buffer = vec![0; 128 * 1024];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled.into());
+            }
+            let read = entry
+                .read(&mut buffer)
+                .with_context(|| format!("Failed to decode: {}", operation.name))?;
+            if read == 0 {
+                break;
+            }
+            remaining = remaining
+                .checked_sub(read as u64)
+                .context("ZIP entry exceeded its approved uncompressed size")?;
+            output.write_all(&buffer[..read])?;
+        }
+        ensure!(
+            remaining == 0,
+            "ZIP entry ended before its approved uncompressed size"
+        );
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled.into());
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -309,7 +469,7 @@ mod tests {
                 target: target.clone(),
                 is_dir: false,
             }],
-            total_bytes: 0,
+            ..ExtractPlan::default()
         };
         let report = apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {});
         assert!(report.all_failed());
@@ -330,7 +490,7 @@ mod tests {
                 target: dir.path().join("out/file"),
                 is_dir: false,
             }],
-            total_bytes: 0,
+            ..ExtractPlan::default()
         };
         let report = apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {});
         assert!(report.all_failed());
@@ -443,9 +603,9 @@ mod tests {
         let plan = preflight_extract(&archive, &dest).unwrap();
 
         let cancel = AtomicBool::new(false);
-        // 最初のopの開始通知でcancelを立てる → 操作間チェックで2つ目以降が止まる。
+        // The first entry is published. Cancellation leaves the other names vacant.
         let report = apply_extract_cancellable(&plan, &cancel, &mut |p| {
-            if p.current.is_some() && p.completed == 0 {
+            if p.current.is_some() && p.completed == 1 {
                 cancel.store(true, Ordering::Relaxed);
             }
         });
@@ -454,15 +614,85 @@ mod tests {
         assert!(matches!(report.results[0].outcome, OpOutcome::Success));
         for result in &report.results[1..] {
             assert!(
-                matches!(
-                    &result.outcome,
-                    OpOutcome::Skipped { reason } if reason == "Cancelled by user"
-                ),
+                matches!(&result.outcome, OpOutcome::Skipped { .. }),
                 "{:?}",
                 result.outcome
             );
         }
         assert!(dest.join("a.txt").exists());
         assert!(!dest.join("b.txt").exists());
+    }
+
+    #[test]
+    fn changed_archive_and_late_destination_are_rejected_before_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("sample.zip");
+        let dest = dir.path().join("out");
+        write_zip(&archive, &[("item.txt", Some(b"old"))]);
+        let plan = preflight_extract(&archive, &dest).unwrap();
+        write_zip(&archive, &[("item.txt", Some(b"new"))]);
+        let report = apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {});
+        assert!(report.all_failed());
+        assert!(!dest.exists());
+
+        let plan = preflight_extract(&archive, &dest).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("item.txt"), b"existing").unwrap();
+        let report = apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {});
+        assert!(report.all_failed());
+        assert_eq!(fs::read(dest.join("item.txt")).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn corrupt_zip_entry_leaves_no_published_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("sample.zip");
+        let dest = dir.path().join("out");
+        let payload = b"unique payload for CRC checking";
+        write_zip(&archive, &[("item.txt", Some(payload))]);
+        let plan = preflight_extract(&archive, &dest).unwrap();
+        let mut bytes = fs::read(&archive).unwrap();
+        let offset = bytes
+            .windows(payload.len())
+            .position(|data| data == payload)
+            .unwrap();
+        bytes[offset] ^= 1;
+        fs::write(&archive, bytes).unwrap();
+
+        let report = apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {});
+        assert!(report.all_failed(), "{report:?}");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn rejects_a_replaced_destination_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("sample.zip");
+        let parent = dir.path().join("parent");
+        let dest = parent.join("out");
+        fs::create_dir(&parent).unwrap();
+        write_zip(&archive, &[("item.txt", Some(b"data"))]);
+        let plan = preflight_extract(&archive, &dest).unwrap();
+        fs::rename(&parent, dir.path().join("old-parent")).unwrap();
+        fs::create_dir(&parent).unwrap();
+
+        let report = apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {});
+        assert!(report.all_failed(), "{report:?}");
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn preflight_rejects_duplicate_targets_and_files_used_as_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("sample.zip");
+        let dest = dir.path().join("out");
+        for names in [["Same.txt", "same.txt"], ["node/child", "node"]] {
+            write_zip(
+                &archive,
+                &[(names[0], Some(b"one")), (names[1], Some(b"two"))],
+            );
+            assert!(preflight_extract(&archive, &dest).is_err(), "{names:?}");
+            assert!(!dest.exists());
+        }
     }
 }

@@ -105,7 +105,7 @@ pub(super) enum ExtractFlowResult {
 }
 
 /// 確認待ち→実行中→完了の状態機械。[`crate::import_flow::ImportController`]と
-/// 同じ契約(同時に1フローのみ、キャンセルは操作間)。
+/// 同じ契約で、同時に1フローだけを扱う。
 #[derive(Debug)]
 pub(super) struct ExtractController {
     state: ExtractState,
@@ -183,8 +183,7 @@ mod tests {
         ExtractPlan {
             archive: PathBuf::from("C:/src/a.zip"),
             dest_dir: PathBuf::from("C:/src/a"),
-            ops: Vec::new(),
-            total_bytes: 0,
+            ..ExtractPlan::default()
         }
     }
 

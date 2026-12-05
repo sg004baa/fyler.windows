@@ -418,19 +418,19 @@ fn open_verified_entry(
     Ok(entry)
 }
 
-fn open_directory(path: &Path) -> anyhow::Result<File> {
+pub(crate) fn open_directory(path: &Path) -> anyhow::Result<File> {
     let file = OpenOptions::new()
         .access_mode((FILE_READ_ATTRIBUTES | FILE_TRAVERSE).0)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
         .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
         .open(long_path::to_fs(path))
-        .with_context(|| format!("open fixture ancestor {}", path.display()))?;
+        .with_context(|| format!("Open directory {}", path.display()))?;
     let (attributes, standard) = file_info(&file)?;
     ensure!(
         standard.Directory
             && !standard.DeletePending
             && attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-        "fixture ancestor is not an ordinary directory: {}",
+        "Path is not an ordinary directory: {}",
         path.display()
     );
     Ok(file)

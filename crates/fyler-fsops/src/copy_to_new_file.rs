@@ -199,14 +199,8 @@ impl CopyToNewFile {
         name: &OsStr,
         cancelled: &mut impl FnMut() -> bool,
     ) -> anyhow::Result<(File, FileIdentity)> {
-        let mut output = open_relative(
-            &self.destination,
-            name,
-            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
-            0,
-            FILE_CREATE,
-        )
-        .context("Create the staging file without replacement")?;
+        let mut output = create_for_publish(&self.destination, name)
+            .context("Create the staging file without replacement")?;
         let mut buffer = vec![0; 128 * 1024];
         loop {
             ensure!(!cancelled(), "Copy cancelled while staging data");
@@ -479,7 +473,17 @@ fn open_relative(
     file.context("Windows returned no file handle")
 }
 
-fn rename_relative(file: &File, parent: &File, target: &OsStr) -> anyhow::Result<()> {
+pub(crate) fn create_for_publish(parent: &File, name: &OsStr) -> anyhow::Result<File> {
+    open_relative(
+        parent,
+        name,
+        FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
+        0,
+        FILE_CREATE,
+    )
+}
+
+pub(crate) fn rename_relative(file: &File, parent: &File, target: &OsStr) -> anyhow::Result<()> {
     let wide = leaf_name(target)?;
     let base = offset_of!(FILE_RENAME_INFORMATION, FileName);
     let length = (base + wide.len() * size_of::<u16>()).max(size_of::<FILE_RENAME_INFORMATION>());
