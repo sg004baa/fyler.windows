@@ -146,6 +146,12 @@ pub fn perform_drag(paths: &[PathBuf]) -> anyhow::Result<DragOutcome> {
     win::do_drag_drop(paths)
 }
 
+/// Relinquish frontend mouse capture on its owning UI thread before OLE takes it.
+#[cfg(windows)]
+pub fn release_mouse_capture() -> windows::core::Result<()> {
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() }
+}
+
 #[cfg(windows)]
 mod win {
     use std::cell::Cell;
@@ -534,13 +540,16 @@ mod win {
         let mut effect = DROPEFFECT(0);
         // SAFETY: `data`/`source`はこの呼び出しの間有効なCOMオブジェクト、
         // `effect`は有効な出力先。DoDragDropはdrag完了までblockする。
-        let result = unsafe {
-            DoDragDrop(
-                &data,
-                &source,
-                DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
-                &mut effect,
-            )
+        let result = {
+            let _input_attachment = ForegroundInputAttachment::attach()?;
+            unsafe {
+                DoDragDrop(
+                    &data,
+                    &source,
+                    DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+                    &mut effect,
+                )
+            }
         };
         let dropped = if result == DRAGDROP_S_DROP {
             true
@@ -563,6 +572,58 @@ mod win {
         Ok(super::resolve_outcome(
             dropped, effect.0, performed, logical,
         ))
+    }
+
+    struct ForegroundInputAttachment {
+        current_thread: u32,
+        foreground_thread: u32,
+    }
+
+    impl ForegroundInputAttachment {
+        fn attach() -> anyhow::Result<Self> {
+            use windows::Win32::System::Threading::{
+                AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetForegroundWindow, GetWindowThreadProcessId,
+            };
+
+            let current_thread = unsafe { GetCurrentThreadId() };
+            let mut foreground_process = 0;
+            let foreground_thread = unsafe {
+                GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground_process))
+            };
+            anyhow::ensure!(foreground_thread != 0, "No foreground window for file drag");
+            anyhow::ensure!(
+                foreground_process == unsafe { GetCurrentProcessId() }
+                    && foreground_thread != current_thread,
+                "File drag must start from the foreground UI of this process"
+            );
+            // SAFETY: Both IDs identify live threads in this process; attachment is
+            // limited to the synchronous DoDragDrop call and detached by Drop.
+            if !unsafe { AttachThreadInput(current_thread, foreground_thread, true) }.as_bool() {
+                return Err(windows::core::Error::from_thread())
+                    .context("Cannot attach drag input to foreground thread");
+            }
+            Ok(Self {
+                current_thread,
+                foreground_thread,
+            })
+        }
+    }
+
+    impl Drop for ForegroundInputAttachment {
+        fn drop(&mut self) {
+            use windows::Win32::System::Threading::AttachThreadInput;
+
+            // SAFETY: This guard exists only after successful attachment and detaches
+            // the same pair before the drag worker waits for asynchronous receipt.
+            if !unsafe { AttachThreadInput(self.current_thread, self.foreground_thread, false) }
+                .as_bool()
+            {
+                eprintln!("Failed to detach drag input from foreground thread");
+            }
+        }
     }
 
     #[cfg(test)]

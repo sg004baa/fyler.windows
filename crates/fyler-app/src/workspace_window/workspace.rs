@@ -272,12 +272,20 @@ impl Workspace {
                             || position.x >= viewport.width
                             || position.y >= viewport.height)
                     {
-                        let _ = view.update(cx, |this, _| {
+                        let _ = view.update(cx, |this, cx| {
                             if let Some(drag) = this.workspace.drag.take()
                                 && drag.moved(position)
                                 && !this.has_modal()
                                 && this.workspace.drag_source_current(&drag)
                             {
+                                if let Err(error) = fyler_fsops::drag::release_mouse_capture() {
+                                    if let Some(pane) = this.workspace.panes.get_mut(&drag.pane) {
+                                        pane.message =
+                                            Some(format!("Could not start file drag: {error}"));
+                                    }
+                                    cx.notify();
+                                    return;
+                                }
                                 this.send(GuiAction::TreeDragOut {
                                     pane_id: drag.pane,
                                     line: drag.line,
