@@ -136,6 +136,7 @@ pub fn encode_drop_effect(effect: DropEffect) -> [u8; 4] {
 }
 
 /// `Preferred DropEffect` 形式のDWORD payloadを`DropEffect`へdecodeする。
+/// Explorer の COPY | LINK (5) はファイルのコピーとして扱う。
 pub fn decode_drop_effect(bytes: &[u8]) -> anyhow::Result<DropEffect> {
     let raw: [u8; 4] = bytes.try_into().map_err(|_| {
         anyhow::anyhow!(
@@ -144,7 +145,7 @@ pub fn decode_drop_effect(bytes: &[u8]) -> anyhow::Result<DropEffect> {
         )
     })?;
     match u32::from_le_bytes(raw) {
-        1 => Ok(DropEffect::Copy),
+        1 | 5 => Ok(DropEffect::Copy),
         2 => Ok(DropEffect::Move),
         other => bail!("Unsupported DROPEFFECT value: {other}"),
     }
@@ -489,9 +490,18 @@ mod tests {
     }
 
     #[test]
+    fn explorer_copy_with_link_effect_still_copies_files() {
+        assert_eq!(
+            decode_drop_effect(&5u32.to_le_bytes()).unwrap(),
+            DropEffect::Copy
+        );
+    }
+
+    #[test]
     fn drop_effect_decode_rejects_bad_length_and_unknown_value() {
         assert!(decode_drop_effect(&[1, 0, 0]).is_err());
-        assert!(decode_drop_effect(&5u32.to_le_bytes()).is_err());
+        assert!(decode_drop_effect(&3u32.to_le_bytes()).is_err());
+        assert!(decode_drop_effect(&4u32.to_le_bytes()).is_err());
         assert!(decode_drop_effect(&0u32.to_le_bytes()).is_err());
     }
 
