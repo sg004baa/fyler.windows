@@ -394,12 +394,17 @@ fn create_pane(
         config_sort,
     );
     // nvim起動はflaky回避のため呼び出し元イベントループで必ず直列に行う。
-    let (engine, mut engine_events) = runtime
-        .block_on(NvimEngine::start(NvimConfig {
-            nvim_exe: nvim_exe.to_path_buf(),
-            root: root.clone(),
-            bindings: bindings.to_vec(),
-        }))
+    let engine_config = NvimConfig {
+        nvim_exe: nvim_exe.to_path_buf(),
+        root: root.clone(),
+        bindings: bindings.to_vec(),
+    };
+    let engine_start = if cfg!(all(windows, target_env = "msvc")) {
+        runtime.block_on(NvimEngine::start_with_grid(engine_config, 100, 30))
+    } else {
+        runtime.block_on(NvimEngine::start(engine_config))
+    };
+    let (engine, mut engine_events) = engine_start
         .map_err(|error| {
             let Some(diagnostics) = nvim_diagnostics else {
                 return error;
@@ -5709,18 +5714,28 @@ pub(super) fn run() -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!("Failed to start GUI event forwarding: {error}"))?;
 
     let gui_dequeue_gauge = Arc::clone(&gui_event_gauge);
-    #[cfg(windows)]
+    #[cfg(all(windows, not(target_env = "msvc")))]
     let native_caption_factory: Option<fyler_core::window::NativeWindowCaptionFactory> =
         Some(Box::new(|hwnd, repaint, background_rgb| {
             fyler_fsops::window_caption::install(hwnd, repaint, background_rgb)
         }));
     #[cfg(not(windows))]
     let native_caption_factory = None;
-    #[cfg(windows)]
+    #[cfg(all(windows, not(target_env = "msvc")))]
     let native_drop_factory: Option<fyler_core::window::NativeFileDropFactory> =
         Some(Box::new(fyler_fsops::drop_target::attach));
     #[cfg(not(windows))]
     let native_drop_factory = None;
+    #[cfg(all(windows, target_env = "msvc"))]
+    let gui_result = super::workspace_window::run(
+        gui_event_rx,
+        action_tx,
+        gui_options,
+        Arc::new(move || gui_dequeue_gauge.dequeue()),
+        startup_window,
+        Arc::clone(&window_geometry),
+    );
+    #[cfg(not(all(windows, target_env = "msvc")))]
     let gui_result = fyler_gui::app::run(
         gui_event_rx,
         action_tx,

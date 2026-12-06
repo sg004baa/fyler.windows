@@ -11,7 +11,7 @@ name = "fyler"
 path = "src/main.rs"
 
 [features]
-gpui-fixture = ["dep:gpui", "dep:gpui_windows"]
+gpui-fixture = []
 
 [dependencies]
 fyler-core.workspace = true
@@ -30,8 +30,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(all(windows, target_env = "msvc"))'.dependencies]
-gpui = { version = "=0.2.2", git = "https://github.com/zed-industries/zed.git", rev = "0f03b8cc58d15bcf617489822fa5840832258e06", default-features = false, optional = true }
-gpui_windows = { git = "https://github.com/zed-industries/zed.git", rev = "0f03b8cc58d15bcf617489822fa5840832258e06", default-features = false, optional = true }
+gpui = { version = "=0.2.2", git = "https://github.com/zed-industries/zed.git", rev = "0f03b8cc58d15bcf617489822fa5840832258e06", default-features = false }
+gpui_windows = { git = "https://github.com/zed-industries/zed.git", rev = "0f03b8cc58d15bcf617489822fa5840832258e06", default-features = false }
+raw-window-handle = "0.6"
+async-channel = "2"
+
 
 [build-dependencies]
 embed-manifest = "1.5"

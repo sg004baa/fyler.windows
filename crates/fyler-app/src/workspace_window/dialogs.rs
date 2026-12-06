@@ -1,0 +1,1137 @@
+use std::{fmt, path::PathBuf};
+
+use fyler_core::{
+    ValidateError,
+    feedback::FeedbackKind,
+    pane::PaneId,
+    plan::{FsOperation, OperationPlan},
+    report::{ApplyProgress, CommitReport, OpOutcome},
+    transfer::{DropEffect, ImportOp, TransferKind, TransferOp},
+};
+use fyler_gui::{
+    app::{FeedbackResultKind, GuiAction, GuiEvent, PickerAction, PickerHit},
+    confirm::ConfirmChoice,
+};
+use gpui::{AnyElement, Context, Keystroke, div, prelude::*, px, rgb};
+
+enum Dialog {
+    Plan {
+        title: String,
+        approve_label: String,
+        lines: Vec<Line>,
+        warnings: Vec<String>,
+        overwrites: Vec<String>,
+        waiting: bool,
+    },
+    Progress {
+        title: String,
+        completed: usize,
+        total: usize,
+        current: Option<String>,
+        cancel_requested: bool,
+        waiting: bool,
+    },
+    Loader {
+        title: String,
+        path: PathBuf,
+        entries: usize,
+        cancel_requested: bool,
+        waiting: bool,
+    },
+    Report {
+        title: String,
+        lines: Vec<Line>,
+        warning: Option<String>,
+    },
+    UndoRecovery {
+        lines: Vec<String>,
+        waiting: bool,
+    },
+    CloseUnsaved {
+        active: PaneId,
+        can_save: bool,
+    },
+    Picker {
+        pane_id: PaneId,
+        request_id: u64,
+        query: String,
+        selected: usize,
+        results: Vec<PickerHit>,
+        indexed_count: usize,
+        indexing: bool,
+    },
+    Feedback {
+        kind: FeedbackKind,
+        body: String,
+        result: Option<(FeedbackResultKind, String)>,
+        submitting: bool,
+    },
+    Validation(Vec<String>),
+}
+
+struct Line {
+    text: String,
+    warning: bool,
+    error: bool,
+}
+
+impl Line {
+    fn normal(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            warning: false,
+            error: false,
+        }
+    }
+    fn warning(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            warning: true,
+            error: false,
+        }
+    }
+    fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            warning: false,
+            error: true,
+        }
+    }
+}
+
+pub struct Dialogs {
+    dialog: Option<Dialog>,
+}
+
+impl Dialogs {
+    pub fn new() -> Self {
+        Self { dialog: None }
+    }
+    pub fn is_open(&self) -> bool {
+        self.dialog.is_some()
+    }
+
+    pub fn ask_close(&mut self, active: PaneId, can_save: bool) {
+        self.dialog = Some(Dialog::CloseUnsaved { active, can_save });
+    }
+
+    pub fn event(&mut self, event: GuiEvent) -> Option<GuiEvent> {
+        match event {
+            GuiEvent::ShowPlan {
+                plan,
+                warnings,
+                overwrites,
+            } => {
+                self.dialog = Some(Dialog::Plan {
+                    title: "Review changes".into(),
+                    approve_label: if overwrites.is_empty() {
+                        "Apply"
+                    } else {
+                        "Overwrite + apply"
+                    }
+                    .into(),
+                    lines: plan_lines(&plan),
+                    warnings,
+                    overwrites: overwrites.into_iter().map(|p| p.to_string()).collect(),
+                    waiting: false,
+                });
+            }
+            GuiEvent::ShowUndoPlan { lines } => {
+                self.dialog = Some(plan_dialog(
+                    "Confirm undo",
+                    "Undo (y)",
+                    lines.into_iter().map(Line::normal).collect(),
+                ))
+            }
+            GuiEvent::ShowActionConfirm {
+                title,
+                approve_label,
+                lines,
+            } => {
+                self.dialog = Some(plan_dialog(
+                    title,
+                    approve_label,
+                    lines.into_iter().map(Line::normal).collect(),
+                ))
+            }
+            GuiEvent::ShowTransferPlan {
+                plan,
+                target,
+                overwrites,
+            } => {
+                self.dialog = Some(Dialog::Plan {
+                    title: format!("Confirm transfer to pane {target:?}"),
+                    approve_label: if overwrites.is_empty() {
+                        "Approve (y)"
+                    } else {
+                        "Overwrite and apply (y)"
+                    }
+                    .into(),
+                    lines: plan
+                        .ops
+                        .iter()
+                        .map(|op| Line::normal(transfer_label(op)))
+                        .collect(),
+                    warnings: vec![],
+                    overwrites: overwrites
+                        .into_iter()
+                        .map(|p| p.display().to_string())
+                        .collect(),
+                    waiting: false,
+                });
+            }
+            GuiEvent::ShowImportPlan {
+                plan,
+                pane_id: _,
+                overwrites,
+            } => {
+                self.dialog = Some(Dialog::Plan {
+                    title: format!("Confirm {} import", effect_label(plan.effect)),
+                    approve_label: if overwrites.is_empty() {
+                        "Approve (y)"
+                    } else {
+                        "Overwrite and apply (y)"
+                    }
+                    .into(),
+                    lines: plan
+                        .ops
+                        .iter()
+                        .map(|op| Line::normal(import_label(op, plan.effect)))
+                        .collect(),
+                    warnings: vec![],
+                    overwrites: overwrites
+                        .into_iter()
+                        .map(|p| p.display().to_string())
+                        .collect(),
+                    waiting: false,
+                });
+            }
+            GuiEvent::ShowDragCleanupConfirm { paths } => {
+                self.dialog = Some(plan_dialog(
+                    "Finish move",
+                    "Move to Recycle Bin (y)",
+                    paths
+                        .into_iter()
+                        .map(|p| Line::normal(p.display().to_string()))
+                        .collect(),
+                ))
+            }
+            GuiEvent::ShowApplyProgress { total } => {
+                self.dialog = Some(progress("Applying changes", 0, total, None))
+            }
+            GuiEvent::ShowLoaderProgress { title, path } => {
+                self.dialog = Some(Dialog::Loader {
+                    title,
+                    path,
+                    entries: 0,
+                    cancel_requested: false,
+                    waiting: false,
+                })
+            }
+            GuiEvent::LoaderProgress { entries } => {
+                if let Some(Dialog::Loader {
+                    entries: current, ..
+                }) = &mut self.dialog
+                {
+                    *current = entries;
+                }
+            }
+            GuiEvent::LoaderCancelRequested => {
+                if let Some(Dialog::Loader {
+                    cancel_requested,
+                    waiting,
+                    ..
+                }) = &mut self.dialog
+                {
+                    *cancel_requested = true;
+                    *waiting = false;
+                }
+            }
+            GuiEvent::ApplyProgress(p) => self.apply_progress("Applying changes", p),
+            GuiEvent::UndoProgress(p) => self.apply_progress("Undoing changes", p),
+            GuiEvent::TransferProgress(p) => self.apply_progress("Transferring files", p),
+            GuiEvent::ImportProgress(p) => self.apply_progress("Importing files", p),
+            GuiEvent::ExtractProgress(p) => self.apply_progress("Extracting archive", p),
+            GuiEvent::ApplyCancelRequested => {
+                if let Some(Dialog::Progress {
+                    cancel_requested,
+                    waiting,
+                    ..
+                }) = &mut self.dialog
+                {
+                    *cancel_requested = true;
+                    *waiting = false;
+                }
+            }
+            GuiEvent::ShowReport(report) => {
+                self.dialog = Some(report_dialog("Changes applied", report))
+            }
+            GuiEvent::ShowTransferReport(report) => {
+                self.dialog = Some(report_dialog("Transfer result", report))
+            }
+            GuiEvent::ShowImportReport { report, effect } => {
+                self.dialog = Some(import_report(report, effect))
+            }
+            GuiEvent::ShowUndoReport { lines, any_failed } => {
+                self.dialog = Some(lines_report(
+                    "Undo result",
+                    lines,
+                    any_failed,
+                    "Some undo steps did not run.",
+                ))
+            }
+            GuiEvent::ShowActionReport {
+                title,
+                lines,
+                any_failed,
+            } => {
+                self.dialog = Some(lines_report(
+                    &title,
+                    lines,
+                    any_failed,
+                    "Some operations did not run.",
+                ))
+            }
+            GuiEvent::ShowUndoRecovery { descriptions } => {
+                self.dialog = Some(Dialog::UndoRecovery {
+                    lines: descriptions,
+                    waiting: false,
+                })
+            }
+            GuiEvent::ShowValidationErrors(errors) => {
+                self.dialog = Some(Dialog::Validation(
+                    errors.iter().map(validation_label).collect(),
+                ))
+            }
+            GuiEvent::ShowFilePicker { pane_id } => {
+                self.dialog = Some(Dialog::Picker {
+                    pane_id,
+                    request_id: 0,
+                    query: String::new(),
+                    selected: 0,
+                    results: vec![],
+                    indexed_count: 0,
+                    indexing: true,
+                })
+            }
+            GuiEvent::PickerResults {
+                pane_id,
+                request_id,
+                query,
+                results,
+                indexed_count,
+                indexing,
+            } => {
+                if let Some(Dialog::Picker {
+                    pane_id: current_pane,
+                    request_id: current_id,
+                    query: current_query,
+                    selected,
+                    results: current_results,
+                    indexed_count: count,
+                    indexing: is_indexing,
+                }) = &mut self.dialog
+                    && *current_pane == pane_id
+                    && (*current_id == 0 || request_id >= *current_id)
+                {
+                    *current_id = request_id;
+                    *current_query = query;
+                    *selected = (*selected).min(results.len().saturating_sub(1));
+                    *current_results = results;
+                    *count = indexed_count;
+                    *is_indexing = indexing;
+                }
+            }
+            GuiEvent::ShowFeedback => {
+                self.dialog = Some(Dialog::Feedback {
+                    kind: FeedbackKind::Impression,
+                    body: String::new(),
+                    result: None,
+                    submitting: false,
+                })
+            }
+            GuiEvent::FeedbackResult { outcome, message } => {
+                if let Some(Dialog::Feedback {
+                    result, submitting, ..
+                }) = &mut self.dialog
+                {
+                    *result = Some((outcome, message.to_owned()));
+                    *submitting = false;
+                }
+            }
+            GuiEvent::CloseDialog => self.dialog = None,
+            GuiEvent::CloseAfterSave | GuiEvent::CloseAfterDiscard | GuiEvent::FatalError(_) => {
+                return Some(event);
+            }
+            _ => return Some(event),
+        }
+        None
+    }
+
+    fn apply_progress<T: ProgressLabel>(&mut self, title: &str, progress: ApplyProgress<T>) {
+        let (cancel_requested, waiting) = match self.dialog {
+            Some(Dialog::Progress {
+                cancel_requested,
+                waiting,
+                ..
+            }) => (cancel_requested, waiting),
+            _ => (false, false),
+        };
+        self.dialog = Some(Dialog::Progress {
+            title: title.into(),
+            completed: progress.completed,
+            total: progress.total,
+            current: progress.current.as_ref().map(ProgressLabel::label),
+            cancel_requested,
+            waiting,
+        });
+    }
+
+    pub fn key(&mut self, stroke: &Keystroke) -> Option<GuiAction> {
+        let key = stroke.key.as_str();
+        let character = stroke.key_char.as_deref().unwrap_or(key);
+        if key == "escape" {
+            match self.dialog.as_ref()? {
+                Dialog::CloseUnsaved { .. } | Dialog::Report { .. } | Dialog::Validation(_) => {
+                    self.dialog = None;
+                    return None;
+                }
+                Dialog::Picker { pane_id, .. } => {
+                    let action = GuiAction::PickerClosed { pane_id: *pane_id };
+                    self.dialog = None;
+                    return Some(action);
+                }
+                Dialog::Feedback { .. } => {
+                    self.dialog = None;
+                    return Some(GuiAction::FeedbackClosed);
+                }
+                _ => {}
+            }
+        }
+        if key == "enter" {
+            match self.dialog.as_ref()? {
+                Dialog::Report { .. } | Dialog::Validation(_) => {
+                    self.dialog = None;
+                    return None;
+                }
+                Dialog::Feedback {
+                    result: Some(_), ..
+                } => {
+                    self.dialog = None;
+                    return Some(GuiAction::FeedbackClosed);
+                }
+                _ => {}
+            }
+        }
+        match self.dialog.as_mut()? {
+            Dialog::Plan { waiting, .. } => {
+                if *waiting {
+                    return None;
+                }
+                match key {
+                    "enter" => {
+                        *waiting = true;
+                        Some(GuiAction::Confirm(ConfirmChoice::Approve))
+                    }
+                    "escape" => {
+                        *waiting = true;
+                        Some(GuiAction::Confirm(ConfirmChoice::Cancel))
+                    }
+                    _ if character.eq_ignore_ascii_case("y") => {
+                        *waiting = true;
+                        Some(GuiAction::Confirm(ConfirmChoice::Approve))
+                    }
+                    _ if character.eq_ignore_ascii_case("n") => {
+                        *waiting = true;
+                        Some(GuiAction::Confirm(ConfirmChoice::Cancel))
+                    }
+                    _ => None,
+                }
+            }
+            Dialog::CloseUnsaved { .. } => None,
+            Dialog::Progress {
+                waiting,
+                cancel_requested,
+                ..
+            } => {
+                if !*waiting
+                    && !*cancel_requested
+                    && (key == "escape" || character.eq_ignore_ascii_case("n"))
+                {
+                    *waiting = true;
+                    Some(GuiAction::Confirm(ConfirmChoice::Cancel))
+                } else {
+                    None
+                }
+            }
+            Dialog::Loader {
+                waiting,
+                cancel_requested,
+                ..
+            } => {
+                if !*waiting && !*cancel_requested && key == "escape" {
+                    *waiting = true;
+                    Some(GuiAction::LoaderCancel)
+                } else {
+                    None
+                }
+            }
+            Dialog::Report { .. } | Dialog::Validation(_) => None,
+            Dialog::UndoRecovery { waiting, .. } => {
+                if *waiting {
+                    return None;
+                }
+                if character.eq_ignore_ascii_case("n") || key == "escape" {
+                    *waiting = true;
+                    Some(GuiAction::Confirm(ConfirmChoice::Cancel))
+                } else if character.eq_ignore_ascii_case("y") {
+                    *waiting = true;
+                    Some(GuiAction::Confirm(ConfirmChoice::Approve))
+                } else {
+                    None
+                }
+            }
+            Dialog::Picker {
+                pane_id,
+                selected,
+                request_id,
+                query,
+                results,
+                ..
+            } => match key {
+                "up" => {
+                    *selected = selected.saturating_sub(1);
+                    None
+                }
+                "down" => {
+                    *selected = (*selected + 1).min(results.len().saturating_sub(1));
+                    None
+                }
+                "enter" => results.get(*selected).map(|hit| GuiAction::PickerSelect {
+                    pane_id: *pane_id,
+                    path: hit.path.clone(),
+                    action: PickerAction::Open,
+                }),
+                _ => {
+                    if !edit_text(query, stroke) {
+                        return None;
+                    }
+                    *request_id += 1;
+                    results.clear();
+                    *selected = 0;
+                    Some(GuiAction::PickerQuery {
+                        pane_id: *pane_id,
+                        request_id: *request_id,
+                        query: query.clone(),
+                    })
+                }
+            },
+            Dialog::Feedback {
+                kind,
+                body,
+                result,
+                submitting,
+            } => match key {
+                "enter" if stroke.modifiers.control && result.is_none() && !*submitting => {
+                    *submitting = true;
+                    Some(GuiAction::FeedbackSubmit {
+                        kind: *kind,
+                        body: body.clone(),
+                    })
+                }
+                "tab" if result.is_none() && !*submitting => {
+                    *kind = match kind {
+                        FeedbackKind::Impression => FeedbackKind::Request,
+                        FeedbackKind::Request => FeedbackKind::Bug,
+                        FeedbackKind::Bug => FeedbackKind::Impression,
+                    };
+                    None
+                }
+                "enter" if result.is_none() && !*submitting => {
+                    body.push('\n');
+                    None
+                }
+                _ if result.is_none() && !*submitting => {
+                    edit_text(body, stroke);
+                    None
+                }
+                _ => None,
+            },
+        }
+    }
+
+    pub fn on_action(&mut self, action: &GuiAction) {
+        match action {
+            GuiAction::DiscardAndClose
+            | GuiAction::PickerClosed { .. }
+            | GuiAction::FeedbackClosed => {
+                self.dialog = None;
+            }
+            GuiAction::Editor {
+                event: fyler_core::EditorEvent::SaveAndCloseRequested,
+                ..
+            } => {
+                self.dialog = None;
+            }
+            GuiAction::Confirm(ConfirmChoice::Approve) => {
+                if let Some(Dialog::Plan { waiting, .. } | Dialog::UndoRecovery { waiting, .. }) =
+                    &mut self.dialog
+                {
+                    *waiting = true;
+                }
+            }
+            GuiAction::Confirm(ConfirmChoice::Cancel) => {
+                if matches!(
+                    self.dialog,
+                    Some(Dialog::UndoRecovery { .. } | Dialog::Plan { .. })
+                ) {
+                    self.dialog = None;
+                }
+            }
+            GuiAction::FeedbackSubmit { .. } => {
+                if let Some(Dialog::Feedback { submitting, .. }) = &mut self.dialog {
+                    *submitting = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn render(&self, cx: &mut Context<super::WorkspaceWindow>) -> Option<AnyElement> {
+        let dialog = self.dialog.as_ref()?;
+        let panel = div()
+            .id("workspace-dialog")
+            .occlude()
+            .w(px(620.))
+            .max_h(px(620.))
+            .overflow_y_scroll()
+            .p_5()
+            .rounded_lg()
+            .bg(rgb(0x18242e))
+            .text_color(rgb(0xe8eff5))
+            .border_1()
+            .border_color(rgb(0x405365));
+        let element =
+            match dialog {
+                Dialog::Plan {
+                    title,
+                    approve_label,
+                    lines,
+                    warnings,
+                    overwrites,
+                    waiting,
+                } => {
+                    let mut view = panel.child(div().text_xl().mb_3().child(title.clone()));
+                    for line in lines {
+                        view = view.child(render_line(line));
+                    }
+                    for warning in warnings {
+                        view = view.child(render_line(&Line::warning(warning)));
+                    }
+                    if !overwrites.is_empty() {
+                        view =
+                            view.child(div().mt_3().text_color(rgb(0xffce62)).child(
+                                "Existing paths moved to the Recycle Bin before overwrite:",
+                            ));
+                        for path in overwrites {
+                            view = view.child(render_line(&Line::warning(path)));
+                        }
+                    }
+                    view.child(
+                        div()
+                            .mt_4()
+                            .flex()
+                            .gap_2()
+                            .child(action_button(
+                                approve_label,
+                                GuiAction::Confirm(ConfirmChoice::Approve),
+                                *waiting,
+                                cx,
+                            ))
+                            .child(action_button(
+                                "Cancel (n / Esc)",
+                                GuiAction::Confirm(ConfirmChoice::Cancel),
+                                *waiting,
+                                cx,
+                            )),
+                    )
+                }
+                Dialog::Progress {
+                    title,
+                    completed,
+                    total,
+                    current,
+                    cancel_requested,
+                    waiting,
+                } => {
+                    let queued = total
+                        .saturating_sub(*completed)
+                        .saturating_sub(usize::from(current.is_some()));
+                    let mut view = panel.child(div().text_xl().child(title.clone())).child(
+                        div()
+                            .mt_2()
+                            .child(format!("{completed} / {total} · {queued} queued")),
+                    );
+                    if let Some(current) = current {
+                        view = view.child(render_line(&Line::normal(current)));
+                    }
+                    if *cancel_requested {
+                        view = view.child(div().mt_2().text_color(rgb(0xffce62)).child(
+                            "Cancel requested; stopping after the current operation finishes.",
+                        ));
+                    }
+                    view.child(action_button(
+                        "Cancel remaining (Esc)",
+                        GuiAction::Confirm(ConfirmChoice::Cancel),
+                        *cancel_requested || *waiting,
+                        cx,
+                    ))
+                }
+                Dialog::Loader {
+                    title,
+                    path,
+                    entries,
+                    cancel_requested,
+                    waiting,
+                } => panel
+                    .child(div().text_xl().child(title.clone()))
+                    .child(render_line(&Line::normal(path.display().to_string())))
+                    .child(div().child(format!("{entries} entries found")))
+                    .child(if *cancel_requested {
+                        div()
+                            .text_color(rgb(0xffce62))
+                            .child("Cancel requested; stopping the scan.")
+                    } else {
+                        div()
+                    })
+                    .child(action_button(
+                        "Cancel (Esc)",
+                        GuiAction::LoaderCancel,
+                        *cancel_requested || *waiting,
+                        cx,
+                    )),
+                Dialog::Report {
+                    title,
+                    lines,
+                    warning,
+                } => {
+                    let mut view = panel.child(div().text_xl().mb_3().child(title.clone()));
+                    if let Some(warning) = warning {
+                        view = view.child(div().text_color(rgb(0xffce62)).child(warning.clone()));
+                    }
+                    for line in lines {
+                        view = view.child(render_line(line));
+                    }
+                    view.child(local_close_button("Close (Enter / Esc)", cx))
+                }
+                Dialog::UndoRecovery { lines, waiting } => {
+                    let mut view = panel.child(div().text_xl().child("Undo recovery")).child(
+                        div()
+                            .mt_2()
+                            .text_color(rgb(0xffce62))
+                            .child("Review these records before allowing new saves."),
+                    );
+                    for line in lines {
+                        view = view.child(render_line(&Line::normal(line)));
+                    }
+                    view.child(
+                        div()
+                            .mt_2()
+                            .child("Archiving keeps the recovery records and backups."),
+                    )
+                    .child(action_button(
+                        "Archive and allow saves (y)",
+                        GuiAction::Confirm(ConfirmChoice::Approve),
+                        *waiting,
+                        cx,
+                    ))
+                    .child(action_button(
+                        "Keep and close (n / Esc)",
+                        GuiAction::Confirm(ConfirmChoice::Cancel),
+                        *waiting,
+                        cx,
+                    ))
+                }
+                Dialog::CloseUnsaved { active, can_save } => panel
+                    .child(div().text_xl().child("Close with unsaved edits?"))
+                    .child(
+                        div()
+                            .mt_2()
+                            .child("Save changes, discard edits, or cancel closing."),
+                    )
+                    .child(action_button(
+                        "Save and close",
+                        GuiAction::Editor {
+                            pane_id: *active,
+                            event: fyler_core::EditorEvent::SaveAndCloseRequested,
+                        },
+                        !*can_save,
+                        cx,
+                    ))
+                    .child(action_button(
+                        "Discard edits and close",
+                        GuiAction::DiscardAndClose,
+                        false,
+                        cx,
+                    ))
+                    .child(local_close_button("Cancel (Esc)", cx)),
+                Dialog::Picker {
+                    query,
+                    selected,
+                    results,
+                    indexed_count,
+                    indexing,
+                    ..
+                } => {
+                    let mut view = panel
+                        .child(div().text_xl().child("Find file"))
+                        .child(div().mt_2().child(format!("Query: {query}")));
+                    for (index, hit) in results.iter().enumerate() {
+                        view = view.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .bg(rgb(if index == *selected {
+                                    0x30485b
+                                } else {
+                                    0x18242e
+                                }))
+                                .child(hit.display.clone()),
+                        );
+                    }
+                    view.child(div().mt_2().text_color(rgb(0xaab8c4)).child(format!(
+                        "{} indexed{}",
+                        indexed_count,
+                        if *indexing { " · indexing" } else { "" }
+                    )))
+                }
+                Dialog::Feedback {
+                    kind,
+                    body,
+                    result,
+                    submitting,
+                } => {
+                    let mut view = panel
+                        .child(div().text_xl().child("Send feedback"))
+                        .child(
+                            div()
+                                .mt_2()
+                                .child(format!("Type: {} (Tab to change)", kind.display_name())),
+                        )
+                        .child(
+                            div()
+                                .mt_2()
+                                .child(format!("{} / 4000 characters", body.chars().count())),
+                        );
+                    view = view.child(div().mt_2().child(body.clone()));
+                    if let Some((outcome, message)) = result {
+                        view = view.child(
+                            div()
+                                .mt_2()
+                                .text_color(rgb(if *outcome == FeedbackResultKind::Accepted {
+                                    0x75d49b
+                                } else {
+                                    0xffce62
+                                }))
+                                .child(message.clone()),
+                        );
+                    } else if *submitting {
+                        view = view.child(div().mt_2().child("Sending feedback…"));
+                    }
+                    view.child(action_button(
+                        "Send (Ctrl+Enter)",
+                        GuiAction::FeedbackSubmit {
+                            kind: *kind,
+                            body: body.clone(),
+                        },
+                        *submitting || result.is_some(),
+                        cx,
+                    ))
+                    .child(action_button(
+                        "Close (Esc)",
+                        GuiAction::FeedbackClosed,
+                        false,
+                        cx,
+                    ))
+                }
+                Dialog::Validation(errors) => {
+                    let mut view = panel.child(div().text_xl().child("Cannot apply changes"));
+                    for error in errors {
+                        view = view.child(render_line(&Line::error(error)));
+                    }
+                    view.child(local_close_button("Close (Enter / Esc)", cx))
+                }
+            };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0x101a23))
+                .child(element)
+                .into_any_element(),
+        )
+    }
+}
+
+fn edit_text(text: &mut String, stroke: &Keystroke) -> bool {
+    if stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform {
+        return false;
+    }
+    if stroke.key == "backspace" {
+        return text.pop().is_some();
+    }
+    if let Some(value) = stroke.key_char.as_deref().filter(|value| !value.is_empty()) {
+        text.push_str(value);
+        return true;
+    }
+    false
+}
+
+fn plan_dialog(
+    title: impl Into<String>,
+    approve_label: impl Into<String>,
+    lines: Vec<Line>,
+) -> Dialog {
+    Dialog::Plan {
+        title: title.into(),
+        approve_label: approve_label.into(),
+        lines,
+        warnings: vec![],
+        overwrites: vec![],
+        waiting: false,
+    }
+}
+
+fn progress(title: &str, completed: usize, total: usize, current: Option<String>) -> Dialog {
+    Dialog::Progress {
+        title: title.into(),
+        completed,
+        total,
+        current,
+        cancel_requested: false,
+        waiting: false,
+    }
+}
+
+trait ProgressLabel {
+    fn label(&self) -> String;
+}
+impl ProgressLabel for FsOperation {
+    fn label(&self) -> String {
+        fs_label(self)
+    }
+}
+impl ProgressLabel for String {
+    fn label(&self) -> String {
+        self.clone()
+    }
+}
+impl ProgressLabel for TransferOp {
+    fn label(&self) -> String {
+        transfer_label(self)
+    }
+}
+impl ProgressLabel for ImportOp {
+    fn label(&self) -> String {
+        format!(
+            "IMPORT {} → {}",
+            self.source.display(),
+            self.target.display()
+        )
+    }
+}
+
+fn plan_lines(plan: &OperationPlan) -> Vec<Line> {
+    plan.ops
+        .iter()
+        .map(|op| Line::normal(fs_label(op)))
+        .collect()
+}
+
+fn fs_label(op: &FsOperation) -> String {
+    match op {
+        FsOperation::Create { path, kind } => format!("CREATE {path} ({kind:?})"),
+        FsOperation::Move { from, to, .. } => format!("RENAME {from} → {to}"),
+        FsOperation::Copy { from, to, .. } => format!("COPY {from} → {to}"),
+        FsOperation::Delete { path, .. } => format!("DELETE {path} (to Recycle Bin)"),
+    }
+}
+
+fn transfer_label(op: &TransferOp) -> String {
+    format!(
+        "{} {} → {}",
+        if op.kind == TransferKind::Copy {
+            "COPY"
+        } else {
+            "MOVE"
+        },
+        op.from,
+        op.to
+    )
+}
+
+fn import_label(op: &ImportOp, effect: DropEffect) -> String {
+    format!(
+        "{} {} → {}",
+        effect_label(effect),
+        op.source.display(),
+        op.target.display()
+    )
+}
+
+fn effect_label(effect: DropEffect) -> &'static str {
+    if effect == DropEffect::Copy {
+        "COPY"
+    } else {
+        "MOVE"
+    }
+}
+
+fn report_dialog<O: fmt::Debug + ReportOperation>(title: &str, report: CommitReport<O>) -> Dialog {
+    let failed = report
+        .results
+        .iter()
+        .any(|result| matches!(result.outcome, OpOutcome::Failed { .. }));
+    let lines = report
+        .results
+        .into_iter()
+        .map(|result| {
+            let operation = result.op.report_label();
+            match result.outcome {
+                OpOutcome::Success => Line::normal(format!("✓ {operation}")),
+                OpOutcome::Failed { error, progress } => Line::error(format!(
+                    "× {operation}: {error}{}",
+                    progress.map(|p| format!(" ({p})")).unwrap_or_default()
+                )),
+                OpOutcome::Skipped { reason } => {
+                    Line::warning(format!("· {operation}: skipped ({reason})"))
+                }
+            }
+        })
+        .collect();
+    Dialog::Report {
+        title: title.into(),
+        lines,
+        warning: failed.then(|| "Some operations did not run.".into()),
+    }
+}
+
+trait ReportOperation {
+    fn report_label(&self) -> String;
+}
+impl ReportOperation for FsOperation {
+    fn report_label(&self) -> String {
+        fs_label(self)
+    }
+}
+impl ReportOperation for TransferOp {
+    fn report_label(&self) -> String {
+        transfer_label(self)
+    }
+}
+
+fn import_report(report: CommitReport<ImportOp>, effect: DropEffect) -> Dialog {
+    let failed = report
+        .results
+        .iter()
+        .any(|result| matches!(result.outcome, OpOutcome::Failed { .. }));
+    let lines = report
+        .results
+        .into_iter()
+        .map(|result| {
+            let operation = import_label(&result.op, effect);
+            match result.outcome {
+                OpOutcome::Success => Line::normal(format!("✓ {operation}")),
+                OpOutcome::Failed { error, progress } => Line::error(format!(
+                    "× {operation}: {error}{}",
+                    progress.map(|p| format!(" ({p})")).unwrap_or_default()
+                )),
+                OpOutcome::Skipped { reason } => {
+                    Line::warning(format!("· {operation}: skipped ({reason})"))
+                }
+            }
+        })
+        .collect();
+    Dialog::Report {
+        title: "Import result".into(),
+        lines,
+        warning: failed.then(|| "Some operations did not run.".into()),
+    }
+}
+
+fn lines_report(title: &str, lines: Vec<String>, any_failed: bool, warning: &str) -> Dialog {
+    Dialog::Report {
+        title: title.into(),
+        lines: lines
+            .into_iter()
+            .map(|line| {
+                if line.starts_with("NG") {
+                    Line::error(line)
+                } else {
+                    Line::normal(line)
+                }
+            })
+            .collect(),
+        warning: any_failed.then(|| warning.into()),
+    }
+}
+
+fn validation_label(error: &ValidateError) -> String {
+    format!("{error:?}")
+}
+
+fn render_line(line: &Line) -> gpui::Div {
+    let color = if line.error {
+        0xff8585
+    } else if line.warning {
+        0xffce62
+    } else {
+        0xc6d2dc
+    };
+    div().py_1().text_color(rgb(color)).child(line.text.clone())
+}
+
+fn action_button(
+    label: &str,
+    action: GuiAction,
+    disabled: bool,
+    cx: &mut Context<super::WorkspaceWindow>,
+) -> gpui::Stateful<gpui::Div> {
+    let button = div()
+        .id(label.to_owned())
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(rgb(if disabled { 0x28333c } else { 0x2c4254 }))
+        .child(label.to_owned());
+    if disabled {
+        button
+    } else {
+        button
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(0x39586f)))
+            .on_click(cx.listener(move |window, _, _, cx| window.dialog_action(action.clone(), cx)))
+    }
+}
+
+fn local_close_button(
+    label: &'static str,
+    cx: &mut Context<super::WorkspaceWindow>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(label)
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(rgb(0x2c4254))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0x39586f)))
+        .child(label)
+        .on_click(cx.listener(|window, _, _, cx| {
+            window.dialogs.dialog = None;
+            cx.notify();
+        }))
+}

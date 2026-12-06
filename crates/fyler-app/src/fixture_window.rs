@@ -13,12 +13,13 @@ use fyler_core::{
     EntryId, EntryKind, FsOperation, PaneId, TreePath,
     editor::{Key, KeyInput, Modifiers},
     grammar::format_id_prefix,
+    grid::Grid,
     operation_host::{
         Action, ApprovedRequest, FixtureIdentity, FixtureName, Job, JobState, Observation, Plan,
         Reply, Request, VERSION,
     },
 };
-use fyler_engine_nvim::{NvimConfig, NvimEngine, grid::Grid};
+use fyler_engine_nvim::{NvimConfig, NvimEngine};
 use gpui::{
     App, Application, Bounds, Context, FocusHandle, KeyDownEvent, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, rgb, size,
@@ -143,6 +144,7 @@ impl FixtureWindow {
             return;
         }
         match event {
+            EditorEvent::GridUpdated => self.panes[index].engine.acknowledge_grid_update(),
             EditorEvent::SnapshotUpdated => self.panes[index].engine.acknowledge_snapshot_update(),
             EditorEvent::CmdlineShow(state) => {
                 self.panes[index].command = format!("{}{}", state.prompt, state.content)
@@ -484,7 +486,10 @@ impl Render for FixtureWindow {
             .enumerate()
             .map(|(index, pane)| {
                 let snapshot = pane.engine.snapshot();
-                let grid = pane.engine.grid();
+                let grid = pane
+                    .engine
+                    .grid()
+                    .expect("fixture panes are started with an attached grid");
                 let focused = pane.focus.is_focused(window);
                 let dirty = snapshot.dirty;
                 div()

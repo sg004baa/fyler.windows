@@ -3,12 +3,17 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::grid::RedrawGrid;
+use crate::guard;
+use crate::spawn::{NVIM_ARGS, NvimConfig};
+use crate::translate;
 use arc_swap::ArcSwap;
 use fyler_core::editor::{
     BlockSelectionPoint, BlockSelectionSpan, CmdlineState, Cursor, EditorCommand, EditorEngine,
     EditorEvent, EditorLine, EditorMessage, EditorSnapshot, FoldOp, MessageKind, Mode,
     PopupmenuItem, PopupmenuState, SearchHighlight,
 };
+use fyler_core::grid::Grid;
 use fyler_core::pane::PaneAction;
 use fyler_core::transfer::TransferKind;
 use nvim_rs::compat::tokio::Compat;
@@ -17,11 +22,6 @@ use nvim_rs::{Buffer, Handler, Neovim, UiAttachOptions};
 use rmpv::Value;
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
-
-use crate::grid::Grid;
-use crate::guard;
-use crate::spawn::{NVIM_ARGS, NvimConfig};
-use crate::translate;
 
 type NvimWriter = Compat<ChildStdin>;
 type Nvim = Neovim<NvimWriter>;
@@ -62,8 +62,9 @@ enum EngineCommand {
 /// - snapshotは [`ArcSwap`] で原子的に差し替える(GUIはロックなしで読む)
 pub struct NvimEngine {
     snapshot: Arc<ArcSwap<EditorSnapshot>>,
-    grid: Arc<ArcSwap<Grid>>,
+    grid: Option<Arc<ArcSwap<Grid>>>,
     snapshot_notice: Arc<AtomicBool>,
+    grid_notice: Arc<AtomicBool>,
     cmd_tx: mpsc::UnboundedSender<EngineCommand>,
 }
 
@@ -78,16 +79,20 @@ impl EditorEngine for NvimEngine {
         self.snapshot.load_full()
     }
 
+    fn grid(&self) -> Option<Arc<Grid>> {
+        self.grid.as_ref().map(|grid| grid.load_full())
+    }
+
     fn acknowledge_snapshot_update(&self) {
         self.snapshot_notice.store(false, Ordering::Release);
+    }
+
+    fn acknowledge_grid_update(&self) {
+        self.grid_notice.store(false, Ordering::Release);
     }
 }
 
 impl NvimEngine {
-    pub fn grid(&self) -> Arc<Grid> {
-        self.grid.load_full()
-    }
-
     pub async fn start_with_grid(
         config: NvimConfig,
         columns: i64,
@@ -269,26 +274,30 @@ impl NvimEngine {
         let mut lines_arc = lines_to_arc(&lines);
         let status = query_status(&nvim).await?;
         let mut revision = 1;
+        let initial_changedtick = status.changedtick;
         let initial_snapshot = build_snapshot(revision, &lines_arc, status, None);
         let shared_snapshot = Arc::new(ArcSwap::from_pointee(initial_snapshot));
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let task_snapshot = Arc::clone(&shared_snapshot);
-        let grid = Arc::new(ArcSwap::from_pointee(Grid::default()));
-        let task_grid = Arc::clone(&grid);
+        let grid = grid_size.map(|_| Arc::new(ArcSwap::from_pointee(Grid::default())));
+        let task_grid = grid.clone();
+        let grid_notice = Arc::new(AtomicBool::new(false));
+        let task_grid_notice = Arc::clone(&grid_notice);
         let snapshot_notice = Arc::new(AtomicBool::new(false));
         let task_snapshot_notice = Arc::clone(&snapshot_notice);
 
         tokio::spawn(async move {
-            let mut pending_grid = grid_size.map(|_| Grid::default());
+            let mut pending_grid = grid_size.map(|_| RedrawGrid::default());
             let mut cmdline_state = None;
             let mut snapshot_pending = false;
+            let mut commit_pending = false;
             // ミラーが反映済みのbuffer changedtick。全再同期(get_lines)が
             // 処理中に進んだ後続編集を先取りした場合、キューに残った古い
             // buf_lines_eventを二重適用しないためのゲート(0 = 未確定)。
             let mut mirror_tick: u64 = 0;
-            let mut commit_pending = false;
+            let mut raw_changedtick = initial_changedtick;
             let crash_reason = loop {
                 tokio::select! {
                     child_status = child.wait() => {
@@ -354,6 +363,9 @@ impl NvimEngine {
 
                         match notification.name.as_str() {
                             "nvim_buf_lines_event" => {
+                                if let Some(tick) = notification.args.get(1).and_then(Value::as_u64) {
+                                    raw_changedtick = tick;
+                                }
                                 match apply_lines_notification(
                                     &notification.args,
                                     &mut lines,
@@ -389,15 +401,25 @@ impl NvimEngine {
                                 }
                                 snapshot_pending = true;
                             }
+                            "changedtick_event" | "nvim_buf_changedtick_event" => {
+                                if let Some(tick) = notification.args.get(1).and_then(Value::as_u64) {
+                                    raw_changedtick = tick;
+                                }
+                            }
                             "nvim_buf_detach_event" => {
                                 break "fyler buffer was detached from Neovim".to_owned();
                             }
                             "redraw" => {
-                                if let Some(frame) = pending_grid.as_mut()
-                                    .and_then(|grid| grid.apply(&notification.args))
+                                if let Some(task_grid) = &task_grid
+                                    && let Some(pending_grid) = pending_grid.as_mut()
                                 {
-                                    task_grid.store(Arc::new(frame));
-                                    send_snapshot_notice(&event_tx, &task_snapshot_notice);
+                                    pending_grid.changedtick = Some(raw_changedtick);
+                                    if let Some(frame) = pending_grid.apply(&notification.args) {
+                                        task_grid.store(Arc::new(frame));
+                                        if !task_grid_notice.swap(true, Ordering::AcqRel) {
+                                            let _ = event_tx.send(EditorEvent::GridUpdated);
+                                        }
+                                    }
                                 }
                                 // cmdline系イベントが来たら検索パターンが変わりうるので
                                 // snapshotを再発行する(incsearchプレビュー追従)。
@@ -882,6 +904,7 @@ impl NvimEngine {
             snapshot: shared_snapshot,
             grid,
             snapshot_notice,
+            grid_notice,
             cmd_tx,
         });
         Ok((engine, event_rx))
@@ -895,6 +918,15 @@ async fn handle_command(
     command: EngineCommand,
 ) -> anyhow::Result<()> {
     match command {
+        EngineCommand::Editor(EditorCommand::ResizeGrid { columns, rows }) => {
+            anyhow::ensure!(
+                (12..=512).contains(&columns) && (4..=256).contains(&rows),
+                "unsupported Neovim grid size"
+            );
+            nvim.ui_try_resize(i64::from(columns), i64::from(rows))
+                .await
+                .map_err(|error| anyhow::anyhow!("Grid resize RPC failed: {error}"))?;
+        }
         EngineCommand::Editor(EditorCommand::ConfigureBindings(bindings)) => {
             guard::install_guards(nvim, buffer, channel_id, &bindings).await?;
         }

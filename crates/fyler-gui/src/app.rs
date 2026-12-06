@@ -858,6 +858,7 @@ impl FylerApp {
                             pane.engine.acknowledge_snapshot_update();
                         }
                     }
+                    EditorEvent::GridUpdated => {}
                     EditorEvent::ActivateLine { .. } => {}
                     EditorEvent::OpenConfigRequested | EditorEvent::ReloadConfigRequested => {}
                     EditorEvent::WindowCloseRequested => self.viewport_close_requested = true,
@@ -1579,10 +1580,18 @@ impl eframe::App for FylerApp {
         let fatal_error = self.fatal_error.clone();
 
         let dragging_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-        let native_drop_position = self
+        let native_request = self
             .native_drop
+            .as_mut()
+            .and_then(|drop| drop.take_request());
+        let native_drop_position = native_request
             .as_ref()
-            .and_then(|drop| drop.client_position())
+            .map(|request| request.position)
+            .or_else(|| {
+                self.native_drop
+                    .as_ref()
+                    .and_then(|drop| drop.client_position())
+            })
             .map(|(x, y)| {
                 let scale = ui.ctx().pixels_per_point();
                 egui::pos2(x as f32 / scale, y as f32 / scale)
@@ -1753,11 +1762,7 @@ impl eframe::App for FylerApp {
         for key in icon::take_requests(ui.ctx()) {
             let _ = self.action_tx.send(GuiAction::ShellIconRequest(key));
         }
-        if let Some(request) = self
-            .native_drop
-            .as_mut()
-            .and_then(|drop| drop.take_request())
-        {
+        if let Some(request) = native_request {
             let target = native_drop_position.and_then(|position| {
                 drag_collect
                     .rects

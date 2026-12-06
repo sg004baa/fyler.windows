@@ -1704,6 +1704,7 @@ name = "fyler-app"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "async-channel",
  "embed-manifest",
  "fyler-core",
  "fyler-engine-nvim",
@@ -1713,6 +1714,7 @@ dependencies = [
  "gpui",
  "gpui_windows",
  "nucleo-matcher",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tempfile",

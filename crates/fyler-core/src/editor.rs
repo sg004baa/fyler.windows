@@ -24,17 +24,30 @@ pub trait EditorEngine: Send + Sync {
     /// 現在のスナップショットを返す(ロックフリーで常に即座に返ること)。
     fn snapshot(&self) -> Arc<EditorSnapshot>;
 
+    /// Return the current immutable rendering grid when the editor has one.
+    fn grid(&self) -> Option<Arc<crate::grid::Grid>> {
+        None
+    }
+
     /// SnapshotUpdated通知の消費をエンジンへ伝える。
     ///
     /// エンジンは未消費の通知がある間、追加のSnapshotUpdatedを送らずにcoalesceしてよい。
     /// 表示側はSnapshotUpdatedを処理したら(次のsnapshot()読み出し前に)これを呼ぶ。
     /// 既定実装はno-op(coalesceしないエンジン/テストダブル用)。
     fn acknowledge_snapshot_update(&self) {}
+
+    /// GridUpdated notification acknowledgement.
+    fn acknowledge_grid_update(&self) {}
 }
 
 /// エンジンへ送るコマンド(DESIGN.mdの `EditorCommand` そのまま)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorCommand {
+    /// Resize an attached renderer's grid.
+    ResizeGrid {
+        columns: u16,
+        rows: u16,
+    },
     /// 通常のキー入力。
     Key(KeyInput),
     /// IME確定文字列・日本語入力。`Key` だけではWindows IME・デッドキーに
@@ -422,6 +435,8 @@ pub enum FoldOp {
 pub enum EditorEvent {
     /// スナップショットが更新された(GUIは再描画すればよい)。
     SnapshotUpdated,
+    /// The immutable renderer grid was published.
+    GridUpdated,
     /// ユーザーが指定行のエントリを開くよう要求した。`line` は0始まり。
     ///
     /// 行テキストの解釈と、ファイル・ディレクトリごとの動作選択はapp層が行う。

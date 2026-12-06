@@ -1,0 +1,419 @@
+//! GPUI host for the production workspace on Windows MSVC.
+
+mod dialogs;
+mod workspace;
+
+use std::{
+    rc::Rc,
+    sync::{Arc, Mutex, mpsc},
+    thread,
+};
+
+use anyhow::{Context as _, bail};
+use fyler_core::{EditorEvent, StartupWindow, WindowGeometry, window::NativeFileDrop};
+use fyler_gui::app::{GuiAction, GuiEvent, GuiOptions};
+use gpui::{
+    App, Application, Bounds, Context, KeyDownEvent, Point, Render, Window, WindowBounds,
+    WindowOptions, div, point, prelude::*, px, size,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use self::{dialogs::Dialogs, workspace::Workspace};
+
+const INITIAL_WIDTH: f32 = 1_120.0;
+const INITIAL_HEIGHT: f32 = 760.0;
+
+enum BridgeMessage {
+    Gui(GuiEvent),
+    Wake,
+}
+
+pub struct WorkspaceWindow {
+    workspace: Workspace,
+    dialogs: Dialogs,
+    action_tx: mpsc::Sender<GuiAction>,
+    window_geometry: Arc<Mutex<Option<WindowGeometry>>>,
+    native_drop: Option<Box<dyn NativeFileDrop>>,
+    close_approved: bool,
+    close_after_discard: bool,
+    close_after_save_pending: bool,
+}
+
+impl WorkspaceWindow {
+    fn send(&self, action: GuiAction) {
+        let _ = self.action_tx.send(action);
+    }
+
+    fn has_modal(&self) -> bool {
+        self.dialogs.is_open()
+    }
+
+    fn dialog_action(&mut self, action: GuiAction, cx: &mut Context<Self>) {
+        self.dialogs.on_action(&action);
+        self.send(action);
+        cx.notify();
+    }
+
+    fn receive(&mut self, event: GuiEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let GuiEvent::Editor { event, .. } = &event {
+            match event {
+                EditorEvent::WindowCloseRequested => {
+                    self.request_close(window, cx);
+                    return;
+                }
+                EditorEvent::WindowMaximizeRequested if !self.has_modal() => {
+                    window.zoom_window();
+                    return;
+                }
+                EditorEvent::WindowMinimizeRequested if !self.has_modal() => {
+                    window.minimize_window();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        match event {
+            GuiEvent::NativeDropFinished { id, success } => {
+                if let Some(target) = &mut self.native_drop {
+                    target.finish(id, success);
+                }
+                cx.notify();
+            }
+            GuiEvent::CloseAfterDiscard => {
+                self.dialogs.event(GuiEvent::CloseAfterDiscard);
+                self.close_after_discard = true;
+                self.close_now(window, cx);
+            }
+            GuiEvent::CloseAfterSave => {
+                self.dialogs.event(GuiEvent::CloseAfterSave);
+                if !self.workspace.is_dirty() {
+                    self.close_now(window, cx);
+                } else if !self.close_after_save_pending {
+                    self.close_after_save_pending = true;
+                    let view = cx.entity().downgrade();
+                    window
+                        .spawn(cx, async move |cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_secs(2))
+                                .await;
+                            let _ = cx.update(|window, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.close_after_save_pending = false;
+                                    if this.workspace.is_dirty() || this.has_modal() {
+                                        this.workspace.event(
+                                            GuiEvent::FatalError(
+                                                "Window kept open because there are unsaved edits."
+                                                    .to_owned(),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.close_now(window, cx);
+                                    }
+                                })
+                            });
+                        })
+                        .detach();
+                }
+            }
+            GuiEvent::CopyPath(path) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(path));
+            }
+            event => match self.dialogs.event(event) {
+                Some(event) => self.workspace.event(event, window, cx),
+                None => cx.notify(),
+            },
+        }
+    }
+
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_modal() {
+            return;
+        }
+        if self.workspace.is_dirty() {
+            self.dialogs.ask_close(
+                self.workspace
+                    .active()
+                    .expect("a dirty workspace has an active pane"),
+                self.workspace.can_save_dirty(),
+            );
+            cx.notify();
+            return;
+        }
+        self.close_now(window, cx);
+    }
+    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.close_approved && (self.close_after_discard || !self.workspace.is_dirty()) {
+            self.record_geometry(window);
+            self.native_drop.take();
+            return true;
+        }
+        if self.has_modal() {
+            return false;
+        }
+        if self.workspace.is_dirty() {
+            self.dialogs.ask_close(
+                self.workspace
+                    .active()
+                    .expect("a dirty workspace has an active pane"),
+                self.workspace.can_save_dirty(),
+            );
+            cx.notify();
+            return false;
+        }
+        self.record_geometry(window);
+        self.native_drop.take();
+        true
+    }
+
+    fn close_now(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.close_approved = true;
+        self.record_geometry(window);
+        self.native_drop.take();
+        cx.quit();
+    }
+
+    fn handle_native_wake(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let request = self
+            .native_drop
+            .as_mut()
+            .and_then(|target| target.take_request());
+        let Some(request) = request else {
+            cx.notify();
+            return;
+        };
+        let scale = window.scale_factor();
+        let target = if self.has_modal() {
+            None
+        } else {
+            self.workspace.target(Point {
+                x: px(request.position.0 as f32 / scale),
+                y: px(request.position.1 as f32 / scale),
+            })
+        };
+        if let Some((pane_id, line)) = target {
+            if self
+                .action_tx
+                .send(GuiAction::FilesDropped {
+                    pane_id,
+                    line,
+                    paths: request.paths,
+                    effect: request.effect,
+                    native_id: Some(request.id),
+                })
+                .is_err()
+            {
+                self.finish_native_drop(request.id, false);
+            }
+        } else {
+            self.finish_native_drop(request.id, false);
+        }
+        cx.notify();
+    }
+
+    fn finish_native_drop(&mut self, id: u64, success: bool) {
+        if let Some(target) = &mut self.native_drop {
+            target.finish(id, success);
+        }
+    }
+
+    fn record_geometry(&self, window: &Window) {
+        let bounds = window.bounds();
+        let Some(geometry) = WindowGeometry::new(
+            bounds.size.width.into(),
+            bounds.size.height.into(),
+            bounds.origin.x.into(),
+            bounds.origin.y.into(),
+            window.is_maximized(),
+            window.scale_factor(),
+        ) else {
+            return;
+        };
+        if let Ok(mut stored) = self.window_geometry.lock() {
+            *stored = Some(geometry);
+        }
+    }
+}
+
+impl Render for WorkspaceWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.record_geometry(window);
+        let workspace = self.workspace.render(window, cx);
+        let dialog = self.dialogs.render(cx);
+        div()
+            .size_full()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if !this.has_modal() {
+                    return;
+                }
+                if let Some(action) = this.dialogs.key(&event.keystroke) {
+                    this.dialog_action(action, cx);
+                } else {
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
+            .child(workspace)
+            .children(dialog)
+    }
+}
+
+/// Start the GPUI production workspace and bridge its GUI events without polling.
+pub(super) fn run(
+    event_rx: mpsc::Receiver<GuiEvent>,
+    action_tx: mpsc::Sender<GuiAction>,
+    gui_options: GuiOptions,
+    event_dequeued: Arc<dyn Fn() + Send + Sync>,
+    initial_window: Option<StartupWindow>,
+    window_geometry: Arc<Mutex<Option<WindowGeometry>>>,
+) -> anyhow::Result<()> {
+    let (bridge_tx, bridge_rx) = async_channel::unbounded::<BridgeMessage>();
+    let forwarding_tx = bridge_tx.clone();
+    thread::Builder::new()
+        .name("fyler-gpui-events".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            while let Ok(event) = event_rx.recv() {
+                event_dequeued();
+                if forwarding_tx
+                    .send_blocking(BridgeMessage::Gui(event))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .context("Failed to start GPUI event forwarding")?;
+
+    let startup_error = Arc::new(Mutex::new(None::<anyhow::Error>));
+    let startup_error_for_run = Arc::clone(&startup_error);
+    let app = Application::with_platform(Rc::new(gpui_windows::WindowsPlatform::new(false)?));
+    app.run(move |cx: &mut App| {
+        let initial_bounds = initial_window.map_or_else(
+            || Bounds::centered(None, size(px(INITIAL_WIDTH), px(INITIAL_HEIGHT)), cx),
+            |startup| {
+                let geometry = startup.geometry;
+                let restore_size = size(px(geometry.inner_width), px(geometry.inner_height));
+                let origin = if startup.apply_position {
+                    point(px(geometry.outer_x), px(geometry.outer_y))
+                } else {
+                    Bounds::centered(None, restore_size, cx).origin
+                };
+                Bounds::new(origin, restore_size)
+            },
+        );
+        let bounds = initial_window.map_or(WindowBounds::Windowed(initial_bounds), |startup| {
+            if startup.geometry.maximized {
+                WindowBounds::Maximized(initial_bounds)
+            } else {
+                WindowBounds::Windowed(initial_bounds)
+            }
+        });
+        let options = WindowOptions {
+            window_bounds: Some(bounds),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("fyler".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let event_rx = bridge_rx.clone();
+        let action_tx = action_tx.clone();
+        let window_geometry = Arc::clone(&window_geometry);
+        let startup_error_for_window = Arc::clone(&startup_error_for_run);
+        let wake_tx = bridge_tx.clone();
+        let opened = cx.open_window(options, move |window, cx| {
+            let native_drop = match HasWindowHandle::window_handle(window) {
+                Ok(handle) => match handle.as_raw() {
+                    RawWindowHandle::Win32(handle) => {
+                        let wake = wake_tx.clone();
+                        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                            let _ = wake.try_send(BridgeMessage::Wake);
+                        });
+                        match fyler_fsops::drop_target::replace(handle.hwnd.get(), repaint) {
+                            Ok(target) => Some(target),
+                            Err(error) => {
+                                if let Ok(mut startup_error) = startup_error_for_window.lock() {
+                                    *startup_error =
+                                        Some(error.context("Install native file drop target"));
+                                }
+                                cx.quit();
+                                None
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Ok(mut startup_error) = startup_error_for_window.lock() {
+                            *startup_error = Some(anyhow::anyhow!(
+                                "GPUI did not provide a Win32 window handle"
+                            ));
+                        }
+                        cx.quit();
+                        None
+                    }
+                },
+                Err(error) => {
+                    if let Ok(mut startup_error) = startup_error_for_window.lock() {
+                        *startup_error = Some(error.into());
+                    }
+                    cx.quit();
+                    None
+                }
+            };
+            let view = cx.new(|cx| WorkspaceWindow {
+                workspace: Workspace::new(gui_options, cx),
+                dialogs: Dialogs::new(),
+                action_tx,
+                window_geometry,
+                native_drop,
+                close_approved: false,
+                close_after_discard: false,
+                close_after_save_pending: false,
+            });
+            let close = view.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                close
+                    .update(cx, |this, cx| this.should_close(window, cx))
+                    .unwrap_or(true)
+            });
+            let bridge_view = view.downgrade();
+            window
+                .spawn(cx, async move |cx| {
+                    while let Ok(message) = event_rx.recv().await {
+                        let result = cx.update(|window, cx| {
+                            bridge_view.update(cx, |this, view_cx| match message {
+                                BridgeMessage::Gui(event) => this.receive(event, window, view_cx),
+                                BridgeMessage::Wake => this.handle_native_wake(window, view_cx),
+                            })
+                        });
+                        if !matches!(result, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            view
+        });
+        if let Err(error) = opened {
+            if let Ok(mut startup_error) = startup_error_for_run.lock() {
+                *startup_error = Some(error.context("Failed to open GPUI workspace window"));
+            }
+            cx.quit();
+        }
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+    match startup_error.lock() {
+        Ok(mut error) => match error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        },
+        Err(_) => bail!("GPUI startup error state is poisoned"),
+    }
+}

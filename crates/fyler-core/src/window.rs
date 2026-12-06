@@ -117,6 +117,7 @@ pub struct StartupWindow {
 /// A real-file drop that is still pending in the Windows Shell.
 pub struct NativeDropRequest {
     pub id: u64,
+    pub position: (i32, i32),
     pub paths: Vec<std::path::PathBuf>,
     pub effect: crate::transfer::DropEffect,
 }

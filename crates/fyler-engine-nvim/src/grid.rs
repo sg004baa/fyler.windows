@@ -1,51 +1,29 @@
 //! Single-grid Neovim redraw state, published only at a flush.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
+use fyler_core::grid::{Grid, GridCell, GridColors};
 use rmpv::Value;
 
-#[derive(Clone)]
-pub struct GridCell {
-    pub text: Arc<str>,
-    pub highlight: u64,
-}
+#[derive(Default)]
+pub(crate) struct RedrawGrid(Grid);
 
-impl Default for GridCell {
-    fn default() -> Self {
-        Self {
-            text: Arc::from(" "),
-            highlight: 0,
-        }
+impl std::ops::Deref for RedrawGrid {
+    type Target = Grid;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct GridColors {
-    pub foreground: Option<u32>,
-    pub background: Option<u32>,
-    pub reverse: bool,
-}
-
-#[derive(Clone, Default)]
-pub struct Grid {
-    pub rows: Vec<Vec<GridCell>>,
-    pub cursor: (usize, usize),
-    pub frame: u64,
-    colors: HashMap<u64, GridColors>,
-    defaults: GridColors,
-}
-
-impl Grid {
-    pub fn colors(&self, highlight: u64) -> GridColors {
-        let colors = self.colors.get(&highlight).copied().unwrap_or_default();
-        GridColors {
-            foreground: colors.foreground.or(self.defaults.foreground),
-            background: colors.background.or(self.defaults.background),
-            reverse: colors.reverse,
-        }
+impl std::ops::DerefMut for RedrawGrid {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
+}
 
-    pub(crate) fn apply(&mut self, redraw: &[Value]) -> Option<Self> {
+impl RedrawGrid {
+    pub(crate) fn apply(&mut self, redraw: &[Value]) -> Option<Grid> {
         let mut frame = None;
         for event in redraw {
             let Some([name, batches @ ..]) = event.as_array().map(Vec::as_slice) else {
@@ -65,10 +43,29 @@ impl Grid {
 
     fn update(&mut self, event: &str, args: &[Value]) {
         match (event, args) {
+            ("win_viewport", [_grid, _win, top, bottom, _curline, _curcol, line_count, ..]) => {
+                let (Some(top), Some(bottom), Some(line_count)) =
+                    (top.as_u64(), bottom.as_u64(), line_count.as_u64())
+                else {
+                    return;
+                };
+                let (Ok(top), Ok(bottom), Ok(line_count)) = (
+                    usize::try_from(top),
+                    usize::try_from(bottom),
+                    usize::try_from(line_count),
+                ) else {
+                    return;
+                };
+                // Neovim may include the row after EOF in w_botline.
+                if top <= bottom && top <= line_count && bottom <= line_count.saturating_add(1) {
+                    self.visible_lines = Some(top..bottom.min(line_count));
+                }
+            }
             ("grid_resize", [grid, width, height]) if index(grid) == 1 => {
                 let (width, height) = (index(width), index(height));
                 if width <= 512 && height <= 256 {
                     self.rows.resize_with(height, Vec::new);
+                    self.wrapped_rows.resize(height, false);
                     for row in &mut self.rows {
                         row.resize(width, GridCell::default());
                     }
@@ -78,6 +75,7 @@ impl Grid {
                 for row in &mut self.rows {
                     row.fill(GridCell::default());
                 }
+                self.wrapped_rows.fill(false);
             }
             ("grid_cursor_goto", [grid, row, col]) if index(grid) == 1 => {
                 self.cursor = (index(row), index(col));
@@ -101,7 +99,11 @@ impl Grid {
                 }
             }
             ("grid_line", [grid, row, col, cells, ..]) if index(grid) == 1 => {
-                let Some(row) = self.rows.get_mut(index(row)) else {
+                let row_index = index(row);
+                if let Some(wrapped) = self.wrapped_rows.get_mut(row_index) {
+                    *wrapped = args.get(4).and_then(Value::as_bool).unwrap_or(false);
+                }
+                let Some(row) = self.rows.get_mut(row_index) else {
                     return;
                 };
                 let mut target = row.iter_mut().skip(index(col));
@@ -129,9 +131,15 @@ impl Grid {
                 let vertical = index(top).min(self.rows.len())..index(bottom).min(self.rows.len());
                 let horizontal = index(left).min(first.len())..index(right).min(first.len());
                 let before = self.rows.clone();
+                let before_wrapped = self.wrapped_rows.clone();
                 for y in vertical.clone() {
+                    let sy = y as i64 + rows.as_i64().unwrap_or(0).clamp(-256, 256);
+                    self.wrapped_rows[y] = if vertical.contains(&(sy as usize)) {
+                        before_wrapped[sy as usize]
+                    } else {
+                        false
+                    };
                     for x in horizontal.clone() {
-                        let sy = y as i64 + rows.as_i64().unwrap_or(0).clamp(-256, 256);
                         let sx = x as i64 + cols.as_i64().unwrap_or(0).clamp(-512, 512);
                         self.rows[y][x] = if vertical.contains(&(sy as usize))
                             && horizontal.contains(&(sx as usize))
@@ -169,7 +177,7 @@ mod tests {
 
     #[test]
     fn publishes_only_flushed_cells_and_scrolls_the_covered_region() {
-        let mut grid = Grid::default();
+        let mut grid = RedrawGrid::default();
         assert!(
             grid.apply(&[
                 redraw("grid_resize", vec![1.into(), 3.into(), 2.into()]),
@@ -209,5 +217,86 @@ mod tests {
         assert_eq!(after.rows[0][1].text.as_ref(), "A");
         assert_eq!(after.rows[1][1].text.as_ref(), " ");
         assert_eq!(after.frame, before.frame + 1);
+    }
+
+    #[test]
+    fn parses_viewport_independent_of_grid_and_bounds_it_to_line_count() {
+        let mut grid = RedrawGrid::default();
+        let frame = grid
+            .apply(&[
+                redraw(
+                    "win_viewport",
+                    vec![
+                        1.into(),
+                        1.into(),
+                        93.into(),
+                        100.into(),
+                        99.into(),
+                        0.into(),
+                        100.into(),
+                    ],
+                ),
+                redraw("grid_resize", vec![1.into(), 30.into(), 8.into()]),
+                redraw("flush", vec![]),
+            ])
+            .unwrap();
+        assert_eq!(frame.visible_lines, Some(93..100));
+
+        grid.update(
+            "win_viewport",
+            &[
+                1.into(),
+                1.into(),
+                0.into(),
+                2.into(),
+                0.into(),
+                0.into(),
+                1.into(),
+            ],
+        );
+        assert_eq!(grid.visible_lines, Some(0..1));
+    }
+
+    #[test]
+    fn tracks_wrapped_rows_through_scroll_and_clear() {
+        let mut grid = RedrawGrid::default();
+        grid.apply(&[
+            redraw("grid_resize", vec![1.into(), 2.into(), 2.into()]),
+            redraw(
+                "grid_line",
+                vec![
+                    1.into(),
+                    0.into(),
+                    0.into(),
+                    Value::Array(vec![]),
+                    true.into(),
+                ],
+            ),
+            redraw("flush", vec![]),
+        ]);
+        assert_eq!(grid.wrapped_rows, vec![true, false]);
+
+        grid.apply(&[
+            redraw(
+                "grid_scroll",
+                vec![
+                    1.into(),
+                    0.into(),
+                    2.into(),
+                    0.into(),
+                    2.into(),
+                    (-1).into(),
+                    0.into(),
+                ],
+            ),
+            redraw("flush", vec![]),
+        ]);
+        assert_eq!(grid.wrapped_rows, vec![false, true]);
+
+        grid.apply(&[
+            redraw("grid_clear", vec![1.into()]),
+            redraw("flush", vec![]),
+        ]);
+        assert_eq!(grid.wrapped_rows, vec![false, false]);
     }
 }

@@ -101,7 +101,7 @@ async fn commit_lock_checks_the_live_revision_and_leaves_the_other_pane_editable
     for (engine, expected) in [(&files, "b.txt"), (&scratch, "scratchx")] {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let grid = engine.grid();
+                let grid = engine.grid().expect("grid attached");
                 if grid.frame > 0
                     && grid.rows[0]
                         .iter()
@@ -117,6 +117,27 @@ async fn commit_lock_checks_the_live_revision_and_leaves_the_other_pane_editable
         .await
         .with_context(|| format!("visible grid did not show {expected}"))?;
     }
+    files.acknowledge_grid_update();
+    let files_snapshot = files.snapshot();
+    let scratch_snapshot = scratch.snapshot();
+    files.send(EditorCommand::ResizeGrid {
+        columns: 24,
+        rows: 6,
+    })?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::GridUpdated)
+    })
+    .await?;
+    files.acknowledge_grid_update();
+    let files_grid = files.grid().expect("grid attached");
+    assert_eq!(files_grid.rows.len(), 6);
+    assert!(files_grid.rows.iter().all(|row| row.len() == 24));
+    assert_eq!(scratch.grid().expect("grid attached").rows.len(), 8);
+    assert_eq!(files.snapshot().lines[0].text, files_snapshot.lines[0].text);
+    assert_eq!(
+        scratch.snapshot().lines[0].text,
+        scratch_snapshot.lines[0].text
+    );
     files.send(EditorCommand::SetModifiable(true))?;
     Ok(())
 }
@@ -2525,5 +2546,57 @@ async fn reconcile_redraw_does_not_pollute_undo_history() -> anyhow::Result<()> 
     })
     .await?;
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn headless_grid_reports_scrolled_visible_line_range() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let config = NvimConfig::new(nvim_exe, std::env::current_dir()?);
+    let (engine, _events) = NvimEngine::start_with_grid(config, 30, 8).await?;
+    engine.set_initial_lines(vec![EditorLine::new("/001 one-entry.txt")])?;
+    wait_for_lines(&engine, |lines| {
+        lines.len() == 1 && lines[0].text.as_ref() == "/001 one-entry.txt"
+    })
+    .await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let tick = engine.snapshot().changedtick;
+            if engine.grid().is_some_and(|grid| {
+                grid.changedtick == Some(tick) && grid.visible_lines == Some(0..1)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("headless grid did not map the single entry at EOF")?;
+    engine.set_initial_lines(
+        (0..100)
+            .map(|line| EditorLine::new(format!("/{line:03} entry")))
+            .collect(),
+    )?;
+    wait_for_lines(&engine, |lines| lines.len() == 100).await?;
+    engine.send(key_command(Key::Char('G')))?;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if engine.grid().is_some_and(|grid| {
+                grid.visible_lines
+                    .as_ref()
+                    .is_some_and(|range| range.start > 0 && range.end == 100)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("headless grid did not report the scrolled viewport")?;
     Ok(())
 }

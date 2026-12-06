@@ -1,16 +1,19 @@
-//! Windows OLE receiver for real files, with an asynchronous approval and result.
+//! Windows OLE receiver for managed real-file transfers.
 
 use std::cell::RefCell;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use anyhow::Context;
 use fyler_core::transfer::DropEffect;
 use fyler_core::window::{NativeDropRequest, NativeFileDrop};
-use windows::Win32::Foundation::{E_ABORT, HWND, POINT, POINTL, S_OK};
+use windows::Win32::Foundation::{E_ABORT, HANDLE, HWND, POINT, POINTL, S_OK, WAIT_FAILED};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
-    DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+    CoWaitForMultipleHandles, DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0,
+    TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Ole::{
@@ -18,7 +21,12 @@ use windows::Win32::System::Ole::{
     OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
 };
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
 use windows::Win32::UI::Shell::IDataObjectAsyncCapability;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+    PeekMessageW, QS_ALLINPUT, WM_QUIT,
+};
 use windows::core::{Interface, Ref, implement, w};
 
 use crate::clipboard::{decode_hdrop, win};
@@ -31,7 +39,23 @@ struct State {
     offered: DROPEFFECT,
     position: Option<(i32, i32)>,
     ready: Option<NativeDropRequest>,
-    pending: Option<Pending>,
+    receipt: Option<(u64, Option<bool>)>,
+    closed: bool,
+}
+
+struct Inbox {
+    state: Mutex<State>,
+    wake: OwnedHandle,
+}
+
+impl Inbox {
+    fn event(&self) -> HANDLE {
+        HANDLE(self.wake.as_raw_handle())
+    }
+
+    fn signal(&self) {
+        let _ = unsafe { SetEvent(self.event()) };
+    }
 }
 
 struct Pending {
@@ -42,14 +66,15 @@ struct Pending {
 }
 
 struct Registration {
-    hwnd: HWND,
-    state: Rc<RefCell<State>>,
+    inbox: Arc<Inbox>,
+    unregistered: mpsc::Receiver<()>,
 }
 
 #[implement(IDropTarget)]
 struct Target {
     hwnd: HWND,
-    state: Rc<RefCell<State>>,
+    inbox: Arc<Inbox>,
+    asynchronous: Rc<RefCell<Option<Pending>>>,
     repaint: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -57,40 +82,170 @@ pub fn attach(
     hwnd: isize,
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) -> anyhow::Result<Box<dyn NativeFileDrop>> {
+    register(hwnd, repaint, false)
+}
+
+/// Replaces GPUI's existing OLE target with the managed file-drop target.
+///
+/// Call this on the window's owner STA after GPUI registers its target and
+/// retain the returned registration until before the HWND is destroyed.
+pub fn replace(
+    hwnd: isize,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) -> anyhow::Result<Box<dyn NativeFileDrop>> {
+    register(hwnd, repaint, true)
+}
+
+fn register(
+    hwnd: isize,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+    replace_existing: bool,
+) -> anyhow::Result<Box<dyn NativeFileDrop>> {
+    if replace_existing {
+        unsafe { RevokeDragDrop(HWND(hwnd as *mut _)) }
+            .context("Revoke GPUI's native drop target")?;
+    }
+    let wake =
+        unsafe { CreateEventW(None, false, false, None) }.context("Create OLE wake event")?;
+    let inbox = Arc::new(Inbox {
+        state: Mutex::new(State::default()),
+        wake: unsafe { OwnedHandle::from_raw_handle(wake.0) },
+    });
+    let (started_tx, started_rx) = mpsc::sync_channel(1);
+    let (stopped_tx, stopped_rx) = mpsc::sync_channel(1);
+    let worker = Arc::clone(&inbox);
+    std::thread::Builder::new()
+        .name("fyler-drop-sta".into())
+        .spawn(move || {
+            let result = run_receiver(hwnd, worker, repaint, &started_tx, &stopped_tx);
+            if let Err(error) = result {
+                let _ = started_tx.send(Err(error));
+            }
+        })
+        .context("Start OLE receiver apartment")?;
+    started_rx
+        .recv()
+        .context("OLE receiver exited at startup")??;
+    Ok(Box::new(Registration {
+        inbox,
+        unregistered: stopped_rx,
+    }))
+}
+
+struct Ole;
+
+impl Drop for Ole {
+    fn drop(&mut self) {
+        unsafe { OleUninitialize() };
+    }
+}
+
+fn run_receiver(
+    hwnd: isize,
+    inbox: Arc<Inbox>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+    started: &mpsc::SyncSender<anyhow::Result<()>>,
+    stopped: &mpsc::SyncSender<()>,
+) -> anyhow::Result<()> {
+    unsafe { OleInitialize(None) }.context("Initialize OLE receiver apartment")?;
+    let _ole = Ole;
     let hwnd = HWND(hwnd as *mut _);
-    let state = Rc::new(RefCell::new(State::default()));
-    unsafe { OleInitialize(None) }.context("Initialize OLE file drop")?;
+    let asynchronous = Rc::new(RefCell::new(None));
     let target: IDropTarget = Target {
         hwnd,
-        state: Rc::clone(&state),
+        inbox: Arc::clone(&inbox),
+        asynchronous: Rc::clone(&asynchronous),
         repaint,
     }
     .into();
-    if let Err(error) = unsafe { RegisterDragDrop(hwnd, &target) } {
-        unsafe { OleUninitialize() };
-        return Err(error).context("Register the native drop target");
+    unsafe { RegisterDragDrop(hwnd, &target) }.context("Register the native drop target")?;
+    if started.send(Ok(())).is_ok() {
+        receiver_loop(&inbox, &asynchronous);
     }
-    Ok(Box::new(Registration { hwnd, state }))
+    let _ = unsafe { RevokeDragDrop(hwnd) };
+    let pending = asynchronous.borrow_mut().take();
+    if let Some(pending) = pending {
+        report(pending, false);
+    }
+    let _ = stopped.send(());
+    Ok(())
+}
+
+fn receiver_loop(inbox: &Inbox, asynchronous: &RefCell<Option<Pending>>) {
+    let handles = [inbox.event()];
+    let mut message = MSG::default();
+    loop {
+        let (closed, receipt) = {
+            let mut state = inbox.state.lock().unwrap();
+            let receipt = state
+                .receipt
+                .and_then(|(id, result)| result.map(|result| (id, result)));
+            if receipt.is_some() {
+                state.receipt = None;
+            }
+            (state.closed, receipt)
+        };
+        if let Some((id, success)) = receipt {
+            let pending = asynchronous.borrow_mut().take();
+            if let Some(pending) = pending {
+                debug_assert_eq!(id, pending.id);
+                report(pending, success);
+            }
+        }
+        if closed {
+            return;
+        }
+        if unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        } == WAIT_FAILED
+        {
+            return;
+        }
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if message.message == WM_QUIT {
+                return;
+            }
+            unsafe { DispatchMessageW(&message) };
+        }
+    }
+}
+
+fn wait_for_copy(inbox: &Inbox, id: u64) -> windows::core::Result<bool> {
+    loop {
+        {
+            let mut state = inbox.state.lock().unwrap();
+            if let Some((receipt, Some(success))) = state.receipt {
+                debug_assert_eq!(receipt, id);
+                state.receipt = None;
+                return Ok(success);
+            }
+            if state.closed {
+                return Ok(false);
+            }
+        }
+        // This is the receiver STA, not the GPUI thread. Its COM wait can
+        // dispatch incoming calls while GPUI runs the approval and job UI.
+        unsafe { CoWaitForMultipleHandles(0, INFINITE, &[inbox.event()]) }?;
+    }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let _ = unsafe { RevokeDragDrop(self.hwnd) };
-        let pending = self.state.borrow_mut().pending.take();
-        if let Some(pending) = pending {
-            report(pending, false);
-        }
-        unsafe { OleUninitialize() };
+        self.inbox.state.lock().unwrap().closed = true;
+        self.inbox.signal();
+        // A foreign data object's callback can stall its apartment. Never
+        // let it indefinitely block the window's shutdown.
+        let _ = self.unregistered.recv_timeout(Duration::from_millis(100));
     }
 }
 
 impl NativeFileDrop for Registration {
     fn client_position(&self) -> Option<(i32, i32)> {
-        self.state.borrow().position
+        self.inbox.state.lock().unwrap().position
     }
 
     fn take_request(&mut self) -> Option<NativeDropRequest> {
-        let mut state = self.state.borrow_mut();
+        let mut state = self.inbox.state.lock().unwrap();
         let request = state.ready.take();
         if request.is_some() {
             state.position = None;
@@ -99,22 +254,15 @@ impl NativeFileDrop for Registration {
     }
 
     fn finish(&mut self, id: u64, success: bool) {
-        let pending = {
-            let mut state = self.state.borrow_mut();
-            if state
-                .pending
-                .as_ref()
-                .is_none_or(|pending| pending.id != id)
-            {
-                return;
-            }
-            state.ready = None;
-            state.position = None;
-            state.pending.take()
-        };
-        if let Some(pending) = pending {
-            report(pending, success);
+        let mut state = self.inbox.state.lock().unwrap();
+        if state.receipt != Some((id, None)) {
+            return;
         }
+        state.ready = None;
+        state.position = None;
+        state.receipt = Some((id, Some(success)));
+        drop(state);
+        self.inbox.signal();
     }
 }
 
@@ -129,18 +277,29 @@ impl IDropTarget_Impl for Target_Impl {
         let Some(effect) = (unsafe { effect.as_mut() }) else {
             return Ok(());
         };
-        if self.state.borrow().pending.is_some() {
+        {
+            let state = self.inbox.state.lock().unwrap();
+            if state.closed || state.receipt.is_some() {
+                *effect = DROPEFFECT_NONE;
+                return Ok(());
+            }
+        }
+        let offered = data.as_ref().map_or(DROPEFFECT_NONE, |object| {
+            if unsafe { object.QueryGetData(&format(CF_HDROP)) }.is_err() {
+                DROPEFFECT_NONE
+            } else if async_mode(object).is_some() {
+                *effect
+            } else {
+                synchronous_offer(*effect)
+            }
+        });
+        let choice = negotiate(offered, keys);
+        let position = choice.and_then(|_| client_position(self.hwnd, position));
+        let mut state = self.inbox.state.lock().unwrap();
+        if state.closed || state.receipt.is_some() {
             *effect = DROPEFFECT_NONE;
             return Ok(());
         }
-        let supported = data.as_ref().is_some_and(|object| {
-            let files = unsafe { object.QueryGetData(&format(CF_HDROP)) }.is_ok();
-            files && async_mode(object).is_some()
-        });
-        let offered = if supported { *effect } else { DROPEFFECT_NONE };
-        let choice = negotiate(offered, keys);
-        let position = choice.and_then(|_| client_position(self.hwnd, position));
-        let mut state = self.state.borrow_mut();
         state.offered = offered;
         state.position = position;
         drop(state);
@@ -155,8 +314,12 @@ impl IDropTarget_Impl for Target_Impl {
         position: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let mut state = self.state.borrow_mut();
-        let choice = negotiate(state.offered, keys);
+        let mut state = self.inbox.state.lock().unwrap();
+        let choice = if state.closed || state.receipt.is_some() {
+            None
+        } else {
+            negotiate(state.offered, keys)
+        };
         if state.ready.is_none() {
             state.position = choice.and_then(|_| client_position(self.hwnd, position));
         }
@@ -169,7 +332,7 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
-        let mut state = self.state.borrow_mut();
+        let mut state = self.inbox.state.lock().unwrap();
         state.offered = DROPEFFECT_NONE;
         if state.ready.is_none() {
             state.position = None;
@@ -190,10 +353,12 @@ impl IDropTarget_Impl for Target_Impl {
             return Ok(());
         };
         let offered = {
-            let mut state = self.state.borrow_mut();
-            if state.ready.is_none() {
-                state.position = None;
+            let mut state = self.inbox.state.lock().unwrap();
+            if state.closed || state.receipt.is_some() {
+                *effect = DROPEFFECT_NONE;
+                return Ok(());
             }
+            state.position = None;
             std::mem::replace(&mut state.offered, DROPEFFECT_NONE)
         };
         *effect = DROPEFFECT_NONE;
@@ -207,34 +372,56 @@ impl IDropTarget_Impl for Target_Impl {
         let Some(object) = data.as_ref() else {
             return Ok(());
         };
-        let Some(asynchronous) = async_mode(object) else {
+        let asynchronous = async_mode(object);
+        if asynchronous.is_none() && choice != DropEffect::Copy {
             return Ok(());
-        };
+        }
         let Ok(paths) = files(object) else {
             return Ok(());
         };
-        let busy = self.state.borrow().pending.is_some();
-        if busy || unsafe { asynchronous.StartOperation(None) }.is_err() {
-            return Ok(());
+        let id = {
+            let mut state = self.inbox.state.lock().unwrap();
+            if state.closed || state.receipt.is_some() {
+                return Ok(());
+            }
+            state.id = state.id.wrapping_add(1);
+            state.receipt = Some((state.id, None));
+            state.id
+        };
+        let is_async = asynchronous.is_some();
+        if let Some(asynchronous) = asynchronous {
+            if unsafe { asynchronous.StartOperation(None) }.is_err() {
+                self.inbox.state.lock().unwrap().receipt = None;
+                return Ok(());
+            }
+            *self.asynchronous.borrow_mut() = Some(Pending {
+                id,
+                object: object.clone(),
+                asynchronous,
+                effect: choice,
+            });
         }
-        let mut state = self.state.borrow_mut();
-        state.id = state.id.wrapping_add(1);
-        let id = state.id;
-        state.position = Some(position);
-        state.ready = Some(NativeDropRequest {
-            id,
-            paths,
-            effect: choice,
-        });
-        state.pending = Some(Pending {
-            id,
-            object: object.clone(),
-            asynchronous,
-            effect: choice,
-        });
-        // For an optimized MOVE, the target will move the originals after approval.
-        // Returning MOVE here could prompt a conventional source-side deletion.
-        if choice == DropEffect::Copy {
+        {
+            let mut state = self.inbox.state.lock().unwrap();
+            if state.closed {
+                return Ok(());
+            }
+            state.position = Some(position);
+            state.ready = Some(NativeDropRequest {
+                id,
+                position,
+                paths,
+                effect: choice,
+            });
+        }
+        (self.repaint)();
+        if is_async {
+            // An optimized MOVE is carried out by the Host. Returning MOVE
+            // here could ask a conventional source to delete the originals.
+            if choice == DropEffect::Copy {
+                *effect = DROPEFFECT_COPY;
+            }
+        } else if wait_for_copy(&self.inbox, id)? {
             *effect = DROPEFFECT_COPY;
         }
         Ok(())
@@ -257,6 +444,9 @@ fn async_mode(object: &IDataObject) -> Option<IDataObjectAsyncCapability> {
         .ok()?
         .as_bool()
         .then_some(asynchronous)
+}
+fn synchronous_offer(offered: DROPEFFECT) -> DROPEFFECT {
+    DROPEFFECT(offered.0 & DROPEFFECT_COPY.0)
 }
 
 fn negotiate(offered: DROPEFFECT, keys: MODIFIERKEYS_FLAGS) -> Option<DropEffect> {
@@ -419,5 +609,42 @@ mod tests {
             negotiate(DROPEFFECT_COPY | DROPEFFECT_MOVE, MK_SHIFT | MK_CONTROL),
             None
         );
+    }
+
+    #[test]
+    fn synchronous_drop_only_negotiates_copy() {
+        let offered = synchronous_offer(DROPEFFECT_COPY | DROPEFFECT_MOVE);
+        assert_eq!(negotiate(offered, MK_CONTROL), Some(DropEffect::Copy));
+        assert_eq!(negotiate(offered, MK_SHIFT), None);
+        assert_eq!(negotiate(offered, MK_SHIFT | MK_CONTROL), None);
+        assert_eq!(
+            negotiate(synchronous_offer(DROPEFFECT_MOVE), MK_CONTROL),
+            None
+        );
+    }
+
+    #[test]
+    fn synchronous_receipt_survives_receiver_shutdown() {
+        for (receipt, expected_copy) in [(Some(true), true), (Some(false), false), (None, false)] {
+            let wake = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+            let inbox = Arc::new(Inbox {
+                state: Mutex::new(State {
+                    receipt: Some((1, None)),
+                    ..State::default()
+                }),
+                wake: unsafe { OwnedHandle::from_raw_handle(wake.0) },
+            });
+            let (unregistered, stopped) = mpsc::channel();
+            unregistered.send(()).unwrap();
+            let mut registration = Registration {
+                inbox: Arc::clone(&inbox),
+                unregistered: stopped,
+            };
+            if let Some(success) = receipt {
+                registration.finish(1, success);
+            }
+            drop(registration);
+            assert_eq!(wait_for_copy(&inbox, 1).unwrap(), expected_copy);
+        }
     }
 }

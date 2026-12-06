@@ -14,6 +14,7 @@ pub mod feedback;
 pub mod fileinfo;
 pub mod gitstatus;
 pub mod grammar;
+pub mod grid;
 pub mod id;
 pub mod keymap;
 pub mod operation_host;

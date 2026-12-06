@@ -32,6 +32,8 @@ mod transfer_approval;
 mod transfer_flow;
 mod undo_format;
 mod undo_journal;
+#[cfg(all(windows, target_env = "msvc"))]
+mod workspace_window;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
