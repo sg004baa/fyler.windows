@@ -66,10 +66,31 @@ pub(super) fn record(
     (result, error)
 }
 
-fn observe(path: &Path) -> Option<(FileIdentity, Fingerprint)> {
+#[derive(PartialEq, Eq)]
+struct Snapshot {
+    identity: FileIdentity,
+    fingerprint: Fingerprint,
+    #[cfg(windows)]
+    file_attributes: u32,
+}
+
+fn observe(path: &Path) -> Option<Snapshot> {
     let id = capture_identity(path).ok()?;
-    let attributes = capture_fingerprint(path).ok()?;
-    (capture_identity(path).ok()? == id).then_some((id, attributes))
+    let fingerprint = capture_fingerprint(path).ok()?;
+    #[cfg(windows)]
+    let file_attributes = {
+        use std::os::windows::fs::MetadataExt;
+
+        fs::symlink_metadata(fyler_fsops::long_path::to_fs(path))
+            .ok()?
+            .file_attributes()
+    };
+    (capture_identity(path).ok()? == id).then_some(Snapshot {
+        identity: id,
+        fingerprint,
+        #[cfg(windows)]
+        file_attributes,
+    })
 }
 
 fn append(record: &Record<'_>) -> anyhow::Result<()> {
