@@ -904,7 +904,8 @@ impl FylerApp {
                     EditorEvent::OpenAsAdmin { .. } => {}
                     EditorEvent::CreateShortcut { .. } => {}
                     EditorEvent::ExtractArchive { .. } => {}
-                    EditorEvent::CommitRequested { .. } => {}
+                    EditorEvent::CommitRequested { .. }
+                    | EditorEvent::ShellDeleteRequested { .. } => {}
                     EditorEvent::UndoRequested
                     | EditorEvent::RecoverEditsRequested
                     | EditorEvent::SaveAndCloseRequested => {}

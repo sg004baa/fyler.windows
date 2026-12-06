@@ -39,7 +39,8 @@ pub fn show_properties(paths: &[PathBuf]) -> anyhow::Result<()> {
     let _apartment = Apartment::new()?;
     if let [path] = paths {
         let wide = wide_path(path);
-        // The path stays alive through the call.
+        let existing = property_dialogs();
+        // SHObjectProperties may return while its dialog is running on another thread.
         anyhow::ensure!(
             unsafe {
                 SHObjectProperties(None, SHOP_FILEPATH, PCWSTR(wide.as_ptr()), PCWSTR::null())
@@ -48,6 +49,7 @@ pub fn show_properties(paths: &[PathBuf]) -> anyhow::Result<()> {
             "Windows could not show properties for {}",
             path.display()
         );
+        wait_for_property_dialog(&existing)?;
         return Ok(());
     }
 
@@ -60,6 +62,81 @@ pub fn show_properties(paths: &[PathBuf]) -> anyhow::Result<()> {
     let items = unsafe { SHCreateShellItemArrayFromIDLists(&pointers) }?;
     let data: IDataObject = unsafe { items.BindToHandler(None, &BHID_DataObject) }?;
     unsafe { SHMultiFileProperties(&data, 0) }?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn property_dialogs() -> Vec<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+    use windows::core::BOOL;
+
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClassNameW, GetWindowThreadProcessId, IsWindowVisible,
+        };
+
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let mut class = [0u16; 16];
+        let len = unsafe { GetClassNameW(hwnd, &mut class) };
+        if pid == unsafe { windows::Win32::System::Threading::GetCurrentProcessId() }
+            && unsafe { IsWindowVisible(hwnd).as_bool() }
+            && len == 6
+            && class[..6]
+                .iter()
+                .copied()
+                .eq(b"#32770".iter().copied().map(u16::from))
+        {
+            unsafe { &mut *(data.0 as *mut Vec<HWND>) }.push(hwnd);
+        }
+        BOOL(1)
+    }
+
+    let mut windows = Vec::new();
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut windows as *mut _ as isize)) };
+    windows
+}
+
+#[cfg(windows)]
+fn wait_for_property_dialog(existing: &[windows::Win32::Foundation::HWND]) -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let appeared = loop {
+        if let Some(dialog) = property_dialogs()
+            .into_iter()
+            .find(|hwnd| !existing.contains(hwnd))
+        {
+            break dialog;
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "Windows did not display the properties dialog"
+        );
+        pump_window_messages()?;
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    while property_dialogs().contains(&appeared) {
+        pump_window_messages()?;
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    fn pump_window_messages() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
+        };
+        let mut message = MSG::default();
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() } {
+            anyhow::ensure!(message.message != WM_QUIT, "Windows closed the Shell host");
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        Ok(())
+    }
+
     Ok(())
 }
 

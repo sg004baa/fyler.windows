@@ -449,6 +449,12 @@ pub enum EditorEvent {
     OpenWith {
         line: usize,
     },
+    /// Delete selected filesystem rows after validating the saved snapshot generation.
+    ShellDeleteRequested {
+        first: usize,
+        last: usize,
+        changedtick: u64,
+    },
     Properties {
         first: usize,
         last: usize,

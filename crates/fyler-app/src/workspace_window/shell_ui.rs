@@ -20,6 +20,7 @@ struct OpenMenu {
     pane_id: PaneId,
     request: u64,
     selection: ShellSelection,
+    changedtick: u64,
     line: usize,
     point: Point<Pixels>,
     entries: Option<Vec<ShellMenuEntry>>,
@@ -36,6 +37,7 @@ impl ShellUi {
         &mut self,
         pane_id: PaneId,
         selection: ShellSelection,
+        changedtick: u64,
         line: usize,
         point: Point<Pixels>,
     ) -> GuiAction {
@@ -48,6 +50,7 @@ impl ShellUi {
             pane_id,
             request,
             selection,
+            changedtick,
             line,
             point,
             entries: None,
@@ -79,6 +82,7 @@ impl ShellUi {
             pane_id: open.pane_id,
             request: open.request,
             selection: open.selection,
+            changedtick: open.changedtick,
             line: open.line,
         };
         let mut panel = div()
@@ -94,7 +98,7 @@ impl ShellUi {
             .border_1()
             .border_color(rgb(0x405365));
 
-        let local = local_items(identity.selection);
+        let local = local_items(identity.selection, identity.changedtick);
         let no_local_items = local.is_empty();
         for (index, item) in local.into_iter().enumerate() {
             panel = panel.child(menu_button(
@@ -159,10 +163,11 @@ struct MenuIdentity {
     pane_id: PaneId,
     request: u64,
     selection: ShellSelection,
+    changedtick: u64,
     line: usize,
 }
 
-fn local_items(selection: ShellSelection) -> Vec<LocalItem> {
+fn local_items(selection: ShellSelection, changedtick: u64) -> Vec<LocalItem> {
     let mut items = Vec::new();
     match selection {
         ShellSelection::Rows { first, last } => {
@@ -176,6 +181,14 @@ fn local_items(selection: ShellSelection) -> Vec<LocalItem> {
                     action: MenuAction::Editor(EditorEvent::OpenWith { line: first }),
                 });
             }
+            items.push(LocalItem {
+                label: "Delete…",
+                action: MenuAction::Editor(EditorEvent::ShellDeleteRequested {
+                    first,
+                    last,
+                    changedtick,
+                }),
+            });
             items.push(LocalItem {
                 label: "Properties",
                 action: MenuAction::Editor(EditorEvent::Properties { first, last }),
@@ -214,6 +227,7 @@ fn local_items(selection: ShellSelection) -> Vec<LocalItem> {
 fn is_local_standard_verb(verb: &str, selection: ShellSelection) -> bool {
     let verb = verb.trim().to_ascii_lowercase();
     verb == "properties"
+        || verb == "delete"
         || (matches!(selection, ShellSelection::Rows { first, last } if first == last)
             && matches!(verb.as_str(), "openas" | "open-with" | "openwith"))
         || (matches!(selection, ShellSelection::Background) && verb == "paste")
@@ -247,10 +261,27 @@ fn menu_button(
                     line: identity.line,
                     item,
                 },
-                MenuAction::Editor(event) => GuiAction::Editor {
-                    pane_id: identity.pane_id,
-                    event,
-                },
+                MenuAction::Editor(event) => {
+                    let row_action = matches!(
+                        event,
+                        EditorEvent::Properties { .. }
+                            | EditorEvent::OpenWith { .. }
+                            | EditorEvent::ShellDeleteRequested { .. }
+                    );
+                    if row_action
+                        && !window
+                            .workspace
+                            .shell_selection_is_current(identity.pane_id, identity.changedtick)
+                    {
+                        window.workspace.close_context();
+                        cx.notify();
+                        return;
+                    }
+                    GuiAction::Editor {
+                        pane_id: identity.pane_id,
+                        event,
+                    }
+                }
                 MenuAction::Shell(index) => GuiAction::TreeShellInvoke {
                     pane_id: identity.pane_id,
                     selection: identity.selection,

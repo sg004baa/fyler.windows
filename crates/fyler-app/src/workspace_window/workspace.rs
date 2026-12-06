@@ -10,7 +10,7 @@ use std::{
 
 use fyler_core::{
     EditorCommand, EditorEngine, EditorEvent, PaneId, PaneLayout,
-    editor::{Key, KeyInput, Modifiers},
+    editor::{EditorSnapshot, Key, KeyInput, Modifiers},
     pane::SplitDirection,
     shell_menu::ShellSelection,
 };
@@ -62,6 +62,18 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    pub(super) fn shell_selection_is_current(&mut self, pane_id: PaneId, changedtick: u64) -> bool {
+        let Some(pane) = self.panes.get_mut(&pane_id) else {
+            return false;
+        };
+        let snapshot = pane.engine.snapshot();
+        if !snapshot.dirty && snapshot.changedtick == changedtick {
+            return true;
+        }
+        pane.message = Some("Shell action refused: pane changed or has unsaved edits.".into());
+        false
+    }
+
     pub(super) fn new(options: GuiOptions, _cx: &mut Context<super::WorkspaceWindow>) -> Self {
         Self {
             panes: BTreeMap::new(),
@@ -219,6 +231,14 @@ impl Workspace {
     }
 
     pub(super) fn target(&self, point: Point<Pixels>) -> Option<(PaneId, Option<usize>)> {
+        self.target_with_snapshot(point)
+            .map(|(pane, line, _)| (pane, line))
+    }
+
+    fn target_with_snapshot(
+        &self,
+        point: Point<Pixels>,
+    ) -> Option<(PaneId, Option<usize>, Arc<EditorSnapshot>)> {
         self.panes.keys().find_map(|id| {
             let painted = *self.bounds.borrow().get(id)?;
             let bounds = painted.bounds;
@@ -236,7 +256,7 @@ impl Workspace {
             }
             let row = ((point.y - bounds.top()) / px(ROW_HEIGHT)) as usize;
             let line = (row < painted.row_count).then(|| painted.first_line + row);
-            Some((*id, line))
+            Some((*id, line, snapshot))
         })
     }
 
@@ -482,11 +502,20 @@ impl Workspace {
                     if this.has_modal() {
                         return;
                     }
-                    let Some((pane, line)) = this.workspace.target(event.position) else {
+                    let Some((pane, line, snapshot)) =
+                        this.workspace.target_with_snapshot(event.position)
+                    else {
                         return;
                     };
+                    if snapshot.dirty {
+                        if let Some(pane_state) = this.workspace.panes.get_mut(&pane) {
+                            pane_state.message =
+                                Some("Shell menu unavailable while pane has unsaved edits.".into());
+                        }
+                        cx.notify();
+                        return;
+                    }
                     let selection = if let Some(line) = line {
-                        let snapshot = this.workspace.panes.get(&pane).unwrap().engine.snapshot();
                         let end = snapshot.cursor.line;
                         if let Some(start) = snapshot.visual_start.map(|start| start.line)
                             && (start.min(end)..=start.max(end)).contains(&line)
@@ -508,6 +537,7 @@ impl Workspace {
                     let query = this.workspace.shell_ui.open(
                         pane,
                         selection,
+                        snapshot.changedtick,
                         line.unwrap_or_default(),
                         event.position,
                     );

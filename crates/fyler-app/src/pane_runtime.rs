@@ -2121,6 +2121,73 @@ pub(super) fn run() -> anyhow::Result<()> {
                             }
                         }
                     }
+                    AppEvent::Editor(pane_id, EditorEvent::ShellDeleteRequested { first, last, changedtick }) => {
+                        let Some(pane) = panes.get(&pane_id) else {
+                            continue;
+                        };
+                        let snapshot = pane.engine.snapshot();
+                        let busy = shell_dialogs.contains(&pane_id)
+                            || dialog_owner.is_some()
+                            || apply_owner.is_some()
+                            || loader_owner.is_some()
+                            || transfer.is_awaiting()
+                            || transfer.is_running()
+                            || import.is_awaiting()
+                            || import.is_running()
+                            || extract.is_awaiting()
+                            || extract.is_running()
+                            || drag_out.is_busy()
+                            || !save_before_close.is_empty();
+                        let result = (|| -> anyhow::Result<Vec<fyler_core::editor::EditorLine>> {
+                            anyhow::ensure!(!busy, "Another operation is in progress");
+                            anyhow::ensure!(snapshot.changedtick == changedtick, "The tree changed after the delete menu opened");
+                            anyhow::ensure!(
+                                !snapshot.dirty
+                                    && !pane.crashed
+                                    && !pane.save_controller.is_offline()
+                                    && pane.save_controller.is_idle(),
+                                "Shell delete requires a clean, online, idle pane"
+                            );
+                            let saved_lines = pane.save_controller.visible_lines();
+                            anyhow::ensure!(
+                                saved_lines.iter().map(|line| &line.text)
+                                    .eq(snapshot.lines.iter().map(|line| &line.text)),
+                                "The displayed tree no longer matches its saved entries"
+                            );
+                            anyhow::ensure!(
+                                valid_saved_line_range(first, last, saved_lines.len()),
+                                "The selected tree rows are no longer available"
+                            );
+                            let mut roots = Vec::with_capacity(last - first + 1);
+                            for line in first..=last {
+                                let (path, _) = pane.save_controller
+                                    .resolve_line(&saved_lines, line)
+                                    .ok_or_else(|| anyhow::anyhow!("Select saved entries for shell delete"))?;
+                                roots.push(path);
+                            }
+                            let targets = roots.iter()
+                                .map(|path| path.to_fs_path(&pane.root))
+                                .collect::<Vec<_>>();
+                            anyhow::ensure!(
+                                !panes.values().any(|other| other.id != pane_id
+                                    && other.engine.snapshot().dirty
+                                    && targets.iter().any(|path| shell_paths_related(path, &other.root))),
+                                "Save or discard edits in the related pane before deleting"
+                            );
+                            Ok(delete_saved_roots(&saved_lines, &pane.save_controller, &roots))
+                        })();
+                        match result {
+                            Ok(lines) => pending_events.push_front(AppEvent::Editor(
+                                pane_id,
+                                EditorEvent::CommitRequested { changedtick, lines: lines.into() },
+                            )),
+                            Err(error) => {
+                                if send_gui_message(&gui_event_tx, pane_id, MessageKind::Info, format!("{error:#}")).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     AppEvent::Editor(pane_id, event) => {
                         let Some(session) = panes.get_mut(&pane_id) else {
                             continue;
@@ -6222,6 +6289,34 @@ fn start_folder_scan(
     }
 }
 
+/// True when a displayed path is one of the selected roots or beneath one.
+fn delete_path_selected(path: &TreePath, roots: &[TreePath]) -> bool {
+    roots
+        .iter()
+        .any(|root| root == path || root.is_strict_ancestor_of(path))
+}
+
+fn delete_saved_roots(
+    lines: &[fyler_core::editor::EditorLine],
+    save_controller: &SaveController,
+    roots: &[TreePath],
+) -> Vec<fyler_core::editor::EditorLine> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(line, _)| {
+            !save_controller
+                .resolve_line(lines, *line)
+                .is_some_and(|(path, _)| delete_path_selected(&path, roots))
+        })
+        .map(|(_, line)| line.clone())
+        .collect()
+}
+
+fn valid_saved_line_range(first: usize, last: usize, line_count: usize) -> bool {
+    first <= last && last < line_count
+}
+
 fn shell_paths_related(path: &Path, root: &Path) -> bool {
     path.ancestors()
         .any(|ancestor| root_paths_equal(ancestor, root))
@@ -8388,5 +8483,26 @@ mod tests {
         assert!(job.is_none());
         assert!(cancel.load(Ordering::Relaxed));
         assert!(computed_dir_sizes.is_empty());
+    }
+    #[test]
+    fn shell_delete_selects_only_root_and_descendants() {
+        let roots = [TreePath::parse("dir")];
+        assert!(delete_path_selected(&TreePath::parse("dir"), &roots));
+        assert!(delete_path_selected(
+            &TreePath::parse("dir/child.txt"),
+            &roots
+        ));
+        assert!(!delete_path_selected(
+            &TreePath::parse("directory/other.txt"),
+            &roots
+        ));
+        assert!(!delete_path_selected(&TreePath::parse("other.txt"), &roots));
+    }
+
+    #[test]
+    fn shell_delete_line_range_rejects_eof_and_reversed_ranges() {
+        assert!(valid_saved_line_range(0, 2, 3));
+        assert!(!valid_saved_line_range(0, 3, 3));
+        assert!(!valid_saved_line_range(2, 1, 3));
     }
 }
