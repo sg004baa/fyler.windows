@@ -46,12 +46,19 @@ pub enum PickerAction {
     Open,
 }
 
-/// app側検索workerが返す、GUI表示に必要な情報だけを持つpicker結果。
+/// app側検索workerが返す、GUI表示と選択に必要な情報を持つpicker候補。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerTarget {
+    pub root: Arc<Path>,
+    pub path: TreePath,
+    pub kind: fyler_core::tree::EntryKind,
+    pub identity: fyler_core::undo::FileIdentity,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerHit {
-    pub path: TreePath,
     pub display: String,
-    pub kind: fyler_core::tree::EntryKind,
+    pub target: PickerTarget,
 }
 
 /// ツリー行クリックの種別(app層へ伝える語彙。エンジン非依存)。
@@ -107,7 +114,7 @@ pub enum GuiAction {
     LoaderCancel,
     PickerSelect {
         pane_id: PaneId,
-        path: TreePath,
+        target: PickerTarget,
         action: PickerAction,
     },
     PickerQuery {
@@ -2748,7 +2755,7 @@ fn apply_picker_keys(
     let candidate = results.get(*selected)?;
     Some(Some(GuiAction::PickerSelect {
         pane_id,
-        path: candidate.path.clone(),
+        target: candidate.target.clone(),
         action,
     }))
 }
@@ -2863,7 +2870,7 @@ fn draw_file_picker(
             .max_height(360.0)
             .show(ui, |ui| {
                 for (position, candidate) in results.iter().enumerate() {
-                    let suffix = if candidate.kind == fyler_core::tree::EntryKind::Dir {
+                    let suffix = if candidate.target.kind == fyler_core::tree::EntryKind::Dir {
                         "/"
                     } else {
                         ""
@@ -4245,8 +4252,12 @@ mod tests {
 
     fn candidate(path: &str, kind: fyler_core::tree::EntryKind) -> PickerHit {
         PickerHit {
-            path: TreePath::parse(path),
-            kind,
+            target: PickerTarget {
+                root: Arc::from(Path::new("root")),
+                path: TreePath::parse(path),
+                kind,
+                identity: fyler_core::undo::FileIdentity { volume: 1, file: 2 },
+            },
             display: path.to_owned(),
         }
     }
@@ -6008,7 +6019,7 @@ mod tests {
             ),
             Some(Some(GuiAction::PickerSelect {
                 pane_id: pane,
-                path: TreePath::parse("first"),
+                target: results[0].target.clone(),
                 action: PickerAction::Jump,
             }))
         );
@@ -6024,7 +6035,7 @@ mod tests {
             ),
             Some(Some(GuiAction::PickerSelect {
                 pane_id: pane,
-                path: TreePath::parse("first"),
+                target: results[0].target.clone(),
                 action: PickerAction::Open,
             }))
         );

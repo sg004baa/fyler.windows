@@ -1011,11 +1011,11 @@ pub(super) fn run() -> anyhow::Result<()> {
                     GuiAction::LoaderCancel => AppEvent::LoaderCancel,
                     GuiAction::PickerSelect {
                         pane_id,
-                        path,
+                        target,
                         action,
                     } => AppEvent::PickerSelect {
                         pane_id,
-                        path,
+                        target,
                         action,
                     },
                     GuiAction::PickerQuery {
@@ -1154,6 +1154,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                 catalogs.register_pane(*pane_id, pane.root.clone());
             }
             let mut active_picker: Option<ActivePicker> = None;
+            let mut picker_selection_pending = false;
             let mut dialog_owner = None;
             let mut feedback_open = false;
             let mut apply_owner = None;
@@ -1291,7 +1292,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                 if pending_eject.as_ref().is_some_and(|(owner, _)| dialog_owner != Some(*owner)) {
                     pending_eject = None;
                 }
-                let removal_busy = preflight.pending || eject_preparing || eject_running
+                let removal_busy = preflight.pending || extract.is_preparing() || eject_preparing || eject_running
                     || pending_eject.is_some() || apply_owner.is_some() || dialog_owner.is_some()
                     || loader_owner.is_some() || feedback_open || active_picker.is_some()
                     || transfer.is_awaiting() || transfer.is_running()
@@ -2012,7 +2013,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             continue;
                         }
                         let result = result.and_then(|plan| {
-                            if preflight.pending || !plan.matches(&panes) || apply_owner.is_some()
+                            if preflight.pending || extract.is_preparing() || !plan.matches(&panes) || apply_owner.is_some()
                                 || dialog_owner.is_some() || loader_owner.is_some() || transfer.is_running() || import.is_running()
                                 || extract.is_running() || drag_out.is_busy()
                             {
@@ -2241,6 +2242,19 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 }
                             }
                             EditorEvent::OpenFilePicker => {
+                                if picker_selection_pending {
+                                    if send_gui_message(
+                                        &gui_event_tx,
+                                        pane_id,
+                                        MessageKind::Info,
+                                        "Wait for the current search selection check to finish.",
+                                    )
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                    continue;
+                                }
                                 let opened = match handle_open_file_picker(
                                     pane_id,
                                     &session.save_controller,
@@ -2687,10 +2701,24 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     &session.save_controller,
                                     &snapshot.lines,
                                     &session.root,
+                                    snapshot.changedtick,
                                     line,
                                     pane_state,
                                     apply_owner.is_some()
                                         || dialog_owner.is_some()
+                                        || loader_owner.is_some()
+                                        || preflight.pending
+                                        || pending_eject.is_some()
+                                        || active_picker.is_some()
+                                        || picker_selection_pending
+                                        || feedback_open
+                                        || !pending_recovery.is_empty()
+                                        || save_host_recovery.is_some()
+                                        || !save_before_close.is_empty()
+                                        || waiting_eject.is_some()
+                                        || eject_preparing
+                                        || eject_running
+                                        || pending_shortcut.is_some()
                                         || transfer.is_awaiting()
                                         || transfer.is_running()
                                         || import.is_awaiting()
@@ -2699,6 +2727,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                         || extract.is_running()
                                         || drag_out.is_busy(),
                                     &mut extract,
+                                    &event_tx,
                                     &gui_event_tx,
                                 )
                                 .is_err()
@@ -3749,75 +3778,195 @@ pub(super) fn run() -> anyhow::Result<()> {
                     },
                     AppEvent::PickerSelect {
                         pane_id,
-                        path,
+                        target,
                         action,
                     } => {
-                        if active_picker.as_ref().is_some_and(|picker| picker.pane_id == pane_id) {
+                        if picker_selection_pending {
+                            continue;
+                        }
+                        let Some(picker) = active_picker.as_ref() else {
+                            continue;
+                        };
+                        if picker.pane_id != pane_id || picker.root.as_path() != target.root.as_ref() {
+                            continue;
+                        }
+                        let Some(session) = panes.get(&pane_id) else {
+                            continue;
+                        };
+                        if session.root != target.root.as_ref() {
                             active_picker = None;
                             picker_search.invalidate_pending();
+                            continue;
                         }
+                        let Some(picker) = active_picker.take() else {
+                            continue;
+                        };
+                        picker_search.invalidate_pending();
+                        picker_selection_pending = true;
+                        let root = target.root.clone();
+                        let relative = target.path.to_string();
+                        let expected_kind = target.kind;
+                        let include_hidden = picker.include_hidden;
+                        let worker_events = event_tx.clone();
+                        let completion_target = target.clone();
+                        let spawn = thread::Builder::new()
+                            .name("fyler-picker-selection-check".to_owned())
+                            .spawn(move || {
+                                let result = fyler_fsops::catalog::current_candidate_identity(
+                                    &root,
+                                    &relative,
+                                    expected_kind,
+                                    include_hidden,
+                                );
+                                let _ = worker_events.send(AppEvent::PickerSelectionChecked {
+                                    pane_id,
+                                    target: completion_target,
+                                    action,
+                                    result: Ok(result),
+                                });
+                            });
+                        if let Err(error) = spawn
+                            && event_tx
+                                .send(AppEvent::PickerSelectionChecked {
+                                    pane_id,
+                                    target,
+                                    action,
+                                    result: Err(format!(
+                                        "Failed to start selection check worker: {error}"
+                                    )),
+                                })
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    AppEvent::PickerSelectionChecked {
+                        pane_id,
+                        target,
+                        action,
+                        result,
+                    } => {
+                        if !picker_selection_pending {
+                            continue;
+                        }
+                        picker_selection_pending = false;
                         let Some(session) = panes.get_mut(&pane_id) else {
                             continue;
                         };
-                        if action == PickerAction::Jump
-                            && session.save_controller.baseline().get_by_path(&path).is_none()
-                            && let Some(dir) = super::next_picker_reveal_directory(
-                                session.save_controller.baseline(),
-                                &path,
-                            )
+                        if session.root != target.root.as_ref()
+                            || session.crashed
+                            || session.save_controller.is_offline()
                         {
-                            if let Some(message) = picker_reveal_start_rejection(
-                                session.engine.snapshot().dirty,
-                                loader_owner.is_some()
-                                    || dialog_owner.is_some()
-                                    || apply_owner.is_some()
-                                    || transfer.is_awaiting()
-                                    || transfer.is_running()
-                                    || import.is_awaiting() || extract.is_awaiting()
-                                    || import.is_running() || extract.is_running()
-                                    || drag_out.is_busy(),
-                                session.crashed,
-                                session.save_controller.is_idle(),
-                            ) {
+                            if send_gui_message(
+                                &gui_event_tx,
+                                pane_id,
+                                MessageKind::Warn,
+                                "Search selection was rejected because the pane or folder changed.",
+                            )
+                            .is_err()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                        match result {
+                            Err(error) => {
                                 if send_gui_message(
                                     &gui_event_tx,
                                     pane_id,
-                                    MessageKind::Info,
-                                    message,
+                                    MessageKind::Error,
+                                    error,
                                 )
                                 .is_err()
                                 {
                                     return;
                                 }
-                                continue;
                             }
-                            request_picker_reveal_load(
-                                pane_id,
-                                path,
-                                action,
-                                dir,
-                                session,
-                                &shared_ids,
-                                &event_tx,
-                                &mut loader_owner,
-                            );
-                            continue;
-                        }
-                        let engine = Arc::clone(&session.engine);
-                        let root = session.root.clone();
-                        if handle_picker_select(
-                            pane_id,
-                            path,
-                            action,
-                            &mut session.save_controller,
-                            engine.as_ref(),
-                            &root,
-                            &gui_event_tx,
-                            &session.computed_dir_sizes,
-                        )
-                        .is_err()
-                        {
-                            return;
+                            Ok(observed)
+                                if !picker_selection_identity_matches(
+                                    &target.identity,
+                                    observed.as_ref(),
+                                ) =>
+                            {
+                                if send_gui_message(
+                                    &gui_event_tx,
+                                    pane_id,
+                                    MessageKind::Warn,
+                                    "Search candidate is stale or access was denied. No action was taken.",
+                                )
+                                .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Ok(_) => {
+                                if action == PickerAction::Jump
+                                    && session
+                                        .save_controller
+                                        .baseline()
+                                        .get_by_path(&target.path)
+                                        .is_none()
+                                    && let Some(dir) = super::next_picker_reveal_directory(
+                                        session.save_controller.baseline(),
+                                        &target.path,
+                                    )
+                                {
+                                    if let Some(message) = picker_reveal_start_rejection(
+                                        session.engine.snapshot().dirty,
+                                        loader_owner.is_some()
+                                            || dialog_owner.is_some()
+                                            || apply_owner.is_some()
+                                            || transfer.is_awaiting()
+                                            || transfer.is_running()
+                                            || import.is_awaiting()
+                                            || extract.is_awaiting()
+                                            || import.is_running()
+                                            || extract.is_running()
+                                            || drag_out.is_busy(),
+                                        session.crashed,
+                                        session.save_controller.is_idle(),
+                                    ) {
+                                        if send_gui_message(
+                                            &gui_event_tx,
+                                            pane_id,
+                                            MessageKind::Info,
+                                            message,
+                                        )
+                                        .is_err()
+                                        {
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                    request_picker_reveal_load(
+                                        pane_id,
+                                        target.path,
+                                        action,
+                                        dir,
+                                        session,
+                                        &shared_ids,
+                                        &event_tx,
+                                        &mut loader_owner,
+                                    );
+                                    continue;
+                                }
+                                let engine = Arc::clone(&session.engine);
+                                let root = session.root.clone();
+                                if handle_picker_select(
+                                    pane_id,
+                                    target.path,
+                                    action,
+                                    &mut session.save_controller,
+                                    engine.as_ref(),
+                                    &root,
+                                    &gui_event_tx,
+                                    &session.computed_dir_sizes,
+                                )
+                                .is_err()
+                                {
+                                    return;
+                                }
+                            }
                         }
                     }
                     AppEvent::PickerQuery { pane_id, request_id, query } => {
@@ -5052,6 +5201,49 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 .send(GuiEvent::TransferProgress(progress))
                                 .is_err()
                         {
+                            return;
+                        }
+                    }
+                    AppEvent::ExtractPrepared(result) => {
+                        let Some(owner) = extract.take_preflight() else { continue; };
+                        let stale = panes.get(&owner.pane).is_none_or(|pane| {
+                            let snapshot = pane.engine.snapshot();
+                            pane.root != owner.root || !pane.save_controller.is_idle()
+                                || pane.save_controller.is_offline() || pane.crashed
+                                || snapshot.dirty || snapshot.changedtick != owner.changedtick
+                        });
+                        if stale || active != owner.pane || active_picker.is_some() || picker_selection_pending || feedback_open || apply_owner.is_some()
+                            || dialog_owner.is_some() || loader_owner.is_some() || eject_preparing
+                            || eject_running || pending_eject.is_some() || waiting_eject.is_some()
+                            || !save_before_close.is_empty() || !pending_recovery.is_empty() || preflight.pending
+                            || save_host_recovery.is_some() || pending_shortcut.is_some()
+                            || transfer.is_awaiting() || transfer.is_running()
+                            || import.is_awaiting() || import.is_running()
+                            || drag_out.is_busy()
+                        {
+                            if send_gui_message(&gui_event_tx, owner.pane, MessageKind::Info,
+                                "Extract preparation expired. Request extraction again.").is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        let plan = match result {
+                            Ok(plan) => plan,
+                            Err(error) => {
+                                if send_gui_message(&gui_event_tx, owner.pane, MessageKind::Error,
+                                    format!("Cannot extract archive: {error:#}")).is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                        };
+                        let dialog_lines = extract_flow::confirm_lines(&plan);
+                        extract.begin(owner.pane, plan);
+                        if gui_event_tx.send(GuiEvent::ShowActionConfirm {
+                            title: "Extract archive".to_owned(),
+                            approve_label: "Extract (y)".to_owned(),
+                            lines: dialog_lines,
+                        }).is_err() {
                             return;
                         }
                     }
@@ -6502,21 +6694,29 @@ fn start_import(
     )
 }
 
-/// zip展開の確認前段。行→archive解決(.zip Fileのみ)・dest_dir算出・preflightまでを
-/// 行い、承認は`AppEvent::Confirm`側([`extract_flow::ExtractController`])が扱う
-/// (絶対ルール1: ここではFSへ一切書き込まない)。
+/// zip展開の確認前段。read-only preflightはevent loop外で行い、完了時に元のpane状態を再検証する。
 #[allow(clippy::too_many_arguments)]
 fn handle_extract_request(
     pane_id: PaneId,
     save_controller: &SaveController,
     lines: &[fyler_core::editor::EditorLine],
     root: &Path,
+    changedtick: u64,
     line: usize,
     pane_state: TransferPaneState,
     globally_busy: bool,
     extract: &mut ExtractController,
+    event_tx: &CountingSender<AppEvent>,
     gui_event_tx: &CountingSender<GuiEvent>,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
+    if extract.is_preparing() {
+        return send_gui_message(
+            gui_event_tx,
+            pane_id,
+            MessageKind::Info,
+            "Archive preparation is already running",
+        );
+    }
     if let Some(reason) = extract_flow::start_rejection(pane_state, globally_busy) {
         return send_gui_message(gui_event_tx, pane_id, MessageKind::Info, reason);
     }
@@ -6529,11 +6729,11 @@ fn handle_extract_request(
         );
     };
     let archive = path.to_fs_path(root);
-    let is_zip = archive
+    if !archive
         .extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
-    if !is_zip {
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+    {
         return send_gui_message(
             gui_event_tx,
             pane_id,
@@ -6558,24 +6758,35 @@ fn handle_extract_request(
         );
     };
     let dest_dir = parent.join(stem);
-    let plan = match fyler_fsops::extract::preflight_extract(&archive, &dest_dir) {
-        Ok(plan) => plan,
-        Err(error) => {
-            return send_gui_message(
+    let owner = extract_flow::ExtractPreflightOwner {
+        pane: pane_id,
+        root: root.to_path_buf(),
+        changedtick,
+    };
+    let events = event_tx.clone();
+    match thread::Builder::new()
+        .name("fyler-extract-preflight".to_owned())
+        .spawn(move || {
+            let _ = events.send(AppEvent::ExtractPrepared(
+                fyler_fsops::extract::preflight_extract(&archive, &dest_dir),
+            ));
+        }) {
+        Ok(_) => {
+            extract.begin_preflight(owner);
+            send_gui_message(
                 gui_event_tx,
                 pane_id,
-                MessageKind::Error,
-                format!("Cannot extract archive: {error:#}"),
-            );
+                MessageKind::Info,
+                "Preparing archive extraction…",
+            )
         }
-    };
-    let dialog_lines = extract_flow::confirm_lines(&plan);
-    extract.begin(pane_id, plan);
-    gui_event_tx.send(GuiEvent::ShowActionConfirm {
-        title: "Extract archive".to_owned(),
-        approve_label: "Extract (y)".to_owned(),
-        lines: dialog_lines,
-    })
+        Err(error) => send_gui_message(
+            gui_event_tx,
+            pane_id,
+            MessageKind::Error,
+            format!("Could not start archive preparation: {error}"),
+        ),
+    }
 }
 
 /// OLE drag-outを開始する。実FSは一切変更しない
@@ -7774,6 +7985,13 @@ fn loader_root_changed(is_root_load: bool, session_root: &Path, loaded_root: &Pa
     !is_root_load && session_root != loaded_root
 }
 
+fn picker_selection_identity_matches(
+    expected: &fyler_core::undo::FileIdentity,
+    observed: Option<&fyler_core::undo::FileIdentity>,
+) -> bool {
+    observed == Some(expected)
+}
+
 fn picker_reveal_start_rejection(
     dirty: bool,
     busy: bool,
@@ -7795,6 +8013,34 @@ fn should_defer_external_change(applying: bool, transferring: bool, loading: boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn picker_selection_rejects_same_path_replacement_identity() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let file = root.join("item.txt");
+        std::fs::write(&file, b"item").unwrap();
+        let observe = || {
+            fyler_fsops::catalog::current_candidate_identity(
+                root,
+                "item.txt",
+                EntryKind::File,
+                false,
+            )
+        };
+        let displayed = observe().unwrap();
+        assert!(picker_selection_identity_matches(
+            &displayed,
+            observe().as_ref()
+        ));
+        std::fs::rename(&file, root.join("aside.txt")).unwrap();
+        std::fs::write(&file, b"item").unwrap();
+        let replacement = observe().unwrap();
+        assert!(!picker_selection_identity_matches(
+            &displayed,
+            Some(&replacement)
+        ));
+        assert!(!picker_selection_identity_matches(&displayed, None));
+    }
     use super::*;
 
     use fyler_core::options::SortOrder;

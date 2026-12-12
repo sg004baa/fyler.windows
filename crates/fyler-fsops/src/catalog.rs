@@ -28,6 +28,7 @@ use std::sync::mpsc;
 use anyhow::Context;
 use fyler_core::search::SearchCandidate;
 use fyler_core::tree::EntryKind;
+use fyler_core::undo::FileIdentity;
 use ignore::{WalkBuilder, WalkState};
 
 const BATCH_SIZE: usize = 4096;
@@ -69,24 +70,19 @@ pub fn candidate_for_path(root: &Path, path: &Path) -> anyhow::Result<Option<Sea
         super::scan::is_hidden(file_name, &metadata),
     )))
 }
-/// Recheck a cached candidate against the current directory tree.
+/// Recheck a relative candidate and return the identity observed at its path.
 ///
-/// The display path is a canonical slash-separated relative path. Filesystem
-/// errors are expected during concurrent edits and therefore fail closed.
-pub fn candidate_is_current(
+/// Filesystem errors are expected during concurrent edits and therefore fail closed.
+pub fn current_candidate_identity(
     root: &Path,
-    candidate: &SearchCandidate,
+    relative: &str,
+    expected_kind: EntryKind,
     include_hidden: bool,
-) -> bool {
-    recheck_candidate(root, candidate, include_hidden).is_some()
-}
-
-fn recheck_candidate(root: &Path, candidate: &SearchCandidate, include_hidden: bool) -> Option<()> {
-    let display = candidate.display.as_ref();
+) -> Option<FileIdentity> {
     if !root.is_absolute()
-        || display.is_empty()
-        || display.starts_with('/')
-        || display.split('/').any(|name| {
+        || relative.is_empty()
+        || relative.starts_with('/')
+        || relative.split('/').any(|name| {
             name.is_empty()
                 || matches!(name, "." | "..")
                 || (cfg!(windows) && (name.contains('\\') || name.contains(':')))
@@ -95,7 +91,7 @@ fn recheck_candidate(root: &Path, candidate: &SearchCandidate, include_hidden: b
         return None;
     }
 
-    let mut names = display.split('/');
+    let mut names = relative.split('/');
     let leaf = names.next_back()?;
     let mut path = root.to_path_buf();
     let _root = open_candidate_directory(&path)?;
@@ -115,13 +111,36 @@ fn recheck_candidate(root: &Path, candidate: &SearchCandidate, include_hidden: b
 
     path.push(leaf);
     #[cfg(windows)]
-    let metadata = open_picker_metadata(&path, false)?.metadata().ok()?;
-    #[cfg(not(windows))]
-    let metadata = std::fs::symlink_metadata(crate::long_path::to_fs(&path)).ok()?;
+    let (metadata, identity) = {
+        use std::os::windows::io::AsRawHandle;
+        let file = open_picker_metadata(&path, false)?;
+        let metadata = file.metadata().ok()?;
+        let identity = crate::identity::capture_handle_identity(
+            windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+        )
+        .ok()?;
+        (metadata, identity)
+    };
+    #[cfg(unix)]
+    let (metadata, identity) = {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(crate::long_path::to_fs(&path)).ok()?;
+        let identity = FileIdentity {
+            volume: metadata.dev(),
+            file: u128::from(metadata.ino()),
+        };
+        (metadata, identity)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let (metadata, identity) = {
+        let metadata = std::fs::symlink_metadata(crate::long_path::to_fs(&path)).ok()?;
+        let identity = crate::identity::capture_identity(&path).ok()?;
+        (metadata, identity)
+    };
 
-    (super::scan::kind_from_metadata(&metadata) == candidate.kind
+    (super::scan::kind_from_metadata(&metadata) == expected_kind
         && (include_hidden || !super::scan::is_hidden(std::ffi::OsStr::new(leaf), &metadata)))
-    .then_some(())
+    .then_some(identity)
 }
 
 struct CandidateDirectory {
@@ -388,60 +407,76 @@ mod tests {
     }
 
     #[test]
-    fn candidate_recheck_rejects_disappearance_kind_change_and_hidden_ancestry() {
+    fn candidate_identity_recheck_rejects_disappearance_kind_change_and_hidden_ancestry() {
         let root = tempdir().unwrap();
         let file = root.path().join("item");
         fs::write(&file, b"x").unwrap();
-        let candidate = candidate_for_path(root.path(), &file).unwrap().unwrap();
-        assert!(candidate_is_current(root.path(), &candidate, false));
+        assert!(current_candidate_identity(root.path(), "item", EntryKind::File, false).is_some());
         fs::remove_file(&file).unwrap();
-        assert!(!candidate_is_current(root.path(), &candidate, false));
+        assert_eq!(
+            current_candidate_identity(root.path(), "item", EntryKind::File, false),
+            None
+        );
 
         fs::write(&file, b"x").unwrap();
-        let candidate = candidate_for_path(root.path(), &file).unwrap().unwrap();
         fs::remove_file(&file).unwrap();
         fs::create_dir(&file).unwrap();
-        assert!(!candidate_is_current(root.path(), &candidate, false));
+        assert_eq!(
+            current_candidate_identity(root.path(), "item", EntryKind::File, false),
+            None
+        );
+
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, b"x").unwrap();
+        let identity =
+            current_candidate_identity(root.path(), "item", EntryKind::File, false).unwrap();
+        fs::rename(&file, root.path().join("moved-aside")).unwrap();
+        fs::write(&file, b"x").unwrap();
+        let replacement =
+            current_candidate_identity(root.path(), "item", EntryKind::File, false).unwrap();
+        assert_ne!(replacement, identity);
 
         let hidden = root.path().join(".hidden");
         fs::create_dir(&hidden).unwrap();
         let hidden_leaf = hidden.join("leaf");
         fs::write(&hidden_leaf, b"x").unwrap();
-        let mut cached = candidate_for_path(root.path(), &hidden_leaf)
-            .unwrap()
-            .unwrap();
-        cached.hidden = false;
-        assert!(!candidate_is_current(root.path(), &cached, false));
-        assert!(candidate_is_current(root.path(), &cached, true));
+        assert_eq!(
+            current_candidate_identity(root.path(), ".hidden/leaf", EntryKind::File, false),
+            None
+        );
+        assert!(
+            current_candidate_identity(root.path(), ".hidden/leaf", EntryKind::File, true)
+                .is_some()
+        );
     }
 
     #[cfg(windows)]
     #[test]
-    fn candidate_recheck_observes_directory_list_acl_changes() {
+    fn candidate_identity_recheck_observes_directory_list_acl_changes() {
         use std::process::Command;
 
         let root = tempdir().unwrap();
         let parent = root.path().join("parent");
         fs::create_dir(&parent).unwrap();
-        let file = parent.join("item");
-        fs::write(&file, b"x").unwrap();
-        let candidate = candidate_for_path(root.path(), &file).unwrap().unwrap();
-        let identity = Command::new("whoami")
+        fs::write(parent.join("item"), b"x").unwrap();
+        let identity =
+            current_candidate_identity(root.path(), "parent/item", EntryKind::File, true).unwrap();
+        let whoami = Command::new("whoami")
             .args(["/user", "/fo", "csv", "/nh"])
             .output()
             .unwrap();
-        assert!(identity.status.success());
-        let identity = String::from_utf8_lossy(&identity.stdout);
-        let (_, sid) = identity.trim().rsplit_once(',').unwrap();
+        assert!(whoami.status.success());
+        let whoami = String::from_utf8_lossy(&whoami.stdout);
+        let (_, sid) = whoami.trim().rsplit_once(',').unwrap();
         let sid = sid.trim_matches('"');
-        assert!(candidate_is_current(root.path(), &candidate, true));
         let deny = Command::new("icacls")
             .arg(&parent)
             .arg("/deny")
             .arg(format!("*{sid}:(RD)"))
             .status()
             .unwrap();
-        let denied_state = candidate_is_current(root.path(), &candidate, true);
+        let denied_state =
+            current_candidate_identity(root.path(), "parent/item", EntryKind::File, true);
         let restore = Command::new("icacls")
             .arg(&parent)
             .args(["/remove:d"])
@@ -450,8 +485,11 @@ mod tests {
             .unwrap();
         assert!(restore.success());
         assert!(deny.success());
-        assert!(!denied_state);
-        assert!(candidate_is_current(root.path(), &candidate, true));
+        assert_eq!(denied_state, None);
+        assert_eq!(
+            current_candidate_identity(root.path(), "parent/item", EntryKind::File, true),
+            Some(identity)
+        );
     }
 
     #[test]

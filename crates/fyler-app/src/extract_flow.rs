@@ -6,6 +6,7 @@
 //! [`fyler_fsops::extract::apply_extract_cancellable`]を実行する。
 //! 展開はundo journal対象外(`fyler_fsops::extract`のdoc参照)。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -76,8 +77,16 @@ pub(super) fn report_lines(report: &CommitReport<ExtractOp>) -> (Vec<String>, bo
     (lines, report.any_failed())
 }
 #[derive(Debug)]
+pub(super) struct ExtractPreflightOwner {
+    pub pane: PaneId,
+    pub root: PathBuf,
+    pub changedtick: u64,
+}
+
+#[derive(Debug)]
 enum ExtractState {
     Idle,
+    Preparing(ExtractPreflightOwner),
     Awaiting {
         pane: PaneId,
         plan: ExtractPlan,
@@ -118,12 +127,35 @@ impl ExtractController {
         }
     }
 
+    pub fn begin_preflight(&mut self, owner: ExtractPreflightOwner) {
+        debug_assert!(matches!(self.state, ExtractState::Idle));
+        self.state = ExtractState::Preparing(owner);
+    }
+
+    pub fn take_preflight(&mut self) -> Option<ExtractPreflightOwner> {
+        let state = std::mem::replace(&mut self.state, ExtractState::Idle);
+        match state {
+            ExtractState::Preparing(owner) => Some(owner),
+            state => {
+                self.state = state;
+                None
+            }
+        }
+    }
+
+    pub fn is_preparing(&self) -> bool {
+        matches!(self.state, ExtractState::Preparing(_))
+    }
+
     pub fn begin(&mut self, pane: PaneId, plan: ExtractPlan) {
         debug_assert!(matches!(self.state, ExtractState::Idle));
         self.state = ExtractState::Awaiting { pane, plan };
     }
 
     pub fn on_choice(&mut self, choice: ConfirmChoice) -> ExtractFlowResult {
+        if self.is_preparing() {
+            return ExtractFlowResult::Ignored;
+        }
         if let ExtractState::Running { cancel, .. } = &self.state {
             if choice == ConfirmChoice::Cancel {
                 cancel.store(true, Ordering::Relaxed);
@@ -147,6 +179,9 @@ impl ExtractController {
     }
 
     pub fn on_finished(&mut self, report: CommitReport<ExtractOp>) -> ExtractFlowResult {
+        if self.is_preparing() {
+            return ExtractFlowResult::Ignored;
+        }
         let state = std::mem::replace(&mut self.state, ExtractState::Idle);
         let ExtractState::Running { pane, .. } = state else {
             return ExtractFlowResult::Ignored;
@@ -185,6 +220,47 @@ mod tests {
             dest_dir: PathBuf::from("C:/src/a"),
             ..ExtractPlan::default()
         }
+    }
+
+    #[test]
+    fn unrelated_choice_and_finished_do_not_consume_pending_preflight() {
+        let mut controller = ExtractController::new();
+        let pane = PaneId::new(1);
+        controller.begin_preflight(ExtractPreflightOwner {
+            pane,
+            root: PathBuf::from("C:/src"),
+            changedtick: 42,
+        });
+
+        assert!(controller.is_preparing());
+        assert!(matches!(
+            controller.on_choice(ConfirmChoice::Approve),
+            ExtractFlowResult::Ignored
+        ));
+        let report = CommitReport {
+            permission_denied: false,
+            results: Vec::new(),
+        };
+        assert!(matches!(
+            controller.on_finished(report),
+            ExtractFlowResult::Ignored
+        ));
+        assert!(controller.is_preparing());
+
+        let owner = controller
+            .take_preflight()
+            .expect("pending preflight owner");
+        assert_eq!(owner.pane, pane);
+        assert_eq!(owner.root, PathBuf::from("C:/src"));
+        assert_eq!(owner.changedtick, 42);
+        assert!(!controller.is_preparing());
+
+        controller.begin(pane, plan());
+        assert!(matches!(
+            controller.on_choice(ConfirmChoice::Approve),
+            ExtractFlowResult::StartApply { pane: approved, .. } if approved == pane
+        ));
+        assert!(controller.is_running());
     }
 
     #[test]

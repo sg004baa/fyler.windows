@@ -55,11 +55,11 @@ use fyler_core::path::TreePath;
 use fyler_core::report::{ApplyProgress, CommitReport};
 use fyler_core::transfer::{DragOutcome, DropEffect, ImportOp, TransferOp};
 use fyler_core::tree::EntryKind;
-use fyler_core::undo::{UndoStep, UndoTransaction};
+use fyler_core::undo::{FileIdentity, UndoStep, UndoTransaction};
 use fyler_fsops::dirsize::DirSizeOutcome;
 use fyler_fsops::extract::ExtractOp;
 use fyler_fsops::watch::ExternalChange;
-use fyler_gui::app::{GuiEvent, PickerAction, TreeContextItem, TreeRowClickKind};
+use fyler_gui::app::{GuiEvent, PickerAction, PickerTarget, TreeContextItem, TreeRowClickKind};
 use fyler_gui::confirm::ConfirmChoice;
 
 use crate::queue_stats::CountingSender;
@@ -70,8 +70,14 @@ enum AppEvent {
     Confirm(ConfirmChoice),
     PickerSelect {
         pane_id: PaneId,
-        path: TreePath,
+        target: PickerTarget,
         action: PickerAction,
+    },
+    PickerSelectionChecked {
+        pane_id: PaneId,
+        target: PickerTarget,
+        action: PickerAction,
+        result: Result<Option<FileIdentity>, String>,
     },
     PickerQuery {
         pane_id: PaneId,
@@ -155,6 +161,7 @@ enum AppEvent {
     TransferFinished(CommitReport<TransferOp>),
     ImportProgress(ApplyProgress<ImportOp>),
     ImportFinished(CommitReport<ImportOp>),
+    ExtractPrepared(anyhow::Result<fyler_fsops::extract::ExtractPlan>),
     ExtractProgress(ApplyProgress<ExtractOp>),
     ExtractFinished(CommitReport<ExtractOp>),
     OfferElevation {

@@ -14,7 +14,8 @@ use fyler_core::pane::PaneId;
 use fyler_core::path::TreePath;
 use fyler_core::search::SearchCandidate;
 use fyler_core::tree::EntryKind;
-use fyler_gui::app::{GuiEvent, PickerHit};
+use fyler_core::undo::FileIdentity;
+use fyler_gui::app::{GuiEvent, PickerHit, PickerTarget};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32String};
 
@@ -61,7 +62,7 @@ impl SealedChunk {
 
 /// 完了済みchunkは不変なArcとして共有し、検索中のappend lock競合を避ける。
 pub(super) struct SearchCatalog {
-    root: PathBuf,
+    root: Arc<Path>,
     chunks: Mutex<Vec<Arc<SealedChunk>>>,
     // directoryは全entryの一部なので、display重複保持と引き換えにwatch処理をO(1)化する。
     dir_index: Mutex<HashSet<Box<str>>>,
@@ -74,7 +75,7 @@ pub(super) struct SearchCatalog {
 impl SearchCatalog {
     fn new(root: &Path) -> Self {
         Self {
-            root: root.to_path_buf(),
+            root: Arc::from(root),
             chunks: Mutex::new(Vec::new()),
             dir_index: Mutex::new(HashSet::new()),
             overlay: Mutex::new(CatalogOverlay::default()),
@@ -320,9 +321,10 @@ impl PickerSearchWorker {
                         &mut matcher,
                         || worker_generation.load(Ordering::Acquire) != request.generation,
                         |candidate| {
-                            fyler_fsops::catalog::candidate_is_current(
+                            fyler_fsops::catalog::current_candidate_identity(
                                 &request.catalog.root,
-                                candidate,
+                                &candidate.display,
+                                candidate.kind,
                                 request.include_hidden,
                             )
                         },
@@ -381,7 +383,7 @@ fn run_search(
     request: &SearchRequest,
     matcher: &mut Matcher,
     mut is_cancelled: impl FnMut() -> bool,
-    mut accepts: impl FnMut(&SearchCandidate) -> bool,
+    mut accepts: impl FnMut(&SearchCandidate) -> Option<FileIdentity>,
 ) -> Option<Vec<PickerHit>> {
     if is_cancelled() {
         return None;
@@ -457,12 +459,12 @@ fn run_search(
                 if !overlay_entries.contains_key(candidate.display.as_ref())
                     && include(candidate, &mut is_cancelled)?
                 {
-                    let current = accepts(candidate);
+                    let identity = accepts(candidate);
                     if is_cancelled() {
                         return None;
                     }
-                    if current {
-                        hits.push(picker_hit(candidate));
+                    if let Some(identity) = identity {
+                        hits.push(picker_hit(&request.catalog.root, candidate, identity));
                         if hits.len() >= PICKER_RESULT_LIMIT {
                             return (!is_cancelled()).then_some(hits);
                         }
@@ -477,12 +479,12 @@ fn run_search(
             if let Some(Some(candidate)) = overlay_entries.get(path.as_ref())
                 && include(candidate, &mut is_cancelled)?
             {
-                let current = accepts(candidate);
+                let identity = accepts(candidate);
                 if is_cancelled() {
                     return None;
                 }
-                if current {
-                    hits.push(picker_hit(candidate));
+                if let Some(identity) = identity {
+                    hits.push(picker_hit(&request.catalog.root, candidate, identity));
                     if hits.len() >= PICKER_RESULT_LIMIT {
                         return (!is_cancelled()).then_some(hits);
                     }
@@ -559,12 +561,12 @@ fn run_search(
         if is_cancelled() {
             return None;
         }
-        let current = accepts(candidate);
+        let identity = accepts(candidate);
         if is_cancelled() {
             return None;
         }
-        if current {
-            hits.push(picker_hit(candidate));
+        if let Some(identity) = identity {
+            hits.push(picker_hit(&request.catalog.root, candidate, identity));
         }
     }
     if hits.len() < PICKER_RESULT_LIMIT && matches.len() > shortlist_len {
@@ -577,12 +579,12 @@ fn run_search(
             if is_cancelled() {
                 return None;
             }
-            let current = accepts(candidate);
+            let identity = accepts(candidate);
             if is_cancelled() {
                 return None;
             }
-            if current {
-                hits.push(picker_hit(candidate));
+            if let Some(identity) = identity {
+                hits.push(picker_hit(&request.catalog.root, candidate, identity));
                 if hits.len() == PICKER_RESULT_LIMIT {
                     break;
                 }
@@ -592,11 +594,15 @@ fn run_search(
     Some(hits)
 }
 
-fn picker_hit(candidate: &SearchCandidate) -> PickerHit {
+fn picker_hit(root: &Arc<Path>, candidate: &SearchCandidate, identity: FileIdentity) -> PickerHit {
     PickerHit {
-        path: TreePath::parse(&candidate.display),
         display: candidate.display.to_string(),
-        kind: candidate.kind,
+        target: PickerTarget {
+            root: Arc::clone(root),
+            path: TreePath::parse(&candidate.display),
+            kind: candidate.kind,
+            identity,
+        },
     }
 }
 
@@ -624,7 +630,7 @@ mod tests {
             .map(|candidate| candidate.display.clone())
             .collect();
         Arc::new(SearchCatalog {
-            root: PathBuf::new(),
+            root: Arc::from(PathBuf::new()),
             indexed_count: AtomicUsize::new(candidates.len()),
             complete: AtomicBool::new(true),
             chunks: Mutex::new(vec![SealedChunk::new(candidates)]),
@@ -648,7 +654,13 @@ mod tests {
             include_hidden,
             catalog: Arc::clone(catalog),
         };
-        run_search(&request, &mut matcher, || false, |_| true).unwrap()
+        run_search(
+            &request,
+            &mut matcher,
+            || false,
+            |_| Some(FileIdentity { volume: 0, file: 0 }),
+        )
+        .unwrap()
     }
 
     fn matched(candidates: Vec<SearchCandidate>, query: &str, include_hidden: bool) -> Vec<String> {
@@ -853,7 +865,7 @@ mod tests {
                 "updated.txt"
             ]
         );
-        assert_eq!(hits[4].kind, EntryKind::Dir);
+        assert_eq!(hits[4].target.kind, EntryKind::Dir);
         for (query, expected, kind) in [
             ("path:nested created", "nested/created.txt", EntryKind::File),
             ("renamed", "renamed.txt", EntryKind::File),
@@ -862,7 +874,7 @@ mod tests {
             let hits = searched(&catalog, query, false);
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].display, expected);
-            assert_eq!(hits[0].kind, kind);
+            assert_eq!(hits[0].target.kind, kind);
         }
         assert_eq!(searched(&catalog, "created", false).len(), 2);
         for query in ["old", "deleted"] {
@@ -947,7 +959,15 @@ mod tests {
             catalog: Arc::clone(&catalog),
         };
         let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
-        assert!(run_search(&request, &mut matcher, || true, |_| true).is_none());
+        assert!(
+            run_search(
+                &request,
+                &mut matcher,
+                || true,
+                |_| { Some(FileIdentity { volume: 0, file: 0 }) }
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -1000,7 +1020,7 @@ mod tests {
                         }
                         generation.load(Ordering::Acquire) != request.generation
                     },
-                    |_| true,
+                    |_| Some(FileIdentity { volume: 0, file: 0 }),
                 );
 
                 assert!(result.is_none(), "query={query:?}, overlay={overlay_only}");
@@ -1027,7 +1047,7 @@ mod tests {
                 })
                 .collect(),
         );
-        Arc::get_mut(&mut catalog).unwrap().root = root.path().to_path_buf();
+        Arc::get_mut(&mut catalog).unwrap().root = Arc::from(root.path());
         worker.request(
             PaneId::new(1),
             1,
@@ -1071,7 +1091,7 @@ mod tests {
             ])
             .collect();
         let mut catalog = catalog(candidates);
-        Arc::get_mut(&mut catalog).unwrap().root = root.path().to_path_buf();
+        Arc::get_mut(&mut catalog).unwrap().root = Arc::from(root.path());
         let gauge = Arc::new(QueueGauge::new());
         let (tx, rx) = mpsc::channel();
         let worker = PickerSearchWorker::new(CountingSender::new(tx, gauge)).unwrap();

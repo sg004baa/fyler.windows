@@ -509,7 +509,7 @@ impl Dialogs {
                 }
                 "enter" => results.get(*selected).map(|hit| GuiAction::PickerSelect {
                     pane_id: *pane_id,
-                    path: hit.path.clone(),
+                    target: hit.target.clone(),
                     action: if stroke.modifiers.control {
                         PickerAction::Open
                     } else {
@@ -799,7 +799,7 @@ impl Dialogs {
                     for (index, hit) in results.iter().enumerate() {
                         let action = GuiAction::PickerSelect {
                             pane_id: *pane_id,
-                            path: hit.path.clone(),
+                            target: hit.target.clone(),
                             action: PickerAction::Jump,
                         };
                         view = view.child(
