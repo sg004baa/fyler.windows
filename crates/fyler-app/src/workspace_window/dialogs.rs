@@ -510,7 +510,11 @@ impl Dialogs {
                 "enter" => results.get(*selected).map(|hit| GuiAction::PickerSelect {
                     pane_id: *pane_id,
                     path: hit.path.clone(),
-                    action: PickerAction::Open,
+                    action: if stroke.modifiers.control {
+                        PickerAction::Open
+                    } else {
+                        PickerAction::Jump
+                    },
                 }),
                 _ => {
                     if !edit_text(query, stroke) {
@@ -564,6 +568,7 @@ impl Dialogs {
         match action {
             GuiAction::DiscardAndClose
             | GuiAction::PickerClosed { .. }
+            | GuiAction::PickerSelect { .. }
             | GuiAction::FeedbackClosed => {
                 self.dialog = None;
             }
@@ -776,6 +781,7 @@ impl Dialogs {
                     ))
                     .child(local_close_button("Cancel (Esc)", cx)),
                 Dialog::Picker {
+                    pane_id,
                     query,
                     selected,
                     results,
@@ -783,12 +789,22 @@ impl Dialogs {
                     indexing,
                     ..
                 } => {
-                    let mut view = panel
-                        .child(div().text_xl().child("Find file"))
-                        .child(div().mt_2().child(format!("Query: {query}")));
+                    let mut view =
+                        panel
+                            .child(div().text_xl().child("Find file"))
+                            .child(div().mt_2().child(format!("Query: {query}")))
+                            .child(div().mt_1().text_color(rgb(0xaab8c4)).child(
+                                "Enter: reveal · Ctrl+Enter: open · path:src/ searches paths",
+                            ));
                     for (index, hit) in results.iter().enumerate() {
+                        let action = GuiAction::PickerSelect {
+                            pane_id: *pane_id,
+                            path: hit.path.clone(),
+                            action: PickerAction::Jump,
+                        };
                         view = view.child(
                             div()
+                                .id(format!("picker-result-{index}"))
                                 .px_2()
                                 .py_1()
                                 .bg(rgb(if index == *selected {
@@ -796,7 +812,12 @@ impl Dialogs {
                                 } else {
                                     0x18242e
                                 }))
-                                .child(hit.display.clone()),
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(0x39586f)))
+                                .child(hit.display.clone())
+                                .on_click(cx.listener(move |window, _, _, cx| {
+                                    window.dialog_action(action.clone(), cx)
+                                })),
                         );
                     }
                     view.child(div().mt_2().text_color(rgb(0xaab8c4)).child(format!(

@@ -30,11 +30,33 @@ struct CatalogOverlay {
     removed_directories: HashSet<Box<str>>,
 }
 
-/// sealed chunk。候補と、nucleoのhaystack(`Utf32String`)を事前変換して保持する。
-/// haystackはchunkと同じ添字で並ぶ。
+/// sealed chunk。UTF-32 haystackはpath全体を一度だけ保持し、basenameの開始位置を併記する。
 struct SealedChunk {
     candidates: Arc<[SearchCandidate]>,
     haystacks: Vec<Utf32String>,
+    basename_starts: Vec<usize>,
+}
+
+impl SealedChunk {
+    fn new(candidates: Vec<SearchCandidate>) -> Arc<Self> {
+        let (haystacks, basename_starts) = candidates
+            .iter()
+            .map(|candidate| {
+                let haystack = Utf32String::from(candidate.display.as_ref());
+                let start = match &haystack {
+                    Utf32String::Ascii(path) => path.rfind('/'),
+                    Utf32String::Unicode(path) => path.iter().rposition(|&ch| ch == '/'),
+                }
+                .map_or(0, |slash| slash + 1);
+                (haystack, start)
+            })
+            .unzip();
+        Arc::new(Self {
+            candidates: Arc::from(candidates),
+            haystacks,
+            basename_starts,
+        })
+    }
 }
 
 /// 完了済みchunkは不変なArcとして共有し、検索中のappend lock競合を避ける。
@@ -76,14 +98,7 @@ impl SearchCatalog {
                     .map(|candidate| candidate.display.clone()),
             );
         }
-        let haystacks = batch
-            .iter()
-            .map(|candidate| Utf32String::from(candidate.display.as_ref()))
-            .collect();
-        let chunk = Arc::new(SealedChunk {
-            candidates: Arc::from(batch),
-            haystacks,
-        });
+        let chunk = SealedChunk::new(batch);
         if let Ok(mut chunks) = self.chunks.lock() {
             chunks.push(chunk);
             self.indexed_count.fetch_add(count, Ordering::Relaxed);
@@ -412,8 +427,13 @@ fn run_search(
         Some(true)
     };
 
-    let pattern = Pattern::parse(&request.query, CaseMatching::Ignore, Normalization::Smart);
-
+    let (query, path_scope) = request
+        .query
+        .strip_prefix("path:")
+        .map_or((request.query.as_str(), false), |query| {
+            (query.trim_start(), true)
+        });
+    let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
     // 空query: 走査順の先頭N件。sortしない。
     if pattern.atoms.is_empty() {
         let mut hits = Vec::with_capacity(PICKER_RESULT_LIMIT);
@@ -459,7 +479,13 @@ fn run_search(
             {
                 continue;
             }
-            if let Some(score) = pattern.score(chunk.haystacks[index].slice(..), matcher) {
+            let haystack = &chunk.haystacks[index];
+            let haystack = if path_scope {
+                haystack.slice(..)
+            } else {
+                haystack.slice(chunk.basename_starts[index]..)
+            };
+            if let Some(score) = pattern.score(haystack, matcher) {
                 matches.push((candidate, score));
             }
         }
@@ -471,7 +497,13 @@ fn run_search(
         if let Some(Some(candidate)) = overlay_entries.get(path.as_ref())
             && include(candidate, &mut is_cancelled)?
         {
-            let haystack = Utf32String::from(candidate.display.as_ref());
+            let path = candidate.display.as_ref();
+            let text = if path_scope {
+                path
+            } else {
+                path.rsplit_once('/').map_or(path, |(_, name)| name)
+            };
+            let haystack = Utf32String::from(text);
             if let Some(score) = pattern.score(haystack.slice(..), matcher) {
                 matches.push((candidate, score));
             }
@@ -531,17 +563,6 @@ mod tests {
 
     use super::*;
 
-    fn sealed_chunk(candidates: Vec<SearchCandidate>) -> Arc<SealedChunk> {
-        let haystacks = candidates
-            .iter()
-            .map(|candidate| Utf32String::from(candidate.display.as_ref()))
-            .collect();
-        Arc::new(SealedChunk {
-            candidates: Arc::from(candidates),
-            haystacks,
-        })
-    }
-
     fn catalog(candidates: Vec<SearchCandidate>) -> Arc<SearchCatalog> {
         let dir_index = candidates
             .iter()
@@ -551,7 +572,7 @@ mod tests {
         Arc::new(SearchCatalog {
             indexed_count: AtomicUsize::new(candidates.len()),
             complete: AtomicBool::new(true),
-            chunks: Mutex::new(vec![sealed_chunk(candidates)]),
+            chunks: Mutex::new(vec![SealedChunk::new(candidates)]),
             dir_index: Mutex::new(dir_index),
             overlay: Mutex::new(CatalogOverlay::default()),
             cancel: AtomicBool::new(false),
@@ -583,22 +604,20 @@ mod tests {
     }
 
     #[test]
-    fn basename_match_ranks_above_dir_component_match() {
-        let results = matched(
-            vec![
-                file("foo/other.txt"),
-                file("docs/foo.txt"),
-                file("bar/baz.txt"),
-            ],
-            "foo",
-            true,
-        );
-        // basename一致(docs/foo.txt)がdir成分一致(foo/other.txt)より上位。
-        assert_eq!(results[0], "docs/foo.txt");
-        assert!(results.contains(&"foo/other.txt".to_owned()));
-        assert!(!results.contains(&"bar/baz.txt".to_owned()));
+    fn basename_matches_by_default_and_path_prefix_opts_in() {
+        let candidates = vec![
+            file("foo/other.txt"),
+            file("docs/foo.txt"),
+            file("bar/baz.txt"),
+        ];
+        let unicode = vec![file("Cafe\u{301}/報告.txt")];
+        assert_eq!(matched(unicode, "報告", true), ["Cafe\u{301}/報告.txt"]);
+        let basename_matches = matched(candidates.clone(), "foo", true);
+        assert_eq!(basename_matches, ["docs/foo.txt"]);
+        let mut path_matches = matched(candidates, "path:foo", true);
+        path_matches.sort();
+        assert_eq!(path_matches, ["docs/foo.txt", "foo/other.txt"]);
     }
-
     #[test]
     fn whitespace_tokens_all_must_match() {
         let results = matched(
@@ -607,7 +626,7 @@ mod tests {
                 file("src/lib.rs"),
                 file("tests/main.rs"),
             ],
-            "src main",
+            "path:src main",
             true,
         );
         assert_eq!(results, ["src/main.rs"]);
@@ -675,7 +694,8 @@ mod tests {
             let mut expected = candidates
                 .iter()
                 .filter_map(|candidate| {
-                    let haystack = Utf32String::from(candidate.display.as_ref());
+                    let (_, name) = candidate.display.rsplit_once('/').unwrap();
+                    let haystack = Utf32String::from(name);
                     pattern
                         .score(haystack.slice(..), &mut matcher)
                         .map(|score| (candidate.display.to_string(), score))
@@ -742,6 +762,8 @@ mod tests {
         std::fs::rename(root.path().join("old.txt"), root.path().join("renamed.txt")).unwrap();
         std::fs::write(root.path().join("created.txt"), b"x").unwrap();
         std::fs::create_dir(root.path().join("updated.txt")).unwrap();
+        std::fs::create_dir(root.path().join("nested")).unwrap();
+        std::fs::write(root.path().join("nested/created.txt"), b"x").unwrap();
         let catalog = catalog(vec![
             file("untouched.txt"),
             file("old.txt"),
@@ -756,6 +778,7 @@ mod tests {
                 "created.txt",
                 "deleted.txt",
                 "updated.txt",
+                "nested/created.txt",
             ]
             .into_iter()
             .map(|path| root.path().join(path))
@@ -767,11 +790,17 @@ mod tests {
             hits.iter()
                 .map(|hit| hit.display.as_str())
                 .collect::<Vec<_>>(),
-            ["untouched.txt", "created.txt", "renamed.txt", "updated.txt"]
+            [
+                "untouched.txt",
+                "created.txt",
+                "nested/created.txt",
+                "renamed.txt",
+                "updated.txt"
+            ]
         );
-        assert_eq!(hits[3].kind, EntryKind::Dir);
+        assert_eq!(hits[4].kind, EntryKind::Dir);
         for (query, expected, kind) in [
-            ("created", "created.txt", EntryKind::File),
+            ("path:nested created", "nested/created.txt", EntryKind::File),
             ("renamed", "renamed.txt", EntryKind::File),
             ("updated", "updated.txt", EntryKind::Dir),
         ] {
@@ -780,9 +809,11 @@ mod tests {
             assert_eq!(hits[0].display, expected);
             assert_eq!(hits[0].kind, kind);
         }
+        assert_eq!(searched(&catalog, "created", false).len(), 2);
         for query in ["old", "deleted"] {
             assert!(searched(&catalog, query, false).is_empty());
         }
+        assert!(searched(&catalog, "nested", false).is_empty());
     }
 
     #[test]
@@ -830,7 +861,7 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        for query in ["", "X"] {
+        for query in ["", "path:X"] {
             let mut visible = searched(&catalog, query, true)
                 .into_iter()
                 .map(|hit| hit.display)
@@ -842,7 +873,7 @@ mod tests {
         std::fs::remove_dir_all(root.path().join("X")).unwrap();
         catalog.update_overlay(root.path(), &[root.path().join("X")].into_iter().collect());
 
-        for query in ["", "X"] {
+        for query in ["", "path:X"] {
             let hits = searched(&catalog, query, true);
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].display, "XY/kept");
