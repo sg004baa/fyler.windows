@@ -6,6 +6,8 @@
 //! 「起動」「イベントの受け渡し」「ユーザー操作の各レイヤーへの配線」
 //! 「保存状態機械の副作用(SaveEffect)の実行」のみ。
 
+#[cfg(windows)]
+mod compress_flow;
 mod config;
 mod dirty_checkpoint;
 mod drag_flow;
@@ -162,9 +164,11 @@ enum AppEvent {
     TransferFinished(CommitReport<TransferOp>),
     ImportProgress(ApplyProgress<ImportOp>),
     ImportFinished(CommitReport<ImportOp>),
-    ExtractPrepared(anyhow::Result<fyler_fsops::extract::ExtractPlan>),
+    ArchivePrepared(anyhow::Result<extract_flow::ArchivePlan>),
     ExtractProgress(ApplyProgress<ExtractOp>),
-    ExtractFinished(extract_job::ExtractRun),
+    #[cfg(windows)]
+    CompressProgress(ApplyProgress<String>),
+    ArchiveFinished(extract_flow::ArchiveRun),
     OfferElevation {
         pane_id: PaneId,
         root: PathBuf,

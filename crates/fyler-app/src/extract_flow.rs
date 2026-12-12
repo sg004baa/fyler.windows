@@ -22,15 +22,17 @@ pub(super) fn start_rejection(
     globally_busy: bool,
 ) -> Option<&'static str> {
     if globally_busy {
-        Some("Another save, transfer, or import is in progress")
+        Some("Another file operation is in progress")
     } else if pane.offline {
-        Some("Cannot extract into an offline or unreachable pane")
+        Some("Cannot start an archive operation for an offline or unreachable pane")
     } else if pane.crashed {
-        Some("Cannot extract into a pane that has stopped")
+        Some("Cannot start an archive operation in a pane that has stopped")
     } else if pane.dirty {
-        Some("Cannot extract into a pane being edited. Save or discard changes first.")
+        Some(
+            "Cannot start an archive operation in a pane being edited. Save or discard changes first.",
+        )
     } else if !pane.idle {
-        Some("Cannot extract into a pane that is saving")
+        Some("Cannot start an archive operation in a pane that is saving")
     } else {
         None
     }
@@ -74,11 +76,18 @@ pub(super) fn report_lines(report: &CommitReport<ExtractOp>) -> (Vec<String>, bo
         .collect::<Vec<_>>();
     (lines, report.any_failed())
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct ExtractPreflightOwner {
     pub pane: PaneId,
     pub root: PathBuf,
     pub changedtick: u64,
+}
+
+#[derive(Debug)]
+pub(super) enum ArchivePlan {
+    Extract(ExtractPlan),
+    #[cfg(windows)]
+    Compress(crate::compress_flow::PreparedCompression),
 }
 
 #[derive(Debug)]
@@ -87,7 +96,7 @@ enum ExtractState {
     Preparing(ExtractPreflightOwner),
     Awaiting {
         pane: PaneId,
-        plan: ExtractPlan,
+        plan: ArchivePlan,
     },
     Running {
         pane: PaneId,
@@ -96,17 +105,24 @@ enum ExtractState {
 }
 
 #[derive(Debug)]
+pub(super) enum ArchiveRun {
+    Extract(crate::extract_job::ExtractRun),
+    #[cfg(windows)]
+    Compress(crate::compress_flow::CompressionRun),
+}
+
+#[derive(Debug)]
 pub(super) enum ExtractFlowResult {
     StartApply {
         pane: PaneId,
-        plan: ExtractPlan,
+        plan: ArchivePlan,
         cancel: Arc<AtomicBool>,
     },
     Cancelled,
     CancelRequested,
     Finished {
         pane: PaneId,
-        run: crate::extract_job::ExtractRun,
+        run: ArchiveRun,
     },
     Ignored,
 }
@@ -145,7 +161,7 @@ impl ExtractController {
         matches!(self.state, ExtractState::Preparing(_))
     }
 
-    pub fn begin(&mut self, pane: PaneId, plan: ExtractPlan) {
+    pub fn begin(&mut self, pane: PaneId, plan: ArchivePlan) {
         debug_assert!(matches!(self.state, ExtractState::Idle));
         self.state = ExtractState::Awaiting { pane, plan };
     }
@@ -176,7 +192,7 @@ impl ExtractController {
         ExtractFlowResult::StartApply { pane, plan, cancel }
     }
 
-    pub fn on_finished(&mut self, run: crate::extract_job::ExtractRun) -> ExtractFlowResult {
+    pub fn on_finished(&mut self, run: ArchiveRun) -> ExtractFlowResult {
         if self.is_preparing() {
             return ExtractFlowResult::Ignored;
         }
@@ -212,12 +228,12 @@ mod tests {
 
     use super::*;
 
-    fn plan() -> ExtractPlan {
-        ExtractPlan {
+    fn plan() -> ArchivePlan {
+        ArchivePlan::Extract(ExtractPlan {
             archive: PathBuf::from("C:/src/a.zip"),
             dest_dir: PathBuf::from("C:/src/a"),
             ..ExtractPlan::default()
-        }
+        })
     }
 
     #[test]
@@ -240,14 +256,12 @@ mod tests {
             results: Vec::new(),
         };
         assert!(matches!(
-            controller.on_finished(crate::extract_job::ExtractRun {
+            controller.on_finished(ArchiveRun::Extract(crate::extract_job::ExtractRun {
                 report,
                 recovery: None
-            }),
+            })),
             ExtractFlowResult::Ignored
         ));
-        assert!(controller.is_preparing());
-
         let owner = controller
             .take_preflight()
             .expect("pending preflight owner");
@@ -290,10 +304,10 @@ mod tests {
         let ExtractFlowResult::Finished {
             pane: finished_pane,
             ..
-        } = controller.on_finished(crate::extract_job::ExtractRun {
+        } = controller.on_finished(ArchiveRun::Extract(crate::extract_job::ExtractRun {
             report,
             recovery: None,
-        })
+        }))
         else {
             panic!("expected Finished");
         };
@@ -355,7 +369,7 @@ mod tests {
         };
         assert_eq!(
             start_rejection(idle_pane, true),
-            Some("Another save, transfer, or import is in progress")
+            Some("Another file operation is in progress")
         );
         assert_eq!(
             start_rejection(
@@ -365,7 +379,7 @@ mod tests {
                 },
                 false
             ),
-            Some("Cannot extract into an offline or unreachable pane")
+            Some("Cannot start an archive operation for an offline or unreachable pane")
         );
         assert_eq!(
             start_rejection(
@@ -375,7 +389,7 @@ mod tests {
                 },
                 false
             ),
-            Some("Cannot extract into a pane that has stopped")
+            Some("Cannot start an archive operation in a pane that has stopped")
         );
         assert_eq!(
             start_rejection(
@@ -385,7 +399,9 @@ mod tests {
                 },
                 false
             ),
-            Some("Cannot extract into a pane being edited. Save or discard changes first.")
+            Some(
+                "Cannot start an archive operation in a pane being edited. Save or discard changes first."
+            )
         );
         assert_eq!(
             start_rejection(
@@ -395,14 +411,18 @@ mod tests {
                 },
                 false
             ),
-            Some("Cannot extract into a pane that is saving")
+            Some("Cannot start an archive operation in a pane that is saving")
         );
         assert_eq!(start_rejection(idle_pane, false), None);
     }
 
     #[test]
     fn confirm_lines_reports_entry_count_and_size() {
-        let mut single = plan();
+        let mut single = ExtractPlan {
+            archive: PathBuf::from("C:/src/a.zip"),
+            dest_dir: PathBuf::from("C:/src/a"),
+            ..ExtractPlan::default()
+        };
         single.ops.push(ExtractOp {
             name: "a.txt".to_owned(),
             target: PathBuf::from("C:/src/a/a.txt"),
@@ -415,12 +435,7 @@ mod tests {
         assert!(lines[0].contains("1 entry"));
         assert!(lines[0].contains("2.0 MB"));
 
-        let mut multi = plan();
-        multi.ops.push(ExtractOp {
-            name: "a.txt".to_owned(),
-            target: PathBuf::from("C:/src/a/a.txt"),
-            is_dir: false,
-        });
+        let mut multi = single;
         multi.ops.push(ExtractOp {
             name: "b.txt".to_owned(),
             target: PathBuf::from("C:/src/a/b.txt"),

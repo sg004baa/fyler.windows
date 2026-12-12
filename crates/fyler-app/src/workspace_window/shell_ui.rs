@@ -193,6 +193,14 @@ fn local_items(selection: ShellSelection, changedtick: u64) -> Vec<LocalItem> {
                 label: "Properties",
                 action: MenuAction::Editor(EditorEvent::Properties { first, last }),
             });
+            #[cfg(windows)]
+            items.push(LocalItem {
+                label: "Compress to ZIP",
+                action: MenuAction::Editor(EditorEvent::CompressArchive {
+                    lines: (first..=last).collect(),
+                    destination: None,
+                }),
+            });
             items.push(LocalItem {
                 label: "Copy path",
                 action: MenuAction::Context(TreeContextItem::CopyPath),

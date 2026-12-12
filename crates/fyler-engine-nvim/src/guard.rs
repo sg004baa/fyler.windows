@@ -226,7 +226,7 @@ vim.bo[buffer].cindent = false
 vim.bo[buffer].indentexpr = ""
 
 local group = vim.api.nvim_create_augroup("fyler_guards", { clear = true })
-for _, name in ipairs({ "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerRecover", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract" }) do
+for _, name in ipairs({ "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerRecover", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract", "FylerCompress" }) do
   pcall(vim.api.nvim_buf_del_user_command, buffer, name)
 end
 
@@ -555,17 +555,30 @@ vim.api.nvim_buf_create_user_command(buffer, "FylerExtract", function()
   vim.rpcnotify(channel, "fyler_extract", line)
 end, {})
 
+vim.api.nvim_buf_create_user_command(buffer, "FylerCompress", function(opts)
+  -- opts.fargs preserves a sole filesystem path containing spaces as one argument.
+  local destination = opts.fargs[1]
+  vim.rpcnotify(channel, "fyler_compress", opts.line1 - 1, opts.line2 - 1, destination)
+end, { range = true, nargs = "?", complete = "file" })
+
 vim.o.wildcharm = 26
-local command_aliases = { b = "FylerBookmark", cd = "FylerCd", feedback = "FylerFeedback", sort = "FylerSort", terminal = "FylerTerminal", back = "FylerBack", forward = "FylerForward", config = "FylerConfig", refresh = "FylerRefresh", reload = "FylerReload", q = "FylerQuit", max = "FylerMax", min = "FylerMin", admin = "FylerAdmin", shortcut = "FylerShortcut", extract = "FylerExtract" }
+local command_aliases = { b = "FylerBookmark", cd = "FylerCd", feedback = "FylerFeedback", sort = "FylerSort", terminal = "FylerTerminal", back = "FylerBack", forward = "FylerForward", config = "FylerConfig", refresh = "FylerRefresh", reload = "FylerReload", q = "FylerQuit", max = "FylerMax", min = "FylerMin", admin = "FylerAdmin", shortcut = "FylerShortcut", extract = "FylerExtract", compress = "FylerCompress" }
 -- nvim_paste経由ではcnoreabbrevが展開されないため、実行/補完直前に先頭語を正式コマンドへ書き換える。
 local function rewrite_command_alias()
   if vim.fn.getcmdtype() ~= ":" then return end
   local line = vim.fn.getcmdline()
-  local head, bang, rest = line:match("^(%a+)(!?)(.*)$")
+  local address, head, bang, rest = line:match("^('<,'>%s*)(%a+)(!?)(.*)$")
+  if not address then
+    address, head, bang, rest = line:match("^(%d+[,;]%d+%s*)(%a+)(!?)(.*)$")
+  end
+  if not address then
+    head, bang, rest = line:match("^(%a+)(!?)(.*)$")
+    address = ""
+  end
   local target = head and command_aliases[head]
   if target and (rest == "" or rest:match("^%s")) then
     local pos = vim.fn.getcmdpos()
-    vim.fn.setcmdline(target .. bang .. rest, pos + #target - #head)
+    vim.fn.setcmdline(address .. target .. bang .. rest, pos + #target - #head)
   end
 end
 vim.keymap.set("c", "<Tab>", function()

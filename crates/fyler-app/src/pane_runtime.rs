@@ -35,7 +35,9 @@ use fyler_gui::app::{
 use fyler_gui::confirm::ConfirmChoice;
 
 use super::drag_flow::{self, CleanupChoiceResult, DragOutController, DragOutFlowResult};
-use super::extract_flow::{self, ExtractController, ExtractFlowResult};
+use super::extract_flow::{
+    self, ArchivePlan, ArchiveRun, ExtractController, ExtractFlowResult, ExtractPreflightOwner,
+};
 use super::feedback::{FeedbackOutcome, resolve_endpoint, send_feedback};
 use super::import_flow::{self, ImportController, ImportFlowResult};
 use super::nvim_locate;
@@ -1168,6 +1170,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             let mut transfer = TransferController::new();
             let mut import = ImportController::new();
             let mut preflight = TransferPreflight { pending: false, events: event_tx.clone() };
+            let mut archive_owner: Option<ExtractPreflightOwner> = None;
             let mut extract = ExtractController::new();
             let mut drag_out = DragOutController::new();
             let mut pending_recovery = pending_recovery;
@@ -2727,12 +2730,75 @@ pub(super) fn run() -> anyhow::Result<()> {
                                         || extract.is_running()
                                         || drag_out.is_busy(),
                                     &mut extract,
+                                    &mut archive_owner,
                                     &event_tx,
                                     &gui_event_tx,
                                 )
                                 .is_err()
                                 {
                                     return;
+                                }
+                            }
+                            EditorEvent::CompressArchive { lines, destination } => {
+                                #[cfg(windows)]
+                                {
+                                    let snapshot = session.engine.snapshot();
+                                    let pane_state = TransferPaneState {
+                                        dirty: snapshot.dirty,
+                                        idle: session.save_controller.is_idle(),
+                                        crashed: session.crashed,
+                                        offline: session.save_controller.is_offline(),
+                                    };
+                                    if handle_compress_request(
+                                        pane_id,
+                                        &session.save_controller,
+                                        &snapshot.lines,
+                                        &session.root,
+                                        snapshot.changedtick,
+                                        &lines,
+                                        destination,
+                                        pane_state,
+                                        apply_owner.is_some()
+                                            || dialog_owner.is_some()
+                                            || loader_owner.is_some()
+                                            || preflight.pending
+                                            || pending_eject.is_some()
+                                            || active_picker.is_some()
+                                            || picker_selection_pending
+                                            || feedback_open
+                                            || !pending_recovery.is_empty()
+                                            || save_host_recovery.is_some()
+                                            || !save_before_close.is_empty()
+                                            || waiting_eject.is_some()
+                                            || eject_preparing
+                                            || eject_running
+                                            || pending_shortcut.is_some()
+                                            || transfer.is_awaiting()
+                                            || transfer.is_running()
+                                            || import.is_awaiting()
+                                            || import.is_running()
+                                            || extract.is_awaiting()
+                                            || extract.is_running()
+                                            || drag_out.is_busy(),
+                                        &mut extract,
+                                        &mut archive_owner,
+                                        &event_tx,
+                                        &gui_event_tx,
+                                    ).is_err() {
+                                        return;
+                                    }
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    let _ = (lines, destination);
+                                    if send_gui_message(
+                                        &gui_event_tx,
+                                        pane_id,
+                                        MessageKind::Info,
+                                        "ZIP compression is only supported on Windows",
+                                    ).is_err() {
+                                        return;
+                                    }
                                 }
                             }
                             EditorEvent::YankPath { line } => {
@@ -3763,6 +3829,15 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 EditorEvent::ExtractArchive { line },
                             ));
                         }
+                        TreeContextItem::Compress => {
+                            pending_events.push_front(AppEvent::Editor(
+                                pane_id,
+                                EditorEvent::CompressArchive {
+                                    lines: vec![line],
+                                    destination: None,
+                                },
+                            ));
+                        }
                         TreeContextItem::CreateShortcut => {
                             pending_events.push_front(AppEvent::Editor(
                                 pane_id,
@@ -4360,54 +4435,118 @@ pub(super) fn run() -> anyhow::Result<()> {
                             }
                             continue;
                         }
+                        if extract.is_awaiting()
+                            && choice == ConfirmChoice::Approve
+                            && let Some(owner) = archive_owner.as_ref()
+                            && (active != owner.pane
+                                || panes.get(&owner.pane).is_none_or(|session| {
+                                    let snapshot = session.engine.snapshot();
+                                    session.root != owner.root
+                                        || snapshot.changedtick != owner.changedtick
+                                        || snapshot.dirty
+                                        || !session.save_controller.is_idle()
+                                        || session.save_controller.is_offline()
+                                        || session.crashed
+                                }))
+                        {
+                            extract.on_choice(ConfirmChoice::Cancel);
+                            archive_owner = None;
+                            if gui_event_tx.send(GuiEvent::CloseDialog).is_err()
+                                || send_gui_message(
+                                    &gui_event_tx,
+                                    active,
+                                    MessageKind::Info,
+                                    "Archive operation expired because the active pane changed. Request it again.",
+                                ).is_err()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
                         if extract.is_awaiting() || extract.is_running() {
                             match extract.on_choice(choice) {
                                 ExtractFlowResult::StartApply { pane, plan, cancel } => {
-                                    if let Some(session) = panes.get(&pane) {
-                                        let _ = session.engine.send(EditorCommand::SetModifiable(false));
-                                    }
-                                    if gui_event_tx.send(GuiEvent::ShowApplyProgress {
-                                        total: plan.ops.len(),
-                                    }).is_err() {
-                                        return;
-                                    }
-                                    let worker_plan = plan.clone();
-                                    let worker_event_tx = event_tx.clone();
-                                    let spawn_result = thread::Builder::new()
-                                        .name("fyler-extract".to_owned())
-                                        .spawn(move || {
-                                            let run = super::save_host::extract::apply(
-                                                &worker_plan,
-                                                &cancel,
-                                                |progress| {
-                                                    worker_event_tx
-                                                        .send(AppEvent::ExtractProgress(progress))
-                                                        .is_ok()
-                                                },
-                                            );
-                                            let permission_denied = run.report.permission_denied;
-                                            let recovery_required = run.recovery.is_some();
-                                            let _ = worker_event_tx.send(AppEvent::ExtractFinished(run));
-                                            if !recovery_required {
-                                                super::request_elevation_if_needed(
-                                                    permission_denied,
-                                                    pane,
-                                                    worker_plan.archive.parent().unwrap_or(&worker_plan.dest_dir),
-                                                    &worker_event_tx,
-                                                );
+                                    archive_owner = None;
+                                    match plan {
+                                        ArchivePlan::Extract(plan) => {
+                                            if let Some(session) = panes.get(&pane) {
+                                                let _ = session.engine.send(EditorCommand::SetModifiable(false));
                                             }
-                                        });
-                                    if let Err(error) = spawn_result {
-                                        let run = super::extract_job::failure(
-                                            &plan,
-                                            format!("Failed to start extract worker: {error}"),
-                                        );
-                                        if event_tx.send(AppEvent::ExtractFinished(run)).is_err() {
-                                            return;
+                                            if gui_event_tx.send(GuiEvent::ShowApplyProgress {
+                                                total: plan.ops.len(),
+                                            }).is_err() {
+                                                return;
+                                            }
+                                            let worker_plan = plan.clone();
+                                            let worker_event_tx = event_tx.clone();
+                                            let spawn_result = thread::Builder::new()
+                                                .name("fyler-extract".to_owned())
+                                                .spawn(move || {
+                                                    let run = super::save_host::extract::apply(
+                                                        &worker_plan,
+                                                        &cancel,
+                                                        |progress| {
+                                                            worker_event_tx
+                                                                .send(AppEvent::ExtractProgress(progress))
+                                                                .is_ok()
+                                                        },
+                                                    );
+                                                    let permission_denied = run.report.permission_denied;
+                                                    let recovery_required = run.recovery.is_some();
+                                                    let _ = worker_event_tx.send(AppEvent::ArchiveFinished(ArchiveRun::Extract(run)));
+                                                    if !recovery_required {
+                                                        super::request_elevation_if_needed(
+                                                            permission_denied,
+                                                            pane,
+                                                            worker_plan.archive.parent().unwrap_or(&worker_plan.dest_dir),
+                                                            &worker_event_tx,
+                                                        );
+                                                    }
+                                                });
+                                            if let Err(error) = spawn_result {
+                                                let run = super::extract_job::failure(
+                                                    &plan,
+                                                    format!("Failed to start extract worker: {error}"),
+                                                );
+                                                if event_tx.send(AppEvent::ArchiveFinished(ArchiveRun::Extract(run))).is_err() {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        #[cfg(windows)]
+                                        ArchivePlan::Compress(plan) => {
+                                            if let Some(session) = panes.get(&pane) {
+                                                let _ = session.engine.send(EditorCommand::SetModifiable(false));
+                                            }
+                                            if gui_event_tx.send(GuiEvent::ShowApplyProgress { total: 1 }).is_err() {
+                                                return;
+                                            }
+                                            let target = plan.target().to_path_buf();
+                                            let worker_event_tx = event_tx.clone();
+                                            if let Err(error) = thread::Builder::new()
+                                                .name("fyler-compress".to_owned())
+                                                .spawn(move || {
+                                                    let run = plan.apply(&cancel, |progress| {
+                                                        worker_event_tx.send(AppEvent::CompressProgress(progress)).is_ok()
+                                                    });
+                                                    let _ = worker_event_tx.send(AppEvent::ArchiveFinished(ArchiveRun::Compress(run)));
+                                                })
+                                            {
+                                                let run = super::compress_flow::CompressionRun {
+                                                    target,
+                                                    outcome: super::compress_flow::CompressionOutcome::Stopped(
+                                                        format!("Failed to start compression worker: {error}"),
+                                                    ),
+                                                };
+                                                if event_tx.send(AppEvent::ArchiveFinished(ArchiveRun::Compress(run))).is_err() {
+                                                    return;
+                                                }
+                                            }
                                         }
                                     }
                                 }
                                 ExtractFlowResult::Cancelled => {
+                                    archive_owner = None;
                                     if gui_event_tx.send(GuiEvent::CloseDialog).is_err() {
                                         return;
                                     }
@@ -5182,8 +5321,9 @@ pub(super) fn run() -> anyhow::Result<()> {
                             return;
                         }
                     }
-                    AppEvent::ExtractPrepared(result) => {
+                    AppEvent::ArchivePrepared(result) => {
                         let Some(owner) = extract.take_preflight() else { continue; };
+                        archive_owner = Some(owner.clone());
                         let stale = panes.get(&owner.pane).is_none_or(|pane| {
                             let snapshot = pane.engine.snapshot();
                             pane.root != owner.root || !pane.save_controller.is_idle()
@@ -5199,27 +5339,42 @@ pub(super) fn run() -> anyhow::Result<()> {
                             || import.is_awaiting() || import.is_running()
                             || drag_out.is_busy()
                         {
+                            archive_owner = None;
                             if send_gui_message(&gui_event_tx, owner.pane, MessageKind::Info,
-                                "Extract preparation expired. Request extraction again.").is_err() {
+                                "Archive preparation expired. Request the operation again.").is_err() {
                                 return;
                             }
                             continue;
                         }
+                        let pane_id = owner.pane;
                         let plan = match result {
                             Ok(plan) => plan,
                             Err(error) => {
-                                if send_gui_message(&gui_event_tx, owner.pane, MessageKind::Error,
-                                    format!("Cannot extract archive: {error:#}")).is_err() {
+                                archive_owner = None;
+                                if send_gui_message(&gui_event_tx, pane_id, MessageKind::Error,
+                                    format!("Cannot prepare archive operation: {error:#}")).is_err() {
                                     return;
                                 }
                                 continue;
                             }
                         };
-                        let dialog_lines = extract_flow::confirm_lines(&plan);
-                        extract.begin(owner.pane, plan);
+                        let (title, approve_label, dialog_lines) = match &plan {
+                            ArchivePlan::Extract(plan) => (
+                                "Extract archive",
+                                "Extract (y)",
+                                extract_flow::confirm_lines(plan),
+                            ),
+                            #[cfg(windows)]
+                            ArchivePlan::Compress(plan) => (
+                                "Create ZIP archive",
+                                if plan.overwrites() { "Overwrite ZIP (y)" } else { "Create ZIP (y)" },
+                                plan.confirm_lines(),
+                            ),
+                        };
+                        extract.begin(pane_id, plan);
                         if gui_event_tx.send(GuiEvent::ShowActionConfirm {
-                            title: "Extract archive".to_owned(),
-                            approve_label: "Extract (y)".to_owned(),
+                            title: title.to_owned(),
+                            approve_label: approve_label.to_owned(),
                             lines: dialog_lines,
                         }).is_err() {
                             return;
@@ -5418,57 +5573,116 @@ pub(super) fn run() -> anyhow::Result<()> {
                             }
                         }
                     }
-                    AppEvent::ExtractFinished(run) => {
+                    #[cfg(windows)]
+                    AppEvent::CompressProgress(progress) => {
+                        if extract.is_running()
+                            && gui_event_tx.send(GuiEvent::CompressProgress(progress)).is_err()
+                        {
+                            return;
+                        }
+                    }
+                    AppEvent::ArchiveFinished(run) => {
                         let ExtractFlowResult::Finished { pane, run } = extract.on_finished(run)
                         else {
                             continue;
                         };
-                        if let Some(recovery) = &run.recovery {
-                            save_host_recovery = Some(recovery.clone());
-                        }
-                        let recovery_required = run.recovery.is_some();
-                        let (mut lines, mut any_failed) = extract_flow::report_lines(&run.report);
-                        if recovery_required {
-                            lines.push("Recovery review is required at startup; do not replay this extraction.".into());
-                            any_failed = true;
-                        }
-                        let mut reconcile_error = None;
-                        if let Some(session) = panes.get_mut(&pane) {
-                            if let Err(error) = session.save_controller.reconcile_after_transfer() {
-                                reconcile_error = Some(format!("pane {pane}: {error:#}"));
+                        archive_owner = None;
+                        match run {
+                            ArchiveRun::Extract(run) => {
+                                if let Some(recovery) = &run.recovery {
+                                    save_host_recovery = Some(recovery.clone());
+                                }
+                                let recovery_required = run.recovery.is_some();
+                                let (mut lines, mut any_failed) = extract_flow::report_lines(&run.report);
+                                if recovery_required {
+                                    lines.push("Recovery review is required at startup; do not replay this extraction.".into());
+                                    any_failed = true;
+                                }
+                                let mut reconcile_error = None;
+                                if let Some(session) = panes.get_mut(&pane) {
+                                    if let Err(error) = session.save_controller.reconcile_after_transfer() {
+                                        reconcile_error = Some(format!("pane {pane}: {error:#}"));
+                                    }
+                                    session.computed_dir_sizes.clear();
+                                    if !session.save_controller.is_offline() {
+                                        let _ = session.engine.send(EditorCommand::SetModifiable(true));
+                                    }
+                                    if send_view_state(&gui_event_tx, pane, &mut session.save_controller,
+                                        &session.computed_dir_sizes).is_err() {
+                                        return;
+                                    }
+                                    git.request(pane, session.root.clone());
+                                }
+                                if gui_event_tx.send(GuiEvent::ShowActionReport {
+                                    title: "Extract result".to_owned(),
+                                    lines,
+                                    any_failed,
+                                }).is_err() {
+                                    return;
+                                }
+                                if let Some(recovery) = run.recovery
+                                    && send_gui_message(
+                                        &gui_event_tx,
+                                        pane,
+                                        MessageKind::Error,
+                                        format!("Extraction recovery record requires manual review at startup: {recovery}"),
+                                    ).is_err() {
+                                    return;
+                                }
+                                if let Some(error) = reconcile_error
+                                    && send_gui_message(&gui_event_tx, pane, MessageKind::Error,
+                                        format!("A folder became offline or unreachable after extract and will retry automatically: {error}")).is_err() {
+                                    return;
+                                }
                             }
-                            // extractはreconcileでbaselineが変わり得るため、カーソル行dir
-                            // サイズのoverlayを破棄する(issue #38フォローアップ、案B)。
-                            session.computed_dir_sizes.clear();
-                            if !session.save_controller.is_offline() {
-                                let _ = session.engine.send(EditorCommand::SetModifiable(true));
+                            #[cfg(windows)]
+                            ArchiveRun::Compress(run) => {
+                                let (lines, any_failed, recovery_message) = match run.outcome {
+                                    super::compress_flow::CompressionOutcome::Published => (
+                                        vec![format!("OK  ZIP published at {}", run.target.display())],
+                                        false,
+                                        None,
+                                    ),
+                                    super::compress_flow::CompressionOutcome::Stopped(reason) => (
+                                        vec![format!("NG  ZIP creation stopped: {reason}")],
+                                        true,
+                                        None,
+                                    ),
+                                    super::compress_flow::CompressionOutcome::RecoveryRequired(reason) => {
+                                        save_host_recovery = Some(reason.clone());
+                                        (
+                                            vec![format!("NG  ZIP publication requires recovery: {reason}")],
+                                            true,
+                                            Some(reason),
+                                        )
+                                    }
+                                };
+                                if let Some(session) = panes.get_mut(&pane) {
+                                    session.deferred_changes.clear();
+                                    start_folder_scan(session, &event_tx, FolderScanReason::Transfer);
+                                    session.computed_dir_sizes.clear();
+                                    if !session.save_controller.is_offline() {
+                                        let _ = session.engine.send(EditorCommand::SetModifiable(true));
+                                    }
+                                    if send_view_state(&gui_event_tx, pane, &mut session.save_controller,
+                                        &session.computed_dir_sizes).is_err() {
+                                        return;
+                                    }
+                                    git.request(pane, session.root.clone());
+                                }
+                                if gui_event_tx.send(GuiEvent::ShowActionReport {
+                                    title: "Create ZIP result".to_owned(),
+                                    lines,
+                                    any_failed,
+                                }).is_err() {
+                                    return;
+                                }
+                                if let Some(reason) = recovery_message
+                                    && send_gui_message(&gui_event_tx, pane, MessageKind::Error, reason).is_err()
+                                {
+                                    return;
+                                }
                             }
-                            if send_view_state(&gui_event_tx, pane, &mut session.save_controller,
-                                &session.computed_dir_sizes).is_err() {
-                                return;
-                            }
-                            git.request(pane, session.root.clone());
-                        }
-                        if gui_event_tx.send(GuiEvent::ShowActionReport {
-                            title: "Extract result".to_owned(),
-                            lines,
-                            any_failed,
-                        }).is_err() {
-                            return;
-                        }
-                        if let Some(recovery) = run.recovery
-                            && send_gui_message(
-                                &gui_event_tx,
-                                pane,
-                                MessageKind::Error,
-                                format!("Extraction recovery record requires manual review at startup: {recovery}"),
-                            ).is_err() {
-                            return;
-                        }
-                        if let Some(error) = reconcile_error
-                            && send_gui_message(&gui_event_tx, pane, MessageKind::Error,
-                                format!("A folder became offline or unreachable after extract and will retry automatically: {error}")).is_err() {
-                            return;
                         }
                         let pane_ids = panes.keys().copied().collect::<Vec<_>>();
                         for deferred_id in pane_ids {
@@ -6669,6 +6883,7 @@ fn handle_extract_request(
     pane_state: TransferPaneState,
     globally_busy: bool,
     extract: &mut ExtractController,
+    archive_owner: &mut Option<ExtractPreflightOwner>,
     event_tx: &CountingSender<AppEvent>,
     gui_event_tx: &CountingSender<GuiEvent>,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
@@ -6730,17 +6945,18 @@ fn handle_extract_request(
     match thread::Builder::new()
         .name("fyler-extract-preflight".to_owned())
         .spawn(move || {
-            let _ = events.send(AppEvent::ExtractPrepared(
-                fyler_fsops::extract::preflight_extract(&archive, &dest_dir),
-            ));
+            let result = fyler_fsops::extract::preflight_extract(&archive, &dest_dir)
+                .map(ArchivePlan::Extract);
+            let _ = events.send(AppEvent::ArchivePrepared(result));
         }) {
         Ok(_) => {
+            *archive_owner = Some(owner.clone());
             extract.begin_preflight(owner);
             send_gui_message(
                 gui_event_tx,
                 pane_id,
                 MessageKind::Info,
-                "Preparing archive extraction…",
+                "Preparing archive operation…",
             )
         }
         Err(error) => send_gui_message(
@@ -6748,6 +6964,88 @@ fn handle_extract_request(
             pane_id,
             MessageKind::Error,
             format!("Could not start archive preparation: {error}"),
+        ),
+    }
+}
+
+/// ZIP圧縮の確認前段。選択とpane状態をevent loopで確定し、filesystem preflightはworkerで行う。
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn handle_compress_request(
+    pane_id: PaneId,
+    save_controller: &SaveController,
+    lines: &[fyler_core::editor::EditorLine],
+    root: &Path,
+    changedtick: u64,
+    selected_lines: &[usize],
+    destination: Option<String>,
+    pane_state: TransferPaneState,
+    globally_busy: bool,
+    extract: &mut ExtractController,
+    archive_owner: &mut Option<ExtractPreflightOwner>,
+    event_tx: &CountingSender<AppEvent>,
+    gui_event_tx: &CountingSender<GuiEvent>,
+) -> Result<(), mpsc::SendError<GuiEvent>> {
+    if extract.is_preparing() {
+        return send_gui_message(
+            gui_event_tx,
+            pane_id,
+            MessageKind::Info,
+            "Archive preparation is already running",
+        );
+    }
+    if let Some(reason) = extract_flow::start_rejection(pane_state, globally_busy) {
+        return send_gui_message(gui_event_tx, pane_id, MessageKind::Info, reason);
+    }
+    let items = match resolve_selection(save_controller, lines, selected_lines) {
+        Ok(items) => items,
+        Err(error) => {
+            let message = match error {
+                super::transfer_flow::SelectionError::MissingLine => {
+                    "A selected row no longer exists"
+                }
+                super::transfer_flow::SelectionError::UnsavedLine => {
+                    "Save or discard changes before compressing"
+                }
+                super::transfer_flow::SelectionError::UnknownId => {
+                    "A selected row could not be resolved"
+                }
+                super::transfer_flow::SelectionError::Empty => {
+                    "Select at least one item to compress"
+                }
+            };
+            return send_gui_message(gui_event_tx, pane_id, MessageKind::Info, message);
+        }
+    };
+    let owner = ExtractPreflightOwner {
+        pane: pane_id,
+        root: root.to_path_buf(),
+        changedtick,
+    };
+    let worker_root = root.to_path_buf();
+    let events = event_tx.clone();
+    match thread::Builder::new()
+        .name("fyler-compress-preflight".to_owned())
+        .spawn(move || {
+            let result = super::compress_flow::prepare(&worker_root, items, destination)
+                .map(ArchivePlan::Compress);
+            let _ = events.send(AppEvent::ArchivePrepared(result));
+        }) {
+        Ok(_) => {
+            *archive_owner = Some(owner.clone());
+            extract.begin_preflight(owner);
+            send_gui_message(
+                gui_event_tx,
+                pane_id,
+                MessageKind::Info,
+                "Preparing ZIP archive…",
+            )
+        }
+        Err(error) => send_gui_message(
+            gui_event_tx,
+            pane_id,
+            MessageKind::Error,
+            format!("Could not start ZIP preparation: {error}"),
         ),
     }
 }

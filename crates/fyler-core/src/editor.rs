@@ -486,6 +486,12 @@ pub enum EditorEvent {
     CreateShortcut {
         line: usize,
     },
+    /// The user requested ZIP compression for the selected rows. `lines` are zero-based;
+    /// `destination` is an optional output path supplied to the command.
+    CompressArchive {
+        lines: Vec<usize>,
+        destination: Option<String>,
+    },
     /// ユーザーが指定行のzipアーカイブの展開を要求した。
     /// `line`は0始まり。行の解釈・展開先解決・確認はapp層が行う。
     ExtractArchive {

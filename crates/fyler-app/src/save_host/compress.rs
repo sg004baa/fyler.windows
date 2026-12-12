@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
@@ -20,13 +20,76 @@ use super::{ProgressLink, Reply, read_request, send};
 use crate::save_host::media_copy::{self, Milestone, Record};
 use crate::undo_journal::{self, UndoJournal};
 
-#[derive(Serialize, Deserialize)]
+#[cfg(windows)]
+pub(super) const ARGUMENT: &str = "--internal-compress-host";
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Request {
-    pub(super) plan: ZipPlan,
-    pub(super) target: PathBuf,
-    pub(super) parent: FileIdentity,
-    pub(super) previous: Option<(FileIdentity, Fingerprint)>,
+pub(crate) struct Request {
+    pub(crate) plan: ZipPlan,
+    pub(crate) target: PathBuf,
+    pub(crate) owner: PathBuf,
+    pub(crate) parent: FileIdentity,
+    pub(crate) previous: Option<(FileIdentity, Fingerprint)>,
+}
+
+impl Request {
+    pub(crate) fn new(
+        plan: ZipPlan,
+        target: PathBuf,
+        owner: PathBuf,
+        parent: FileIdentity,
+        previous: Option<(FileIdentity, Fingerprint)>,
+    ) -> Self {
+        Self {
+            plan,
+            target,
+            owner,
+            parent,
+            previous,
+        }
+    }
+
+    pub(crate) fn apply(
+        self,
+        cancel: &std::sync::atomic::AtomicBool,
+        mut on_progress: impl FnMut(ApplyProgress<ZipProgress>) -> bool,
+    ) -> crate::compress_flow::CompressionOutcome {
+        use crate::compress_flow::CompressionOutcome;
+        let target_parent = self.target.parent().map(PathBuf::from);
+        let mut request = match serde_json::to_vec(&self) {
+            Ok(request) => request,
+            Err(error) => return CompressionOutcome::Stopped(error.to_string()),
+        };
+        request.push(b'\n');
+        if request.len() > super::MAX_REQUEST_BYTES {
+            return CompressionOutcome::Stopped(
+                "The approved ZIP request exceeds the Operation Host request limit".into(),
+            );
+        }
+        let (result, _) =
+            match super::transport::exchange(ARGUMENT, &request, cancel, &mut on_progress) {
+                Ok(exchange) => exchange,
+                Err(error) => return CompressionOutcome::Stopped(format!("{error:#}")),
+            };
+        match result {
+            Ok(ZipReply::Compressed(transaction))
+                if target_parent.as_deref() == Some(transaction.root.as_path())
+                    && matches!(transaction.steps.as_slice(), [UndoStep::RestoreMediaTransfer(receipt)] if receipt.published.path == self.target && receipt.published.parent == self.parent) =>
+            {
+                CompressionOutcome::Published
+            }
+            Ok(ZipReply::Rejected(message)) => CompressionOutcome::Stopped(message),
+            Ok(ZipReply::RecoveryRequired(message)) => {
+                CompressionOutcome::RecoveryRequired(message)
+            }
+            Ok(reply) => CompressionOutcome::RecoveryRequired(format!(
+                "Unexpected ZIP Operation Host reply: {reply:?}"
+            )),
+            Err(error) => CompressionOutcome::RecoveryRequired(format!(
+                "ZIP publication outcome is unknown: {error:#}"
+            )),
+        }
+    }
 }
 
 type ZipReply = Reply<ZipProgress>;
@@ -41,6 +104,18 @@ pub(super) fn serve(
     let prepared = (|| -> anyhow::Result<_> {
         let request: Request = serde_json::from_str(&frame)?;
         let first_source = request.plan.first_source()?;
+        ensure!(request.owner.is_absolute(), "ZIP owner must be absolute");
+        ensure!(
+            request
+                .owner
+                .components()
+                .all(|part| !matches!(part, Component::ParentDir)),
+            "ZIP owner must not contain parent traversal"
+        );
+        ensure!(
+            request.plan.root().starts_with(&request.owner),
+            "ZIP source root must be within the pane owner"
+        );
         ensure!(request.target.is_absolute(), "ZIP target must be absolute");
         let target_parent = request
             .target
@@ -303,7 +378,7 @@ pub(super) fn serve(
         steps: vec![receipt],
         backup_dir: None,
     };
-    if let Err(error) = journal.commit_for_root(&transaction, request.plan.root()) {
+    if let Err(error) = journal.commit_for_root(&transaction, &request.owner) {
         return link.reply(&ZipReply::RecoveryRequired(format!(
             "ZIP publication completed but its undo journal could not commit: {error:#}"
         )));

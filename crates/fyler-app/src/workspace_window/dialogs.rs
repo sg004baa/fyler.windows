@@ -252,6 +252,7 @@ impl Dialogs {
             GuiEvent::TransferProgress(p) => self.apply_progress("Transferring files", p),
             GuiEvent::ImportProgress(p) => self.apply_progress("Importing files", p),
             GuiEvent::ExtractProgress(p) => self.apply_progress("Extracting archive", p),
+            GuiEvent::CompressProgress(p) => self.apply_progress("Compressing ZIP", p),
             GuiEvent::ApplyCancelRequested => {
                 if let Some(Dialog::Progress {
                     cancel_requested,

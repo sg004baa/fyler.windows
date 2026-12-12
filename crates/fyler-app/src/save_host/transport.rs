@@ -209,6 +209,7 @@ pub(super) fn exchange<O: DeserializeOwned>(
         super::ARGUMENT => Request::Save,
         media_copy::ARGUMENT => Request::Transfer,
         super::extract::ARGUMENT => Request::Extract,
+        super::compress::ARGUMENT => Request::Compress,
         _ => anyhow::bail!("Invalid Operation Host operation"),
     };
     ensure!(
@@ -425,6 +426,7 @@ mod tests {
         super::super::compress::Request {
             plan,
             target: target.to_owned(),
+            owner: root.to_owned(),
             parent: capture_move_parent(target.parent().unwrap()).unwrap(),
             previous: observe_move_file(target).unwrap(),
         }

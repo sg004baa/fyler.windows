@@ -570,6 +570,36 @@ impl NvimEngine {
                                     ),
                                 }
                             }
+                            "fyler_compress" => {
+                                let first = notification.args.first()
+                                    .and_then(value_as_u64)
+                                    .and_then(|line| usize::try_from(line).ok());
+                                let last = notification.args.get(1)
+                                    .and_then(value_as_u64)
+                                    .and_then(|line| usize::try_from(line).ok());
+                                let destination = match notification.args.get(2) {
+                                    Some(Value::Nil) => Some(None),
+                                    Some(Value::String(value)) => value.as_str().map(|path| Some(path.to_owned())),
+                                    _ => None,
+                                };
+                                match (first, last, destination) {
+                                    (Some(first), Some(last), Some(destination))
+                                        if notification.args.len() == 3
+                                            && first <= last
+                                            && last < lines.len() =>
+                                    {
+                                        let _ = event_tx.send(EditorEvent::CompressArchive {
+                                            lines: (first..=last).collect(),
+                                            destination,
+                                        });
+                                    }
+                                    _ => send_message(
+                                        &event_tx,
+                                        MessageKind::Error,
+                                        "Invalid line range or destination for ZIP compression".to_owned(),
+                                    ),
+                                }
+                            }
                             "fyler_extract" => {
                                 let line = notification.args.first()
                                     .and_then(value_as_u64)

@@ -1725,6 +1725,63 @@ async fn extract_alias_fires_extract_archive_event() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
+async fn compress_command_emits_cursor_and_explicit_range_with_destination() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let root = std::env::current_dir()?;
+    let (engine, mut events) = NvimEngine::start(NvimConfig::new(nvim_exe, root)).await?;
+    engine.set_initial_lines(vec![
+        EditorLine::new("/001 alpha"),
+        EditorLine::new("/002 beta"),
+        EditorLine::new("/003 gamma"),
+    ])?;
+    wait_for(&engine, |line| line == "/001 alpha").await?;
+
+    engine.send(key_command(Key::Char('j')))?;
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::CmdlineShow(_))
+    })
+    .await?;
+    engine.send(EditorCommand::Text("compress".to_owned()))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |event| {
+        matches!(
+            event,
+            EditorEvent::CompressArchive { lines, destination: None } if lines == &[1]
+        )
+    })
+    .await
+    .context(":compress did not use the cursor line")?;
+
+    engine.send(key_command(Key::Char('k')))?;
+    engine.send(key_command(Key::Char('V')))?;
+    engine.send(key_command(Key::Char('j')))?;
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::CmdlineShow(_))
+    })
+    .await?;
+    engine.send(EditorCommand::Text(
+        "compress archive\\ with\\ spaces.zip".to_owned(),
+    ))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |event| {
+        matches!(
+            event,
+            EditorEvent::CompressArchive { lines, destination: Some(path) }
+                if lines == &[0, 1] && path == "archive with spaces.zip"
+        )
+    })
+    .await
+    .context(":compress did not preserve the explicit range and escaped path")?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
 async fn feedback_alias_fires_feedback_requested_event() -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;
     let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")

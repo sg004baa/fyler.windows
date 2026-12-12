@@ -94,6 +94,8 @@ pub enum TreeContextItem {
     ClipboardPaste,
     /// .zipアーカイブをその場に展開する(確認後)。
     Extract,
+    /// Selected file system entries into a ZIP archive (Windows only).
+    Compress,
     /// エントリへの.lnkショートカットを同じ場所に作成する。
     CreateShortcut,
     CopyPath,
@@ -388,6 +390,8 @@ pub enum GuiEvent {
     /// extract applyワーカーから届いた操作単位の進捗を表示へ反映する。
     /// ラベルはapp層で整形済み。
     ExtractProgress(ApplyProgress<String>),
+    /// ZIP compression worker progress; message is already formatted for display.
+    CompressProgress(ApplyProgress<String>),
     /// 汎用の結果ダイアログを表示する(zip展開結果)。行はapp層で整形済み。
     /// `NG`で始まる行はエラー色で描画する。
     ShowActionReport {
@@ -910,7 +914,7 @@ impl FylerApp {
                     | EditorEvent::ClipboardPasteIntoRootRequested => {}
                     EditorEvent::OpenAsAdmin { .. } => {}
                     EditorEvent::CreateShortcut { .. } => {}
-                    EditorEvent::ExtractArchive { .. } => {}
+                    EditorEvent::ExtractArchive { .. } | EditorEvent::CompressArchive { .. } => {}
                     EditorEvent::CommitRequested { .. }
                     | EditorEvent::ShellDeleteRequested { .. } => {}
                     EditorEvent::UndoRequested
@@ -1201,6 +1205,19 @@ impl FylerApp {
                     }
                 }
                 GuiEvent::ExtractProgress(progress) => {
+                    if let Some(DialogState::Progress {
+                        completed,
+                        total,
+                        current,
+                        ..
+                    }) = &mut self.dialog
+                    {
+                        *completed = progress.completed;
+                        *total = progress.total;
+                        *current = progress.current;
+                    }
+                }
+                GuiEvent::CompressProgress(progress) => {
                     if let Some(DialogState::Progress {
                         completed,
                         total,
@@ -3257,6 +3274,8 @@ const TREE_CONTEXT_GROUPS: [&[TreeContextItem]; 4] = [
         TreeContextItem::Rename,
         TreeContextItem::MarkForDeletion,
         TreeContextItem::Extract,
+        #[cfg(windows)]
+        TreeContextItem::Compress,
         TreeContextItem::CreateShortcut,
     ],
     &[
@@ -3285,6 +3304,7 @@ fn context_item_label(item: TreeContextItem, is_dir: bool) -> &'static str {
         TreeContextItem::ClipboardCut => "Cut",
         TreeContextItem::ClipboardPaste => "Paste",
         TreeContextItem::Extract => "Extract here",
+        TreeContextItem::Compress => "Compress to ZIP",
         TreeContextItem::CreateShortcut => "Create shortcut",
         TreeContextItem::CopyPath => "Copy path",
         TreeContextItem::OpenTerminal => "Open terminal here",
@@ -3317,6 +3337,7 @@ fn context_item_enabled(
         TreeContextItem::ClipboardCopy | TreeContextItem::ClipboardCut => has_id && !offline,
         TreeContextItem::ClipboardPaste => !offline,
         TreeContextItem::Extract => has_id && !is_dir && !offline && is_zip,
+        TreeContextItem::Compress => cfg!(windows) && has_id && !offline,
         TreeContextItem::CreateShortcut => has_id && !offline,
         TreeContextItem::OpenTerminal => has_id && !offline,
         TreeContextItem::Refresh => true,
