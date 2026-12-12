@@ -2286,6 +2286,21 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     });
                                 }
                             }
+                            EditorEvent::OpenRecycleBin { drive: _drive } => {
+                                #[cfg(all(windows, target_env = "msvc"))]
+                                if gui_event_tx.send(GuiEvent::ShowRecycleBin { drive: _drive }).is_err() {
+                                    return;
+                                }
+                                #[cfg(not(all(windows, target_env = "msvc")))]
+                                if send_gui_message(
+                                    &gui_event_tx,
+                                    pane_id,
+                                    MessageKind::Info,
+                                    "The Recycle Bin view is only available in Windows MSVC builds.",
+                                ).is_err() {
+                                    return;
+                                }
+                            }
                             EditorEvent::CommitRequested { changedtick, lines } => {
                                 if !save_before_close.is_empty() {
                                     let _ = send_gui_message(&gui_event_tx, pane_id, MessageKind::Info,

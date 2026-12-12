@@ -66,6 +66,25 @@ pub(super) fn list_menu(paths: &[PathBuf], background: bool) -> anyhow::Result<M
         [OsString::from("list-menu"), OsString::from(mode)]
             .into_iter()
             .chain(paths.iter().map(|path| path.as_os_str().to_owned())),
+        "menu",
+        256 * 1024,
+        Duration::from_secs(4),
+    )?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(all(windows, target_env = "msvc"))]
+pub(super) fn list_recycle_bin(
+    drive: Option<char>,
+) -> anyhow::Result<Vec<fyler_fsops::recycle::RecycleEntry>> {
+    let args = [OsString::from("list-recycle-bin")]
+        .into_iter()
+        .chain(drive.map(|drive| OsString::from(drive.to_string())));
+    let bytes = query_shell(
+        args,
+        "recycle-bin",
+        16 * 1024 * 1024,
+        Duration::from_secs(30),
     )?;
     Ok(serde_json::from_slice(&bytes)?)
 }
@@ -81,6 +100,9 @@ pub(super) fn render_icon(
     let bytes = query_shell(
         args.into_iter()
             .chain(path.map(|path| path.as_os_str().to_owned())),
+        "icon",
+        256 * 1024,
+        Duration::from_secs(4),
     )?;
     ensure!(
         bytes.len() == fyler_core::shell_menu::SHELL_ICON_EDGE.pow(2) * 4,
@@ -89,7 +111,12 @@ pub(super) fn render_icon(
     Ok(bytes)
 }
 
-fn query_shell(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Vec<u8>> {
+fn query_shell(
+    args: impl IntoIterator<Item = OsString>,
+    kind: &str,
+    response_limit: usize,
+    timeout: Duration,
+) -> anyhow::Result<Vec<u8>> {
     let mut child = Command::new(std::env::current_exe()?)
         .arg(ARGUMENT)
         .args(args)
@@ -97,14 +124,15 @@ fn query_shell(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Vec<u
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("Start Windows Shell query process")?;
-    let stdout = child.stdout.take().context("Missing Shell menu output")?;
+        .with_context(|| format!("Start Windows Shell {kind} query process"))?;
+    let stdout = child.stdout.take().context("Missing Shell query output")?;
+    let reader_limit = response_limit.saturating_add(1);
     let reader = match thread::Builder::new()
-        .name("fyler-shell-menu-reader".into())
+        .name(format!("fyler-shell-{kind}-reader"))
         .spawn(move || {
             let mut bytes = Vec::new();
             stdout
-                .take(256 * 1024 + 1)
+                .take(reader_limit as u64)
                 .read_to_end(&mut bytes)
                 .map(|_| bytes)
         }) {
@@ -115,7 +143,7 @@ fn query_shell(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Vec<u
             return Err(error.into());
         }
     };
-    let expires = Instant::now() + Duration::from_secs(4);
+    let expires = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -123,29 +151,27 @@ fn query_shell(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Vec<u
         if Instant::now() >= expires {
             let _ = child.kill();
             let _ = child.wait();
-            anyhow::bail!("Windows Shell did not respond to the menu request");
+            anyhow::bail!("Windows Shell did not respond to the {kind} request");
         }
         thread::sleep(Duration::from_millis(25));
     };
     ensure!(
         status.success(),
-        "Windows Shell menu query failed ({status})"
+        "Windows Shell {kind} query failed ({status})"
     );
-    // The Shell may have spawned another process with the output handle. A
-    // completed Host still cannot extend the interactive menu timeout.
     while !reader.is_finished() && Instant::now() < expires {
         thread::sleep(Duration::from_millis(25));
     }
     ensure!(
         reader.is_finished(),
-        "Windows Shell menu output did not close"
+        "Windows Shell {kind} output did not close"
     );
     let bytes = reader
         .join()
-        .map_err(|_| anyhow::anyhow!("Windows Shell menu reader failed"))??;
+        .map_err(|_| anyhow::anyhow!("Windows Shell {kind} reader failed"))??;
     ensure!(
-        bytes.len() <= 256 * 1024,
-        "Windows Shell menu response is too large"
+        bytes.len() <= response_limit,
+        "Windows Shell {kind} response is too large"
     );
     Ok(bytes)
 }
@@ -235,6 +261,25 @@ pub(crate) fn run() -> anyhow::Result<()> {
                     entries,
                 },
             )?;
+            return Ok(());
+        }
+        Some("list-recycle-bin") => {
+            let drive = match args.next() {
+                None => None,
+                Some(value) => {
+                    let text = value
+                        .to_str()
+                        .context("Recycle-bin drive must be an uppercase ASCII letter")?;
+                    ensure!(
+                        text.len() == 1 && text.as_bytes()[0].is_ascii_uppercase(),
+                        "Recycle-bin drive must be an uppercase ASCII letter"
+                    );
+                    Some(text.as_bytes()[0] as char)
+                }
+            };
+            ensure!(args.next().is_none(), "Unexpected recycle-bin arguments");
+            let entries = fyler_fsops::recycle::list_recycle_bin(drive)?;
+            serde_json::to_writer(std::io::stdout().lock(), &entries)?;
             return Ok(());
         }
         Some("invoke-menu") => {

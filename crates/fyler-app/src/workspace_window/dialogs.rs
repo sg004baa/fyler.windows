@@ -67,6 +67,7 @@ enum Dialog {
         submitting: bool,
     },
     Validation(Vec<String>),
+    RecycleBin(super::recycle_bin::View),
 }
 
 struct Line {
@@ -113,6 +114,52 @@ impl Dialogs {
 
     pub fn ask_close(&mut self, active: PaneId, can_save: bool) {
         self.dialog = Some(Dialog::CloseUnsaved { active, can_save });
+    }
+
+    pub fn show_recycle_bin(&mut self, drive: Option<char>, query: u64) {
+        self.dialog = Some(Dialog::RecycleBin(super::recycle_bin::View::new(
+            drive, query,
+        )));
+    }
+
+    pub fn recycle_bin(&self) -> Option<(Option<char>, u64)> {
+        match self.dialog.as_ref() {
+            Some(Dialog::RecycleBin(view)) => Some((view.drive, view.query)),
+            _ => None,
+        }
+    }
+
+    pub fn load_recycle_bin_result(
+        &mut self,
+        query: u64,
+        result: anyhow::Result<Vec<fyler_fsops::recycle::RecycleEntry>>,
+    ) {
+        if let Some(Dialog::RecycleBin(view)) = &mut self.dialog
+            && view.query == query
+        {
+            view.load_result(result);
+        }
+    }
+
+    pub fn refresh_recycle_bin(&mut self, query: u64) -> Option<Option<char>> {
+        match self.dialog.as_mut() {
+            Some(Dialog::RecycleBin(view)) => {
+                view.query = query;
+                view.state = super::recycle_bin::State::Loading;
+                Some(view.drive)
+            }
+            _ => None,
+        }
+    }
+    pub fn recycle_bin_key(&mut self, stroke: &Keystroke) -> Option<super::recycle_bin::Key> {
+        match self.dialog.as_mut() {
+            Some(Dialog::RecycleBin(view)) => Some(view.key(stroke)),
+            _ => None,
+        }
+    }
+
+    pub fn close_recycle_bin(&mut self) {
+        self.dialog = None;
     }
 
     pub fn event(&mut self, event: GuiEvent) -> Option<GuiEvent> {
@@ -477,7 +524,7 @@ impl Dialogs {
                     None
                 }
             }
-            Dialog::Report { .. } | Dialog::Validation(_) => None,
+            Dialog::Report { .. } | Dialog::Validation(_) | Dialog::RecycleBin(_) => None,
             Dialog::UndoRecovery { waiting, .. } => {
                 if *waiting {
                     return None;
@@ -619,6 +666,7 @@ impl Dialogs {
             .border_color(rgb(0x405365));
         let element =
             match dialog {
+                Dialog::RecycleBin(view) => panel.w(px(940.)).p_0().child(view.render()),
                 Dialog::Plan {
                     title,
                     approve_label,

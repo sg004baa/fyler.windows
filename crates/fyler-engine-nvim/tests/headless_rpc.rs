@@ -339,6 +339,39 @@ async fn file_picker_keymap_emits_open_request() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
+async fn recycle_bin_command_emits_request_for_optional_drive() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let root = std::env::current_dir()?;
+    let (engine, mut events) = NvimEngine::start(NvimConfig::new(nvim_exe, root)).await?;
+
+    for (command, drive) in [("RecycleBin", None), ("recyclebin d:", Some('D'))] {
+        engine.send(key_command(Key::Char(':')))?;
+        wait_for_mode(&engine, Mode::Cmdline).await?;
+        engine.send(EditorCommand::Text(command.to_owned()))?;
+        engine.send(key_command(Key::Enter))?;
+        wait_for_event(&mut events, |event| {
+            matches!(
+                event,
+                EditorEvent::OpenRecycleBin { drive: actual } if *actual == drive
+            )
+        })
+        .await?;
+    }
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_mode(&engine, Mode::Cmdline).await?;
+    engine.send(EditorCommand::Text("recyclebin C:/".to_owned()))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::Message(message) if message.kind == fyler_core::editor::MessageKind::Error && message.text.contains("X:"))
+    }).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
 async fn dock_focus_keymap_emits_toggle_request() -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;
     let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")

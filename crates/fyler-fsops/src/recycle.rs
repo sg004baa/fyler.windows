@@ -1,9 +1,144 @@
-//! ごみ箱削除・復元。planのDeleteは**必ずここを通る**(直接削除しない)。
+//! Recycle Bin deletion, restoration, and read-only enumeration.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow};
+use serde::{Deserialize, Serialize};
 use trash::TrashItem;
+
+/// One physical item in the Windows Recycle Bin.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RecycleEntry {
+    pub name: String,
+    pub original_parent: PathBuf,
+    pub deleted_at: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub kind: Option<String>,
+    pub(crate) identity: Vec<u16>,
+}
+
+/// Read the Recycle Bin without enumerating the contents of deleted folders.
+#[cfg(windows)]
+pub fn list_recycle_bin(drive: Option<char>) -> anyhow::Result<Vec<RecycleEntry>> {
+    let _apartment = crate::openwith::ComApartment::initialize()?;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Foundation::{PROPERTYKEY, SYSTEMTIME};
+    use windows::Win32::Storage::EnhancedStorage::{PKEY_FileName, PKEY_ItemTypeText, PKEY_Size};
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToBSTR};
+    use windows::Win32::System::Time::FileTimeToSystemTime;
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, FOLDERID_RecycleBinFolder, IEnumShellItems, IShellItem, IShellItem2,
+        KF_FLAG_DEFAULT, PID_DISPLACED_DATE, PID_DISPLACED_FROM, PSGUID_DISPLACED,
+        SHGetKnownFolderItem, SIGDN_DESKTOPABSOLUTEPARSING,
+    };
+    use windows::core::Interface;
+
+    const LOCATION: PROPERTYKEY = PROPERTYKEY {
+        fmtid: PSGUID_DISPLACED,
+        pid: PID_DISPLACED_FROM,
+    };
+    const DATE: PROPERTYKEY = PROPERTYKEY {
+        fmtid: PSGUID_DISPLACED,
+        pid: PID_DISPLACED_DATE,
+    };
+    let mut entries = Vec::new();
+    unsafe {
+        let bin: IShellItem =
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
+        let enumerator: IEnumShellItems = bin.BindToHandler(None, &BHID_EnumItems)?;
+        loop {
+            let mut fetched = 0;
+            let mut slot = [None];
+            enumerator.Next(&mut slot, Some(&mut fetched))?;
+            if fetched == 0 {
+                break;
+            }
+            let Some(item) = slot[0].as_ref() else {
+                anyhow::bail!("Recycle Bin enumeration returned an empty item");
+            };
+            let shell: IShellItem2 = item.cast()?;
+            let mut property = shell.GetProperty(&LOCATION)?;
+            let location = PropVariantToBSTR(&property);
+            PropVariantClear(&mut property)?;
+            let parent = PathBuf::from(OsString::from_wide(&location?));
+            if drive.is_some_and(|drive| !matches_drive(&parent, drive)) {
+                continue;
+            }
+
+            let wide = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)?;
+            let mut n = 0;
+            while *wide.0.add(n) != 0 {
+                n += 1;
+            }
+            let identity = std::slice::from_raw_parts(wide.0, n).to_vec();
+            windows::Win32::System::Com::CoTaskMemFree(Some(wide.0.cast()));
+            let name_ptr = shell.GetString(&PKEY_FileName)?;
+            let mut name_len = 0;
+            while *name_ptr.0.add(name_len) != 0 {
+                name_len += 1;
+            }
+            let name = String::from_utf16_lossy(std::slice::from_raw_parts(name_ptr.0, name_len));
+            windows::Win32::System::Com::CoTaskMemFree(Some(name_ptr.0.cast()));
+            let time = shell.GetFileTime(&DATE).ok();
+            let (deleted_at, ticks) = time
+                .map(|time| {
+                    let ticks = ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64;
+                    let mut utc = SYSTEMTIME::default();
+                    let display = FileTimeToSystemTime(&time, &mut utc).ok().map(|_| {
+                        format!(
+                            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                            utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute, utc.wSecond
+                        )
+                    });
+                    (display, ticks)
+                })
+                .unwrap_or((None, 0));
+            entries.push((
+                ticks,
+                RecycleEntry {
+                    name,
+                    original_parent: parent,
+                    deleted_at,
+                    size_bytes: shell.GetUInt64(&PKEY_Size).ok(),
+                    kind: shell.GetString(&PKEY_ItemTypeText).ok().map(|value| {
+                        let mut len = 0;
+                        while *value.0.add(len) != 0 {
+                            len += 1;
+                        }
+                        let result =
+                            String::from_utf16_lossy(std::slice::from_raw_parts(value.0, len));
+                        windows::Win32::System::Com::CoTaskMemFree(Some(value.0.cast()));
+                        result
+                    }),
+                    identity,
+                },
+            ));
+        }
+    }
+    entries.sort_by_key(|(ticks, _)| std::cmp::Reverse(*ticks));
+    Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+}
+
+#[cfg(windows)]
+fn matches_drive(parent: &Path, drive: char) -> bool {
+    use std::path::{Component, Prefix};
+
+    matches!(
+        parent.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                Prefix::Disk(actual) | Prefix::VerbatimDisk(actual)
+                    if (actual as char).eq_ignore_ascii_case(&drive)
+            )
+    )
+}
+
+#[cfg(not(windows))]
+pub fn list_recycle_bin(_: Option<char>) -> anyhow::Result<Vec<RecycleEntry>> {
+    anyhow::bail!("Recycle Bin listing is available only on Windows")
+}
 
 /// ファイル/ディレクトリをごみ箱へ移動する。
 ///
@@ -112,5 +247,82 @@ mod tests {
         ];
         let found = select_restore_candidate(&items, Path::new("/tmp/a/foo")).unwrap();
         assert_eq!(found.time_deleted, 5);
+    }
+    #[cfg(windows)]
+    struct RecycleFixture {
+        parent: tempfile::TempDir,
+        name: &'static str,
+    }
+
+    #[cfg(windows)]
+    impl Drop for RecycleFixture {
+        fn drop(&mut self) {
+            if let Ok(items) = trash::os_limited::list() {
+                let matching = items.into_iter().filter(|item| {
+                    item.original_parent == self.parent.path() && item.name == self.name
+                });
+                let _ = trash::os_limited::purge_all(matching);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_recycle_bin_reports_two_deleted_items_from_the_fixture_parent() {
+        let parent = tempfile::tempdir().unwrap();
+        let fixture = RecycleFixture {
+            parent,
+            name: "recycle-fixture.txt",
+        };
+        let path = fixture.parent.path().join(fixture.name);
+        std::fs::write(&path, b"first").unwrap();
+        delete_to_recycle_bin(&path).unwrap();
+        std::fs::write(&path, b"second").unwrap();
+        delete_to_recycle_bin(&path).unwrap();
+
+        let drive = fixture
+            .parent
+            .path()
+            .to_string_lossy()
+            .chars()
+            .next()
+            .unwrap();
+        let entries = list_recycle_bin(Some(drive)).unwrap();
+        let found: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                entry.original_parent == fixture.parent.path() && entry.name == fixture.name
+            })
+            .collect();
+        assert_eq!(found.len(), 2);
+        assert_ne!(found[0].identity, found[1].identity);
+        assert!(!found[0].identity.is_empty() && !found[1].identity.is_empty());
+        let mut sizes: Vec<_> = found
+            .iter()
+            .map(|entry| entry.size_bytes.unwrap())
+            .collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [5, 6]);
+        assert!(
+            found
+                .iter()
+                .all(|entry| entry.deleted_at.is_some() && entry.kind.is_some())
+        );
+
+        let all_entries = list_recycle_bin(None).unwrap();
+        assert!(found.iter().all(|found| {
+            all_entries
+                .iter()
+                .any(|entry| entry.identity == found.identity)
+        }));
+        let other_drive = if drive.eq_ignore_ascii_case(&'C') {
+            'Z'
+        } else {
+            'C'
+        };
+        let other_entries = list_recycle_bin(Some(other_drive)).unwrap();
+        assert!(other_entries.iter().all(|entry| {
+            entry.original_parent != fixture.parent.path() || entry.name != fixture.name
+        }));
     }
 }

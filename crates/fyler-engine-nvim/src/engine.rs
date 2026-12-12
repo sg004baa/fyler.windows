@@ -648,6 +648,32 @@ impl NvimEngine {
                             "fyler_open_picker" => {
                                 let _ = event_tx.send(EditorEvent::OpenFilePicker);
                             }
+                            "fyler_recycle_bin" => {
+                                let drive = match notification.args.as_slice() {
+                                    [] => Some(None),
+                                    [Value::String(value)] => value.as_str().and_then(|arg| {
+                                        let arg = arg.trim();
+                                        if arg.is_empty() {
+                                            Some(None)
+                                        } else {
+                                            let bytes = arg.as_bytes();
+                                            (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+                                                .then(|| Some((bytes[0] as char).to_ascii_uppercase()))
+                                        }
+                                    }),
+                                    _ => None,
+                                };
+                                match drive {
+                                    Some(drive) => {
+                                        let _ = event_tx.send(EditorEvent::OpenRecycleBin { drive });
+                                    }
+                                    None => send_message(
+                                        &event_tx,
+                                        MessageKind::Error,
+                                        "Recycle Bin drive must use X: syntax".to_owned(),
+                                    ),
+                                }
+                            }
                             "fyler_dock_focus" => {
                                 let _ = event_tx.send(EditorEvent::ToggleDockFocus);
                             }

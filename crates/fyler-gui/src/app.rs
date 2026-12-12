@@ -289,6 +289,10 @@ pub enum GuiEvent {
     ShowFilePicker {
         pane_id: PaneId,
     },
+    /// Open the Windows Recycle Bin view.
+    ShowRecycleBin {
+        drive: Option<char>,
+    },
     /// 検索workerが返した最新のpicker結果。
     PickerResults {
         pane_id: PaneId,
@@ -898,7 +902,7 @@ impl FylerApp {
                     EditorEvent::ToggleDockFocus => self.navigation_dock.toggle_focus(),
                     EditorEvent::Fold { .. } => {}
                     EditorEvent::JumpBookmark { .. } => {}
-                    EditorEvent::OpenFilePicker => {}
+                    EditorEvent::OpenFilePicker | EditorEvent::OpenRecycleBin { .. } => {}
                     EditorEvent::FeedbackRequested => {}
                     EditorEvent::ShowHelp => {
                         self.dialog = Some(DialogState::Help {
@@ -1012,6 +1016,7 @@ impl FylerApp {
                         pane.collapsed_dirs = dirs;
                     }
                 }
+                GuiEvent::ShowRecycleBin { .. } => {}
                 GuiEvent::ShowFilePicker { pane_id } => {
                     let request_id = next_picker_request_id(&mut self.next_picker_request_id);
                     self.dialog = Some(DialogState::FilePicker {

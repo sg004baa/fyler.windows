@@ -552,6 +552,10 @@ pub enum EditorEvent {
     },
     /// ファイルpickerを開くよう要求した。
     OpenFilePicker,
+    /// Open the Windows Recycle Bin, optionally restricted to a drive.
+    OpenRecycleBin {
+        drive: Option<char>,
+    },
     /// 匿名フィードバックモーダルを開くよう要求した。
     FeedbackRequested,
     /// 左ナビゲーションドックへfocusを移す、またはエディタへ戻すよう要求した。
