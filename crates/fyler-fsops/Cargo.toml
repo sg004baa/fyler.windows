@@ -18,6 +18,9 @@ ignore = "0.4.29"
 zip.workspace = true
 serde = { version = "1", features = ["derive"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
 # windowsクレートに依存してよいのはこのクレートだけ(AGENTS.md 絶対ルール3の周辺)
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
