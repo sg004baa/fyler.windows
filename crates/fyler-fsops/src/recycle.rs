@@ -6,6 +6,9 @@ use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize};
 use trash::TrashItem;
 
+#[cfg(windows)]
+pub mod purge;
+
 /// One physical item in the Windows Recycle Bin.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RecycleEntry {

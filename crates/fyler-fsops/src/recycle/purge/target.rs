@@ -1,0 +1,260 @@
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, anyhow, bail};
+use fyler_core::undo::FileIdentity;
+use windows::Win32::UI::Shell::{
+    IShellItem, SHCreateItemFromParsingName, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+};
+use windows::core::PCWSTR;
+
+use crate::drives::VolumeLocation;
+use crate::recycle::RecycleEntry;
+
+/// Immutable identity captured for one user-approved Recycle Bin item.
+#[derive(Clone)]
+pub struct PurgeTarget {
+    shell_id: Vec<u16>,
+    identity: FileIdentity,
+    physical_path: PathBuf,
+    volume: VolumeLocation,
+}
+
+impl PurgeTarget {
+    /// Bind the supplied UI entries to their current Shell rows and snapshot exact targets.
+    pub fn prepare(entries: &[RecycleEntry]) -> anyhow::Result<Vec<Self>> {
+        let _apartment = crate::openwith::ComApartment::initialize()?;
+        let mut wanted = HashMap::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            if wanted
+                .insert(entry.identity.as_slice(), (index, entry))
+                .is_some()
+            {
+                bail!("Duplicate Shell identity in purge selection");
+            }
+        }
+
+        let rows = trash::os_limited::list().context("Failed to list the Recycle Bin")?;
+        let mut found: Vec<Option<Self>> = (0..entries.len()).map(|_| None).collect();
+        for row in rows {
+            let id: Vec<u16> = row.id.encode_wide().collect();
+            let Some(&(index, entry)) = wanted.get(id.as_slice()) else {
+                continue;
+            };
+            anyhow::ensure!(found[index].is_none(), "Duplicate live Shell identity");
+            anyhow::ensure!(
+                row.name.to_string_lossy() == entry.name
+                    && row.original_parent == entry.original_parent,
+                "Recycle Bin row no longer matches the selected entry"
+            );
+            let item = shell_item(&id)?;
+            let physical_path = file_path(&item)?;
+            let identity = crate::identity::capture_identity(&physical_path)?;
+            let volume = VolumeLocation::capture(&physical_path)?;
+            found[index] = Some(Self {
+                shell_id: id,
+                identity,
+                physical_path,
+                volume,
+            });
+        }
+
+        found
+            .into_iter()
+            .enumerate()
+            .map(|(index, target)| {
+                target.ok_or_else(|| {
+                    anyhow!("Selected Recycle Bin item is no longer present at index {index}")
+                })
+            })
+            .collect()
+    }
+
+    /// Rebind only the captured Shell parsing ID; never resolve by path/name.
+    pub(super) fn rebind(&self) -> anyhow::Result<Option<IShellItem>> {
+        ensure_same_volume(
+            &self.volume,
+            self.physical_path
+                .parent()
+                .context("Missing parent for Shell item path")?,
+        )?;
+        let rows = trash::os_limited::list().context("Failed to list the Recycle Bin")?;
+        if !rows
+            .into_iter()
+            .any(|row| row.id.encode_wide().eq(self.shell_id.iter().copied()))
+        {
+            return Ok(None);
+        };
+        let item = shell_item(&self.shell_id)?;
+        self.verify_item(&item)?;
+        Ok(Some(item))
+    }
+
+    /// Validate the item passed to IFileOperation immediately before deletion.
+    pub(super) fn verify_item(&self, item: &IShellItem) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            parsing_id(item)? == self.shell_id,
+            "Shell item parsing identity does not match the approved target"
+        );
+        anyhow::ensure!(
+            self.is_root_callback(item)?,
+            "Shell item is not the approved root"
+        );
+        self.verify_root_path(&self.physical_path)
+    }
+
+    /// Classify a callback path as the approved root or one of its descendants.
+    pub(super) fn is_root_callback(&self, item: &IShellItem) -> anyhow::Result<bool> {
+        let path = crate::long_path::to_fs(&file_path(item)?);
+        match contained_path(&self.physical_path, &path)? {
+            Containment::Root => Ok(true),
+            Containment::Descendant => Ok(false),
+        }
+    }
+
+    /// Revalidate the approved root and every physical directory leading to a child callback.
+    pub(super) fn verify_descendant(&self, item: &IShellItem) -> anyhow::Result<()> {
+        let path = crate::long_path::to_fs(&file_path(item)?);
+        anyhow::ensure!(
+            matches!(
+                contained_path(&self.physical_path, &path)?,
+                Containment::Descendant
+            ),
+            "Shell callback is not a strict descendant of the approved target"
+        );
+        self.verify_root_path(&self.physical_path)?;
+
+        let root = crate::long_path::to_fs(&self.physical_path);
+        let metadata =
+            std::fs::symlink_metadata(&root).context("Inspect the approved directory")?;
+        anyhow::ensure!(
+            metadata.is_dir() && !crate::scan::is_link_or_reparse(&metadata),
+            "Shell callback traverses a root that is not an ordinary directory"
+        );
+        let components: Vec<_> = path.strip_prefix(&root)?.components().collect();
+        let mut current = root;
+        for (index, component) in components.iter().enumerate() {
+            let std::path::Component::Normal(name) = component else {
+                bail!("Shell callback path contains a non-normal component");
+            };
+            current.push(name);
+            let metadata = std::fs::symlink_metadata(crate::long_path::to_fs(&current))
+                .context("Failed to inspect a Shell callback path component")?;
+            anyhow::ensure!(
+                !crate::scan::is_link_or_reparse(&metadata),
+                "Shell callback path contains a reparse point"
+            );
+            if index + 1 < components.len() {
+                anyhow::ensure!(
+                    metadata.is_dir(),
+                    "Shell callback path traverses a non-directory"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_root_path(&self, path: &Path) -> anyhow::Result<()> {
+        ensure_same_volume(&self.volume, path)?;
+        let current = crate::identity::capture_identity(path)?;
+        anyhow::ensure!(current == self.identity, "Physical file identity changed");
+        Ok(())
+    }
+
+    /// Confirm both the captured Shell identity and physical backing path are gone.
+    pub(super) fn confirm_removed(&self) -> anyhow::Result<()> {
+        let shell_absent = self.rebind()?.is_none();
+        let physical_absent =
+            match std::fs::symlink_metadata(crate::long_path::to_fs(&self.physical_path)) {
+                Ok(_) => false,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => {
+                    return Err(error).context("Failed to inspect the approved physical path");
+                }
+            };
+        anyhow::ensure!(
+            shell_absent && physical_absent,
+            "The approved item remains in the Recycle Bin or at its physical path"
+        );
+        Ok(())
+    }
+}
+
+fn shell_item(id: &[u16]) -> anyhow::Result<IShellItem> {
+    let mut parsing = id.to_vec();
+    parsing.push(0);
+    // The parsing ID is a NUL-terminated string captured from Shell enumeration.
+    unsafe { SHCreateItemFromParsingName(PCWSTR(parsing.as_ptr()), None) }
+        .context("Failed to resolve the captured Shell item")
+}
+
+fn parsing_id(item: &IShellItem) -> anyhow::Result<Vec<u16>> {
+    display_name(item, SIGDN_DESKTOPABSOLUTEPARSING)
+}
+
+fn file_path(item: &IShellItem) -> anyhow::Result<PathBuf> {
+    let wide = display_name(item, SIGDN_FILESYSPATH)?;
+    let path = PathBuf::from(OsString::from_wide(&wide));
+    anyhow::ensure!(
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir),
+        "Shell returned a non-absolute or traversing physical path"
+    );
+    Ok(path)
+}
+
+fn display_name(
+    item: &IShellItem,
+    kind: windows::Win32::UI::Shell::SIGDN,
+) -> anyhow::Result<Vec<u16>> {
+    let value = unsafe { item.GetDisplayName(kind) }?;
+    let mut len = 0;
+    unsafe {
+        while *value.0.add(len) != 0 {
+            len += 1;
+        }
+        let result = std::slice::from_raw_parts(value.0, len).to_vec();
+        windows::Win32::System::Com::CoTaskMemFree(Some(value.0.cast()));
+        Ok(result)
+    }
+}
+
+fn ensure_same_volume(captured: &VolumeLocation, path: &Path) -> anyhow::Result<()> {
+    let current = VolumeLocation::capture(path)?;
+    anyhow::ensure!(
+        current.volume_device() == captured.volume_device(),
+        "Shell item moved to a different volume"
+    );
+    Ok(())
+}
+#[derive(Clone, Copy)]
+enum Containment {
+    Root,
+    Descendant,
+}
+
+fn contained_path(root: &Path, path: &Path) -> anyhow::Result<Containment> {
+    let root = crate::long_path::to_fs(root);
+    let path = crate::long_path::to_fs(path);
+    if root == path {
+        return Ok(Containment::Root);
+    }
+    let suffix = path
+        .strip_prefix(&root)
+        .context("Shell callback path is outside the approved root")?;
+    anyhow::ensure!(
+        suffix
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_))),
+        "Shell callback path contains a non-normal component"
+    );
+    anyhow::ensure!(
+        suffix.components().next().is_some(),
+        "Shell callback path is not a strict descendant"
+    );
+    Ok(Containment::Descendant)
+}

@@ -35,8 +35,8 @@ impl Fixture {
         self.parent.path().join(self.name)
     }
 
-    fn recycle(&self) -> anyhow::Result<FileIdentity> {
-        fs::write(self.path(), b"fixture")?;
+    fn recycle(&self, contents: &[u8]) -> anyhow::Result<FileIdentity> {
+        fs::write(self.path(), contents)?;
         let identity = capture_identity(&self.path())?;
         trash::delete(self.path())?;
         Ok(identity)
@@ -69,34 +69,51 @@ fn approved_recycle_snapshot_preserves_later_duplicate() -> anyhow::Result<()> {
         name: "fyler-recycle-purge-fixture.bin",
     };
 
-    fixture.recycle()?;
+    fixture.recycle(b"first")?;
     let first = fixture_items(fixture.parent.path(), fixture.name)?
         .pop()
         .expect("first fixture item");
-    let second_identity = fixture.recycle()?;
+    let first_entry = fyler_fsops::recycle::list_recycle_bin(None)?
+        .into_iter()
+        .find(|entry| entry.original_parent == fixture.parent.path() && entry.name == fixture.name)
+        .expect("first fixture entry");
+    let mut approved = fyler_fsops::recycle::purge::PurgeTarget::prepare(&[first_entry])?;
+    let first_target = approved.pop().expect("first purge target");
+
+    let second_identity = fixture.recycle(b"second")?;
     let before_addition = fixture_items(fixture.parent.path(), fixture.name)?;
     assert_eq!(before_addition.len(), 2);
     let second = before_addition
         .iter()
         .find(|item| item.id != first.id)
         .expect("second fixture item");
+    let second_entry = fyler_fsops::recycle::list_recycle_bin(None)?
+        .into_iter()
+        .find(|entry| {
+            entry.original_parent == fixture.parent.path()
+                && entry.name == fixture.name
+                && entry.size_bytes == Some(6)
+        })
+        .expect("second fixture entry");
+    let mut approved = fyler_fsops::recycle::purge::PurgeTarget::prepare(&[second_entry])?;
+    let second_target = approved.pop().expect("second purge target");
     let approved_ids = [first.id.clone(), second.id.clone()];
 
-    // Remove an approved item externally and prove exact-ID enumeration sees it gone.
+    // Remove an approved item externally and verify the approved snapshot is now missing.
     trash::os_limited::purge_all([first])?;
-    let after_external_delete = fixture_items(fixture.parent.path(), fixture.name)?;
-    assert!(
-        !after_external_delete
-            .iter()
-            .any(|item| item.id == approved_ids[0])
+    assert_eq!(
+        fyler_fsops::recycle::purge::purge_approved(&first_target),
+        fyler_fsops::recycle::purge::PurgeOutcome::Missing
     );
+    let after_external_delete = fixture_items(fixture.parent.path(), fixture.name)?;
+    assert_eq!(after_external_delete.len(), 1);
     assert!(
         after_external_delete
             .iter()
             .any(|item| item.id == approved_ids[1])
     );
 
-    // Probe SIGDN_FILESYSPATH only after rebinding a currently enumerated approved ID.
+    // Probe SIGDN_FILESYSPATH only after rebinding the currently enumerated item.
     // Emit capability and identity booleans, never the physical path.
     let approved = after_external_delete
         .iter()
@@ -130,24 +147,50 @@ fn approved_recycle_snapshot_preserves_later_duplicate() -> anyhow::Result<()> {
         "SIGDN_FILESYSPATH available={physical_available} fyler_identity_matches={identity_matches}"
     );
 
-    // Add a same-original-path item after freezing the allowlist.
-    fixture.recycle()?;
+    // Add a same-original-path item after freezing both approved targets.
+    fixture.recycle(b"later duplicate")?;
     let current = fixture_items(fixture.parent.path(), fixture.name)?;
     assert_eq!(current.len(), 2);
     assert!(current.iter().any(|item| item.id == approved_ids[1]));
-    let selected: Vec<_> = current
-        .into_iter()
-        .filter(|item| approved_ids.iter().any(|id| id == &item.id))
-        .collect();
-    assert_eq!(selected.len(), 1);
-    trash::os_limited::purge_all(&selected)?;
+
+    assert_eq!(
+        fyler_fsops::recycle::purge::purge_approved(&second_target),
+        fyler_fsops::recycle::purge::PurgeOutcome::Purged
+    );
 
     let after_purge = fixture_items(fixture.parent.path(), fixture.name)?;
     assert_eq!(after_purge.len(), 1);
+    assert!(!after_purge.iter().any(|item| item.id == approved_ids[1]));
+    Ok(())
+}
+#[test]
+fn approved_purge_removes_nonempty_directory_shell_row() -> anyhow::Result<()> {
+    let _com = ComApartment::initialize()?;
+    let fixture = Fixture {
+        parent: tempfile::tempdir()?,
+        name: "fyler-recycle-purge-nonempty-directory-fixture",
+    };
+    let path = fixture.path();
+    fs::create_dir_all(path.join("nested"))?;
+    fs::write(path.join("nested").join("fixture.txt"), b"fixture")?;
+    trash::delete(&path)?;
+    let entry = fyler_fsops::recycle::list_recycle_bin(None)?
+        .into_iter()
+        .find(|entry| entry.original_parent == fixture.parent.path() && entry.name == fixture.name)
+        .expect("recycled directory Shell row");
+    let mut approved = fyler_fsops::recycle::purge::PurgeTarget::prepare(&[entry])?;
+    let target = approved.pop().expect("approved directory purge target");
+
+    assert_eq!(
+        fyler_fsops::recycle::purge::purge_approved(&target),
+        fyler_fsops::recycle::purge::PurgeOutcome::Purged
+    );
     assert!(
-        !after_purge
+        !fyler_fsops::recycle::list_recycle_bin(None)?
             .iter()
-            .any(|item| approved_ids.iter().any(|id| id == &item.id))
+            .any(|entry| {
+                entry.original_parent == fixture.parent.path() && entry.name == fixture.name
+            })
     );
     Ok(())
 }

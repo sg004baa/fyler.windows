@@ -1,0 +1,38 @@
+//! Exact, approval-bound purge operations for Recycle Bin entries.
+
+mod native;
+mod target;
+
+pub use target::PurgeTarget;
+
+/// The observed result of attempting an approved purge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PurgeOutcome {
+    Purged,
+    Missing,
+    Rejected(String),
+    Unknown(String),
+}
+
+/// Purge one previously approved target and report only observed outcomes.
+pub fn purge_approved(target: &PurgeTarget) -> PurgeOutcome {
+    let _apartment = match crate::openwith::ComApartment::initialize() {
+        Ok(apartment) => apartment,
+        Err(error) => return PurgeOutcome::Rejected(error.to_string()),
+    };
+
+    let item = match target.rebind() {
+        Ok(Some(item)) => item,
+        Ok(None) => return PurgeOutcome::Missing,
+        Err(error) => return PurgeOutcome::Rejected(error.to_string()),
+    };
+
+    if let Err(error) = native::delete(&item, target) {
+        return PurgeOutcome::Unknown(error.to_string());
+    }
+
+    match target.confirm_removed() {
+        Ok(()) => PurgeOutcome::Purged,
+        Err(error) => PurgeOutcome::Unknown(error.to_string()),
+    }
+}
