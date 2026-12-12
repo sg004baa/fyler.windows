@@ -355,6 +355,16 @@ fn main() {
         }
         return;
     }
+    #[cfg(not(windows))]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(save_host::extract::ARGUMENT))
+    {
+        if let Err(error) = save_host::extract::run() {
+            eprintln!("fyler extract Host: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(save_host::ARGUMENT)) {
         if let Err(error) = save_host::run() {
             eprintln!("fyler save Host: {error:#}");

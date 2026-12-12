@@ -29,6 +29,7 @@ const MAX_CLIENTS: usize = 8;
 enum Request {
     Save,
     Transfer,
+    Extract,
     Status { id: String, offset: usize },
 }
 
@@ -152,6 +153,7 @@ async fn serve() -> anyhow::Result<()> {
                     tokio::task::spawn_blocking(move || match request {
                         Request::Save => super::serve(BufReader::new(reader), &mut writer, true),
                         Request::Transfer => media_copy::serve(BufReader::new(reader), &mut writer, true),
+                        Request::Extract => super::extract::serve(BufReader::new(reader), &mut writer, true),
                         Request::Status { .. } => unreachable!(),
                     }).await?
                 });
@@ -204,6 +206,7 @@ pub(super) fn exchange<O: DeserializeOwned>(
     let mode = match argument {
         super::ARGUMENT => Request::Save,
         media_copy::ARGUMENT => Request::Transfer,
+        super::extract::ARGUMENT => Request::Extract,
         _ => anyhow::bail!("Invalid Operation Host operation"),
     };
     ensure!(
@@ -382,5 +385,251 @@ mod tests {
             .await
             .unwrap();
         });
+    }
+    #[test]
+    fn extract_operation_host_child() {
+        if std::env::var_os("FYLER_EXTRACT_TRANSPORT_TEST_CHILD").is_some() {
+            runtime().unwrap().block_on(serve()).unwrap();
+        }
+    }
+
+    struct OwnedChild(Option<std::process::Child>);
+
+    impl OwnedChild {
+        fn kill_and_wait(&mut self) -> io::Result<()> {
+            if let Some(mut child) = self.0.take() {
+                child.kill()?;
+                child.wait()?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn spawn_extract_host(journal: &Path) -> (OwnedChild, String) {
+        let name = pipe_name_for(&Identity::process().unwrap(), journal).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "save_host::transport::tests::extract_operation_host_child",
+            ])
+            .env("FYLER_EXTRACT_TRANSPORT_TEST_CHILD", "1")
+            .env("FYLER_UNDO_DIR", journal)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        (OwnedChild(Some(child)), name)
+    }
+
+    fn write_test_zip(path: &Path) {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+
+        let file = fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("first.txt", options).unwrap();
+        writer.write_all(b"recorded first").unwrap();
+        writer.start_file("second.txt", options).unwrap();
+        writer.write_all(b"not started second").unwrap();
+        writer.finish().unwrap();
+    }
+
+    async fn connect_test_host(name: &str) -> NamedPipeClient {
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            loop {
+                match host_pipe::client(name).await {
+                    Ok(pipe) => return Ok(pipe),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+        .await
+        .expect("Operation Host connection timed out")
+        .expect("Could not connect to Operation Host")
+    }
+
+    async fn read_test_line(reader: &mut tokio::io::BufReader<NamedPipeClient>) -> String {
+        let mut line = String::new();
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read_line(&mut line))
+            .await
+            .expect("Operation Host reply timed out")
+            .unwrap();
+        assert!(line.ends_with('\n'), "incomplete Operation Host reply");
+        line
+    }
+
+    fn extraction_plan(archive: &Path, destination: &Path) -> fyler_fsops::extract::ExtractPlan {
+        fyler_fsops::extract::preflight_extract(archive, destination).unwrap()
+    }
+
+    async fn start_extract_at_second_entry(
+        name: &str,
+        plan: &fyler_fsops::extract::ExtractPlan,
+        destination: &Path,
+    ) -> (tokio::io::BufReader<NamedPipeClient>, String) {
+        use fyler_fsops::extract::ExtractOp;
+
+        let mut pipe = connect_test_host(name).await;
+        host_pipe::write(&mut pipe, &serde_json::to_vec(&Request::Extract).unwrap())
+            .await
+            .unwrap();
+        let mut bytes = serde_json::to_vec(plan).unwrap();
+        bytes.push(b'\n');
+        pipe.write_all(&bytes).await.unwrap();
+        let mut incoming = tokio::io::BufReader::new(pipe);
+        let mut id = None;
+        loop {
+            let line = read_test_line(&mut incoming).await;
+            match serde_json::from_str::<Reply<ExtractOp>>(&line).unwrap() {
+                Reply::Accepted(accepted) => id = Some(accepted),
+                Reply::Progress(progress) => {
+                    let Some(current) = progress.current.as_ref() else {
+                        continue;
+                    };
+                    if current.name == "first.txt" {
+                        incoming.get_mut().write_all(b"R").await.unwrap();
+                        continue;
+                    }
+                    assert_eq!(current.name, "second.txt", "{line}");
+                    assert_eq!(progress.completed, 1, "{line}");
+                    assert_eq!(
+                        fs::read(destination.join("first.txt")).unwrap(),
+                        b"recorded first"
+                    );
+                    assert!(!destination.join("second.txt").exists());
+                    return (incoming, id.expect("Accepted request ID"));
+                }
+                _ => panic!("Unexpected extraction host reply: {line}"),
+            }
+        }
+    }
+
+    #[test]
+    fn killed_extract_host_preserves_recorded_and_unstarted_items_without_replay() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal_dir = temp.path().join("undo");
+        let archive = temp.path().join("two-files.zip");
+        let destination = temp.path().join("first-output");
+        write_test_zip(&archive);
+        let plan = extraction_plan(&archive, &destination);
+        let (mut child, name) = spawn_extract_host(&journal_dir);
+        let request_id = runtime().unwrap().block_on(async {
+            let (incoming, id) = start_extract_at_second_entry(&name, &plan, &destination).await;
+            child.kill_and_wait().unwrap();
+            drop(incoming);
+            id
+        });
+
+        let journal = UndoJournal::at_dir(journal_dir.clone());
+        let (entry, state) = journal.host_status(&request_id).unwrap().unwrap();
+        assert_eq!(state, "incomplete");
+        let descriptions = crate::undo_format::recovery_descriptions(&[entry]);
+        assert!(
+            descriptions
+                .iter()
+                .any(|line| { line.contains("Recorded success") && line.contains("first.txt") }),
+            "{descriptions:?}"
+        );
+        assert!(
+            descriptions
+                .iter()
+                .any(|line| line.contains("Unstarted") && line.contains("second.txt")),
+            "{descriptions:?}"
+        );
+
+        let second_archive = temp.path().join("retry.zip");
+        let second_destination = temp.path().join("retry-output");
+        write_test_zip(&second_archive);
+        let retry_plan = extraction_plan(&second_archive, &second_destination);
+        let (mut retry_child, retry_name) = spawn_extract_host(&journal_dir);
+        runtime().unwrap().block_on(async {
+            use fyler_fsops::extract::ExtractOp;
+
+            let mut pipe = connect_test_host(&retry_name).await;
+            host_pipe::write(&mut pipe, &serde_json::to_vec(&Request::Extract).unwrap())
+                .await
+                .unwrap();
+            let mut bytes = serde_json::to_vec(&retry_plan).unwrap();
+            bytes.push(b'\n');
+            pipe.write_all(&bytes).await.unwrap();
+            let mut incoming = tokio::io::BufReader::new(pipe);
+            let line = read_test_line(&mut incoming).await;
+            match serde_json::from_str::<Reply<ExtractOp>>(&line).unwrap() {
+                Reply::Rejected(reason) | Reply::RecoveryRequired(reason) => {
+                    assert!(reason.to_lowercase().contains("recover"), "{reason}");
+                }
+                Reply::ExtractFinished {
+                    recovery: Some(reason),
+                    ..
+                } => {
+                    assert!(reason.to_lowercase().contains("recover"), "{reason}");
+                }
+                _ => panic!("expected unresolved recovery rejection, received {line}"),
+            }
+        });
+        retry_child.kill_and_wait().unwrap();
+        assert!(!second_destination.exists(), "retry must not replay");
+    }
+
+    #[test]
+    fn cancelling_extract_at_second_entry_finishes_with_first_recorded() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal_dir = temp.path().join("undo");
+        let archive = temp.path().join("two-files.zip");
+        let destination = temp.path().join("output");
+        write_test_zip(&archive);
+        let plan = extraction_plan(&archive, &destination);
+        let (mut child, name) = spawn_extract_host(&journal_dir);
+        let request_id = runtime().unwrap().block_on(async {
+            use fyler_fsops::extract::ExtractOp;
+
+            let (mut incoming, id) =
+                start_extract_at_second_entry(&name, &plan, &destination).await;
+            incoming.get_mut().write_all(b"C").await.unwrap();
+            loop {
+                let line = read_test_line(&mut incoming).await;
+                match serde_json::from_str::<Reply<ExtractOp>>(&line).unwrap() {
+                    Reply::ExtractFinished { .. } => return id,
+                    Reply::Progress(_) => {}
+                    _ => panic!("Unexpected extraction host reply: {line}"),
+                }
+            }
+        });
+        child.kill_and_wait().unwrap();
+
+        let journal = UndoJournal::at_dir(journal_dir);
+        let (entry, state) = journal.host_status(&request_id).unwrap().unwrap();
+        assert_eq!(state, "finished");
+        let descriptions = crate::undo_format::recovery_descriptions(&[entry]);
+        assert!(
+            descriptions
+                .iter()
+                .any(|line| { line.contains("Recorded success") && line.contains("first.txt") }),
+            "{descriptions:?}"
+        );
+        assert!(
+            descriptions
+                .iter()
+                .any(|line| line.contains("Unstarted") && line.contains("second.txt")),
+            "{descriptions:?}"
+        );
+        assert_eq!(
+            fs::read(destination.join("first.txt")).unwrap(),
+            b"recorded first"
+        );
+        assert!(!destination.join("second.txt").exists());
     }
 }

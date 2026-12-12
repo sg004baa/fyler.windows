@@ -25,6 +25,7 @@ const VERSION: u32 = 2;
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 mod approval;
+pub(crate) mod extract;
 pub(crate) use approval::Approval;
 #[cfg(windows)]
 pub(crate) mod media_copy;
@@ -51,6 +52,10 @@ enum Reply<O = FsOperation> {
         transaction: UndoTransaction,
     },
     RecoveryRequired(String),
+    ExtractFinished {
+        report: CommitReport<O>,
+        recovery: Option<String>,
+    },
     #[cfg(windows)]
     TransferInterrupted {
         report: CommitReport<O>,

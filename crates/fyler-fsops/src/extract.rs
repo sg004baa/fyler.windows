@@ -17,6 +17,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
 use fyler_core::report::{ApplyProgress, CommitReport, OpOutcome, OpResult};
@@ -27,7 +28,8 @@ use zip::ZipArchive;
 mod output;
 
 /// zip内の1エントリの展開操作。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtractOp {
     /// zip内の正規化済み相対パス(表示用)。
     pub name: String,
@@ -38,7 +40,8 @@ pub struct ExtractOp {
 }
 
 /// preflight済みのzip展開計画。
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtractPlan {
     pub archive: PathBuf,
     pub dest_dir: PathBuf,
@@ -252,6 +255,13 @@ pub fn apply_extract_cancellable(
     let mut stage_prefix = None;
 
     for (index, operation) in plan.ops.iter().enumerate() {
+        if !cancel.load(Ordering::Relaxed) {
+            on_progress(ApplyProgress {
+                completed: index,
+                total,
+                current: Some(operation.clone()),
+            });
+        }
         if cancel.load(Ordering::Relaxed) {
             results.extend(plan.ops[index..].iter().cloned().map(|op| OpResult {
                 op,
@@ -261,7 +271,6 @@ pub fn apply_extract_cancellable(
             }));
             break;
         }
-
         let staged = (!operation.is_dir).then(|| {
             let prefix = stage_prefix.get_or_insert_with(|| output::staging_prefix(&plan.ops));
             operation
@@ -287,11 +296,6 @@ pub fn apply_extract_cancellable(
             }));
             break;
         }
-        on_progress(ApplyProgress {
-            completed: index,
-            total,
-            current: Some(operation.clone()),
-        });
         attempted += 1;
 
         let outcome = match (|| -> anyhow::Result<()> {
@@ -305,6 +309,7 @@ pub fn apply_extract_cancellable(
                     .context("ZIP destination was not approved")?;
                 destination = Some(output::Destination::create(&plan.dest_dir, parent)?);
             }
+            let mut last_progress = Instant::now();
             execute_extract_operation(
                 &mut zip,
                 index,
@@ -312,6 +317,16 @@ pub fn apply_extract_cancellable(
                 destination.as_ref().unwrap(),
                 staged.as_deref(),
                 cancel,
+                &mut || {
+                    if last_progress.elapsed() >= Duration::from_millis(100) {
+                        on_progress(ApplyProgress {
+                            completed: index,
+                            total,
+                            current: Some(operation.clone()),
+                        });
+                        last_progress = Instant::now();
+                    }
+                },
             )
         })() {
             Ok(()) => OpOutcome::Success,
@@ -451,6 +466,7 @@ fn execute_extract_operation(
     destination: &output::Destination,
     staged: Option<&Path>,
     cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(),
 ) -> anyhow::Result<()> {
     let mut entry = zip
         .by_index(index)
@@ -478,6 +494,10 @@ fn execute_extract_operation(
     destination.file(&relative, stage_name, cancel, |output| {
         let mut buffer = vec![0; 128 * 1024];
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled.into());
+            }
+            on_progress();
             if cancel.load(Ordering::Relaxed) {
                 return Err(Cancelled.into());
             }
@@ -681,7 +701,8 @@ mod tests {
         let plan = preflight_extract(&archive, &dest).unwrap();
 
         let cancel = AtomicBool::new(false);
-        // The first entry is published. Cancellation leaves the other names vacant.
+        let mut records = Vec::new();
+        // The first entry is published. Cancellation leaves the other names vacant and unstarted.
         let report = apply_extract_cancellable(
             &plan,
             &cancel,
@@ -690,9 +711,16 @@ mod tests {
                     cancel.store(true, Ordering::Relaxed);
                 }
             },
-            &mut |_| Ok(()),
+            &mut |record| {
+                records.push(match record {
+                    ExtractRecord::Starting { index, .. } => (index, true),
+                    ExtractRecord::Finished { index, .. } => (index, false),
+                });
+                Ok(())
+            },
         );
 
+        assert_eq!(records, [(0, true), (0, false)]);
         assert_eq!(report.results.len(), 3);
         assert!(matches!(report.results[0].outcome, OpOutcome::Success));
         for result in &report.results[1..] {

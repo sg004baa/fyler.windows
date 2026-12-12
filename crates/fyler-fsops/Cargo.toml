@@ -16,6 +16,7 @@ trash.workspace = true
 notify.workspace = true
 ignore = "0.4.29"
 zip.workspace = true
+serde = { version = "1", features = ["derive"] }
 
 # windowsクレートに依存してよいのはこのクレートだけ(AGENTS.md 絶対ルール3の周辺)
 [target.'cfg(windows)'.dependencies]

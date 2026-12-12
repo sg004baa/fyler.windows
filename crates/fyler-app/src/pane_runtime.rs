@@ -4373,16 +4373,16 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     }
                                     let worker_plan = plan.clone();
                                     let worker_event_tx = event_tx.clone();
-                                    let worker_journal = journal.clone();
                                     let spawn_result = thread::Builder::new()
                                         .name("fyler-extract".to_owned())
                                         .spawn(move || {
-                                            let run = super::extract_job::run(
-                                                worker_journal.as_ref(),
+                                            let run = super::save_host::extract::apply(
                                                 &worker_plan,
                                                 &cancel,
-                                                &mut |progress| {
-                                                    let _ = worker_event_tx.send(AppEvent::ExtractProgress(progress));
+                                                |progress| {
+                                                    worker_event_tx
+                                                        .send(AppEvent::ExtractProgress(progress))
+                                                        .is_ok()
                                                 },
                                             );
                                             let permission_denied = run.report.permission_denied;

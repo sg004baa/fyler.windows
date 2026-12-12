@@ -1,9 +1,8 @@
 //! zipアーカイブ展開(:extract / context menu「Extract here」)のapp層フロー。
 //!
 //! [`crate::import_flow`]と同じ確認→実行の直列化パターンを、単一paneの
-//! zip展開へ適用する。planは[`fyler_fsops::extract::preflight_extract`]が
-//! 生成済みのものを受け取り、承認後にworkerで
-//! [`crate::extract_job::run`]を実行し、承認済み出力を既存undo journalへ記録する。
+//! zip展開へ適用する。planは[`fyler_fsops::extract::preflight_extract`]が生成し、
+//! 承認後は独立した[`crate::save_host::extract`] hostで実行する。
 
 use std::path::PathBuf;
 use std::sync::Arc;

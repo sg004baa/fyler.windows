@@ -20,11 +20,17 @@ pub(crate) struct ExtractRun {
     pub recovery: Option<String>,
 }
 
+pub(crate) enum ExtractEvent<'a> {
+    Accepted(&'a str),
+    Progress(ApplyProgress<ExtractOp>),
+}
+
 pub(crate) fn run(
     journal: Option<&UndoJournal>,
     plan: &ExtractPlan,
     cancel: &AtomicBool,
-    progress: &mut dyn FnMut(ApplyProgress<ExtractOp>),
+    detached: bool,
+    mut on_event: impl FnMut(ExtractEvent<'_>) -> bool,
 ) -> ExtractRun {
     let Some(journal) = journal else {
         return failure(
@@ -40,10 +46,22 @@ pub(crate) fn run(
     };
     match journal.has_pending_recovery() {
         Ok(false) => {}
-        Ok(true) => return failure(plan, "ZIP extraction was not started: Review the existing recovery records before starting ZIP extraction".into()),
+        Ok(true) => {
+            let message =
+                "Review the existing recovery records before starting ZIP extraction".to_owned();
+            return ExtractRun {
+                report: failure(plan, message.clone()).report,
+                recovery: Some(message),
+            };
+        }
         Err(error) => {
             let message = format!("ZIP extraction was not started: {error:#}");
-            return ExtractRun { report: failure(plan, message.clone()).report, recovery: Some(format!("{message}. Existing recovery records require review.")) };
+            return ExtractRun {
+                report: failure(plan, message.clone()).report,
+                recovery: Some(format!(
+                    "{message}. Existing recovery records require review."
+                )),
+            };
         }
     }
     let admitted = (|| -> anyhow::Result<(PathBuf, OperationPlan)> {
@@ -109,6 +127,15 @@ pub(crate) fn run(
             );
         }
     };
+    if !on_event(ExtractEvent::Accepted(&id)) {
+        drop(log);
+        return discard_or_recover(
+            journal,
+            &id,
+            plan,
+            "Extraction Host did not accept the approved job".into(),
+        );
+    }
 
     let mut recording_error: Option<String> = None;
     use fyler_fsops::extract::ExtractRecord;
@@ -135,16 +162,30 @@ pub(crate) fn run(
             Ok(())
         }
     };
-    let report =
-        fyler_fsops::extract::apply_extract_cancellable(plan, cancel, progress, &mut record_event);
+    let report = fyler_fsops::extract::apply_extract_cancellable(
+        plan,
+        cancel,
+        &mut |progress| {
+            if !on_event(ExtractEvent::Progress(progress)) {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+        &mut record_event,
+    );
+    drop(log);
 
     if let Some(error) = recording_error {
-        return ExtractRun {
-            report,
-            recovery: Some(format!(
-                "{error}. Recovery transaction {id} remains available for review."
-            )),
-        };
+        return stopped(
+            journal,
+            &id,
+            detached,
+            ExtractRun {
+                report,
+                recovery: Some(format!(
+                    "{error}. Recovery transaction {id} remains available for review."
+                )),
+            },
+        );
     }
     if report.results.iter().any(|result| {
         matches!(
@@ -155,12 +196,17 @@ pub(crate) fn run(
             }
         )
     }) {
-        return ExtractRun {
-            report,
-            recovery: Some(format!(
-                "ZIP output publication or cleanup is uncertain. Recovery transaction {id} remains available for review."
-            )),
-        };
+        return stopped(
+            journal,
+            &id,
+            detached,
+            ExtractRun {
+                report,
+                recovery: Some(format!(
+                    "ZIP output publication or cleanup is uncertain. Recovery transaction {id} remains available for review."
+                )),
+            },
+        );
     }
 
     let transaction = UndoTransaction {
@@ -170,17 +216,40 @@ pub(crate) fn run(
         backup_dir: None,
     };
     if let Err(error) = journal.commit(&transaction) {
-        return ExtractRun {
+        return stopped(
+            journal,
+            &id,
+            detached,
+            ExtractRun {
+                report,
+                recovery: Some(format!(
+                    "Could not publish ZIP extraction transaction {id}: {error:#}. Keep this record for recovery review."
+                )),
+            },
+        );
+    }
+    stopped(
+        journal,
+        &id,
+        detached,
+        ExtractRun {
             report,
-            recovery: Some(format!(
-                "Could not publish ZIP extraction transaction {id}: {error:#}. Keep this record for recovery review."
-            )),
-        };
+            recovery: None,
+        },
+    )
+}
+
+fn stopped(journal: &UndoJournal, id: &str, detached: bool, mut run: ExtractRun) -> ExtractRun {
+    if detached && let Err(error) = journal.record_host_stopped(id, run.recovery.is_some()) {
+        let marker_error = format!(
+            "Could not record extraction Host completion for {id}: {error:#}. Keep the recovery record."
+        );
+        run.recovery = Some(match run.recovery {
+            Some(recovery) => format!("{recovery} {marker_error}"),
+            None => marker_error,
+        });
     }
-    ExtractRun {
-        report,
-        recovery: None,
-    }
+    run
 }
 
 pub(crate) fn failure(plan: &ExtractPlan, message: String) -> ExtractRun {
@@ -322,7 +391,13 @@ mod tests {
             })
             .unwrap();
 
-        let result = run(Some(&journal), &plan, &AtomicBool::new(false), &mut |_| {});
+        let result = run(
+            Some(&journal),
+            &plan,
+            &AtomicBool::new(false),
+            false,
+            |_| true,
+        );
         assert!(result.report.all_succeeded());
         assert!(result.recovery.is_none());
         assert_eq!(fs::read(plan.dest_dir.join("first.txt")).unwrap(), b"first");
@@ -353,7 +428,9 @@ mod tests {
         let temp = tempdir().unwrap();
         let plan = two_file_plan(temp.path());
         let journal = journal(temp.path());
-        let result = run(Some(&journal), &plan, &AtomicBool::new(true), &mut |_| {});
+        let result = run(Some(&journal), &plan, &AtomicBool::new(true), false, |_| {
+            true
+        });
         assert!(matches!(
             result.report.results[0].outcome,
             OpOutcome::Skipped { .. }
@@ -384,7 +461,13 @@ mod tests {
         let pending = undo_journal::new_transaction_id();
         journal.begin(&pending, temp.path()).unwrap();
 
-        let result = run(Some(&journal), &plan, &AtomicBool::new(false), &mut |_| {});
+        let result = run(
+            Some(&journal),
+            &plan,
+            &AtomicBool::new(false),
+            false,
+            |_| true,
+        );
         assert!(result.report.all_failed());
         assert!(!plan.dest_dir.exists());
         let entries = journal.scan_on_startup().unwrap();
@@ -406,7 +489,13 @@ mod tests {
         let plan = two_file_plan(temp.path());
         let journal = journal(temp.path());
 
-        let result = run(Some(&journal), &plan, &AtomicBool::new(false), &mut |_| {});
+        let result = run(
+            Some(&journal),
+            &plan,
+            &AtomicBool::new(false),
+            false,
+            |_| true,
+        );
         assert!(result.recovery.is_some());
         assert_eq!(fs::read(plan.dest_dir.join("first.txt")).unwrap(), b"first");
         assert!(!plan.dest_dir.join("second.txt").exists());
@@ -425,7 +514,13 @@ mod tests {
         );
         assert!(descriptions.contains(&"Unstarted: Create out/second.txt".into()));
 
-        let retry = run(Some(&journal), &plan, &AtomicBool::new(false), &mut |_| {});
+        let retry = run(
+            Some(&journal),
+            &plan,
+            &AtomicBool::new(false),
+            false,
+            |_| true,
+        );
         assert!(retry.report.all_failed());
         assert!(matches!(&retry.report.results[0].outcome,
             OpOutcome::Failed { error, .. } if error.contains("existing recovery records")));
