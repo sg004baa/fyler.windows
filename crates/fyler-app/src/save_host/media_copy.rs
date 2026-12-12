@@ -21,8 +21,8 @@ use super::{ProgressLink, Reply, exchange, read_line, read_request, send};
 use crate::undo_journal::{UndoJournal, new_transaction_id};
 
 pub(crate) const ARGUMENT: &str = "--internal-media-copy-host";
-const LOG: &str = "media-copy.jsonl";
-const VERSION: u32 = 1;
+pub(super) const LOG: &str = "media-copy.jsonl";
+pub(super) const VERSION: u32 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Request {
@@ -51,7 +51,7 @@ pub(crate) struct CopyEvidence {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Record {
+pub(super) enum Record {
     Plan {
         version: u32,
         items: Vec<(PathBuf, PathBuf)>,
@@ -80,7 +80,7 @@ enum Record {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Milestone {
+pub(super) enum Milestone {
     Staged(FileIdentity),
     PreviousTargetRetained,
     Published(FileIdentity),
@@ -475,7 +475,7 @@ fn prepare(item: &CopyItem) -> anyhow::Result<CopyToNewFile> {
     )
 }
 
-fn append(file: &mut File, record: &Record) -> anyhow::Result<()> {
+pub(super) fn append(file: &mut File, record: &Record) -> anyhow::Result<()> {
     let mut bytes = serde_json::to_vec(record)?;
     bytes.push(b'\n');
     file.write_all(&bytes).context("Write media copy record")?;

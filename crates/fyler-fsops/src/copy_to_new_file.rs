@@ -262,7 +262,7 @@ fn open_parent(path: &Path) -> anyhow::Result<File> {
     Ok(file)
 }
 
-fn regular_fingerprint(file: &File) -> anyhow::Result<Fingerprint> {
+pub(crate) fn regular_fingerprint(file: &File) -> anyhow::Result<Fingerprint> {
     let metadata = file.metadata()?;
     Ok(Fingerprint {
         kind: EntryKind::File,
@@ -271,7 +271,6 @@ fn regular_fingerprint(file: &File) -> anyhow::Result<Fingerprint> {
         link_target: None,
     })
 }
-
 struct ReverseTransfer {
     destination_parent: File,
     published: File,
@@ -367,7 +366,7 @@ fn name(path: &Path) -> anyhow::Result<&OsStr> {
         .context("The recorded transfer path has no file name")
 }
 
-fn require_vacant(parent: &File, name: &OsStr) -> anyhow::Result<()> {
+pub(crate) fn require_vacant(parent: &File, name: &OsStr) -> anyhow::Result<()> {
     match open_relative(
         parent,
         name,
@@ -387,7 +386,7 @@ fn require_vacant(parent: &File, name: &OsStr) -> anyhow::Result<()> {
     }
 }
 
-fn open_approved_file(
+pub(crate) fn open_approved_file(
     parent: &File,
     name: &OsStr,
     evidence: (&FileIdentity, &Fingerprint),
@@ -405,6 +404,8 @@ fn open_approved_file(
                     | FILE_ATTRIBUTE_ENCRYPTED
                     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
                 == 0
+            && evidence.1.kind == EntryKind::File
+            && evidence.1.link_target.is_none()
             && identity(&file)? == *evidence.0
             && Some(metadata.len()) == evidence.1.size
             && metadata.modified().ok() == evidence.1.mtime,
@@ -413,7 +414,7 @@ fn open_approved_file(
     Ok(file)
 }
 
-fn identity(file: &File) -> anyhow::Result<FileIdentity> {
+pub(crate) fn identity(file: &File) -> anyhow::Result<FileIdentity> {
     crate::identity::capture_handle_identity(HANDLE(file.as_raw_handle()))
 }
 
@@ -428,6 +429,9 @@ fn leaf_name(name: &OsStr) -> anyhow::Result<Vec<u16>> {
         "Expected a single ordinary file name"
     );
     Ok(wide)
+}
+pub(crate) fn validate_publish_name(name: &OsStr) -> anyhow::Result<()> {
+    leaf_name(name).map(|_| ())
 }
 
 fn open_relative(
@@ -522,8 +526,23 @@ fn check_status(status: NTSTATUS, io: &IO_STATUS_BLOCK) -> anyhow::Result<()> {
     );
     Ok(())
 }
+pub(crate) fn discard_owned(file: &File) -> anyhow::Result<()> {
+    let information = FILE_DISPOSITION_INFO { DeleteFile: true };
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const information).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error()).context("Delete owned staging file");
+    }
+    Ok(())
+}
 
-fn require_default_stream(source: &File) -> anyhow::Result<()> {
+pub(crate) fn require_default_stream(source: &File) -> anyhow::Result<()> {
     use windows::Win32::System::SystemServices::FILE_NAMED_STREAMS;
 
     let mut flags = 0;

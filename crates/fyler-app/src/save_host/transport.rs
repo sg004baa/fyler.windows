@@ -31,6 +31,7 @@ enum Request {
     Transfer,
     Extract,
     Status { id: String, offset: usize },
+    Compress,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -154,6 +155,7 @@ async fn serve() -> anyhow::Result<()> {
                         Request::Save => super::serve(BufReader::new(reader), &mut writer, true),
                         Request::Transfer => media_copy::serve(BufReader::new(reader), &mut writer, true),
                         Request::Extract => super::extract::serve(BufReader::new(reader), &mut writer, true),
+                        Request::Compress => super::compress::serve(BufReader::new(reader), &mut writer, true),
                         Request::Status { .. } => unreachable!(),
                     }).await?
                 });
@@ -391,6 +393,330 @@ mod tests {
         if std::env::var_os("FYLER_EXTRACT_TRANSPORT_TEST_CHILD").is_some() {
             runtime().unwrap().block_on(serve()).unwrap();
         }
+    }
+    #[test]
+    fn compress_operation_host_child() {
+        if std::env::var_os("FYLER_COMPRESS_TRANSPORT_TEST_CHILD").is_some() {
+            runtime().unwrap().block_on(serve()).unwrap();
+        }
+    }
+
+    fn spawn_compress_host(journal: &Path) -> (OwnedChild, String) {
+        let name = pipe_name_for(&Identity::process().unwrap(), journal).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "save_host::transport::tests::compress_operation_host_child",
+            ])
+            .env("FYLER_COMPRESS_TRANSPORT_TEST_CHILD", "1")
+            .env("FYLER_UNDO_DIR", journal)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        (OwnedChild(Some(child)), name)
+    }
+
+    fn zip_request(root: &Path, target: &Path) -> super::super::compress::Request {
+        use fyler_fsops::compress::preflight_zip;
+        use fyler_fsops::identity::{capture_move_parent, observe_move_file};
+        use std::ffi::OsString;
+
+        let plan = preflight_zip(root, &[OsString::from("source.txt")]).unwrap();
+        super::super::compress::Request {
+            plan,
+            target: target.to_owned(),
+            parent: capture_move_parent(target.parent().unwrap()).unwrap(),
+            previous: observe_move_file(target).unwrap(),
+        }
+    }
+
+    async fn publish_zip(
+        name: &str,
+        request: &super::super::compress::Request,
+        cancel_last_permit: bool,
+    ) -> Reply<fyler_fsops::compress::ZipProgress> {
+        let mut pipe = connect_test_host(name).await;
+        host_pipe::write(&mut pipe, &serde_json::to_vec(&Request::Compress).unwrap())
+            .await
+            .unwrap();
+        let mut frame = serde_json::to_vec(request).unwrap();
+        frame.push(b'\n');
+        pipe.write_all(&frame).await.unwrap();
+        let mut incoming = tokio::io::BufReader::new(pipe);
+        loop {
+            let line = read_test_line(&mut incoming).await;
+            match serde_json::from_str(&line).unwrap() {
+                Reply::Accepted(_) => {}
+                Reply::Progress(progress) => {
+                    if progress.current.is_some() {
+                        let decision = if cancel_last_permit && progress.completed == progress.total
+                        {
+                            b"C"
+                        } else {
+                            b"R"
+                        };
+                        incoming.get_mut().write_all(decision).await.unwrap();
+                    }
+                }
+                reply => return reply,
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_zip_publishes_overwrite_and_undo_restores_exact_old_bytes() {
+        use std::sync::atomic::AtomicBool;
+
+        let temp = tempfile::tempdir().unwrap();
+        let journal_dir = temp.path().join("undo");
+        let root = temp.path().join("inputs");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("source.txt"), b"approved ZIP bytes").unwrap();
+        let target = temp.path().join("output.zip");
+        let (mut child, name) = spawn_compress_host(&journal_dir);
+        let first_target = temp.path().join("first.zip");
+        let first_reply = runtime().unwrap().block_on(async {
+            publish_zip(&name, &zip_request(&root, &first_target), false).await
+        });
+        assert!(
+            matches!(first_reply, Reply::Compressed(_)),
+            "{first_reply:?}"
+        );
+        let first_archive = zip::ZipArchive::new(fs::File::open(&first_target).unwrap()).unwrap();
+        assert_eq!(first_archive.len(), 1);
+
+        let old_bytes = b"exact old target bytes";
+        fs::write(&target, old_bytes).unwrap();
+        let transaction = runtime().unwrap().block_on(async {
+            let reply = publish_zip(&name, &zip_request(&root, &target), false).await;
+            let Reply::Compressed(transaction) = reply else {
+                panic!("Expected compressed ZIP publication, got {reply:?}");
+            };
+            assert_ne!(fs::read(&target).unwrap(), old_bytes);
+            let archive = zip::ZipArchive::new(fs::File::open(&target).unwrap()).unwrap();
+            assert_eq!(archive.len(), 1);
+            transaction
+        });
+        child.kill_and_wait().unwrap();
+
+        let journal = UndoJournal::at_dir(journal_dir);
+        assert_eq!(
+            journal.latest_for_root(&root).unwrap().as_ref(),
+            Some(&transaction)
+        );
+        let _lock = journal.begin_undo(&transaction).unwrap();
+        let report =
+            fyler_fsops::apply_undo_cancellable(&transaction, &AtomicBool::new(false), &mut |_| {});
+        assert!(report.all_succeeded(), "{report:?}");
+        assert_eq!(fs::read(&target).unwrap(), old_bytes);
+        journal.finish_undo(&transaction.id, &report).unwrap();
+    }
+
+    #[test]
+    fn cancelling_final_zip_permit_leaves_old_target_and_no_journal_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal_dir = temp.path().join("undo");
+        let root = temp.path().join("inputs");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("source.txt"), b"approved ZIP bytes").unwrap();
+        let target = temp.path().join("output.zip");
+        let old_bytes = b"unchanged after cancellation";
+        fs::write(&target, old_bytes).unwrap();
+        let (mut child, name) = spawn_compress_host(&journal_dir);
+        let reply = runtime()
+            .unwrap()
+            .block_on(async { publish_zip(&name, &zip_request(&root, &target), true).await });
+        child.kill_and_wait().unwrap();
+        assert!(matches!(reply, Reply::Rejected(_)), "{reply:?}");
+        assert_eq!(fs::read(&target).unwrap(), old_bytes);
+        let records = fs::read_dir(&journal_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().unwrap().is_dir())
+            .count();
+        assert_eq!(records, 0);
+        assert_eq!(
+            fs::read_dir(temp.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".fyler-"))
+                .count(),
+            0
+        );
+    }
+
+    fn spawn_paused_compress_host(
+        journal: &Path,
+        pause: &str,
+        marker: &Path,
+    ) -> (OwnedChild, String) {
+        let name = pipe_name_for(&Identity::process().unwrap(), journal).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "save_host::transport::tests::compress_operation_host_child",
+            ])
+            .env("FYLER_COMPRESS_TRANSPORT_TEST_CHILD", "1")
+            .env("FYLER_UNDO_DIR", journal)
+            .env("FYLER_TEST_ZIP_PAUSE", pause)
+            .env("FYLER_TEST_ZIP_READY", marker)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        (OwnedChild(Some(child)), name)
+    }
+
+    fn assert_crash_recovery(pause: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        let journal_dir = temp.path().join("undo");
+        let root = temp.path().join("inputs");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("source.txt"), b"approved ZIP bytes").unwrap();
+        let target = temp.path().join("output.zip");
+        let old = b"old bytes retained for recovery";
+        fs::write(&target, old).unwrap();
+        let marker = temp.path().join("ready");
+        let (mut child, name) = spawn_paused_compress_host(&journal_dir, pause, &marker);
+
+        let id = runtime().unwrap().block_on(async {
+            let mut pipe = connect_test_host(&name).await;
+            host_pipe::write(&mut pipe, &serde_json::to_vec(&Request::Compress).unwrap())
+                .await
+                .unwrap();
+            let mut frame = serde_json::to_vec(&zip_request(&root, &target)).unwrap();
+            frame.push(b'\n');
+            pipe.write_all(&frame).await.unwrap();
+            let mut incoming = tokio::io::BufReader::new(pipe);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut id = None;
+                let mut line = Vec::new();
+                loop {
+                    if marker.exists() {
+                        child.kill_and_wait().unwrap();
+                        return id.expect("Host accepted the ZIP before pausing");
+                    }
+                    tokio::select! {
+                        result = incoming.read_until(b'\n', &mut line) => {
+                            let count = result.unwrap();
+                            assert_ne!(count, 0, "Host disconnected before publication marker");
+                            let reply: Reply<fyler_fsops::compress::ZipProgress> =
+                                serde_json::from_slice(&line).unwrap();
+                            line.clear();
+                            match reply {
+                                Reply::Accepted(accepted) => id = Some(accepted),
+                                Reply::Progress(progress) if progress.current.is_some() => {
+                                    incoming.get_mut().write_all(b"R").await.unwrap();
+                                }
+                                Reply::Progress(_) => {}
+                                other => panic!("Unexpected reply before pause: {other:?}"),
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                }
+            })
+            .await
+            .expect("ZIP publication marker timed out")
+        });
+
+        let expected_published = pause == "published";
+        assert_eq!(target.exists(), expected_published);
+        if expected_published {
+            assert_ne!(fs::read(&target).unwrap(), old);
+        } else {
+            assert!(!target.exists());
+        }
+        assert_eq!(
+            fs::read(target.with_file_name(format!(".fyler-{id}-0.previous"))).unwrap(),
+            old
+        );
+        let retained = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            retained.iter().any(|name| name.ends_with(".previous")),
+            "{retained:?}"
+        );
+        assert_eq!(
+            retained.iter().any(|name| name.ends_with(".partial")),
+            !expected_published,
+            "{retained:?}"
+        );
+
+        let journal = UndoJournal::at_dir(journal_dir.clone());
+        let (entry, state) = journal.host_status(&id).unwrap().unwrap();
+        assert_eq!(state, "incomplete");
+        let descriptions = media_copy::recovery_descriptions(&entry.dir);
+        assert!(
+            descriptions.iter().any(|line| {
+                line.contains("Outcome unknown")
+                    && line.contains(".partial")
+                    && line.contains(".previous")
+            }),
+            "{descriptions:?}"
+        );
+
+        let (mut retry_child, retry_name) = spawn_compress_host(&journal_dir);
+        runtime().unwrap().block_on(async {
+            let mut pipe = connect_test_host(&retry_name).await;
+            host_pipe::write(&mut pipe, &serde_json::to_vec(&Request::Compress).unwrap())
+                .await
+                .unwrap();
+            let mut frame = serde_json::to_vec(&zip_request(&root, &target)).unwrap();
+            frame.push(b'\n');
+            pipe.write_all(&frame).await.unwrap();
+            let mut incoming = tokio::io::BufReader::new(pipe);
+            let line = read_test_line(&mut incoming).await;
+            assert!(
+                matches!(
+                    serde_json::from_str::<Reply<fyler_fsops::compress::ZipProgress>>(&line)
+                        .unwrap(),
+                    Reply::Rejected(_)
+                ),
+                "{line}"
+            );
+        });
+        retry_child.kill_and_wait().unwrap();
+    }
+
+    #[test]
+    fn killed_compress_host_after_retaining_old_target_leaves_recovery_paths() {
+        assert_crash_recovery("retained");
+    }
+
+    #[test]
+    fn zip_rejects_destination_replaced_after_approval_without_modifying_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal_dir = temp.path().join("undo");
+        let root = temp.path().join("inputs");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("source.txt"), b"approved ZIP bytes").unwrap();
+        let target = temp.path().join("output.zip");
+        fs::write(&target, b"approved old file").unwrap();
+        let request = zip_request(&root, &target);
+        fs::rename(&target, temp.path().join("moved-after-approval")).unwrap();
+        let replacement = b"replacement created after approval";
+        fs::write(&target, replacement).unwrap();
+        let (mut child, name) = spawn_compress_host(&journal_dir);
+        let reply = runtime()
+            .unwrap()
+            .block_on(async { publish_zip(&name, &request, false).await });
+        child.kill_and_wait().unwrap();
+        assert!(matches!(reply, Reply::Rejected(_)));
+        assert_eq!(fs::read(&target).unwrap(), replacement);
+        let records = fs::read_dir(&journal_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().unwrap().is_dir())
+            .count();
+        assert_eq!(records, 0);
+    }
+
+    #[test]
+    fn killed_compress_host_after_publication_leaves_recovery_paths() {
+        assert_crash_recovery("published");
     }
 
     struct OwnedChild(Option<std::process::Child>);

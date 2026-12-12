@@ -28,10 +28,11 @@ mod approval;
 pub(crate) mod extract;
 pub(crate) use approval::Approval;
 #[cfg(windows)]
+pub(crate) mod compress;
+#[cfg(windows)]
 pub(crate) mod media_copy;
 #[cfg(windows)]
 pub(crate) mod transport;
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -42,7 +43,7 @@ struct Request {
     overwrites: HashSet<TreePath>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 enum Reply<O = FsOperation> {
     Rejected(String),
     Accepted(String),
@@ -61,6 +62,8 @@ enum Reply<O = FsOperation> {
         report: CommitReport<O>,
         reason: String,
     },
+    #[cfg(windows)]
+    Compressed(UndoTransaction),
 }
 
 pub(crate) enum Outcome {

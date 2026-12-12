@@ -133,7 +133,7 @@ pub(super) fn file_identity(file: &File) -> anyhow::Result<FileIdentity> {
     }
 }
 
-fn checked_components(name: &str) -> anyhow::Result<Vec<&str>> {
+pub(super) fn checked_components(name: &str) -> anyhow::Result<Vec<&str>> {
     ensure!(
         !name.is_empty() && !name.starts_with('/') && !name.contains('\\'),
         "Unsafe ZIP input name"
@@ -145,7 +145,7 @@ fn checked_components(name: &str) -> anyhow::Result<Vec<&str>> {
     Ok(components)
 }
 
-fn validate_component(component: &str) -> anyhow::Result<()> {
+pub(super) fn validate_component(component: &str) -> anyhow::Result<()> {
     ensure!(
         !component.is_empty() && component != "." && component != "..",
         "Unsafe ZIP path component"
@@ -277,15 +277,23 @@ fn open_directory_chain(path: &Path) -> anyhow::Result<Vec<File>> {
     );
     Ok(handles)
 }
-
 #[cfg(windows)]
 fn open_directory_chain(path: &Path) -> anyhow::Result<Vec<File>> {
+    open_directory_chain_with(path, false)
+}
+
+#[cfg(windows)]
+pub(super) fn open_directory_chain_with(path: &Path, publish: bool) -> anyhow::Result<Vec<File>> {
     let mut current = PathBuf::new();
     let mut handles = Vec::new();
-    for component in path.components() {
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
         current.push(component.as_os_str());
         if !matches!(component, std::path::Component::Prefix(_)) {
-            handles.push(open_directory(&current)?);
+            handles.push(open_directory_with(
+                &current,
+                publish && components.peek().is_none(),
+            )?);
         }
     }
     ensure!(!handles.is_empty(), "Missing ZIP root handle");
@@ -400,14 +408,24 @@ mod windows_attributes {
 
 #[cfg(windows)]
 fn open_directory(path: &Path) -> anyhow::Result<File> {
+    open_directory_with(path, false)
+}
+
+#[cfg(windows)]
+fn open_directory_with(path: &Path, publish: bool) -> anyhow::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    };
+    let share = if publish {
+        FILE_SHARE_READ | FILE_SHARE_WRITE
+    } else {
+        FILE_SHARE_READ
     };
     let file = std::fs::OpenOptions::new()
         .access_mode((FILE_READ_ATTRIBUTES | FILE_TRAVERSE).0)
-        .share_mode(FILE_SHARE_READ.0)
+        .share_mode(share.0)
         .custom_flags(
             (FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL)
                 .0,

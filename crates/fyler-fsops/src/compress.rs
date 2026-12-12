@@ -5,7 +5,7 @@ use std::{
     ffi::OsString,
     fs::File,
     io::{Seek, SeekFrom, Write},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     time::SystemTime,
 };
 
@@ -13,29 +13,39 @@ use anyhow::{Context, ensure};
 use fyler_core::undo::FileIdentity;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+#[cfg(windows)]
+mod publication;
 mod source;
+#[cfg(windows)]
+pub use publication::{PreparedZipOutput, prepare_output};
 use source::SourceTree;
-
 const COPY_BUFFER_SIZE: usize = 128 * 1024;
 const ZIP32_LIMIT: u64 = u32::MAX as u64;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InputEntry {
     name: String,
     identity: FileIdentity,
     kind: InputKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 enum InputKind {
     Directory,
-    File { size: u64, modified: SystemTime },
+    File {
+        size: u64,
+        #[serde(with = "system_time_serde")]
+        modified: SystemTime,
+    },
 }
 
 /// An immutable approval snapshot for the selected ZIP inputs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ZipPlan {
-    root: std::path::PathBuf,
+    root: PathBuf,
     root_identity: FileIdentity,
     selected: Vec<String>,
     entries: Vec<InputEntry>,
@@ -50,10 +60,26 @@ impl ZipPlan {
     pub fn total_files(&self) -> u64 {
         self.total_files
     }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn first_source(&self) -> anyhow::Result<PathBuf> {
+        let name = self
+            .selected
+            .first()
+            .context("ZIP plan has no selected entries")?;
+        ensure!(
+            self.entries.iter().any(|entry| entry.name == *name),
+            "First ZIP selection is not in the approved snapshot"
+        );
+        Ok(self.root.join(name))
+    }
 }
 
 /// Progress after a write step; completed counts include regular files only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ZipProgress {
     pub completed_bytes: u64,
     pub completed_files: u64,
@@ -121,6 +147,104 @@ pub fn preflight_zip(root: &Path, selected: &[OsString]) -> anyhow::Result<ZipPl
         total_bytes,
         total_files,
     })
+}
+
+#[cfg(windows)]
+pub(super) fn validate_plan(plan: &ZipPlan) -> anyhow::Result<()> {
+    ensure!(plan.root.is_absolute(), "ZIP source root must be absolute");
+    ensure!(
+        plan.root
+            .components()
+            .all(|part| !matches!(part, Component::ParentDir)),
+        "ZIP source root must not contain parent traversal"
+    );
+    ensure!(!plan.selected.is_empty(), "ZIP selection is empty");
+    let mut selections = HashSet::with_capacity(plan.selected.len());
+    for name in &plan.selected {
+        source::validate_component(name)?;
+        ensure!(
+            selections.insert(name.to_uppercase()),
+            "Duplicate ZIP selection"
+        );
+    }
+    let mut names = HashSet::with_capacity(plan.entries.len());
+    let (mut bytes, mut files) = (0u64, 0u64);
+    for entry in &plan.entries {
+        source::checked_components(&entry.name)?;
+        let directory = matches!(&entry.kind, InputKind::Directory);
+        ensure!(
+            entry.name.len() + usize::from(directory) <= u16::MAX as usize,
+            "ZIP entry name is too long"
+        );
+        ensure!(
+            names.insert(entry.name.to_uppercase()),
+            "Duplicate ZIP input"
+        );
+        if let InputKind::File { size, .. } = &entry.kind {
+            bytes = bytes
+                .checked_add(*size)
+                .context("ZIP byte count overflow")?;
+            files = files.checked_add(1).context("ZIP file count overflow")?;
+        }
+    }
+    ensure!(
+        bytes == plan.total_bytes && files == plan.total_files,
+        "ZIP plan totals changed"
+    );
+    let tree = SourceTree::open(&plan.root)?;
+    ensure!(
+        tree.identity()? == plan.root_identity,
+        "ZIP source root changed"
+    );
+    ensure!(
+        tree.snapshot(&plan.selected)? == plan.entries,
+        "ZIP source plan changed"
+    );
+    Ok(())
+}
+mod system_time_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Timestamp {
+        before_epoch: bool,
+        seconds: u64,
+        nanos: u32,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &SystemTime,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let (before_epoch, elapsed) = match value.duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => (false, elapsed),
+            Err(error) => (true, error.duration()),
+        };
+        Timestamp {
+            before_epoch,
+            seconds: elapsed.as_secs(),
+            nanos: elapsed.subsec_nanos(),
+        }
+        .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<SystemTime, D::Error> {
+        let timestamp = Timestamp::deserialize(deserializer)?;
+        if timestamp.nanos >= 1_000_000_000 {
+            return Err(serde::de::Error::custom("invalid nanoseconds"));
+        }
+        let duration = Duration::new(timestamp.seconds, timestamp.nanos);
+        let result = if timestamp.before_epoch {
+            UNIX_EPOCH.checked_sub(duration)
+        } else {
+            UNIX_EPOCH.checked_add(duration)
+        };
+        result.ok_or_else(|| serde::de::Error::custom("timestamp out of range"))
+    }
 }
 
 fn deflate_bound(size: u64) -> Option<u64> {
