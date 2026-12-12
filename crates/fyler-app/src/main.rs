@@ -12,6 +12,7 @@ mod drag_flow;
 #[cfg(any(windows, test))]
 mod explorer_registration;
 mod extract_flow;
+mod extract_job;
 mod feedback;
 #[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
 mod fixture_window;
@@ -163,7 +164,7 @@ enum AppEvent {
     ImportFinished(CommitReport<ImportOp>),
     ExtractPrepared(anyhow::Result<fyler_fsops::extract::ExtractPlan>),
     ExtractProgress(ApplyProgress<ExtractOp>),
-    ExtractFinished(CommitReport<ExtractOp>),
+    ExtractFinished(extract_job::ExtractRun),
     OfferElevation {
         pane_id: PaneId,
         root: PathBuf,

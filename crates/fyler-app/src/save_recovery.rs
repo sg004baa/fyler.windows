@@ -208,7 +208,7 @@ impl History {
 
     fn descriptions(self, id: &str, dir: &Path) -> Vec<String> {
         let root_matches = capture_root(&self.root).ok().as_ref() == Some(&self.identity);
-        let mut lines = vec![format!("Save root: {}", self.root.display())];
+        let mut lines = vec![format!("Operation root: {}", self.root.display())];
         if !root_matches {
             lines.push("The original root could not be verified.".into());
         }

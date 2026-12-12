@@ -3,8 +3,7 @@
 //! [`crate::import_flow`]と同じ確認→実行の直列化パターンを、単一paneの
 //! zip展開へ適用する。planは[`fyler_fsops::extract::preflight_extract`]が
 //! 生成済みのものを受け取り、承認後にworkerで
-//! [`fyler_fsops::extract::apply_extract_cancellable`]を実行する。
-//! 展開はundo journal対象外(`fyler_fsops::extract`のdoc参照)。
+//! [`crate::extract_job::run`]を実行し、承認済み出力を既存undo journalへ記録する。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -108,7 +107,7 @@ pub(super) enum ExtractFlowResult {
     CancelRequested,
     Finished {
         pane: PaneId,
-        report: CommitReport<ExtractOp>,
+        run: crate::extract_job::ExtractRun,
     },
     Ignored,
 }
@@ -178,7 +177,7 @@ impl ExtractController {
         ExtractFlowResult::StartApply { pane, plan, cancel }
     }
 
-    pub fn on_finished(&mut self, report: CommitReport<ExtractOp>) -> ExtractFlowResult {
+    pub fn on_finished(&mut self, run: crate::extract_job::ExtractRun) -> ExtractFlowResult {
         if self.is_preparing() {
             return ExtractFlowResult::Ignored;
         }
@@ -186,7 +185,7 @@ impl ExtractController {
         let ExtractState::Running { pane, .. } = state else {
             return ExtractFlowResult::Ignored;
         };
-        ExtractFlowResult::Finished { pane, report }
+        ExtractFlowResult::Finished { pane, run }
     }
 
     pub fn invalidate_if_involves(&mut self, pane: PaneId) -> bool {
@@ -242,7 +241,10 @@ mod tests {
             results: Vec::new(),
         };
         assert!(matches!(
-            controller.on_finished(report),
+            controller.on_finished(crate::extract_job::ExtractRun {
+                report,
+                recovery: None
+            }),
             ExtractFlowResult::Ignored
         ));
         assert!(controller.is_preparing());
@@ -289,7 +291,10 @@ mod tests {
         let ExtractFlowResult::Finished {
             pane: finished_pane,
             ..
-        } = controller.on_finished(report)
+        } = controller.on_finished(crate::extract_job::ExtractRun {
+            report,
+            recovery: None,
+        })
         else {
             panic!("expected Finished");
         };

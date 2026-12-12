@@ -1722,6 +1722,7 @@ dependencies = [
  "toml",
  "ureq",
  "winresource",
+ "zip",
 ]
 
 [[package]]

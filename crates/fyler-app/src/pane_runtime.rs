@@ -4363,64 +4363,46 @@ pub(super) fn run() -> anyhow::Result<()> {
                         if extract.is_awaiting() || extract.is_running() {
                             match extract.on_choice(choice) {
                                 ExtractFlowResult::StartApply { pane, plan, cancel } => {
-                                    discard_all_undo_slots(&mut panes, journal.as_ref());
                                     if let Some(session) = panes.get(&pane) {
-                                        let _ = session
-                                            .engine
-                                            .send(EditorCommand::SetModifiable(false));
+                                        let _ = session.engine.send(EditorCommand::SetModifiable(false));
                                     }
-                                    if gui_event_tx
-                                        .send(GuiEvent::ShowApplyProgress {
-                                            total: plan.ops.len(),
-                                        })
-                                        .is_err()
-                                    {
+                                    if gui_event_tx.send(GuiEvent::ShowApplyProgress {
+                                        total: plan.ops.len(),
+                                    }).is_err() {
                                         return;
                                     }
                                     let worker_plan = plan.clone();
                                     let worker_event_tx = event_tx.clone();
+                                    let worker_journal = journal.clone();
                                     let spawn_result = thread::Builder::new()
                                         .name("fyler-extract".to_owned())
                                         .spawn(move || {
-                                            let report = fyler_fsops::extract::apply_extract_cancellable(
+                                            let run = super::extract_job::run(
+                                                worker_journal.as_ref(),
                                                 &worker_plan,
                                                 &cancel,
                                                 &mut |progress| {
-                                                    let _ = worker_event_tx.send(
-                                                        AppEvent::ExtractProgress(progress),
-                                                    );
+                                                    let _ = worker_event_tx.send(AppEvent::ExtractProgress(progress));
                                                 },
                                             );
-                                            let permission_denied = report.permission_denied;
-                                            let _ = worker_event_tx
-                                                .send(AppEvent::ExtractFinished(report));
-                                            super::request_elevation_if_needed(
-                                                permission_denied, pane,
-                                                worker_plan.archive.parent().unwrap_or(&worker_plan.dest_dir),
-                                                &worker_event_tx,
-                                            );
+                                            let permission_denied = run.report.permission_denied;
+                                            let recovery_required = run.recovery.is_some();
+                                            let _ = worker_event_tx.send(AppEvent::ExtractFinished(run));
+                                            if !recovery_required {
+                                                super::request_elevation_if_needed(
+                                                    permission_denied,
+                                                    pane,
+                                                    worker_plan.archive.parent().unwrap_or(&worker_plan.dest_dir),
+                                                    &worker_event_tx,
+                                                );
+                                            }
                                         });
                                     if let Err(error) = spawn_result {
-                                        let error =
-                                            format!("Failed to start extract worker: {error}");
-                                        let report = CommitReport {
-                                            permission_denied: false,
-                                            results: plan
-                                                .ops
-                                                .into_iter()
-                                                .map(|op| OpResult {
-                                                    op,
-                                                    outcome: OpOutcome::Failed {
-                                                        error: error.clone(),
-                                                        progress: None,
-                                                    },
-                                                })
-                                                .collect(),
-                                        };
-                                        if event_tx
-                                            .send(AppEvent::ExtractFinished(report))
-                                            .is_err()
-                                        {
+                                        let run = super::extract_job::failure(
+                                            &plan,
+                                            format!("Failed to start extract worker: {error}"),
+                                        );
+                                        if event_tx.send(AppEvent::ExtractFinished(run)).is_err() {
                                             return;
                                         }
                                     }
@@ -4431,15 +4413,11 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     }
                                 }
                                 ExtractFlowResult::CancelRequested => {
-                                    if gui_event_tx
-                                        .send(GuiEvent::ApplyCancelRequested)
-                                        .is_err()
-                                    {
+                                    if gui_event_tx.send(GuiEvent::ApplyCancelRequested).is_err() {
                                         return;
                                     }
                                 }
-                                ExtractFlowResult::Finished { .. }
-                                | ExtractFlowResult::Ignored => {}
+                                ExtractFlowResult::Finished { .. } | ExtractFlowResult::Ignored => {}
                             }
                             continue;
                         }
@@ -5440,81 +5418,66 @@ pub(super) fn run() -> anyhow::Result<()> {
                             }
                         }
                     }
-                    AppEvent::ExtractFinished(report) => {
-                        let ExtractFlowResult::Finished { pane, report } =
-                            extract.on_finished(report)
+                    AppEvent::ExtractFinished(run) => {
+                        let ExtractFlowResult::Finished { pane, run } = extract.on_finished(run)
                         else {
                             continue;
                         };
-                        let (lines, any_failed) = extract_flow::report_lines(&report);
+                        if let Some(recovery) = &run.recovery {
+                            save_host_recovery = Some(recovery.clone());
+                        }
+                        let recovery_required = run.recovery.is_some();
+                        let (mut lines, mut any_failed) = extract_flow::report_lines(&run.report);
+                        if recovery_required {
+                            lines.push("Recovery review is required at startup; do not replay this extraction.".into());
+                            any_failed = true;
+                        }
                         let mut reconcile_error = None;
                         if let Some(session) = panes.get_mut(&pane) {
-                            if let Err(error) = session.save_controller.reconcile_after_transfer()
-                            {
+                            if let Err(error) = session.save_controller.reconcile_after_transfer() {
                                 reconcile_error = Some(format!("pane {pane}: {error:#}"));
                             }
                             // extractはreconcileでbaselineが変わり得るため、カーソル行dir
                             // サイズのoverlayを破棄する(issue #38フォローアップ、案B)。
                             session.computed_dir_sizes.clear();
                             if !session.save_controller.is_offline() {
-                                let _ =
-                                    session.engine.send(EditorCommand::SetModifiable(true));
+                                let _ = session.engine.send(EditorCommand::SetModifiable(true));
                             }
-                            if send_view_state(
-                                &gui_event_tx,
-                                pane,
-                                &mut session.save_controller,
-                                &session.computed_dir_sizes,
-                            )
-                            .is_err()
-                            {
+                            if send_view_state(&gui_event_tx, pane, &mut session.save_controller,
+                                &session.computed_dir_sizes).is_err() {
                                 return;
                             }
                             git.request(pane, session.root.clone());
                         }
-                        if gui_event_tx
-                            .send(GuiEvent::ShowActionReport {
-                                title: "Extract result".to_owned(),
-                                lines,
-                                any_failed,
-                            })
-                            .is_err()
-                        {
+                        if gui_event_tx.send(GuiEvent::ShowActionReport {
+                            title: "Extract result".to_owned(),
+                            lines,
+                            any_failed,
+                        }).is_err() {
                             return;
                         }
-                        if let Some(error) = reconcile_error
+                        if let Some(recovery) = run.recovery
                             && send_gui_message(
                                 &gui_event_tx,
                                 pane,
                                 MessageKind::Error,
-                                format!(
-                                    "A folder became offline or unreachable after extract and will retry automatically: {error}"
-                                ),
-                            )
-                            .is_err()
-                        {
+                                format!("Extraction recovery record requires manual review at startup: {recovery}"),
+                            ).is_err() {
+                            return;
+                        }
+                        if let Some(error) = reconcile_error
+                            && send_gui_message(&gui_event_tx, pane, MessageKind::Error,
+                                format!("A folder became offline or unreachable after extract and will retry automatically: {error}")).is_err() {
                             return;
                         }
                         let pane_ids = panes.keys().copied().collect::<Vec<_>>();
                         for deferred_id in pane_ids {
-                            let Some(deferred) = panes.get_mut(&deferred_id) else {
-                                continue;
-                            };
-                            if deferred.deferred_changes.is_empty() {
-                                continue;
-                            }
+                            let Some(deferred) = panes.get_mut(&deferred_id) else { continue; };
+                            if deferred.deferred_changes.is_empty() { continue; }
                             let changed_paths = std::mem::take(&mut deferred.deferred_changes);
-                            if handle_external_change(
-                                deferred_id,
-                                &changed_paths,
-                                &mut deferred.save_controller,
-                                &gui_event_tx,
-                                &mut git,
-                                &deferred.root,
-                                &mut deferred.computed_dir_sizes,
-                            )
-                            .is_err()
-                            {
+                            if handle_external_change(deferred_id, &changed_paths,
+                                &mut deferred.save_controller, &gui_event_tx, &mut git,
+                                &deferred.root, &mut deferred.computed_dir_sizes).is_err() {
                                 return;
                             }
                         }

@@ -48,6 +48,11 @@ pub enum JournalState {
 }
 
 impl UndoJournal {
+    #[cfg(test)]
+    pub(crate) fn at_dir(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
     /// undo journalを開く。存在しない場合は状態ディレクトリを作成する。
     pub fn open() -> anyhow::Result<Self> {
         let dir = undo_dir()?;
@@ -1099,12 +1104,6 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-
-    impl UndoJournal {
-        fn at_dir(dir: PathBuf) -> Self {
-            Self { dir }
-        }
-    }
 
     struct UndoDirEnv {
         previous: Option<OsString>,

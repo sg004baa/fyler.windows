@@ -12,6 +12,24 @@ use crate::long_path::to_fs;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+pub(super) fn staging_prefix(operations: &[super::ExtractOp]) -> String {
+    loop {
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let prefix = format!(".fyler-extract-{}-{sequence}-", std::process::id());
+        if operations.iter().any(|operation| {
+            operation.name.split('/').any(|component| {
+                component
+                    .as_bytes()
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+            })
+        }) {
+            continue;
+        }
+        return prefix;
+    }
+}
+
 pub(super) struct Destination {
     path: PathBuf,
     pins: Vec<Directory>,
@@ -68,6 +86,7 @@ impl Destination {
     pub(super) fn file(
         &self,
         relative: &Path,
+        stage_name: &std::ffi::OsStr,
         cancel: &AtomicBool,
         write: impl FnOnce(&mut File) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
@@ -78,7 +97,7 @@ impl Destination {
             .last()
             .or_else(|| self.pins.last())
             .context("Missing opened ZIP destination")?;
-        let mut stage = Staged::create(directory)?;
+        let mut stage = Staged::create(directory, stage_name)?;
         let result = write(&mut stage.file).and_then(|()| {
             stage.file.sync_all().context("Flush staged ZIP entry")?;
             if cancel.load(Ordering::Relaxed) {
@@ -89,30 +108,58 @@ impl Destination {
         if let Err(error) = result {
             return match stage.discard() {
                 Ok(()) => Err(error),
-                Err(cleanup) => {
-                    Err(error.context(format!("Could not remove staged ZIP entry: {cleanup:#}")))
-                }
+                Err(cleanup) => Err(error.context(StageCleanupUnconfirmed {
+                    path: self.path.join(parent).join(stage_name),
+                    error: cleanup.to_string(),
+                })),
             };
         }
+
         // If a provider loses the publication reply, retain whatever is on disk.
-        stage
-            .publish(directory, name)
-            .map_err(|error| error.context(PublicationUnconfirmed(relative.to_path_buf())))
+        stage.publish(directory, name).map_err(|error| {
+            error.context(PublicationUnconfirmed {
+                output: relative.to_path_buf(),
+                staged: self.path.join(parent).join(stage_name),
+            })
+        })
     }
 }
 
 #[derive(Debug)]
-pub(super) struct PublicationUnconfirmed(PathBuf);
+pub(super) struct PublicationUnconfirmed {
+    output: PathBuf,
+    staged: PathBuf,
+}
 
 impl std::fmt::Display for PublicationUnconfirmed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Could not confirm publication of {}; check the output folder",
-            self.0.display()
+            "Could not confirm publication of {}; staging path: {}",
+            self.output.display(),
+            self.staged.display()
         )
     }
 }
+
+#[derive(Debug)]
+pub(super) struct StageCleanupUnconfirmed {
+    path: PathBuf,
+    error: String,
+}
+
+impl std::fmt::Display for StageCleanupUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Could not remove staged ZIP entry at {}: {}",
+            self.path.display(),
+            self.error
+        )
+    }
+}
+
+impl std::error::Error for StageCleanupUnconfirmed {}
 
 #[cfg(windows)]
 type Directory = File;
@@ -154,12 +201,10 @@ struct Staged {
 }
 
 impl Staged {
-    fn create(directory: &Directory) -> anyhow::Result<Self> {
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let name = format!(".fyler-extract-{}-{sequence}.partial", std::process::id());
+    fn create(directory: &Directory, name: &std::ffi::OsStr) -> anyhow::Result<Self> {
         #[cfg(windows)]
         let staged = Self {
-            file: crate::copy_to_new_file::create_for_publish(directory, name.as_ref())?,
+            file: crate::copy_to_new_file::create_for_publish(directory, name)?,
         };
         #[cfg(not(windows))]
         let staged = {

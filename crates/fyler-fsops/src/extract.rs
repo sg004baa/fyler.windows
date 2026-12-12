@@ -1,8 +1,7 @@
 //! extract: zipアーカイブの展開(右クリックメニュー「Extract Here」系)。
 //!
 //! 実装契約:
-//! - **undo journal 対象外**。展開はアーカイブ本体を変更せず、失敗しても
-//!   dest_dir以下を消せばやり直せるため、[`crate::undo`] には記録しない
+//! - ZIP展開は Undo 対象外だが、承認済みの展開処理は既存 journal に記録する。
 //! - **非UTF-8エントリ名は全体拒否**する(既知の制限)。SJIS等で名前を格納した
 //!   zipは preflight でエラーになる。silent lossy 変換で文字化けした
 //!   パスを作るよりも明示的に失敗する方針
@@ -182,6 +181,17 @@ fn safe_entry_path(raw: &str) -> anyhow::Result<PathBuf> {
     Ok(relative)
 }
 
+pub enum ExtractRecord<'a> {
+    Starting {
+        index: usize,
+        staged: Option<&'a Path>,
+    },
+    Finished {
+        index: usize,
+        outcome: &'a OpOutcome,
+    },
+}
+
 /// 承認済みの[`ExtractPlan`]を実行する。
 ///
 /// 実装契約([`crate::apply::apply_import_plan_cancellable`]の様式を踏襲):
@@ -194,6 +204,7 @@ pub fn apply_extract_cancellable(
     plan: &ExtractPlan,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(ApplyProgress<ExtractOp>),
+    recorder: &mut dyn FnMut(ExtractRecord<'_>) -> anyhow::Result<()>,
 ) -> CommitReport<ExtractOp> {
     let total = plan.ops.len();
 
@@ -238,6 +249,7 @@ pub fn apply_extract_cancellable(
     let mut permission_denied = false;
     let mut attempted = 0;
     let mut destination = None;
+    let mut stage_prefix = None;
 
     for (index, operation) in plan.ops.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -250,6 +262,31 @@ pub fn apply_extract_cancellable(
             break;
         }
 
+        let staged = (!operation.is_dir).then(|| {
+            let prefix = stage_prefix.get_or_insert_with(|| output::staging_prefix(&plan.ops));
+            operation
+                .target
+                .with_file_name(format!("{prefix}{index}.partial"))
+        });
+        if let Err(error) = recorder(ExtractRecord::Starting {
+            index,
+            staged: staged.as_deref(),
+        }) {
+            results.push(OpResult {
+                op: operation.clone(),
+                outcome: OpOutcome::Failed {
+                    error: format!("Could not record ZIP extraction start: {error:#}"),
+                    progress: None,
+                },
+            });
+            results.extend(plan.ops[index + 1..].iter().cloned().map(|op| OpResult {
+                op,
+                outcome: OpOutcome::Skipped {
+                    reason: "Stopped after ZIP extraction journal failure".into(),
+                },
+            }));
+            break;
+        }
         on_progress(ApplyProgress {
             completed: index,
             total,
@@ -273,23 +310,57 @@ pub fn apply_extract_cancellable(
                 index,
                 operation,
                 destination.as_ref().unwrap(),
+                staged.as_deref(),
                 cancel,
             )
         })() {
             Ok(()) => OpOutcome::Success,
-            Err(error) if error.downcast_ref::<Cancelled>().is_some() => OpOutcome::Skipped {
-                reason: "Cancelled before publishing this entry".to_owned(),
-            },
+            Err(error)
+                if error
+                    .downcast_ref::<output::PublicationUnconfirmed>()
+                    .is_none()
+                    && error
+                        .downcast_ref::<output::StageCleanupUnconfirmed>()
+                        .is_none()
+                    && error.downcast_ref::<Cancelled>().is_some() =>
+            {
+                OpOutcome::Skipped {
+                    reason: "Cancelled before publishing this entry".to_owned(),
+                }
+            }
             Err(error) => {
                 permission_denied |= crate::privilege::is_permission_denied(&error);
                 OpOutcome::Failed {
                     progress: error
                         .downcast_ref::<output::PublicationUnconfirmed>()
-                        .map(ToString::to_string),
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            error
+                                .downcast_ref::<output::StageCleanupUnconfirmed>()
+                                .map(ToString::to_string)
+                        }),
                     error: format!("{error:#}"),
                 }
             }
         };
+        let mut outcome = outcome;
+        if let Err(error) = recorder(ExtractRecord::Finished {
+            index,
+            outcome: &outcome,
+        }) {
+            let progress = match staged.as_deref() {
+                Some(path) => format!(
+                    "Output state for {} is unconfirmed; planned staging path: {}",
+                    operation.name,
+                    path.display()
+                ),
+                None => format!("Output state for {} is unconfirmed", operation.name),
+            };
+            outcome = OpOutcome::Failed {
+                error: format!("Could not confirm ZIP extraction result: {error:#}"),
+                progress: Some(progress),
+            };
+        }
         results.push(OpResult {
             op: operation.clone(),
             outcome,
@@ -378,6 +449,7 @@ fn execute_extract_operation(
     index: usize,
     operation: &ExtractOp,
     destination: &output::Destination,
+    staged: Option<&Path>,
     cancel: &AtomicBool,
 ) -> anyhow::Result<()> {
     let mut entry = zip
@@ -398,9 +470,12 @@ fn execute_extract_operation(
         return Ok(());
     }
 
+    let stage_name = staged
+        .and_then(Path::file_name)
+        .context("Missing planned ZIP staging name")?;
     let size = entry.size();
-    destination.file(&relative, cancel, |output| {
-        let mut remaining = size;
+    let mut remaining = size;
+    destination.file(&relative, stage_name, cancel, |output| {
         let mut buffer = vec![0; 128 * 1024];
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -471,7 +546,8 @@ mod tests {
             }],
             ..ExtractPlan::default()
         };
-        let report = apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {});
+        let report =
+            apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {}, &mut |_| Ok(()));
         assert!(report.all_failed());
         assert!(!report.permission_denied);
         assert!(!target.exists());
@@ -492,7 +568,8 @@ mod tests {
             }],
             ..ExtractPlan::default()
         };
-        let report = apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {});
+        let report =
+            apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {}, &mut |_| Ok(()));
         assert!(report.all_failed());
         assert!(report.permission_denied);
         assert!(!plan.dest_dir.exists());
@@ -521,7 +598,8 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let mut progress = Vec::new();
-        let report = apply_extract_cancellable(&plan, &cancel, &mut |p| progress.push(p));
+        let report =
+            apply_extract_cancellable(&plan, &cancel, &mut |p| progress.push(p), &mut |_| Ok(()));
 
         assert!(report.all_succeeded());
         assert_eq!(report.results.len(), 3);
@@ -604,11 +682,16 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         // The first entry is published. Cancellation leaves the other names vacant.
-        let report = apply_extract_cancellable(&plan, &cancel, &mut |p| {
-            if p.current.is_some() && p.completed == 1 {
-                cancel.store(true, Ordering::Relaxed);
-            }
-        });
+        let report = apply_extract_cancellable(
+            &plan,
+            &cancel,
+            &mut |p| {
+                if p.current.is_some() && p.completed == 1 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &mut |_| Ok(()),
+        );
 
         assert_eq!(report.results.len(), 3);
         assert!(matches!(report.results[0].outcome, OpOutcome::Success));
@@ -631,14 +714,16 @@ mod tests {
         write_zip(&archive, &[("item.txt", Some(b"old"))]);
         let plan = preflight_extract(&archive, &dest).unwrap();
         write_zip(&archive, &[("item.txt", Some(b"new"))]);
-        let report = apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {});
+        let report =
+            apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {}, &mut |_| Ok(()));
         assert!(report.all_failed());
         assert!(!dest.exists());
 
         let plan = preflight_extract(&archive, &dest).unwrap();
         fs::create_dir(&dest).unwrap();
         fs::write(dest.join("item.txt"), b"existing").unwrap();
-        let report = apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {});
+        let report =
+            apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {}, &mut |_| Ok(()));
         assert!(report.all_failed());
         assert_eq!(fs::read(dest.join("item.txt")).unwrap(), b"existing");
     }
@@ -659,7 +744,8 @@ mod tests {
         bytes[offset] ^= 1;
         fs::write(&archive, bytes).unwrap();
 
-        let report = apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {});
+        let report =
+            apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {}, &mut |_| Ok(()));
         assert!(report.all_failed(), "{report:?}");
         assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
     }
@@ -676,7 +762,8 @@ mod tests {
         fs::rename(&parent, dir.path().join("old-parent")).unwrap();
         fs::create_dir(&parent).unwrap();
 
-        let report = apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {});
+        let report =
+            apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {}, &mut |_| Ok(()));
         assert!(report.all_failed(), "{report:?}");
         assert!(!dest.exists());
     }
@@ -694,5 +781,68 @@ mod tests {
             assert!(preflight_extract(&archive, &dest).is_err(), "{names:?}");
             assert!(!dest.exists());
         }
+    }
+
+    #[test]
+    fn extraction_start_record_failure_leaves_destination_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("sample.zip");
+        let dest = dir.path().join("out");
+        write_zip(&archive, &[("first.txt", Some(b"first"))]);
+        let plan = preflight_extract(&archive, &dest).unwrap();
+
+        let report =
+            apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {}, &mut |record| {
+                match record {
+                    ExtractRecord::Starting { .. } => Err(anyhow::anyhow!("journal unavailable")),
+                    ExtractRecord::Finished { .. } => Ok(()),
+                }
+            });
+
+        assert!(matches!(
+            report.results[0].outcome,
+            OpOutcome::Failed { progress: None, .. }
+        ));
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn extraction_result_record_failure_keeps_published_entry_and_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("sample.zip");
+        let dest = dir.path().join("out");
+        write_zip(
+            &archive,
+            &[
+                ("first.txt", Some(b"first")),
+                ("second.txt", Some(b"second")),
+            ],
+        );
+        let plan = preflight_extract(&archive, &dest).unwrap();
+
+        let mut planned_stage = None;
+        let report =
+            apply_extract_cancellable(&plan, &AtomicBool::new(false), &mut |_| {}, &mut |record| {
+                match record {
+                    ExtractRecord::Starting { staged, .. } => {
+                        planned_stage = staged.map(Path::to_path_buf);
+                        Ok(())
+                    }
+                    ExtractRecord::Finished { index: 0, .. } => {
+                        Err(anyhow::anyhow!("journal unavailable"))
+                    }
+                    ExtractRecord::Finished { .. } => Ok(()),
+                }
+            });
+        assert_eq!(planned_stage.unwrap().parent(), Some(dest.as_path()));
+        assert!(matches!(
+            report.results[0].outcome,
+            OpOutcome::Failed {
+                progress: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(fs::read(dest.join("first.txt")).unwrap(), b"first");
+        assert!(!dest.join("second.txt").exists());
     }
 }
