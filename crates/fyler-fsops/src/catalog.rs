@@ -69,6 +69,106 @@ pub fn candidate_for_path(root: &Path, path: &Path) -> anyhow::Result<Option<Sea
         super::scan::is_hidden(file_name, &metadata),
     )))
 }
+/// Recheck a cached candidate against the current directory tree.
+///
+/// The display path is a canonical slash-separated relative path. Filesystem
+/// errors are expected during concurrent edits and therefore fail closed.
+pub fn candidate_is_current(
+    root: &Path,
+    candidate: &SearchCandidate,
+    include_hidden: bool,
+) -> bool {
+    recheck_candidate(root, candidate, include_hidden).is_some()
+}
+
+fn recheck_candidate(root: &Path, candidate: &SearchCandidate, include_hidden: bool) -> Option<()> {
+    let display = candidate.display.as_ref();
+    if !root.is_absolute()
+        || display.is_empty()
+        || display.starts_with('/')
+        || display.split('/').any(|name| {
+            name.is_empty()
+                || matches!(name, "." | "..")
+                || (cfg!(windows) && (name.contains('\\') || name.contains(':')))
+        })
+    {
+        return None;
+    }
+
+    let mut names = display.split('/');
+    let leaf = names.next_back()?;
+    let mut path = root.to_path_buf();
+    let _root = open_candidate_directory(&path)?;
+    #[cfg(windows)]
+    let mut parents = Vec::new();
+    for name in names {
+        path.push(name);
+        let directory = open_candidate_directory(&path)?;
+        if !include_hidden
+            && super::scan::is_hidden(std::ffi::OsStr::new(name), &directory.metadata)
+        {
+            return None;
+        }
+        #[cfg(windows)]
+        parents.push(directory._handle);
+    }
+
+    path.push(leaf);
+    #[cfg(windows)]
+    let metadata = open_picker_metadata(&path, false)?.metadata().ok()?;
+    #[cfg(not(windows))]
+    let metadata = std::fs::symlink_metadata(crate::long_path::to_fs(&path)).ok()?;
+
+    (super::scan::kind_from_metadata(&metadata) == candidate.kind
+        && (include_hidden || !super::scan::is_hidden(std::ffi::OsStr::new(leaf), &metadata)))
+    .then_some(())
+}
+
+struct CandidateDirectory {
+    metadata: std::fs::Metadata,
+    #[cfg(windows)]
+    _handle: std::fs::File,
+}
+
+#[cfg(windows)]
+fn open_candidate_directory(path: &Path) -> Option<CandidateDirectory> {
+    let handle = open_picker_metadata(path, true)?;
+    let metadata = handle.metadata().ok()?;
+    (metadata.is_dir() && !super::scan::is_link_or_reparse(&metadata)).then_some(
+        CandidateDirectory {
+            metadata,
+            _handle: handle,
+        },
+    )
+}
+
+#[cfg(not(windows))]
+fn open_candidate_directory(path: &Path) -> Option<CandidateDirectory> {
+    let metadata = std::fs::symlink_metadata(crate::long_path::to_fs(path)).ok()?;
+    (metadata.is_dir() && !super::scan::is_link_or_reparse(&metadata)).then_some(())?;
+    std::fs::read_dir(crate::long_path::to_fs(path)).ok()?;
+    Some(CandidateDirectory { metadata })
+}
+
+#[cfg(windows)]
+fn open_picker_metadata(path: &Path, directory: bool) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let access = if directory {
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+    } else {
+        FILE_READ_ATTRIBUTES
+    };
+    std::fs::OpenOptions::new()
+        .access_mode(access.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(crate::long_path::to_fs(path))
+        .ok()
+}
 
 /// `root`以下を並列列挙し、候補をbatch単位で返す。
 ///
@@ -285,6 +385,73 @@ mod tests {
         assert!(!by_path["visible/file.txt"]);
         assert!(by_path[".hidden"]);
         assert!(by_path[".hidden/child.txt"]);
+    }
+
+    #[test]
+    fn candidate_recheck_rejects_disappearance_kind_change_and_hidden_ancestry() {
+        let root = tempdir().unwrap();
+        let file = root.path().join("item");
+        fs::write(&file, b"x").unwrap();
+        let candidate = candidate_for_path(root.path(), &file).unwrap().unwrap();
+        assert!(candidate_is_current(root.path(), &candidate, false));
+        fs::remove_file(&file).unwrap();
+        assert!(!candidate_is_current(root.path(), &candidate, false));
+
+        fs::write(&file, b"x").unwrap();
+        let candidate = candidate_for_path(root.path(), &file).unwrap().unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(!candidate_is_current(root.path(), &candidate, false));
+
+        let hidden = root.path().join(".hidden");
+        fs::create_dir(&hidden).unwrap();
+        let hidden_leaf = hidden.join("leaf");
+        fs::write(&hidden_leaf, b"x").unwrap();
+        let mut cached = candidate_for_path(root.path(), &hidden_leaf)
+            .unwrap()
+            .unwrap();
+        cached.hidden = false;
+        assert!(!candidate_is_current(root.path(), &cached, false));
+        assert!(candidate_is_current(root.path(), &cached, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn candidate_recheck_observes_directory_list_acl_changes() {
+        use std::process::Command;
+
+        let root = tempdir().unwrap();
+        let parent = root.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        let file = parent.join("item");
+        fs::write(&file, b"x").unwrap();
+        let candidate = candidate_for_path(root.path(), &file).unwrap().unwrap();
+        let identity = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .unwrap();
+        assert!(identity.status.success());
+        let identity = String::from_utf8_lossy(&identity.stdout);
+        let (_, sid) = identity.trim().rsplit_once(',').unwrap();
+        let sid = sid.trim_matches('"');
+        assert!(candidate_is_current(root.path(), &candidate, true));
+        let deny = Command::new("icacls")
+            .arg(&parent)
+            .arg("/deny")
+            .arg(format!("*{sid}:(RD)"))
+            .status()
+            .unwrap();
+        let denied_state = candidate_is_current(root.path(), &candidate, true);
+        let restore = Command::new("icacls")
+            .arg(&parent)
+            .args(["/remove:d"])
+            .arg(format!("*{sid}"))
+            .status()
+            .unwrap();
+        assert!(restore.success());
+        assert!(deny.success());
+        assert!(!denied_state);
+        assert!(candidate_is_current(root.path(), &candidate, true));
     }
 
     #[test]

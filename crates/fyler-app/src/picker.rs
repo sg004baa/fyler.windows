@@ -61,6 +61,7 @@ impl SealedChunk {
 
 /// 完了済みchunkは不変なArcとして共有し、検索中のappend lock競合を避ける。
 pub(super) struct SearchCatalog {
+    root: PathBuf,
     chunks: Mutex<Vec<Arc<SealedChunk>>>,
     // directoryは全entryの一部なので、display重複保持と引き換えにwatch処理をO(1)化する。
     dir_index: Mutex<HashSet<Box<str>>>,
@@ -71,8 +72,9 @@ pub(super) struct SearchCatalog {
 }
 
 impl SearchCatalog {
-    fn new() -> Self {
+    fn new(root: &Path) -> Self {
         Self {
+            root: root.to_path_buf(),
             chunks: Mutex::new(Vec::new()),
             dir_index: Mutex::new(HashSet::new()),
             overlay: Mutex::new(CatalogOverlay::default()),
@@ -211,7 +213,7 @@ impl CatalogService {
             return Arc::clone(catalog);
         }
         let root = root.to_path_buf();
-        let catalog = Arc::new(SearchCatalog::new());
+        let catalog = Arc::new(SearchCatalog::new(&root));
         self.catalogs.insert(root.clone(), Arc::clone(&catalog));
         self.spawn_build(root, Arc::clone(&catalog));
         catalog
@@ -313,9 +315,18 @@ impl PickerSearchWorker {
                     while let Ok(latest) = request_rx.try_recv() {
                         request = latest;
                     }
-                    let Some(results) = run_search(&request, &mut matcher, || {
-                        worker_generation.load(Ordering::Acquire) != request.generation
-                    }) else {
+                    let Some(results) = run_search(
+                        &request,
+                        &mut matcher,
+                        || worker_generation.load(Ordering::Acquire) != request.generation,
+                        |candidate| {
+                            fyler_fsops::catalog::candidate_is_current(
+                                &request.catalog.root,
+                                candidate,
+                                request.include_hidden,
+                            )
+                        },
+                    ) else {
                         continue;
                     };
                     if worker_generation.load(Ordering::Acquire) != request.generation {
@@ -370,6 +381,7 @@ fn run_search(
     request: &SearchRequest,
     matcher: &mut Matcher,
     mut is_cancelled: impl FnMut() -> bool,
+    mut accepts: impl FnMut(&SearchCandidate) -> bool,
 ) -> Option<Vec<PickerHit>> {
     if is_cancelled() {
         return None;
@@ -445,9 +457,15 @@ fn run_search(
                 if !overlay_entries.contains_key(candidate.display.as_ref())
                     && include(candidate, &mut is_cancelled)?
                 {
-                    hits.push(picker_hit(candidate));
-                    if hits.len() >= PICKER_RESULT_LIMIT {
-                        return (!is_cancelled()).then_some(hits);
+                    let current = accepts(candidate);
+                    if is_cancelled() {
+                        return None;
+                    }
+                    if current {
+                        hits.push(picker_hit(candidate));
+                        if hits.len() >= PICKER_RESULT_LIMIT {
+                            return (!is_cancelled()).then_some(hits);
+                        }
                     }
                 }
             }
@@ -459,9 +477,15 @@ fn run_search(
             if let Some(Some(candidate)) = overlay_entries.get(path.as_ref())
                 && include(candidate, &mut is_cancelled)?
             {
-                hits.push(picker_hit(candidate));
-                if hits.len() >= PICKER_RESULT_LIMIT {
-                    return (!is_cancelled()).then_some(hits);
+                let current = accepts(candidate);
+                if is_cancelled() {
+                    return None;
+                }
+                if current {
+                    hits.push(picker_hit(candidate));
+                    if hits.len() >= PICKER_RESULT_LIMIT {
+                        return (!is_cancelled()).then_some(hits);
+                    }
                 }
             }
         }
@@ -519,23 +543,53 @@ fn run_search(
     if is_cancelled() {
         return None;
     }
+    let shortlist_len = matches.len().min(PICKER_RESULT_LIMIT);
     if matches.len() > PICKER_RESULT_LIMIT {
         matches.select_nth_unstable_by(PICKER_RESULT_LIMIT, rank);
-        matches.truncate(PICKER_RESULT_LIMIT);
     }
     if is_cancelled() {
         return None;
     }
-    matches.sort_by(rank);
+    matches[..shortlist_len].sort_by(rank);
     if is_cancelled() {
         return None;
     }
-    Some(
-        matches
-            .into_iter()
-            .map(|(candidate, _)| picker_hit(candidate))
-            .collect(),
-    )
+    let mut hits = Vec::with_capacity(shortlist_len);
+    for (candidate, _) in &matches[..shortlist_len] {
+        if is_cancelled() {
+            return None;
+        }
+        let current = accepts(candidate);
+        if is_cancelled() {
+            return None;
+        }
+        if current {
+            hits.push(picker_hit(candidate));
+        }
+    }
+    if hits.len() < PICKER_RESULT_LIMIT && matches.len() > shortlist_len {
+        let remainder = &mut matches[shortlist_len..];
+        remainder.sort_by(rank);
+        if is_cancelled() {
+            return None;
+        }
+        for (candidate, _) in remainder {
+            if is_cancelled() {
+                return None;
+            }
+            let current = accepts(candidate);
+            if is_cancelled() {
+                return None;
+            }
+            if current {
+                hits.push(picker_hit(candidate));
+                if hits.len() == PICKER_RESULT_LIMIT {
+                    break;
+                }
+            }
+        }
+    }
+    Some(hits)
 }
 
 fn picker_hit(candidate: &SearchCandidate) -> PickerHit {
@@ -570,6 +624,7 @@ mod tests {
             .map(|candidate| candidate.display.clone())
             .collect();
         Arc::new(SearchCatalog {
+            root: PathBuf::new(),
             indexed_count: AtomicUsize::new(candidates.len()),
             complete: AtomicBool::new(true),
             chunks: Mutex::new(vec![SealedChunk::new(candidates)]),
@@ -593,7 +648,7 @@ mod tests {
             include_hidden,
             catalog: Arc::clone(catalog),
         };
-        run_search(&request, &mut matcher, || false).unwrap()
+        run_search(&request, &mut matcher, || false, |_| true).unwrap()
     }
 
     fn matched(candidates: Vec<SearchCandidate>, query: &str, include_hidden: bool) -> Vec<String> {
@@ -739,7 +794,7 @@ mod tests {
     #[test]
     fn build_batch_directory_is_tombstoned_through_dir_index() {
         let root = tempfile::tempdir().unwrap();
-        let catalog = Arc::new(SearchCatalog::new());
+        let catalog = Arc::new(SearchCatalog::new(root.path()));
         catalog.append_build_batch(vec![
             SearchCandidate::new("built-dir".to_owned(), EntryKind::Dir, false),
             SearchCandidate::new("built-dir/child".to_owned(), EntryKind::File, false),
@@ -892,7 +947,7 @@ mod tests {
             catalog: Arc::clone(&catalog),
         };
         let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
-        assert!(run_search(&request, &mut matcher, || true).is_none());
+        assert!(run_search(&request, &mut matcher, || true, |_| true).is_none());
     }
 
     #[test]
@@ -931,17 +986,22 @@ mod tests {
                 let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
                 let mut snapshot_started = false;
                 let mut scan_checks = 0;
-                let result = run_search(&request, &mut matcher, || {
-                    if catalog.overlay.try_lock().is_err() {
-                        snapshot_started = true;
-                    } else if snapshot_started {
-                        scan_checks += 1;
-                        if scan_checks == 32 {
-                            generation.fetch_add(1, Ordering::AcqRel);
+                let result = run_search(
+                    &request,
+                    &mut matcher,
+                    || {
+                        if catalog.overlay.try_lock().is_err() {
+                            snapshot_started = true;
+                        } else if snapshot_started {
+                            scan_checks += 1;
+                            if scan_checks == 32 {
+                                generation.fetch_add(1, Ordering::AcqRel);
+                            }
                         }
-                    }
-                    generation.load(Ordering::Acquire) != request.generation
-                });
+                        generation.load(Ordering::Acquire) != request.generation
+                    },
+                    |_| true,
+                );
 
                 assert!(result.is_none(), "query={query:?}, overlay={overlay_only}");
                 assert_eq!(
@@ -958,13 +1018,16 @@ mod tests {
         let gauge = Arc::new(QueueGauge::new());
         let (tx, rx) = mpsc::channel();
         let worker = PickerSearchWorker::new(CountingSender::new(tx, gauge)).unwrap();
-        let catalog = catalog(
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("item-49999.txt"), b"x").unwrap();
+        let mut catalog = catalog(
             (0..50_000)
                 .map(|index| {
                     SearchCandidate::new(format!("item-{index:05}.txt"), EntryKind::File, false)
                 })
                 .collect(),
         );
+        Arc::get_mut(&mut catalog).unwrap().root = root.path().to_path_buf();
         worker.request(
             PaneId::new(1),
             1,
@@ -988,5 +1051,44 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].display, "item-49999.txt");
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    }
+
+    #[test]
+    fn worker_filters_stale_top_ranks_and_backfills_live_hit() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("a-deleted")).unwrap();
+        std::fs::write(root.path().join("a-deleted/item.txt"), b"x").unwrap();
+        std::fs::remove_file(root.path().join("a-deleted/item.txt")).unwrap();
+        std::fs::write(root.path().join("b-replaced"), b"x").unwrap();
+        std::fs::create_dir(root.path().join("c-live")).unwrap();
+        std::fs::write(root.path().join("c-live/item.txt"), b"x").unwrap();
+        let candidates = (0..PICKER_RESULT_LIMIT)
+            .map(|index| file(&format!("{index:03}-missing/item.txt")))
+            .chain([
+                file("a-deleted/item.txt"),
+                file("b-replaced/item.txt"),
+                file("c-live/item.txt"),
+            ])
+            .collect();
+        let mut catalog = catalog(candidates);
+        Arc::get_mut(&mut catalog).unwrap().root = root.path().to_path_buf();
+        let gauge = Arc::new(QueueGauge::new());
+        let (tx, rx) = mpsc::channel();
+        let worker = PickerSearchWorker::new(CountingSender::new(tx, gauge)).unwrap();
+        for (id, query) in [(1, "item"), (2, "")] {
+            worker.request(
+                PaneId::new(1),
+                id,
+                query.to_owned(),
+                false,
+                Arc::clone(&catalog),
+            );
+            let event = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let GuiEvent::PickerResults { results, .. } = event else {
+                panic!("unexpected event");
+            };
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].display, "c-live/item.txt");
+        }
     }
 }
