@@ -245,11 +245,9 @@ impl WorkspaceWindow {
                 let result = job.await;
                 let _ = cx.update(|_, cx| {
                     view.update(cx, |this, cx| {
-                        if let Some(state) = this.dialogs.recycle_state(query) {
-                            *state = match result {
-                                Ok(lines) => State::Report(lines),
-                                Err(error) => State::Failed(format!("{error:#}")),
-                            };
+                        if let Some(view) = this.dialogs.recycle_view().filter(|v| v.query == query)
+                        {
+                            view.finish_job(result, std::time::Instant::now());
                             cx.notify();
                         }
                     })
