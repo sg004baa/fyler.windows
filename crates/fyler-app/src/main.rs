@@ -362,6 +362,16 @@ fn default_root() -> anyhow::Result<PathBuf> {
 }
 
 fn main() {
+    #[cfg(feature = "sqlite-index-prototype")]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(picker::sqlite_prototype::ARGUMENT))
+    {
+        if let Err(error) = picker::sqlite_prototype::run_generated() {
+            eprintln!("Generated SQLite fixture: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(windows)]
     if save_host::transport::handle_command_line() {
         return;

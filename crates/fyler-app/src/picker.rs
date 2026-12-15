@@ -5,6 +5,8 @@
 //! worker構成を維持し、スコアリングだけを差し替える。
 
 mod query;
+#[cfg(feature = "sqlite-index-prototype")]
+pub(crate) mod sqlite_prototype;
 #[cfg(any(test, all(windows, target_env = "msvc")))]
 pub(crate) mod view;
 use query::Query;
@@ -73,6 +75,8 @@ pub(super) struct SearchCatalog {
     dir_index: Mutex<HashSet<Box<str>>>,
     overlay: Mutex<CatalogOverlay>,
     source: OnceLock<FileIdentity>,
+    #[cfg(feature = "sqlite-index-prototype")]
+    prototype: Option<sqlite_prototype::Coverage>,
     failed: AtomicBool,
     complete: AtomicBool,
     cancel: AtomicBool,
@@ -86,6 +90,8 @@ impl SearchCatalog {
             dir_index: Mutex::new(HashSet::new()),
             overlay: Mutex::new(CatalogOverlay::default()),
             source: OnceLock::new(),
+            #[cfg(feature = "sqlite-index-prototype")]
+            prototype: None,
             failed: AtomicBool::new(false),
             complete: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
@@ -95,9 +101,7 @@ impl SearchCatalog {
     // An identical path in a replacement catalog is not the catalog that
     // issued the hit, even when a hard link preserves the file's identity.
     pub fn owns(&self, root: &Arc<Path>) -> bool {
-        Arc::ptr_eq(&self.root, root)
-            && !self.cancel.load(Ordering::Acquire)
-            && !self.failed.load(Ordering::Acquire)
+        Arc::ptr_eq(&self.root, root) && self.active()
     }
 
     pub fn check_selection(
@@ -112,12 +116,43 @@ impl SearchCatalog {
             return None;
         }
         let parsed = Query::parse(workspace_query(query).unwrap_or(query)).ok()?;
-        let identity = parsed.check(root, relative, kind, hidden)?;
+        let identity = self.validate_hit(&parsed, relative, kind, hidden)?;
         self.readable().then_some(identity)
     }
 
+    fn active(&self) -> bool {
+        #[cfg(feature = "sqlite-index-prototype")]
+        if self
+            .prototype
+            .as_ref()
+            .is_some_and(|coverage| !coverage.valid())
+        {
+            return false;
+        }
+        !self.cancel.load(Ordering::Acquire) && !self.failed.load(Ordering::Acquire)
+    }
+
+    fn validate_hit(
+        &self,
+        query: &Query,
+        path: &str,
+        kind: EntryKind,
+        hidden: bool,
+    ) -> Option<FileIdentity> {
+        let identity = query.check(&self.root, path, kind, hidden)?;
+        #[cfg(feature = "sqlite-index-prototype")]
+        if self
+            .prototype
+            .as_ref()
+            .is_some_and(|coverage| !coverage.matches(path, &identity))
+        {
+            return None;
+        }
+        Some(identity)
+    }
+
     fn readable(&self) -> bool {
-        if self.cancel.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire) {
+        if !self.active() {
             return false;
         }
         let Some(actual) = fyler_fsops::catalog::current_root_identity(&self.root) else {
@@ -515,8 +550,8 @@ impl PickerSearchWorker {
                                 &mut matcher,
                                 cancelled,
                                 |candidate| {
-                                    parsed.check(
-                                        &request.catalog.root,
+                                    request.catalog.validate_hit(
+                                        &parsed,
                                         &candidate.display,
                                         candidate.kind,
                                         request.include_hidden,
@@ -626,11 +661,17 @@ fn validate_publication(
     cancelled: impl Fn() -> bool,
 ) -> Option<Instant> {
     let deadline = Instant::now() + Duration::from_secs(3);
+    #[cfg(feature = "sqlite-index-prototype")]
+    let deadline = request
+        .catalog
+        .prototype
+        .as_ref()
+        .map_or(deadline, |coverage| deadline.min(coverage.expires()));
     results.retain(|hit| {
         !cancelled()
             && Instant::now() < deadline
-            && parsed.check(
-                &request.catalog.root,
+            && request.catalog.validate_hit(
+                parsed,
                 &hit.display,
                 hit.target.kind,
                 request.include_hidden,
@@ -930,6 +971,8 @@ mod tests {
         Arc::new(SearchCatalog {
             root: Arc::from(PathBuf::new()),
             source: OnceLock::new(),
+            #[cfg(feature = "sqlite-index-prototype")]
+            prototype: None,
             failed: AtomicBool::new(false),
             complete: AtomicBool::new(true),
             chunks: Mutex::new(vec![SealedChunk::new(candidates)]),
