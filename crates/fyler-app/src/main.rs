@@ -93,6 +93,8 @@ enum AppEvent {
         action: PickerAction,
     },
     PickerSelectionChecked {
+        owner: PaneId,
+        include_hidden: bool,
         pane_id: PaneId,
         target: PickerTarget,
         action: PickerAction,

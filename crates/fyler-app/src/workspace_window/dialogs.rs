@@ -995,7 +995,7 @@ impl Dialogs {
                         div()
                             .mt_1()
                             .text_color(rgb(0xaab8c4))
-                            .child("Enter: reveal · Ctrl+Enter: open · path:src/ searches paths"),
+                            .child("Enter: reveal · Ctrl+Enter: open · path:src/ · workspace: open roots"),
                     );
                 let label = match rows {
                     None => "Checking access · results unavailable".to_owned(),
@@ -1005,7 +1005,7 @@ impl Dialogs {
                     Some(rows) => format!(
                         "{} verified matches shown{}",
                         rows.len(),
-                        if picker.indexing { " · indexing" } else { "" }
+                        if picker.indexing { " · indexing or incomplete" } else { "" }
                     ),
                 };
                 view = view.child(div().mt_2().text_color(rgb(0xaab8c4)).child(label));

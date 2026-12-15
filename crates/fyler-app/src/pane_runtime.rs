@@ -65,7 +65,7 @@ use super::{
 use super::{undo_format, undo_journal};
 use crate::queue_stats::{CountingSender, QueueGauge};
 
-const MAX_PANES: usize = 4;
+pub(super) const MAX_PANES: usize = 4;
 
 pub(super) struct EjectPlan {
     device: fyler_fsops::eject::Removal,
@@ -98,6 +98,17 @@ impl EjectPlan {
                 .iter()
                 .all(|(id, pane)| self.roots.get(id) == Some(&pane.root))
     }
+}
+
+fn available_for_navigation(pane: &PaneSession) -> bool {
+    let snapshot = pane.engine.snapshot();
+    !pane.crashed
+        && !pane.save_controller.is_offline()
+        && !pane.save_controller.filtered()
+        && pane.offline_scan.is_none()
+        && pane.save_controller.is_idle()
+        && !snapshot.dirty
+        && snapshot.mode == fyler_core::editor::Mode::Normal
 }
 
 /// 1 paneが独立所有する実行状態。
@@ -2504,7 +2515,12 @@ pub(super) fn run() -> anyhow::Result<()> {
                                         session.save_controller.scan_options().show_hidden;
                                     catalogs.ensure(&root);
                                     picker_search.invalidate_pending();
+                                    let other_roots=panes.iter()
+                                        .filter(|(id,pane)|**id!=pane_id && pane.root!=root && available_for_navigation(pane))
+                                        .map(|(&id,pane)|(id,pane.root.clone(),pane.save_controller.scan_options().show_hidden))
+                                        .collect();
                                     active_picker = Some(ActivePicker {
+                                        other_roots,
                                         pane_id,
                                         request_id: None,
                                         root,
@@ -4135,38 +4151,39 @@ pub(super) fn run() -> anyhow::Result<()> {
                         let Some(picker) = active_picker.as_ref() else {
                             continue;
                         };
-                        if picker.pane_id != pane_id || picker.root.as_path() != target.root.as_ref() {
-                            continue;
-                        }
-                        let Some(session) = panes.get(&pane_id) else {
-                            continue;
-                        };
-                        if session.root != target.root.as_ref() {
-                            active_picker = None;
-                            picker_search.invalidate_pending();
-                            continue;
-                        }
-                        let Some(picker) = active_picker.take() else {
-                            continue;
-                        };
+                        if picker.pane_id!=pane_id {continue}
+                        let owner=pane_id;
+                        let destination=picker.owner(&target.root);
+                        active_picker=None;
                         picker_search.invalidate_pending();
+                        let Some((pane_id,include_hidden))=destination else {continue};
+                        if !panes.get(&pane_id).is_some_and(|pane|
+                            pane.root==target.root.as_ref()
+                            && pane.save_controller.scan_options().show_hidden==include_hidden
+                            && (owner==pane_id || available_for_navigation(pane)))
+                        {
+                            if send_gui_message(&gui_event_tx,owner,MessageKind::Warn,"The search destination changed. No action was taken.").is_err(){return}
+                            continue;
+                        }
                         picker_selection_pending = true;
                         let root = target.root.clone();
+                        let catalog = catalogs.get(&root);
                         let relative = target.path.to_string();
                         let expected_kind = target.kind;
-                        let include_hidden = picker.include_hidden;
                         let worker_events = event_tx.clone();
                         let completion_target = target.clone();
                         let spawn = thread::Builder::new()
                             .name("fyler-picker-selection-check".to_owned())
                             .spawn(move || {
-                                let result = fyler_fsops::catalog::current_candidate_identity(
+                                let result = catalog.and_then(|source|source.check_selection(
                                     &root,
                                     &relative,
                                     expected_kind,
                                     include_hidden,
-                                );
+                                ));
                                 let _ = worker_events.send(AppEvent::PickerSelectionChecked {
+                                    owner,
+                                    include_hidden,
                                     pane_id,
                                     target: completion_target,
                                     action,
@@ -4176,6 +4193,8 @@ pub(super) fn run() -> anyhow::Result<()> {
                         if let Err(error) = spawn
                             && event_tx
                                 .send(AppEvent::PickerSelectionChecked {
+                                    owner,
+                                    include_hidden,
                                     pane_id,
                                     target,
                                     action,
@@ -4189,6 +4208,8 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                     }
                     AppEvent::PickerSelectionChecked {
+                        owner,
+                        include_hidden,
                         pane_id,
                         target,
                         action,
@@ -4201,7 +4222,11 @@ pub(super) fn run() -> anyhow::Result<()> {
                         let Some(session) = panes.get_mut(&pane_id) else {
                             continue;
                         };
-                        if session.root != target.root.as_ref()
+                        if session.save_controller.scan_options().show_hidden!=include_hidden
+                            || (owner!=pane_id && !available_for_navigation(session))
+                            || active != owner
+                            || !catalogs.get(&target.root).is_some_and(|catalog|catalog.owns(&target.root))
+                            || session.root != target.root.as_ref()
                             || session.crashed
                             || session.save_controller.is_offline()
                         {
@@ -4248,6 +4273,13 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 }
                             }
                             Ok(_) => {
+                                if owner!=pane_id && action==PickerAction::Jump {
+                                    active=pane_id;
+                                    last_active=layout.visible(active).sibling_leaf(active).unwrap_or(active);
+                                    layout.remember(active);
+                                    if gui_event_tx.send(GuiEvent::LayoutChanged{layout:layout.clone(),active}).is_err()
+                                        || gui_event_tx.send(GuiEvent::ActivateWindow(active)).is_err(){return}
+                                }
                                 if action == PickerAction::Jump
                                     && session
                                         .save_controller
@@ -4325,16 +4357,8 @@ pub(super) fn run() -> anyhow::Result<()> {
                             continue;
                         }
                         picker.request_id = Some(request_id);
-                        picker.query = query.clone();
-                        if let Some(catalog) = catalogs.get(&picker.root) {
-                            picker_search.request(
-                                pane_id,
-                                request_id,
-                                query,
-                                picker.include_hidden,
-                                catalog,
-                            );
-                        }
+                        picker.query=query;
+                        picker.refresh(&catalogs,&picker_search);
                     }
                     AppEvent::PickerClosed(pane_id) => {
                         if active_picker.as_ref().is_some_and(|picker| picker.pane_id == pane_id) {
@@ -4357,21 +4381,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         let Some(picker) = active_picker.as_ref() else {
                             continue;
                         };
-                        if picker.root != root {
-                            continue;
-                        }
-                        let Some(request_id) = picker.request_id else {
-                            continue;
-                        };
-                        if let Some(catalog) = catalogs.get(&root) {
-                            picker_search.request(
-                                picker.pane_id,
-                                request_id,
-                                picker.query.clone(),
-                                picker.include_hidden,
-                                catalog,
-                            );
-                        }
+                        if picker.owner(&root).is_some() { picker.refresh(&catalogs,&picker_search); }
                     }
                     AppEvent::Confirm(choice) => {
                         if pending_eject.as_ref().is_some_and(|(owner, _)| dialog_owner == Some(*owner))
@@ -5994,17 +6004,9 @@ pub(super) fn run() -> anyhow::Result<()> {
                         for (root, paths) in catalog_changes {
                             if catalogs.update(&root, &paths)
                                 && let Some(picker) = active_picker.as_ref()
-                                && picker.root == root
-                                && let Some(request_id) = picker.request_id
-                                && let Some(catalog) = catalogs.get(&root)
+                                && picker.owner(&root).is_some()
                             {
-                                picker_search.request(
-                                    picker.pane_id,
-                                    request_id,
-                                    picker.query.clone(),
-                                    picker.include_hidden,
-                                    catalog,
-                                );
+                                picker.refresh(&catalogs,&picker_search);
                             }
                         }
                         for (changed_id, changed_paths) in by_pane {
@@ -6106,18 +6108,10 @@ pub(super) fn run() -> anyhow::Result<()> {
                         let root = session.root.clone();
                         catalogs.invalidate(&root);
                         // 背景indexを冷めさせないよう、picker表示の有無に関わらず再起動する。
-                        let catalog = catalogs.ensure(&root);
-                        if let Some(picker) = active_picker.as_ref()
-                            && picker.root == root
-                            && let Some(request_id) = picker.request_id
-                        {
-                            picker_search.request(
-                                picker.pane_id,
-                                request_id,
-                                picker.query.clone(),
-                                picker.include_hidden,
-                                catalog,
-                            );
+                        catalogs.ensure(&root);
+                        if let Some(picker)=active_picker.as_ref()
+                            && picker.owner(&root).is_some(){
+                            picker.refresh(&catalogs,&picker_search);
                         }
                         if !session.watch_degraded {
                             session.watch_degraded = true;

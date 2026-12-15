@@ -1,4 +1,4 @@
-//! baselineから独立したSearchCatalogと、GUI外でmatchingする単一worker。
+//! baselineから独立したSearchCatalogと、GUI外でmatchingするペイン数上限付きworker。
 //!
 //! 照合はnucleo-matcher(低レベルcrate)で行う。overlayが削除を表現するため
 //! 高レベル`nucleo`のinjector runtimeは使えない。従来のchunk+overlay+latest-wins
@@ -88,6 +88,29 @@ impl SearchCatalog {
             complete: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
         }
+    }
+
+    // An identical path in a replacement catalog is not the catalog that
+    // issued the hit, even when a hard link preserves the file's identity.
+    pub fn owns(&self, root: &Arc<Path>) -> bool {
+        Arc::ptr_eq(&self.root, root)
+            && !self.cancel.load(Ordering::Acquire)
+            && !self.failed.load(Ordering::Acquire)
+    }
+
+    pub fn check_selection(
+        &self,
+        root: &Arc<Path>,
+        relative: &str,
+        kind: EntryKind,
+        hidden: bool,
+    ) -> Option<FileIdentity> {
+        if !self.owns(root) || !self.readable() {
+            return None;
+        }
+        let identity =
+            fyler_fsops::catalog::current_candidate_identity(root, relative, kind, hidden)?;
+        self.readable().then_some(identity)
     }
 
     fn readable(&self) -> bool {
@@ -316,7 +339,7 @@ impl CatalogService {
 }
 
 pub(super) struct PickerSearchWorker {
-    request_tx: mpsc::Sender<SearchRequest>,
+    lanes: Vec<mpsc::Sender<Job>>,
     generation: Arc<AtomicU64>,
 }
 
@@ -329,66 +352,143 @@ struct SearchRequest {
     catalog: Arc<SearchCatalog>,
 }
 
+struct Publication {
+    source: Arc<SearchCatalog>,
+    hits: Vec<PickerHit>,
+    until: Option<Instant>,
+    pending: bool,
+}
+
+struct Job {
+    request: SearchRequest,
+    original_query: Arc<str>,
+    publications: Arc<Mutex<Vec<Option<Publication>>>>,
+}
+
+impl Job {
+    fn publish(&self, lane: usize, result: Publication, tx: &CountingSender<GuiEvent>) {
+        // Publish on each completion. Slow (e.g. remote) roots neither stall
+        // the local lane nor prolong the display lease of another root.
+        let Ok(mut batch) = self.publications.lock() else {
+            return;
+        };
+        batch[lane] = Some(result);
+        let now = Instant::now();
+        let live = batch
+            .iter()
+            .flatten()
+            .filter(|p| {
+                p.source.owns(&p.source.root) && p.until.is_some_and(|deadline| deadline > now)
+            })
+            .collect::<Vec<_>>();
+        let indexing = live.len() != batch.len() || live.iter().any(|p| p.pending);
+        let fresh_until = live.iter().filter_map(|p| p.until).min();
+        let mut results = Vec::new();
+        // Preserve per-root ranking and ensure even a full local result set
+        // leaves room for an equally named file from another pane.
+        'rows: for row in 0..live.iter().map(|p| p.hits.len()).max().unwrap_or(0) {
+            for root in &live {
+                if let Some(hit) = root.hits.get(row) {
+                    let mut hit = hit.clone();
+                    if workspace_query(&self.original_query).is_some() {
+                        hit.display = hit
+                            .target
+                            .path
+                            .to_fs_path(&hit.target.root)
+                            .display()
+                            .to_string();
+                    }
+                    results.push(hit);
+                    if results.len() == PICKER_RESULT_LIMIT {
+                        break 'rows;
+                    }
+                }
+            }
+        }
+        let _ = tx.send(GuiEvent::PickerResults {
+            pane_id: self.request.pane_id,
+            request_id: self.request.request_id,
+            query: self.original_query.to_string(),
+            indexed_count: results.len(),
+            results,
+            fresh_until,
+            indexing,
+        });
+    }
+}
+
+fn workspace_query(query: &str) -> Option<&str> {
+    query.strip_prefix("workspace:").map(str::trim_start)
+}
+
 impl PickerSearchWorker {
     pub(super) fn new(gui_event_tx: CountingSender<GuiEvent>) -> anyhow::Result<Self> {
-        let (request_tx, request_rx) = mpsc::channel::<SearchRequest>();
         let generation = Arc::new(AtomicU64::new(0));
-        let worker_generation = Arc::clone(&generation);
-        thread::Builder::new()
-            .name("fyler-picker-search".to_owned())
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                // Matcherはstatefulなscratchメモリなのでworkerで1つを再利用する。
-                let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
-                while let Ok(mut request) = request_rx.recv() {
-                    // 連投時は開始前に古いqueryを捨て、最新だけを処理する。
-                    while let Ok(latest) = request_rx.try_recv() {
-                        request = latest;
-                    }
-                    let cancelled =
-                        || worker_generation.load(Ordering::Acquire) != request.generation;
-                    let mut results = if request.catalog.readable() {
-                        let Some(results) =
-                            run_search(&request, &mut matcher, cancelled, |candidate| {
-                                fyler_fsops::catalog::current_candidate_identity(
-                                    &request.catalog.root,
-                                    &candidate.display,
-                                    candidate.kind,
-                                    request.include_hidden,
-                                )
-                            })
-                        else {
+        let mut lanes = vec![];
+        for lane in 0..crate::pane_runtime::MAX_PANES {
+            let (request_tx, request_rx) = mpsc::channel::<Job>();
+            let worker_generation = Arc::clone(&generation);
+            let tx = gui_event_tx.clone();
+            thread::Builder::new()
+                .name(format!("fyler-picker-search-{lane}"))
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+                    while let Ok(mut job) = request_rx.recv() {
+                        while let Ok(latest) = request_rx.try_recv() {
+                            job = latest;
+                        }
+                        let request = &job.request;
+                        let cancelled =
+                            || worker_generation.load(Ordering::Acquire) != request.generation;
+                        if cancelled() {
                             continue;
+                        }
+                        let mut hits = if request.catalog.readable() {
+                            let Some(results) =
+                                run_search(request, &mut matcher, cancelled, |candidate| {
+                                    fyler_fsops::catalog::current_candidate_identity(
+                                        &request.catalog.root,
+                                        &candidate.display,
+                                        candidate.kind,
+                                        request.include_hidden,
+                                    )
+                                })
+                            else {
+                                continue;
+                            };
+                            results
+                        } else {
+                            vec![]
                         };
-                        results
-                    } else {
-                        vec![]
-                    };
-                    // Scoring or a candidate below the first match may take time.
-                    // Re-check the shortlist at publication and bound its GUI life.
-                    let fresh_until = validate_publication(&request, &mut results, cancelled);
-                    if cancelled() {
-                        continue;
+                        if cancelled() {
+                            continue;
+                        }
+                        let until = validate_publication(request, &mut hits, cancelled);
+                        if !cancelled() {
+                            job.publish(
+                                lane,
+                                Publication {
+                                    source: request.catalog.clone(),
+                                    hits,
+                                    until,
+                                    pending: !request.catalog.complete.load(Ordering::Acquire),
+                                },
+                                &tx,
+                            );
+                        }
                     }
-                    let _ = gui_event_tx.send(GuiEvent::PickerResults {
-                        pane_id: request.pane_id,
-                        request_id: request.request_id,
-                        query: request.query,
-                        indexed_count: results.len(),
-                        results,
-                        fresh_until,
-                        indexing: !request.catalog.complete.load(Ordering::Acquire),
-                    });
-                }
-            })
-            .map_err(|error| anyhow::anyhow!("Failed to start picker search worker: {error}"))?;
-        Ok(Self {
-            request_tx,
-            generation,
-        })
+                })
+                .map_err(|error| {
+                    anyhow::anyhow!("Failed to start picker search worker: {error}")
+                })?;
+            lanes.push(request_tx);
+        }
+        Ok(Self { lanes, generation })
     }
 
-    pub(super) fn request(
+    #[cfg(test)]
+    fn request(
         &self,
         pane_id: PaneId,
         request_id: u64,
@@ -396,15 +496,34 @@ impl PickerSearchWorker {
         include_hidden: bool,
         catalog: Arc<SearchCatalog>,
     ) {
+        self.request_scope(pane_id, request_id, &query, vec![(catalog, include_hidden)])
+    }
+
+    fn request_scope(
+        &self,
+        pane_id: PaneId,
+        request_id: u64,
+        query: &str,
+        sources: Vec<(Arc<SearchCatalog>, bool)>,
+    ) {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.request_tx.send(SearchRequest {
-            generation,
-            pane_id,
-            request_id,
-            query,
-            include_hidden,
-            catalog,
-        });
+        let original_query: Arc<str> = Arc::from(query);
+        let publications = Arc::new(Mutex::new((0..sources.len()).map(|_| None).collect()));
+        for (lane, (catalog, include_hidden)) in self.lanes.iter().zip(sources) {
+            let request = SearchRequest {
+                generation,
+                pane_id,
+                request_id,
+                query: workspace_query(query).unwrap_or(query).to_owned(),
+                include_hidden,
+                catalog,
+            };
+            let _ = lane.send(Job {
+                request,
+                original_query: original_query.clone(),
+                publications: publications.clone(),
+            });
+        }
     }
 
     pub(super) fn invalidate_pending(&self) {
@@ -674,6 +793,41 @@ pub(super) struct ActivePicker {
     pub root: PathBuf,
     pub query: String,
     pub include_hidden: bool,
+    pub other_roots: Vec<(PaneId, PathBuf, bool)>,
+}
+
+impl ActivePicker {
+    pub fn owner(&self, root: &Path) -> Option<(PaneId, bool)> {
+        if root == self.root {
+            return Some((self.pane_id, self.include_hidden));
+        }
+        workspace_query(&self.query)?;
+        self.other_roots
+            .iter()
+            .find(|(_, path, _)| path == root)
+            .map(|(id, _, hidden)| (*id, *hidden))
+    }
+    pub fn refresh(&self, catalogs: &CatalogService, worker: &PickerSearchWorker) {
+        let Some(id) = self.request_id else { return };
+        let Some(local) = catalogs.get(&self.root) else {
+            worker.invalidate_pending();
+            return;
+        };
+        let mut sources = vec![(local, self.include_hidden)];
+        if workspace_query(&self.query).is_some() {
+            for (pane, root, hidden) in &self.other_roots {
+                if catalogs.pane_roots.get(pane) == Some(root)
+                    && !sources
+                        .iter()
+                        .any(|(catalog, _)| catalog.root.as_ref() == root)
+                    && let Some(catalog) = catalogs.get(root)
+                {
+                    sources.push((catalog, *hidden));
+                }
+            }
+        }
+        worker.request_scope(self.pane_id, id, &self.query, sources);
+    }
 }
 
 #[cfg(test)]
@@ -1225,5 +1379,90 @@ mod tests {
             assert_eq!(indexed_count, 1);
             assert!(fresh_until.is_some());
         }
+    }
+
+    #[test]
+    fn workspace_queries_keep_equal_names_distinct_and_exclude_closed_roots() {
+        let (tx, rx) = mpsc::channel();
+        let worker =
+            PickerSearchWorker::new(CountingSender::new(tx, Arc::new(QueueGauge::new()))).unwrap();
+        let (events, _) = mpsc::channel();
+        let mut service =
+            CatalogService::new(CountingSender::new(events, Arc::new(QueueGauge::new())));
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let mut sources = vec![];
+        for (n, dir) in dirs.iter().enumerate() {
+            let root = dir.path().to_owned();
+            std::fs::write(root.join("same.txt"), b"test").unwrap();
+            let mut source = catalog(vec![file("same.txt")]);
+            Arc::get_mut(&mut source).unwrap().root = Arc::from(root.as_path());
+            service
+                .pane_roots
+                .insert(PaneId::new(n as u64 + 1), root.clone());
+            service.catalogs.insert(root, source.clone());
+            sources.push(source);
+        }
+        let mut picker = ActivePicker {
+            pane_id: PaneId::new(1),
+            request_id: Some(11),
+            root: dirs[0].path().into(),
+            query: "same".into(),
+            include_hidden: false,
+            other_roots: vec![(PaneId::new(2), dirs[1].path().into(), true)],
+        };
+        assert_eq!(picker.owner(dirs[1].path()), None);
+        picker.refresh(&service, &worker);
+        let receive = || match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            GuiEvent::PickerResults {
+                results,
+                indexed_count,
+                query,
+                fresh_until,
+                ..
+            } => {
+                assert_eq!(indexed_count, results.len());
+                assert!(fresh_until.is_some());
+                (query, results)
+            }
+            _ => panic!("unexpected event"),
+        };
+        assert_eq!(receive().1[0].display, "same.txt");
+        picker.query = "workspace: path:same".into();
+        picker.request_id = Some(12);
+        assert_eq!(picker.owner(dirs[1].path()), Some((PaneId::new(2), true)));
+        picker.refresh(&service, &worker);
+        assert_eq!(receive().1.len(), 1);
+        let (query, hits) = receive();
+        assert_eq!(query, picker.query);
+        assert_eq!(hits.len(), 2);
+        for (hit, dir) in hits.iter().zip(&dirs) {
+            assert_eq!(
+                hit.display,
+                dir.path().join("same.txt").display().to_string()
+            );
+            assert_eq!(hit.target.path.to_string(), "same.txt");
+        }
+        let hit = &hits[1].target;
+        assert_eq!(
+            sources[1].check_selection(&hit.root, "same.txt", hit.kind, true),
+            Some(hit.identity.clone())
+        );
+        let replacement = SearchCatalog::new(&hit.root);
+        assert!(
+            replacement
+                .check_selection(&hit.root, "same.txt", hit.kind, true)
+                .is_none()
+        );
+        service.remove_pane(PaneId::new(2));
+        assert!(
+            sources[1]
+                .check_selection(&hit.root, "same.txt", hit.kind, true)
+                .is_none()
+        );
+        picker.request_id = Some(13);
+        picker.refresh(&service, &worker);
+        let hits = receive().1;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].target.root.as_ref(), dirs[0].path());
     }
 }

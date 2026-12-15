@@ -5,19 +5,6 @@ use crate::{
     config::ExternalOpen,
     launch::{Location, Request},
 };
-use fyler_core::editor::Mode;
-
-fn available(pane: &PaneSession) -> bool {
-    let snapshot = pane.engine.snapshot();
-    !pane.crashed
-        && !pane.save_controller.is_offline()
-        && !pane.save_controller.filtered()
-        && pane.offline_scan.is_none()
-        && pane.save_controller.is_idle()
-        && !snapshot.dirty
-        && snapshot.mode == Mode::Normal
-}
-
 fn find(
     panes: &BTreeMap<PaneId, PaneSession>,
     layout: &PaneLayout,
@@ -26,7 +13,7 @@ fn find(
 ) -> Option<PaneId> {
     std::iter::once(active).chain(layout.leaves()).find(|id| {
         panes.get(id).is_some_and(|p| {
-            available(p)
+            available_for_navigation(p)
                 && p.root == location.root
                 && (!location.reveal_hidden || p.save_controller.scan_options().show_hidden)
         })
@@ -56,7 +43,7 @@ pub(super) fn lock_current(
     tick: u64,
 ) -> anyhow::Result<CurrentLock> {
     anyhow::ensure!(
-        available(pane) && !pane.tab.pinned,
+        available_for_navigation(pane) && !pane.tab.pinned,
         "Current pane changed; kept it open"
     );
     let lock = CurrentLock(pane.nvim.clone());
@@ -95,7 +82,7 @@ pub(super) fn open(
         && let [location] = request.locations.as_slice()
         && find(panes, layout, *active, location).is_none()
         && let Some(pane) = panes.get(active)
-        && available(pane)
+        && available_for_navigation(pane)
         && !pane.tab.pinned
         && (!location.reveal_hidden || pane.save_controller.scan_options().show_hidden)
         && matches!(
