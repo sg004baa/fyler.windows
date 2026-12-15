@@ -37,29 +37,6 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 Name: "{userprograms}\fyler"; Filename: "{app}\fyler.exe"; WorkingDir: "{app}"; IconFilename: "{app}\fyler.exe"
 
 [Code]
-var
-  // Flag controlling whether user data is deleted in usPostUninstall.
-  // Pascal Script globals default to False, but InitializeUninstall always
-  // assigns this explicitly, so that implicit default is not relied upon.
-  DeleteUserData: Boolean;
-
-// Check whether /KEEPDATA (case-insensitive) is present on the command line.
-// ParamCount / ParamStr are built-in functions available to Setup and Uninstall.
-function HasKeepDataParam: Boolean;
-var
-  I: Integer;
-begin
-  Result := False;
-  for I := 1 to ParamCount do
-  begin
-    if CompareText(ParamStr(I), '/KEEPDATA') = 0 then
-    begin
-      Result := True;
-      Exit;
-    end;
-  end;
-end;
-
 // The executable owns the recovery record and restores individual values.
 procedure CurStepChanged(CurStep: TSetupStep);
 var
@@ -95,65 +72,10 @@ begin
   end;
 end;
 
-// Decide once, at uninstall start, whether user data should be deleted.
-// The default is always to delete (opt-out).
-//   - /KEEPDATA keeps data without prompting (argument takes precedence).
-//   - Silent uninstall without /KEEPDATA deletes data.
-//   - Interactive uninstall without /KEEPDATA prompts via MsgBox(MB_YESNO),
-//     with the first button (Yes) as the default.
+// D-08: removing the app never opts into deleting the profile. This applies
+// equally to interactive, silent and legacy /KEEPDATA uninstalls. Only the
+// Explorer registration owner may retire its own record after restoration.
 function InitializeUninstall: Boolean;
 begin
   Result := RestoreExplorerRegistration;
-  if not Result then
-    Exit;
-  if HasKeepDataParam then
-  begin
-    DeleteUserData := False;
-  end
-  else if UninstallSilent then
-  begin
-    DeleteUserData := True;
-  end
-  else
-  begin
-    DeleteUserData :=
-      MsgBox(
-        'Also delete fyler settings and undo data (' + ExpandConstant('{userappdata}') + '\fyler, ' +
-        ExpandConstant('{localappdata}') + '\fyler)? (Default: Yes)' + #13#10 +
-        'Choose No to keep these folders.',
-        mbConfirmation, MB_YESNO) = IDYES;
-  end;
-end;
-
-// Recursively delete the specified directory. Missing directories are normal.
-// On failure, record it in the log and notify interactive users with a message.
-// Inno Setup's uninstaller cannot return an arbitrary exit code, so in silent
-// mode the log is the only way to report failure to the caller.
-procedure DeleteDataDir(const Dir: String);
-begin
-  if not DirExists(Dir) then
-    Exit;
-
-  if not DelTree(Dir, True, True, True) then
-  begin
-    Log('fyler: failed to delete user data directory: ' + Dir);
-    if not UninstallSilent then
-    begin
-      MsgBox(
-        'Failed to delete user data: ' + Dir + #13#10 +
-        'Please delete it manually.',
-        mbError, MB_OK);
-    end;
-  end;
-end;
-
-// Delete user data after application files have been removed (usPostUninstall).
-// Never touch %LOCALAPPDATA%\Programs\fyler (the installation directory).
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-begin
-  if (CurUninstallStep = usPostUninstall) and DeleteUserData then
-  begin
-    DeleteDataDir(ExpandConstant('{userappdata}\fyler'));
-    DeleteDataDir(ExpandConstant('{localappdata}\fyler'));
-  end;
 end;
