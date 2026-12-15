@@ -34,7 +34,7 @@ $log = Join-Path $dir 'verification.txt'
 $target = 'x86_64-pc-windows-msvc'
 $exe = Join-Path $repo "target\$target\release\fyler.exe"
 $previous = @{}
-foreach ($key in 'FYLER_CONFIG_DIR','FYLER_NVIM_EXE','XDG_CONFIG_HOME','XDG_STATE_HOME','CARGO_TARGET_DIR') {
+foreach ($key in 'FYLER_CONFIG_DIR','FYLER_NVIM_EXE','FYLER_TEST_APP_EXE','FYLER_UNDO_DIR','XDG_CONFIG_HOME','XDG_STATE_HOME','CARGO_TARGET_DIR') {
     $previous[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
 }
 
@@ -89,6 +89,8 @@ Push-Location $repo
 try {
     Note "Evidence directory: $dir"
     $env:FYLER_CONFIG_DIR = Join-Path $dir 'settings'
+    $env:FYLER_TEST_APP_EXE = $exe
+    $env:FYLER_UNDO_DIR = Join-Path $dir 'undo'
     $env:XDG_CONFIG_HOME = Join-Path $dir 'config'
     $env:XDG_STATE_HOME = Join-Path $dir 'state'
     $env:CARGO_TARGET_DIR = Join-Path $repo 'target'
@@ -116,13 +118,14 @@ try {
     Test-Cargo -Suite @('-p','fyler-app','--test','preview_process')
     Test-Cargo -Suite @('-p','fyler-engine-nvim','--test','headless_rpc') -Ignored
     Test-Cargo -Suite @('-p','fyler-app','--bin','fyler','pane_runtime::') -Ignored
+    Test-Cargo -Suite @('-p','fyler-app','--test','save_host_process','vim_range_substitution') -Ignored
     if ($WithShell) {
         # Generated fixtures only. These tests use the real Recycle Bin of this VM.
         Test-Cargo -Suite @('-p','fyler-fsops','--test','recycle_purge_shell')
         Test-Cargo -Suite @('-p','fyler-fsops','--test','recycle_restore_shell')
         Test-Cargo -Suite @('-p','fyler-app','--bin','fyler','save_host::transport::')
         Test-Cargo -Suite @('-p','fyler-app','--test','save_host_process')
-    } else { Note 'SKIPPED: Recycle Bin and Host process fixtures' }
+    } else { Note 'SKIPPED: Recycle Bin and additional Host process fixtures' }
     if ($WithInstaller) { Test-Installer } else { Note 'SKIPPED: D-08 installer' }
     Note 'Automated checks finished. Real keyboard, IME, Explorer and display acceptance are NOT implied.'
     if ($StartDesktop) {

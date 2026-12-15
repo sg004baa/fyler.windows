@@ -696,3 +696,161 @@ fn approved_media_move(source: &Path, root: &Path) -> Value {
         }]
     })
 }
+
+// AT-05/17. Real embedded Neovim and the product Host executable. Use only
+// moves so this test doesn't require a Shell or touch the user's Recycle Bin.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires compatible Neovim"]
+async fn vim_range_substitution_distinguishes_edits_from_approved_host_undo() -> anyhow::Result<()>
+{
+    use fyler_core::editor::{
+        EditorCommand, EditorEngine, EditorEvent, EditorLine, Key, KeyInput, Modifiers,
+    };
+    use fyler_engine_nvim::{NvimConfig, NvimEngine};
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    const DEADLINE: Duration = Duration::from_secs(8);
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("tree");
+    let journal = fixture.path().join("undo");
+    fs::create_dir(&root)?;
+    let names = ["old-a.txt", "old-b.txt", "old-hidden.bin"];
+    for name in names {
+        fs::write(root.join(name), name)?;
+    }
+    let identities = names.map(|name| capture_identity(&root.join(name)).unwrap());
+    let check_tree = |expected: [&str; 3]| -> anyhow::Result<()> {
+        assert_eq!(fs::read_dir(&root)?.count(), 3);
+        for (i, name) in expected.iter().enumerate() {
+            let path = root.join(name);
+            assert_eq!(capture_identity(&path)?, identities[i]);
+            assert_eq!(fs::read_to_string(path)?, names[i]);
+        }
+        Ok(())
+    };
+
+    let baseline =
+        fyler_fsops::scan::scan_baseline(&root, &mut fyler_core::id::IdAllocator::new())?;
+    let visible: Vec<_> = baseline
+        .entries()
+        .iter()
+        .filter(|row| row.path.name().unwrap().ends_with(".txt"))
+        .collect();
+    let editable = visible.iter().map(|row| row.id).collect();
+    let initial: Vec<_> = visible
+        .iter()
+        .map(|row| {
+            EditorLine::new(format!(
+                "{}{}",
+                fyler_core::grammar::format_id_prefix(row.id),
+                row.path.name().unwrap()
+            ))
+        })
+        .collect();
+    let renamed: Vec<_> = initial
+        .iter()
+        .map(|row| EditorLine::new(row.text.replace("old-", "new-")))
+        .collect();
+    let nvim = std::env::var_os("FYLER_NVIM_EXE").unwrap_or_else(|| "nvim".into());
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(nvim.into(), root.clone())).await?;
+    let keys = |seq: &str| -> anyhow::Result<()> {
+        for c in seq.chars() {
+            let key = if c == '\n' { Key::Enter } else { Key::Char(c) };
+            engine.send(EditorCommand::Key(KeyInput {
+                key,
+                mods: Modifiers::default(),
+            }))?;
+        }
+        Ok(())
+    };
+    async fn wait_buffer(
+        engine: &NvimEngine,
+        expected: &[EditorLine],
+        dirty: bool,
+    ) -> anyhow::Result<()> {
+        timeout(DEADLINE, async {
+            loop {
+                let snapshot = engine.snapshot();
+                if snapshot.dirty == dirty && snapshot.lines.as_ref() == expected {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Expected {expected:?}, dirty={dirty}; got {:?}",
+                engine.snapshot().lines
+            )
+        })?;
+        Ok(())
+    }
+    engine.set_initial_lines(initial.clone())?;
+    wait_buffer(&engine, &initial, false).await?;
+    for attempt in 0..2 {
+        keys("ggVj:s/old-/new-/\n")?;
+        wait_buffer(&engine, &renamed, true).await?;
+        check_tree(names)?;
+        if attempt == 0 {
+            keys("u")?;
+            wait_buffer(&engine, &initial, false).await?;
+            check_tree(names)?;
+        }
+    }
+    keys(":w\n")?;
+    let (tick, lines) = timeout(DEADLINE, async {
+        loop {
+            match events.recv().await.unwrap() {
+                EditorEvent::CommitRequested { changedtick, lines } => break (changedtick, lines),
+                EditorEvent::UndoRequested => panic!("dirty buffer u requested filesystem Undo"),
+                _ => (),
+            }
+        }
+    })
+    .await?;
+    assert!(engine.lock_for_commit(tick).await?);
+    let plan = fyler_pipeline::projection::plan_visible_edit(
+        &baseline,
+        &lines,
+        &Default::default(),
+        &editable,
+        &Default::default(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    assert_eq!(plan.ops.len(), 2);
+    for (i, name) in names[..2].iter().enumerate() {
+        assert!(plan.ops.contains(&FsOperation::Move {
+            id: visible[i].id,
+            from: TreePath::parse(name),
+            to: TreePath::parse(&name.replace("old-", "new-"))
+        }));
+    }
+    check_tree(names)?;
+    assert!(!journal.exists());
+
+    // Approve exactly those two moves. No prebuilt transaction or mocked receipt.
+    let approved = request(&root, plan.ops, &[], &names[..2]);
+    let messages = run_host(&root, &journal, approved, None);
+    let result = &messages.last().unwrap()["Finished"];
+    let report: CommitReport = serde_json::from_value(result["report"].clone())?;
+    assert!(report.all_succeeded(), "{report:?}");
+    let transaction: UndoTransaction = serde_json::from_value(result["transaction"].clone())?;
+    assert_eq!(transaction.steps.len(), 2);
+    let after = ["new-a.txt", "new-b.txt", "old-hidden.bin"];
+    check_tree(after)?;
+    engine.send(EditorCommand::SetModifiable(true))?;
+    engine.set_initial_lines(renamed.clone())?;
+    wait_buffer(&engine, &renamed, false).await?;
+    keys("u")?;
+    timeout(DEADLINE, async {
+        while !matches!(events.recv().await.unwrap(), EditorEvent::UndoRequested) {}
+    })
+    .await?;
+    check_tree(after)?;
+    let undo = fyler_fsops::apply_undo_cancellable(&transaction, &Default::default(), &mut |_| {});
+    assert!(undo.all_succeeded(), "{undo:?}");
+    check_tree(names)
+}
