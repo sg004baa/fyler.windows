@@ -608,6 +608,12 @@ fn help_entries(bindings: &[KeyBinding]) -> Vec<HelpEntry> {
     entries.extend(keys_entries);
     entries.extend([
         HelpEntry {
+            command: ":FylerTab".into(),
+            description:
+                "Directory: open / background / split / vsplit / window · goto N · ratio 20..80"
+                    .into(),
+        },
+        HelpEntry {
             command: ":FylerExplorer".into(),
             description: "Inspect Explorer integration and recovery options".into(),
         },
@@ -6514,6 +6520,7 @@ fn handle_pane_action(
                 matches!(action, PaneAction::TabNext | PaneAction::TabMoveRight),
                 matches!(action, PaneAction::TabMoveLeft | PaneAction::TabMoveRight),
             ) {
+                workspaces::pinned_first(layout, panes);
                 *active = id;
                 *last_active = layout.visible(id).sibling_leaf(id).unwrap_or(id);
                 gui_event_tx.send(GuiEvent::LayoutChanged {
@@ -6609,6 +6616,7 @@ fn handle_pane_action(
             panes.insert(new_id, new_session);
             catalogs.register_pane(new_id, panes[&new_id].root.clone());
             *layout = new_layout;
+            workspaces::pinned_first(layout, panes);
             *last_active = if action == PaneAction::TabNew {
                 new_id
             } else {

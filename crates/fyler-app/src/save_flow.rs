@@ -1974,7 +1974,7 @@ impl SaveController {
         self.reconcile_from_fs_preserving_state(cursor_hint, None)
     }
 
-    fn verify_root_identity(&self) -> anyhow::Result<()> {
+    pub(super) fn verify_root_identity(&self) -> anyhow::Result<()> {
         verify_root_identity(&self.root, self.root_identity.as_ref())
     }
 

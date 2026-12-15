@@ -16,6 +16,12 @@ fn tabs(layout: &PaneLayout, active: PaneId) -> Vec<Tab> {
     }
 }
 
+pub(super) fn pinned_first(layout: &mut PaneLayout, panes: &BTreeMap<PaneId, PaneSession>) {
+    if let PaneLayout::Tabs(tabs) = layout {
+        tabs.sort_by_key(|tab| !panes[&tab.active].tab.pinned);
+    }
+}
+
 pub(super) fn snapshot(
     layout: &PaneLayout,
     active: PaneId,
@@ -186,6 +192,108 @@ pub(super) enum Approval {
     Saved(Review),
 }
 
+// Resolve only saved directory rows, never a pending buffer name. Check
+// directory identity both before staging and immediately before publishing.
+struct Selected {
+    path: TreePath,
+    identity: fyler_core::undo::FileIdentity,
+    tick: u64,
+    line: usize,
+}
+impl Selected {
+    fn from_cursor(pane: &PaneSession) -> Result<Self> {
+        let snap = pane.engine.snapshot();
+        ensure!(
+            !pane.crashed
+                && !snap.dirty
+                && pane.save_controller.is_idle()
+                && !pane.save_controller.is_offline(),
+            "Select a directory in a clean, connected pane"
+        );
+        let (path, EntryKind::Dir) = pane
+            .save_controller
+            .resolve_line(&snap.lines, snap.cursor.line)
+            .context("Select a directory")?
+        else {
+            bail!("Select a directory")
+        };
+        let identity = Self::inspect(pane, &path)?;
+        Ok(Self {
+            path,
+            identity,
+            tick: snap.changedtick,
+            line: snap.cursor.line,
+        })
+    }
+    fn inspect(pane: &PaneSession, path: &TreePath) -> Result<fyler_core::undo::FileIdentity> {
+        pane.save_controller.verify_root_identity()?;
+        fyler_fsops::catalog::current_candidate_identity(
+            &pane.root,
+            &path.components().join("/"),
+            EntryKind::Dir,
+            pane.save_controller.scan_options().show_hidden,
+        )
+        .context("Directory is unavailable")
+    }
+    fn check(&self, pane: &PaneSession, target: &PaneSession) -> Result<()> {
+        let snap = pane.engine.snapshot();
+        ensure!(
+            !snap.dirty
+                && self.line == snap.cursor.line
+                && self.tick == snap.changedtick
+                && self.identity == Self::inspect(pane, &self.path)?
+                && !target.save_controller.is_offline()
+                && fyler_fsops::catalog::current_root_identity(&target.root).as_ref()
+                    == Some(&self.identity),
+            "Directory changed during open; kept the original tab"
+        );
+        target.save_controller.verify_root_identity()
+    }
+    fn layout(&self, pane: &PaneSession, split: bool) -> SessionState {
+        let id = pane.id;
+        SessionState {
+            layout: PaneLayout::leaf(id),
+            active: id,
+            window: None,
+            panes: BTreeMap::from([(
+                id,
+                SessionPane {
+                    tab: if split {
+                        pane.tab.clone()
+                    } else {
+                        Default::default()
+                    },
+                    root: self.path.to_fs_path(&pane.root),
+                    cursor: None,
+                    expanded: Vec::new(),
+                    collapsed: Vec::new(),
+                    scan_options: pane.save_controller.scan_options(),
+                },
+            )]),
+        }
+    }
+}
+
+fn resize(layout: &mut PaneLayout, source: PaneId, value: &str) -> Result<()> {
+    let percent = value.parse::<u8>().context("Use :FylerTab ratio 20..80")?;
+    ensure!((20..=80).contains(&percent), "Use :FylerTab ratio 20..80");
+    let tree = match layout {
+        PaneLayout::Tabs(tabs) => {
+            &mut tabs
+                .iter_mut()
+                .find(|t| t.layout.contains(source))
+                .context("Tab closed")?
+                .layout
+        }
+        tree => tree,
+    };
+    let PaneLayout::Split { ratio, .. } = tree else {
+        bail!("Split the pane first")
+    };
+    *ratio = f32::from(percent) / 100.;
+    Ok(())
+}
+
 struct Frozen(Vec<(Arc<NvimEngine>, bool)>);
 impl Drop for Frozen {
     fn drop(&mut self) {
@@ -290,6 +398,10 @@ pub(super) fn run(
         send_gui_message(gui, source, MessageKind::Info, s)
             .map_err(|_| anyhow::anyhow!("Window closed"))
     };
+    let mut selected = None;
+    let mut split = None;
+    let mut background = false;
+    let mut window = false;
     let mut close_one = false;
     let mut replace = false;
     let mut only = false;
@@ -299,6 +411,50 @@ pub(super) fn run(
         "tab" => {
             let (op, value) = name.split_once(' ').unwrap_or((name, ""));
             match op {
+                "goto" => {
+                    let index = value
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| i.checked_sub(1))
+                        .context("Use :FylerTab goto NUMBER")?;
+                    let next = tabs(layout, source)
+                        .get(index)
+                        .context("Tab number out of range")?
+                        .active;
+                    *active = next;
+                    *last_active = layout.visible(next).sibling_leaf(next).unwrap_or(next);
+                    layout.remember(next);
+                    send(GuiEvent::LayoutChanged {
+                        layout: layout.clone(),
+                        active: next,
+                    })?;
+                    return send(details(&panes[&next], true));
+                }
+                "ratio" => {
+                    resize(layout, source, value)?;
+                    return send(GuiEvent::LayoutChanged {
+                        layout: layout.clone(),
+                        active: source,
+                    });
+                }
+                "open" | "background" | "window" | "split" | "vsplit" => {
+                    ensure!(value.is_empty(), "Select a directory; do not pass a path");
+                    split = match op {
+                        "split" => Some(SplitDirection::Horizontal),
+                        "vsplit" => Some(SplitDirection::Vertical),
+                        _ => None,
+                    };
+                    ensure!(
+                        split.is_none() || layout.visible(source).leaves().len() == 1,
+                        "Two panes per tab; use :FylerTab open"
+                    );
+                    background = op == "background";
+                    window = op == "window";
+                    let item = Selected::from_cursor(&panes[&source])?;
+                    let state = item.layout(&panes[&source], split.is_some());
+                    selected = Some(item);
+                    Some(state)
+                }
                 "pin" | "name" => {
                     let title = value.trim();
                     ensure!(
@@ -354,7 +510,9 @@ pub(super) fn run(
                     replace = true;
                     None
                 }
-                _ => bail!("Use :FylerTab name, pin, duplicate, reopen, only or right"),
+                _ => bail!(
+                    "Use :FylerTab open, background, split, vsplit, window, goto, ratio, name, pin, duplicate, reopen, close, only or right"
+                ),
             }
         }
         "" | "list" => {
@@ -480,11 +638,33 @@ pub(super) fn run(
         }
         focus = ids[&state.active];
         let added = tabs(&translated(&state.layout, &ids), focus);
-        if verb == "window" {
+        if verb == "window" || window {
             move_group = added.iter().map(|t| t.active).collect();
         }
-        keep.extend(added);
+        if let Some(item) = selected {
+            item.check(&panes[&source], &ready[0])?;
+            if let Some(direction) = split {
+                let next = layout
+                    .split(source, direction, focus)
+                    .context("Could not split this pane")?;
+                keep = tabs(&next, focus);
+            } else {
+                keep.extend(added);
+                if background {
+                    focus = source;
+                }
+            }
+        } else {
+            keep.extend(added);
+        }
     }
+    // After every restore and merge pinned tabs precede ordinary tabs.
+    keep.sort_by_key(|tab| {
+        !panes
+            .get(&tab.active)
+            .or_else(|| ready.iter().find(|p| p.id == tab.active))
+            .is_some_and(|p| p.tab.pinned)
+    });
     let next = PaneLayout::from_tabs(keep).context("Invalid workspace layout")?;
     ensure!(next.contains(focus), "Invalid workspace focus");
     let dismissed: Vec<_> = tabs(layout, source)
@@ -539,12 +719,29 @@ pub(super) fn run(
     if !move_group.is_empty() {
         send(GuiEvent::MoveGroup(move_group))?;
     }
-    send(details(&panes[&focus], true))
+    send(details(&panes[&focus], !background))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn changing_ratio_only_affects_the_requested_tab() {
+        let [a, b, c] = [1, 2, 3].map(PaneId::new);
+        let mut layout = PaneLayout::leaf(a)
+            .split(a, SplitDirection::Vertical, b)
+            .unwrap()
+            .with_tab(a, c)
+            .unwrap();
+        resize(&mut layout, b, "65").unwrap();
+        let changed = layout.clone();
+        assert!(matches!(layout.visible(a),PaneLayout::Split{ratio,..} if *ratio==0.65));
+        assert!(resize(&mut layout, c, "50").is_err());
+        for bad in ["", "90", "-1", "NaN"] {
+            assert!(resize(&mut layout, b, bad).is_err());
+        }
+        assert_eq!(layout, changed);
+    }
     #[test]
     fn duplicate_layout_never_reuses_editor_ids_or_loses_split_focus() {
         let [a, b, c, d, e, f] = [1, 2, 3, 4, 5, 6].map(PaneId::new);
@@ -724,6 +921,38 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
     action!("tab close", Some(Approval::Discard(review)))?;
     assert_eq!(panes.len(), 2);
     assert!(Arc::ptr_eq(&pinned, &panes[&first].engine));
+    let folder = root.join("nested");
+    std::fs::create_dir(&folder)?;
+    std::fs::write(folder.join("example.txt"), "nested")?;
+    action!("tab duplicate")?;
+    let source = active;
+    wait(&panes[&source].engine, false)?;
+    let row = panes[&source]
+        .save_controller
+        .find_top_level_line(OsStr::new("nested"))
+        .unwrap();
+    panes[&source]
+        .engine
+        .send(EditorCommand::SetCursorLine(row))?;
+    for _ in 0..200 {
+        if panes[&source].engine.snapshot().cursor.line == row {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    action!("tab background")?;
+    assert_eq!(active, source);
+    action!("tab goto 4")?;
+    assert_eq!(panes[&active].root, folder);
+    wait(&panes[&active].engine, false)?;
+    action!("tab close")?;
+    action!("tab goto 3")?;
+    assert_eq!(active, source);
+    action!("tab vsplit")?;
+    assert_eq!(panes[&active].root, folder);
+    assert!(action!("tab split").is_err());
+    action!("tab ratio 60")?;
+    assert!(matches!(layout.visible(active),PaneLayout::Split{ratio,..} if *ratio==0.6));
     assert_eq!(
         std::fs::read_to_string(root.join("example.txt"))?,
         "original"

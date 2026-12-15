@@ -203,6 +203,7 @@ pub(super) fn open(
             .sibling_leaf(target)
             .unwrap_or(target);
         layout.remember(target);
+        workspaces::pinned_first(layout, panes);
         gui.send(GuiEvent::LayoutChanged {
             layout: layout.clone(),
             active: target,
