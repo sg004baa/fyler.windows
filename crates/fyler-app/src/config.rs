@@ -1,7 +1,7 @@
 //! fyler自身の設定・状態ファイルと、その置き場所の決定。
 //!
 //! - `config.toml`: ユーザー所有。読み取り専用(fylerは書かない)
-//! - `recent.toml`: fylerが書く唯一の永続ファイル(最近使ったルート)
+//! - `recent.toml`: 最近使ったルート。読取不能な状態を上書きしない。
 //! - 設定ディレクトリ: `$XDG_CONFIG_HOME/fyler/`。未設定ならWindows `%APPDATA%\fyler\`、
 //!   それ以外は `~/.config/fyler/`
 //! - 状態ディレクトリ(undoジャーナル・起動エラーログ): `$XDG_STATE_HOME/fyler/`。
@@ -376,25 +376,46 @@ pub fn load_recent_roots() -> Vec<PathBuf> {
     let Ok(directory) = config_dir() else {
         return Vec::new();
     };
-    let Ok(source) = fs::read_to_string(directory.join(RECENT_FILE)) else {
-        return Vec::new();
-    };
-    let Ok(table) = source.parse::<toml::Table>() else {
-        return Vec::new();
-    };
-    let Some(roots) = table.get("roots").and_then(toml::Value::as_array) else {
-        return Vec::new();
-    };
+    read_recent(&directory.join(RECENT_FILE)).unwrap_or_default()
+}
 
+// The picker may omit unavailable history, but a failed read is never an
+// empty history for the next write. Reject future shapes instead of losing
+// fields written by another version.
+fn read_recent(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    use std::io::Read;
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let mut source = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut source)?;
+    anyhow::ensure!(source.len() as u64 <= LIMIT, "Recent history is too large");
+    let table = source.parse::<toml::Table>()?;
+    anyhow::ensure!(table.len() == 1, "Unknown recent history format");
+    let list = table
+        .get("roots")
+        .and_then(toml::Value::as_array)
+        .context("Missing recent roots")?;
+    anyhow::ensure!(
+        list.len() <= MAX_RECENT_ROOTS,
+        "Unknown recent history format"
+    );
     let mut seen = HashSet::new();
-    roots
-        .iter()
-        .filter_map(toml::Value::as_str)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .filter(|path| seen.insert(path.clone()))
-        .take(MAX_RECENT_ROOTS)
-        .collect()
+    let mut result = Vec::new();
+    for item in list {
+        let path = PathBuf::from(item.as_str().context("Invalid recent root")?);
+        anyhow::ensure!(
+            path.is_absolute(),
+            "Recent history contains a relative path"
+        );
+        if seen.insert(path.clone()) {
+            result.push(path);
+        }
+    }
+    Ok(result)
 }
 
 /// ルートを最近使った一覧の先頭へ追加し、`recent.toml`へ保存する。
@@ -402,47 +423,44 @@ pub fn load_recent_roots() -> Vec<PathBuf> {
 /// 既存の重複は取り除いて先頭へ移動し、最大10件に切り詰める。保存は同じ
 /// ディレクトリの一時ファイルへ完全なTOMLを書いてからrenameする。
 pub fn record_recent_root(root: &Path) -> anyhow::Result<()> {
-    if !root.is_absolute() {
-        anyhow::bail!("Recent root must be an absolute path: {}", root.display());
-    }
+    record_recent_in(&config_dir()?, root)
+}
 
-    let directory = config_dir()?;
-    fs::create_dir_all(&directory).with_context(|| {
-        format!(
-            "Failed to create configuration directory: {}",
-            directory.display()
-        )
-    })?;
-
-    let mut roots = load_recent_roots();
-    roots.retain(|recent| recent != root);
-    roots.insert(0, root.to_path_buf());
-    roots.truncate(MAX_RECENT_ROOTS);
-
-    let mut table = toml::Table::new();
-    table.insert(
-        "roots".to_owned(),
-        toml::Value::Array(
-            roots
-                .into_iter()
-                .map(|path| toml::Value::String(path.to_string_lossy().into_owned()))
-                .collect(),
-        ),
+fn record_recent_in(directory: &Path, root: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        root.is_absolute(),
+        "Recent root must be an absolute path: {}",
+        root.display()
     );
-    let contents = table.to_string();
-    let target = directory.join(RECENT_FILE);
-    let temporary = directory.join(format!(".{RECENT_FILE}.{}.tmp", std::process::id()));
-    fs::write(&temporary, contents).with_context(|| {
-        format!(
-            "Failed to write temporary configuration file: {}",
-            temporary.display()
-        )
-    })?;
-    if let Err(error) = fs::rename(&temporary, &target) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).with_context(|| format!("Failed to replace {}", target.display()));
-    }
-    Ok(())
+    let name = root.to_str().context("Recent root is not Unicode")?;
+    fs::create_dir_all(directory)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("recent.lock"))?;
+    lock.try_lock()
+        .context("Recent history is busy; keeping it unchanged")?;
+    let result = (|| {
+        let path = directory.join(RECENT_FILE);
+        let mut roots = read_recent(&path)
+            .with_context(|| format!("Preserved unreadable history at {}", path.display()))?;
+        roots.retain(|recent| recent != root);
+        let values = std::iter::once(toml::Value::String(name.to_owned()))
+            .chain(
+                roots
+                    .into_iter()
+                    .map(|p| toml::Value::String(p.to_string_lossy().into_owned())),
+            )
+            .take(MAX_RECENT_ROOTS)
+            .collect();
+        let mut table = toml::Table::new();
+        table.insert("roots".into(), toml::Value::Array(values));
+        super::session::atomic_write(&path, &table.to_string())
+    })();
+    lock.unlock().context("Unlock recent history")?;
+    result
 }
 
 /// Path to the user-owned configuration file. The application never creates or writes it.
@@ -550,6 +568,36 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn recent_history_never_replaces_an_unreadable_or_busy_profile() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let dir = fixture.path();
+        let path = dir.join(RECENT_FILE);
+        for invalid in [
+            &[255u8, 254][..],
+            b"roots = [",
+            b"roots = [3]",
+            b"roots = ['relative']",
+            b"roots = []\nversion = 2",
+        ] {
+            fs::write(&path, invalid)?;
+            assert!(record_recent_in(dir, dir).is_err());
+            assert_eq!(fs::read(&path)?, invalid);
+        }
+        fs::write(&path, "roots = []")?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("recent.lock"))?;
+        lock.try_lock()?;
+        assert!(record_recent_in(dir, dir).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "roots = []");
+        lock.unlock()?;
+        record_recent_in(dir, dir)?;
+        assert_eq!(read_recent(&path)?, [dir]);
+        Ok(())
+    }
 
     #[test]
     fn config_directory_prefers_the_override_then_xdg_then_the_platform_default() {

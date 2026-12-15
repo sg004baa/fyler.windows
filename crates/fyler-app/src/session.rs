@@ -167,19 +167,24 @@ fn save_to(directory: &Path, state: &SessionState) -> anyhow::Result<()> {
         .create(true)
         .truncate(false)
         .open(directory.join("session.lock"))?;
-    lock.lock().context("Lock session storage")?;
-    let mut destination = directory.join(SESSION_FILE);
-    if load_session_file(&destination)?.is_some_and(|session| session.is_err()) {
-        destination = directory.join(RECOVERED_SESSION_FILE);
-        if let Some(Err(error)) = load_session_file(&destination)? {
-            return Err(error).context("Preserved both unreadable session files");
+    lock.try_lock()
+        .context("Session is busy; keeping the existing session")?;
+    let result = (|| {
+        let mut destination = directory.join(SESSION_FILE);
+        if load_session_file(&destination)?.is_some_and(|session| session.is_err()) {
+            destination = directory.join(RECOVERED_SESSION_FILE);
+            if let Some(Err(error)) = load_session_file(&destination)? {
+                return Err(error).context("Preserved both unreadable session files");
+            }
         }
-    }
-    let contents = encode(state)?.to_string();
-    atomic_write(&destination, &contents)
+        let contents = encode(state)?.to_string();
+        atomic_write(&destination, &contents)
+    })();
+    lock.unlock().context("Unlock session storage")?;
+    result
 }
 
-fn atomic_write(destination: &Path, contents: &str) -> anyhow::Result<()> {
+pub(super) fn atomic_write(destination: &Path, contents: &str) -> anyhow::Result<()> {
     let directory = destination
         .parent()
         .context("session destination has no parent directory")?;
