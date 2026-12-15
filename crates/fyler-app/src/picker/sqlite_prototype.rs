@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use tempfile::TempDir;
 
+mod handoff;
 mod incremental;
 
 pub(crate) const ARGUMENT: &str = "--internal-generated-search-index";
@@ -520,6 +521,7 @@ pub(crate) fn run_generated() -> Result<()> {
     );
     measure_reuse(&workspace, root, memory, &zero)?;
     incremental::run_sample(&workspace, count)?;
+    handoff::run_sample(&workspace, count)?;
     Ok(())
 }
 
