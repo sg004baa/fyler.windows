@@ -8,6 +8,20 @@ use fyler_core::{
 
 use crate::{diff, parse, validate};
 
+/// A non-directory row cannot encode the distinction between a regular
+/// file and a link. A protected link is accepted only at its exact original
+/// path, with its original ID, and never as a directory or editable source.
+pub fn unchanged_context(
+    original: &fyler_core::BaselineEntry,
+    row: &fyler_core::tree::DesiredEntry,
+) -> bool {
+    row.id == Some(original.id)
+        && original.path == row.path
+        && (original.kind == row.kind
+            || (original.kind == fyler_core::EntryKind::Symlink
+                && row.kind == fyler_core::EntryKind::File))
+}
+
 /// Context-only ancestors may locate an edited row but must remain at their baseline paths.
 /// Rows omitted from the projection reserve their paths and cannot become implicit deletes.
 pub fn plan_visible_edit(
@@ -49,9 +63,7 @@ pub(crate) fn plan_visible_desired(
         if let Some(id) = entry.id {
             let allowed = if ancestors.contains(&id) {
                 *ancestor_counts.entry(id).or_insert(0) += 1;
-                original.is_some_and(|original| {
-                    original.path == entry.path && original.kind == entry.kind
-                })
+                original.is_some_and(|original| unchanged_context(original, entry))
             } else {
                 editable.contains(&id)
                     && original.is_some_and(|original| original.kind == entry.kind)
@@ -138,6 +150,35 @@ mod tests {
             &editable.iter().copied().map(EntryId).collect(),
             &ancestors.iter().copied().map(EntryId).collect(),
         )
+    }
+
+    #[test]
+    fn protected_link_only_survives_at_its_exact_original_path() {
+        let mut tree = baseline();
+        tree.insert(BaselineEntry {
+            id: EntryId(4),
+            path: TreePath::parse("shortcut"),
+            kind: EntryKind::Symlink,
+        });
+        let evaluate = |line: &str| {
+            plan_visible_edit(
+                &tree,
+                &[EditorLine::new(line)],
+                &EditContext::default(),
+                &HashSet::new(),
+                &HashSet::from([EntryId(4)]),
+            )
+        };
+        assert!(evaluate("/004 shortcut").unwrap().is_empty());
+        for altered in [
+            "/004 renamed",
+            "/004 shortcut/",
+            "/003 shortcut",
+            "shortcut",
+            "",
+        ] {
+            assert!(evaluate(altered).is_err());
+        }
     }
 
     #[test]

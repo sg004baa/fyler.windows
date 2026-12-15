@@ -422,25 +422,7 @@ impl SaveController {
         lines: Arc<[EditorLine]>,
     ) -> super::dirty_checkpoint::Snapshot {
         if let Some(scope) = &self.context.projection {
-            // A recovery always opens an unfiltered folder. Materialize all omitted
-            // sibling IDs in that checkpoint so no missing row can turn into a delete.
-            let all = self
-                .baseline
-                .entries()
-                .iter()
-                .filter(|e| e.path.depth() == 1);
-            let mut restored = lines.to_vec();
-            restored.extend(
-                all.clone()
-                    .filter(|e| !scope.contains(e.id))
-                    .map(|e| entry_to_line(e, &e.path)),
-            );
-            return super::dirty_checkpoint::Snapshot {
-                root: self.root.clone(),
-                rows: all.map(|e| (e.id, e.path.clone(), e.kind)).collect(),
-                expanded: vec![],
-                lines: restored.into(),
-            };
+            return self.filtered_checkpoint(scope, &lines);
         }
         super::dirty_checkpoint::Snapshot {
             root: self.root.clone(),
@@ -943,7 +925,7 @@ impl SaveController {
         if kind != EntryKind::Dir {
             return ToggleCollapseResult::NotADirectory;
         }
-        if !self.is_idle() {
+        if !self.is_idle() || self.filtered() {
             return ToggleCollapseResult::Busy;
         }
 
@@ -983,7 +965,7 @@ impl SaveController {
         let Some(entry) = self.resolve_line_entry(lines, line) else {
             return FoldResult::NotFound;
         };
-        if !self.is_idle() {
+        if !self.is_idle() || self.filtered() {
             return FoldResult::Busy;
         }
 
@@ -1336,7 +1318,7 @@ impl SaveController {
         };
 
         if self.filtered()
-            && let Some(row) = desired.entries.iter().find(|row| row.path.depth() != 1)
+            && let Some(row) = desired.entries.iter().find(|row| self.outside_filter(row))
         {
             return self.validation_failed(vec![ValidateError::OutsideEditableProjection {
                 path: row.path.clone(),
@@ -2745,6 +2727,23 @@ mod tests {
         (controller, engine)
     }
 
+    fn shallow_controller(root: &Path) -> (SaveController, Arc<RecordingEngine>) {
+        let mut ids = IdAllocator::new();
+        let tree =
+            fyler_fsops::scan::scan_baseline_shallow_with(root, &mut ids, &ScanOptions::default())
+                .unwrap();
+        let engine = Arc::new(RecordingEngine::default());
+        (
+            SaveController::new(
+                root.to_path_buf(),
+                ids,
+                tree,
+                Arc::<RecordingEngine>::clone(&engine),
+            ),
+            engine,
+        )
+    }
+
     fn lazy_controller(root: &Path) -> (SaveController, Arc<RecordingEngine>) {
         let mut ids = IdAllocator::new();
         let shallow =
@@ -3659,6 +3658,130 @@ mod tests {
         assert_eq!(fs::read(root.join("keep.bin"))?, b"control");
         assert_eq!(fs::read(root.join("folder/other.txt"))?, b"nested");
         assert!(!ctrl.filtered());
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_nested_rename_rebinds_checkpoint_and_preserves_unmatched_siblings()
+    -> anyhow::Result<()> {
+        use crate::dirty_checkpoint::Store;
+        let tmp = tempdir()?;
+        let dir = tmp.path().join("files");
+        fs::create_dir_all(dir.join("docs/日本語"))?;
+        for name in [
+            "keep.bin",
+            "docs/keep.bin",
+            "docs/日本語/keep.bin",
+            "docs/日本語/report.txt",
+        ] {
+            fs::write(dir.join(name), name)?;
+        }
+        let (mut ctrl, _) = scanned_controller(&dir, ScanOptions::default());
+        assert_eq!(ctrl.install_filter("report ext:txt", |_| Ok(true))?, 3);
+        let mut shown = ctrl.visible_lines();
+        assert!(shown[0].text.ends_with("docs/"));
+        assert!(shown[1].text.ends_with("日本語/"));
+        shown[2] = EditorLine::new(shown[2].text.replace("report.txt", "new.txt"));
+        let invalid = ctrl.checkpoint_snapshot(shown[1..].to_vec().into());
+        assert!(
+            invalid
+                .lines
+                .iter()
+                .any(|s| s.text.starts_with("/! ") && s.text.contains("new.txt"))
+        );
+        assert!(matches!(
+            ctrl.on_commit(1, &invalid.lines),
+            SaveFlowResult::ShowValidationErrors(_)
+        ));
+        let mut changed = shown.clone();
+        changed[0] = EditorLine::new(changed[0].text.replace("docs/", "bad/"));
+        assert!(matches!(
+            ctrl.on_commit(2, &changed),
+            SaveFlowResult::ShowValidationErrors(_)
+        ));
+        let checkpoint = ctrl.checkpoint_snapshot(shown.clone().into());
+        assert_eq!(checkpoint.rows.len(), 6);
+        assert_eq!(checkpoint.lines.len(), 6);
+        assert_eq!(
+            checkpoint.expanded,
+            [TreePath::parse("docs"), TreePath::parse("docs/日本語")]
+        );
+        let storage = tmp.path().join("state");
+        let writer = Store::open(storage.clone())?;
+        assert!(writer.enqueue(1, checkpoint));
+        drop(writer);
+        let reader = Store::open(storage)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let recovery = loop {
+            if let Some(record) = reader.find(&dir)? {
+                break record;
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "checkpoint not released"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let (mut restored, engine) = shallow_controller(&dir);
+        restored.restore_checkpoint(&reader, 2, &recovery)?;
+        let edited = engine
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|msg| match msg {
+                EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            matches!(restored.on_commit(3,&edited),SaveFlowResult::ShowPlan{plan,..} if matches!(&plan.ops[..],[FsOperation::Move{from,to,..}] if from.to_string()=="docs/日本語/report.txt" && to.to_string()=="docs/日本語/new.txt"))
+        );
+        assert!(
+            matches!(ctrl.on_commit(4,&shown),SaveFlowResult::ShowPlan{plan,..} if matches!(&plan.ops[..],[FsOperation::Move{..}]))
+        );
+        let SaveFlowResult::StartApply {
+            plan, overwrites, ..
+        } = ctrl.on_choice(ConfirmChoice::Approve)
+        else {
+            panic!("approval missing")
+        };
+        fs::write(dir.join("docs/日本語/new-sibling.bin"), "external")?;
+        let report = fyler_fsops::apply::apply_plan_with_overwrites(&dir, &plan, &overwrites);
+        assert!(report.all_succeeded());
+        assert_eq!(
+            fs::read_to_string(dir.join("docs/日本語/new.txt"))?,
+            "docs/日本語/report.txt"
+        );
+        for name in ["keep.bin", "docs/keep.bin", "docs/日本語/keep.bin"] {
+            assert_eq!(fs::read_to_string(dir.join(name))?, name);
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("docs/日本語/new-sibling.bin"))?,
+            "external"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_closed_and_unloaded_branches_are_not_searched_or_inferred_missing()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        fs::create_dir(dir.path().join("folder"))?;
+        fs::write(dir.path().join("folder/keep.txt"), "unchanged")?;
+        for (mut ctrl, _) in [
+            scanned_controller(dir.path(), ScanOptions::default()),
+            shallow_controller(dir.path()),
+        ] {
+            ctrl.collapse_all_dirs();
+            assert_eq!(ctrl.install_filter("ext:txt", |_| Ok(true))?, 0);
+            assert!(matches!(ctrl.on_commit(1, &[]), SaveFlowResult::NoChanges));
+            assert_eq!(ctrl.install_filter("", |_| Ok(true))?, 1);
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join("folder/keep.txt"))?,
+            "unchanged"
+        );
         Ok(())
     }
 

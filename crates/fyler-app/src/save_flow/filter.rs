@@ -1,4 +1,4 @@
-//! A non-persistent top-level projection over the current pane. This path does
+//! A non-persistent projection of expanded rows over the current pane. This path does
 //! not read the global catalog or probe the filesystem on the input thread.
 use super::*;
 use anyhow::{Result, bail, ensure};
@@ -125,13 +125,27 @@ impl Query {
                     .and_then(|t| now.duration_since(t).ok())
                     .is_some_and(|d| self.ages.iter().any(|a| a.matches(d.as_secs()))))
     }
-    fn project(&self, baseline: &BaselineTree, now: SystemTime) -> Projection {
+    fn project(
+        &self,
+        baseline: &BaselineTree,
+        context: &EditContext,
+        now: SystemTime,
+    ) -> Projection {
         let mut scope = Projection::default();
-        for entry in baseline.entries().iter().filter(|e| e.path.depth() == 1) {
+        for entry in visible_entries(baseline, context) {
             if !self.matches_name(entry.path.name().unwrap_or_default(), entry.kind)
                 || !self.matches_metadata(entry.kind, baseline.meta(entry.id), now)
             {
                 continue;
+            }
+            // The parser uses indentation. Retain the exact parent chain,
+            // but never grant mutation rights just to display that chain.
+            let mut parent = entry.path.parent();
+            while let Some(ancestor) = parent.as_ref().and_then(|p| baseline.get_by_path(p)) {
+                if !scope.protected.insert(ancestor.id) {
+                    break;
+                }
+                parent = ancestor.path.parent();
             }
             if entry.kind == EntryKind::File {
                 scope.editable.insert(entry.id);
@@ -145,6 +159,110 @@ impl Query {
 impl SaveController {
     pub fn filtered(&self) -> bool {
         self.context.projection.is_some()
+    }
+
+    // Bound editing to the displayed branches. Moving an entry between
+    // folders needs the full unfiltered view.
+    pub(super) fn outside_filter(&self, row: &fyler_core::tree::DesiredEntry) -> bool {
+        let Some(scope) = &self.context.projection else {
+            return false;
+        };
+        if let Some(id) = row.id {
+            return !scope.contains(id)
+                || !self.baseline.get(id).is_some_and(|entry| {
+                    if scope.protected.contains(&id) {
+                        fyler_pipeline::projection::unchanged_context(entry, row)
+                    } else {
+                        row.kind == EntryKind::File && entry.path.parent() == row.path.parent()
+                    }
+                });
+        }
+        // Unidentified rows can only add a root file. A directory with
+        // no matching child is opaque during filtered recovery.
+        row.kind != EntryKind::File || row.path.depth() != 1
+    }
+
+    /// Recovery opens an unfiltered view. Materialize every omitted sibling at
+    /// its original depth, not at the end of the user's last edited subtree.
+    /// The v1 checkpoint format and the full-view evidence check stay unchanged.
+    pub(super) fn filtered_checkpoint(
+        &self,
+        scope: &Projection,
+        lines: &[EditorLine],
+    ) -> crate::dirty_checkpoint::Snapshot {
+        let expanded = self
+            .baseline
+            .entries()
+            .iter()
+            .filter(|e| scope.contains(e.id))
+            .filter_map(|e| e.path.parent().filter(|p| !p.is_root()))
+            .collect::<BTreeSet<_>>();
+        let mut all = Vec::new();
+        let mut siblings = HashMap::<EntryId, Vec<EditorLine>>::new();
+        let mut restored = vec![];
+        for entry in self.baseline.entries() {
+            let parent = entry.path.parent().filter(|p| !p.is_root());
+            if parent.as_ref().is_some_and(|p| !expanded.contains(p)) {
+                continue;
+            }
+            all.push(entry);
+            if scope.contains(entry.id) {
+                continue;
+            }
+            let row = entry_to_line(entry, &entry.path);
+            if let Some(parent) = parent.and_then(|p| self.baseline.get_by_path(&p)) {
+                siblings.entry(parent.id).or_default().push(row)
+            } else {
+                restored.push(row)
+            }
+        }
+        // Protected parents must each be present once at the right path.
+        // Otherwise the user's text is not an executable tree: recover it
+        // as commented, deliberately invalid lines beside the pristine tree.
+        let mut pending = scope.protected.clone();
+        let shape = fyler_pipeline::parse::to_desired_tree(&fyler_pipeline::parse::parse(lines))
+            .is_ok_and(|tree| {
+                tree.entries.iter().all(|e| {
+                    !self.outside_filter(e)
+                        && e.id
+                            .is_none_or(|id| !scope.protected.contains(&id) || pending.remove(&id))
+                })
+            })
+            && pending.is_empty();
+        if shape {
+            for row in lines {
+                restored.push(row.clone());
+                if let PrefixParse::WithId { id, .. } =
+                    fyler_core::grammar::split_id_prefix(&row.text)
+                    && let Some(hidden) = siblings.remove(&id)
+                {
+                    restored.extend(hidden);
+                }
+            }
+        }
+        if !shape || !siblings.is_empty() {
+            restored = all
+                .iter()
+                .map(|entry| entry_to_line(entry, &entry.path))
+                .collect();
+            restored.push(EditorLine::new(
+                "/! Review filtered edits below. Reapply manually; these notes block saving.",
+            ));
+            restored.extend(
+                lines
+                    .iter()
+                    .map(|row| EditorLine::new(format!("/! {}", row.text))),
+            );
+        }
+        crate::dirty_checkpoint::Snapshot {
+            root: self.root.clone(),
+            rows: all
+                .into_iter()
+                .map(|e| (e.id, e.path.clone(), e.kind))
+                .collect(),
+            expanded: expanded.into_iter().collect(),
+            lines: restored.into(),
+        }
     }
 
     pub fn install_filter(
@@ -161,12 +279,15 @@ impl SaveController {
             "Save or undo pending edits and wait for the current operation"
         );
         let mut next = self.context.clone();
+        next.projection = None;
         next.projection = if raw.trim().is_empty() {
             None
         } else {
-            Some(Arc::new(
-                Query::parse(raw)?.project(&self.baseline, SystemTime::now()),
-            ))
+            Some(Arc::new(Query::parse(raw)?.project(
+                &self.baseline,
+                &next,
+                SystemTime::now(),
+            )))
         };
         let lines = baseline_to_lines(&self.baseline, &next);
         let count = lines.len();
