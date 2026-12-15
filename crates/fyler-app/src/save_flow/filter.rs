@@ -20,12 +20,12 @@ pub(crate) struct Query {
     cloud: HashSet<bool>,
 }
 
-struct Comparison {
+pub(crate) struct Comparison {
     op: &'static str,
     amount: u64,
 }
 impl Comparison {
-    fn parse(value: &str, age: bool) -> Result<Self> {
+    pub(crate) fn parse(value: &str, age: bool) -> Result<Self> {
         let (op, value) = [">=", "<=", "<", ">", "="]
             .into_iter()
             .find_map(|op| value.strip_prefix(op).map(|rest| (op, rest)))
@@ -47,7 +47,7 @@ impl Comparison {
             amount: number.checked_mul(unit).context("Number too large")?,
         })
     }
-    fn matches(&self, n: u64) -> bool {
+    pub(crate) fn matches(&self, n: u64) -> bool {
         match self.op {
             ">=" => n >= self.amount,
             "<=" => n <= self.amount,

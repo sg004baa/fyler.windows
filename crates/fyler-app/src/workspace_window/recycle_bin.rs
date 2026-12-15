@@ -1,3 +1,4 @@
+use crate::recycle_listing::{self, Sort};
 use crate::save_host::recycle::{Action, Plan};
 use fyler_fsops::recycle::RecycleEntry;
 use gpui::{div, prelude::*, px, rgb};
@@ -35,6 +36,9 @@ pub struct View {
     pub filter: String,
     pub selected: usize,
     matches: Vec<usize>,
+    sort: Sort,
+    reverse: bool,
+    filter_error: Option<String>,
     editing: bool,
     marked: BTreeSet<usize>,
     confirmation: Option<Plan>,
@@ -49,6 +53,9 @@ impl View {
             filter: String::new(),
             selected: 0,
             matches: Vec::new(),
+            sort: Sort::default(),
+            reverse: false,
+            filter_error: None,
             editing: false,
             marked: BTreeSet::new(),
             confirmation: None,
@@ -128,6 +135,9 @@ impl View {
                 return Key::Consume;
             }
             if ctrl {
+                if self.filter_error.is_some() {
+                    return Key::Consume;
+                }
                 let action = match key {
                     "d" => Action::Delete,
                     "e" => Action::Empty,
@@ -149,9 +159,20 @@ impl View {
                 }
                 return Key::Consume;
             }
-            if key == "s" {
-                self.matches.reverse();
-                self.selected = 0;
+            if matches!(key, "o" | "s") && !stroke.modifiers.modified() {
+                if key == "o" {
+                    self.sort = self.sort.next();
+                    self.reverse = false;
+                } else {
+                    self.reverse = !self.reverse;
+                }
+                self.recompute_matches();
+                // Keep the same Shell item focused, not just the same index.
+                if let Some(ordinal) = current
+                    && let Some(i) = self.matches.iter().position(|&n| n == ordinal)
+                {
+                    self.selected = i;
+                }
                 return Key::Consume;
             }
         } else if key != "r" {
@@ -190,31 +211,13 @@ impl View {
     }
 
     fn recompute_matches(&mut self) {
-        let filter = self.filter.to_lowercase();
+        self.filter_error = None;
         self.matches.clear();
         if let State::Ready(entries) = &self.state {
-            self.matches
-                .extend(entries.iter().enumerate().filter_map(|(index, entry)| {
-                    (filter.is_empty()
-                        || entry.name.to_lowercase().contains(&filter)
-                        || entry
-                            .original_parent
-                            .to_string_lossy()
-                            .to_lowercase()
-                            .contains(&filter)
-                        || entry
-                            .kind
-                            .as_deref()
-                            .is_some_and(|kind| kind.to_lowercase().contains(&filter))
-                        || entry
-                            .deleted_at
-                            .as_deref()
-                            .is_some_and(|date| date.to_lowercase().contains(&filter))
-                        || entry
-                            .size_bytes
-                            .is_some_and(|n| n.to_string().contains(&filter)))
-                    .then_some(index)
-                }));
+            match recycle_listing::visible(entries, &self.filter, self.sort, self.reverse) {
+                Ok(matches) => self.matches = matches,
+                Err(e) => self.filter_error = Some(e.to_string()),
+            }
         }
         self.selected = self.selected.min(self.matches.len().saturating_sub(1));
     }
@@ -250,7 +253,7 @@ impl View {
                         },
                         if self.editing { "  [editing]" } else { "" },
                         if self.editing {
-                            "cancel search"
+                            "finish search"
                         } else {
                             "close"
                         }
@@ -288,8 +291,18 @@ impl View {
                 panel = panel.child(div().text_color(rgb(0xff8585)).child(error.clone()))
             }
             State::Ready(entries) => {
+                panel = panel.child(div().text_sm().child(format!(
+                    "o sort: {:?}{} · s reverse · name: path: kind: deleted: size:",
+                    self.sort,
+                    if self.reverse { " (reversed)" } else { "" }
+                )));
+                if let Some(error) = &self.filter_error {
+                    return panel
+                        .child(div().text_color(rgb(0xff8585)).child(error.clone()))
+                        .into_any_element();
+                }
                 panel=panel.child(div().text_sm().mb_2().child(format!(
-                    "Space mark ({}) · Ctrl+A mark visible · s reverse · Ctrl+R restore · Ctrl+D delete · Ctrl+E empty",
+                    "Space mark ({}) · Ctrl+A mark visible · Ctrl+R restore · Ctrl+D delete · Ctrl+E empty ALL",
                     self.marked.len()
                 )));
                 if entries.is_empty() {

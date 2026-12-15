@@ -19,6 +19,12 @@ use fyler_gui::{
 };
 use gpui::{AnyElement, Context, Keystroke, div, prelude::*, px, rgb};
 
+enum Choice {
+    Directory(String),
+    Workspace(String),
+    RecycleBin,
+}
+
 enum Dialog {
     ReviewTabs {
         pane_id: PaneId,
@@ -31,7 +37,7 @@ enum Dialog {
     Choices {
         pane_id: PaneId,
         locations: bool,
-        items: Vec<(String, String)>,
+        items: Vec<(String, Choice)>,
         query: String,
         selected: usize,
     },
@@ -167,7 +173,11 @@ impl Dialogs {
         self.dialog = Some(Dialog::Choices {
             pane_id,
             locations: true,
-            items,
+            items: items
+                .into_iter()
+                .map(|(label, path)| (label, Choice::Directory(path)))
+                .chain([("Recycle Bin · all drives".into(), Choice::RecycleBin)])
+                .collect(),
             query: String::new(),
             selected: 0,
         });
@@ -464,7 +474,10 @@ impl Dialogs {
                 self.dialog = Some(Dialog::Choices {
                     pane_id,
                     locations: false,
-                    items: names.into_iter().map(|name| (name.clone(), name)).collect(),
+                    items: names
+                        .into_iter()
+                        .map(|name| (name.clone(), Choice::Workspace(name)))
+                        .collect(),
                     query: String::new(),
                     selected: 0,
                 });
@@ -614,7 +627,7 @@ impl Dialogs {
             }
             Dialog::Choices {
                 pane_id,
-                locations,
+                locations: _,
                 items,
                 query,
                 selected,
@@ -638,12 +651,7 @@ impl Dialogs {
                         } else {
                             "open"
                         };
-                        return Some(choice_action(
-                            *pane_id,
-                            *locations,
-                            verb,
-                            &hits.nth(*selected)?.1,
-                        ));
+                        return Some(choice_action(*pane_id, verb, &hits.nth(*selected)?.1));
                     }
                     _ => {
                         if edit_text(query, stroke) {
@@ -760,6 +768,7 @@ impl Dialogs {
                     fyler_core::EditorEvent::ReviewedTabs { .. }
                     | fyler_core::EditorEvent::SaveAndCloseRequested
                     | fyler_core::EditorEvent::ChangeDirectory { .. }
+                    | fyler_core::EditorEvent::OpenRecycleBin { .. }
                     | fyler_core::EditorEvent::Workspace { .. },
                 ..
             } => {
@@ -1136,7 +1145,7 @@ impl Dialogs {
                 let needle = query.to_lowercase();
                 let mut view = panel
                     .child(div().text_xl().child(if *locations {
-                        "Bookmarks · drives · recent"
+                        "Bookmarks · drives · recent · Recycle Bin"
                     } else {
                         "Workspaces"
                     }))
@@ -1160,7 +1169,7 @@ impl Dialogs {
                     let label = format!("{} {}", if i == *selected { "›" } else { " " }, name);
                     view = view.child(action_button(
                         &label,
-                        choice_action(*pane_id, *locations, "open", target),
+                        choice_action(*pane_id, "open", target),
                         false,
                         cx,
                     ));
@@ -1431,22 +1440,19 @@ fn render_line(line: &Line) -> gpui::Div {
     div().py_1().text_color(rgb(color)).child(line.text.clone())
 }
 
-fn choice_action(pane_id: PaneId, locations: bool, verb: &str, name: &str) -> GuiAction {
-    if locations {
-        return GuiAction::Editor {
-            pane_id,
-            event: fyler_core::EditorEvent::ChangeDirectory {
-                query: Some(name.to_owned()),
-            },
-        };
-    }
-    GuiAction::Editor {
-        pane_id,
-        event: fyler_core::EditorEvent::Workspace {
+fn choice_action(pane_id: PaneId, verb: &str, target: &Choice) -> GuiAction {
+    use fyler_core::EditorEvent;
+    let event = match target {
+        Choice::Directory(path) => EditorEvent::ChangeDirectory {
+            query: Some(path.clone()),
+        },
+        Choice::Workspace(name) => EditorEvent::Workspace {
             command: format!("{verb} {name}"),
             confirmed: false,
         },
-    }
+        Choice::RecycleBin => EditorEvent::OpenRecycleBin { drive: None },
+    };
+    GuiAction::Editor { pane_id, event }
 }
 
 fn action_button(
@@ -1489,4 +1495,35 @@ fn local_close_button(
             window.dialogs.dialog = None;
             cx.notify();
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recycle_location_is_not_a_path_or_a_reserved_bookmark_label() {
+        let mut dialogs = Dialogs::new();
+        let pane = PaneId::new(1);
+        let enter = Keystroke::parse("enter").unwrap();
+        let items = vec![("Recycle Bin".into(), r"C:\Recycle Bin".into())];
+        dialogs.show_locations(pane, items.clone());
+        let folder = dialogs.key(&enter).unwrap();
+        assert!(
+            matches!(&folder,GuiAction::Editor{event:fyler_core::EditorEvent::ChangeDirectory{query:Some(path)},..} if path==r"C:\Recycle Bin")
+        );
+        dialogs.on_action(&folder);
+        assert!(!dialogs.is_open());
+        dialogs.show_locations(pane, items);
+        assert!(dialogs.key(&Keystroke::parse("down").unwrap()).is_none());
+        let bin = dialogs.key(&enter).unwrap();
+        assert!(matches!(
+            &bin,
+            GuiAction::Editor {
+                event: fyler_core::EditorEvent::OpenRecycleBin { drive: None },
+                ..
+            }
+        ));
+        dialogs.on_action(&bin);
+        assert!(!dialogs.is_open());
+    }
 }

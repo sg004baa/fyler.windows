@@ -34,6 +34,8 @@ mod picker;
 #[cfg(any(test, all(windows, target_env = "msvc")))]
 mod preview;
 mod queue_stats;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod recycle_listing;
 pub mod save_flow;
 mod save_host;
 mod save_recovery;

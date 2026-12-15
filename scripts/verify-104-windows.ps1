@@ -148,7 +148,7 @@ try {
     Note "fyler.exe SHA256 $((Get-FileHash -LiteralPath $exe).Hash)"
     foreach ($filter in 'launch::','launch_broker::','config::','shell_icons::','session::','explorer_registration::',
         'dirty_checkpoint::','window_layout::','undo_journal::',
-        'picker::','save_flow::filter','save_flow::tests::filter','save_host::recycle','preview::') {
+        'picker::','save_flow::filter','save_flow::tests::filter','save_host::recycle','recycle_listing::','workspace_window::dialogs::','preview::') {
         Test-Cargo -Suite @('-p','fyler-app','--bin','fyler',$filter)
     }
     foreach ($filter in 'compress::','extract::','shell_icon::','gitstatus::','terminal::','preview::') {
