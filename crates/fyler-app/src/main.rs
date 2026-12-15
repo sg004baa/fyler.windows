@@ -110,7 +110,7 @@ enum AppEvent {
     },
     PickerClosed(PaneId),
     CatalogChanged {
-        root: PathBuf,
+        root: Arc<Path>,
         error: Option<String>,
     },
     FeedbackSubmit {

@@ -10,7 +10,7 @@ use crate::tree::EntryKind;
 /// Windowsでは `VolumeSerialNumber` と `FILE_ID_INFO` の128bit ID、unixでは
 /// `dev` と `ino` を格納する。同じファイル実体が同一ボリューム内でrenameされても
 /// 変わらないことをundoのstale検知に使う。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FileIdentity {
     /// ファイルシステム上のボリューム識別子。
     pub volume: u64,

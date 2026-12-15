@@ -919,7 +919,11 @@ pub(super) fn run(
         }
         if pane.unavailable.is_none() {
             git.request(id, pane.root.clone());
-            catalogs.register_pane(id, pane.root.clone());
+            catalogs.register_pane(
+                id,
+                pane.root.clone(),
+                pane.save_controller.bound_root_identity(),
+            );
         }
         panes.insert(id, pane);
     }

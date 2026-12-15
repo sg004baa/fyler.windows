@@ -171,7 +171,11 @@ pub(super) fn open(
             })?;
             send_view_state(gui, id, &mut pane.save_controller, &pane.computed_dir_sizes)?;
             git.request(id, pane.root.clone());
-            catalogs.register_pane(id, pane.root.clone());
+            catalogs.register_pane(
+                id,
+                pane.root.clone(),
+                pane.save_controller.bound_root_identity(),
+            );
             panes.insert(id, pane);
             *layout = next_layout;
             after = id;

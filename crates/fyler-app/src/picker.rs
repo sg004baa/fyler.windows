@@ -205,9 +205,15 @@ impl SearchCatalog {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RootKey {
+    path: PathBuf,
+    identity: FileIdentity,
+}
+
 pub(super) struct CatalogService {
-    catalogs: HashMap<PathBuf, Arc<SearchCatalog>>,
-    pane_roots: HashMap<PaneId, PathBuf>,
+    catalogs: HashMap<RootKey, Arc<SearchCatalog>>,
+    pane_roots: HashMap<PaneId, RootKey>,
     event_tx: CountingSender<AppEvent>,
 }
 
@@ -220,17 +226,29 @@ impl CatalogService {
         }
     }
 
-    /// paneのrootが判明した時点で(startup登録・split)背景indexを先行起動する。
-    pub(super) fn register_pane(&mut self, pane_id: PaneId, root: PathBuf) {
-        self.pane_roots.insert(pane_id, root.clone());
-        self.ensure(&root);
-    }
-
-    /// root変更でも新rootの背景indexを先行起動し、参照されなくなったrootを解放する。
-    pub(super) fn change_root(&mut self, pane_id: PaneId, root: PathBuf) {
-        self.pane_roots.insert(pane_id, root.clone());
+    /// Build only when the pane completed its own root binding. The search
+    /// reader checks this exact file/volume, not whatever occupies the path
+    /// when a delayed background worker begins. Two historical bindings
+    /// for the same path cannot share results.
+    pub(super) fn register_pane(
+        &mut self,
+        pane_id: PaneId,
+        root: PathBuf,
+        identity: Option<FileIdentity>,
+    ) {
+        if let Some(identity) = identity {
+            self.pane_roots.insert(
+                pane_id,
+                RootKey {
+                    path: root,
+                    identity,
+                },
+            );
+        } else {
+            self.pane_roots.remove(&pane_id);
+        }
         self.drop_unreferenced();
-        self.ensure(&root);
+        self.ensure_for(pane_id);
     }
 
     pub(super) fn remove_pane(&mut self, pane_id: PaneId) {
@@ -239,33 +257,35 @@ impl CatalogService {
     }
 
     fn drop_unreferenced(&mut self) {
-        self.catalogs.retain(|root, catalog| {
-            let keep = self.pane_roots.values().any(|pane_root| pane_root == root);
+        self.catalogs.retain(|key, catalog| {
+            let keep = self.pane_roots.values().any(|pane_key| pane_key == key);
             if !keep {
-                catalog.cancel.store(true, Ordering::Relaxed);
+                catalog.cancel.store(true, Ordering::Release);
             }
             keep
         });
     }
 
-    pub(super) fn ensure(&mut self, root: &Path) -> Arc<SearchCatalog> {
-        if let Some(catalog) = self.catalogs.get(root) {
+    pub(super) fn ensure_for(&mut self, owner: PaneId) {
+        let Some(key) = self.pane_roots.get(&owner).cloned() else {
+            return;
+        };
+        if let Some(catalog) = self.catalogs.get(&key) {
             if !catalog.failed.load(Ordering::Acquire) {
-                return Arc::clone(catalog);
+                return;
             }
-            // Reopening after an ACL or offline error retries. Never spin in the
-            // background, and never offer the old source's names while rebuilding.
             catalog.cancel.store(true, Ordering::Release);
         }
-        let root = root.to_path_buf();
-        let catalog = Arc::new(SearchCatalog::new(&root));
-        self.catalogs.insert(root.clone(), Arc::clone(&catalog));
-        self.spawn_build(root, Arc::clone(&catalog));
-        catalog
+        let mut catalog = SearchCatalog::new(&key.path);
+        catalog.source = OnceLock::from(key.identity.clone());
+        let catalog = Arc::new(catalog);
+        self.catalogs.insert(key.clone(), catalog.clone());
+        self.spawn_build(key.path, catalog);
     }
 
-    pub(super) fn get(&self, root: &Path) -> Option<Arc<SearchCatalog>> {
-        self.catalogs.get(root).map(Arc::clone)
+    pub(super) fn get_for(&self, owner: PaneId, root: &Path) -> Option<Arc<SearchCatalog>> {
+        let key = self.pane_roots.get(&owner).filter(|key| key.path == root)?;
+        self.catalogs.get(key).cloned()
     }
 
     fn spawn_build(&self, root: PathBuf, catalog: Arc<SearchCatalog>) {
@@ -280,7 +300,7 @@ impl CatalogService {
                     worker_catalog.failed.store(true, Ordering::Release);
                     worker_catalog.complete.store(true, Ordering::Release);
                     let _ = event_tx.send(AppEvent::CatalogChanged {
-                        root: worker_root,
+                        root: worker_catalog.root.clone(),
                         error: Some("Search unavailable: folder cannot be verified".to_owned()),
                     });
                     return;
@@ -291,7 +311,7 @@ impl CatalogService {
                     |batch| {
                         worker_catalog.append_build_batch(batch);
                         let _ = event_tx.send(AppEvent::CatalogChanged {
-                            root: worker_root.clone(),
+                            root: worker_catalog.root.clone(),
                             error: None,
                         });
                     },
@@ -301,7 +321,7 @@ impl CatalogService {
                     Ok(Some(_)) => {
                         worker_catalog.complete.store(true, Ordering::Release);
                         let _ = event_tx.send(AppEvent::CatalogChanged {
-                            root: worker_root,
+                            root: worker_catalog.root.clone(),
                             error: None,
                         });
                     }
@@ -310,7 +330,7 @@ impl CatalogService {
                         worker_catalog.failed.store(true, Ordering::Release);
                         worker_catalog.complete.store(true, Ordering::Release);
                         let _ = event_tx.send(AppEvent::CatalogChanged {
-                            root: worker_root,
+                            root: worker_catalog.root.clone(),
                             error: Some(format!("Failed to index files: {error:#}")),
                         });
                     }
@@ -320,29 +340,52 @@ impl CatalogService {
             catalog.failed.store(true, Ordering::Release);
             catalog.complete.store(true, Ordering::Release);
             let _ = self.event_tx.send(AppEvent::CatalogChanged {
-                root,
+                root: catalog.root.clone(),
                 error: Some("Failed to start file indexing worker".to_owned()),
             });
         }
     }
 
-    pub(super) fn update(&self, root: &Path, paths: &BTreeSet<PathBuf>) -> bool {
-        let Some(catalog) = self.catalogs.get(root) else {
-            return false;
-        };
-        catalog.update_overlay(root, paths);
-        true
+    pub(super) fn current_source(&self, pane: PaneId, root: &Arc<Path>) -> bool {
+        self.get_for(pane, root)
+            .is_some_and(|catalog| Arc::ptr_eq(&catalog.root, root))
     }
 
-    pub(super) fn invalidate(&mut self, root: &Path) {
-        if let Some(catalog) = self.catalogs.remove(root) {
-            catalog.cancel.store(true, Ordering::Relaxed);
+    pub(super) fn update_sources(
+        &self,
+        changes: &std::collections::BTreeMap<PaneId, BTreeSet<PathBuf>>,
+    ) -> Vec<Arc<Path>> {
+        let mut pending = HashMap::<&RootKey, BTreeSet<PathBuf>>::new();
+        for (pane, paths) in changes {
+            if let Some(key) = self.pane_roots.get(pane) {
+                pending
+                    .entry(key)
+                    .or_default()
+                    .extend(paths.iter().cloned());
+            }
+        }
+        pending
+            .into_iter()
+            .filter_map(|(key, paths)| {
+                let catalog = self.catalogs.get(key)?;
+                catalog.update_overlay(&key.path, &paths);
+                Some(catalog.root.clone())
+            })
+            .collect()
+    }
+
+    pub(super) fn invalidate(&mut self, pane_id: PaneId) {
+        if let Some(key) = self.pane_roots.get(&pane_id)
+            && let Some(catalog) = self.catalogs.remove(key)
+        {
+            catalog.cancel.store(true, Ordering::Release);
         }
     }
 }
 
 pub(super) struct PickerSearchWorker {
     lanes: Vec<mpsc::Sender<Job>>,
+    gui_tx: CountingSender<GuiEvent>,
     generation: Arc<AtomicU64>,
 }
 
@@ -509,7 +552,11 @@ impl PickerSearchWorker {
                 })?;
             lanes.push(request_tx);
         }
-        Ok(Self { lanes, generation })
+        Ok(Self {
+            lanes,
+            generation,
+            gui_tx: gui_event_tx,
+        })
     }
 
     #[cfg(test)]
@@ -549,6 +596,22 @@ impl PickerSearchWorker {
                 publications: publications.clone(),
             });
         }
+    }
+
+    fn source_unavailable(&self, pane_id: PaneId, request_id: u64, query: &str) {
+        self.invalidate_pending();
+        let _ = self.gui_tx.send(GuiEvent::PickerResults {
+            pane_id,
+            request_id,
+            query: query.into(),
+            query_error: Some(
+                "Search unavailable: the active folder has no verified catalog".into(),
+            ),
+            fresh_until: None,
+            results: vec![],
+            indexed_count: 0,
+            indexing: false,
+        });
     }
 
     pub(super) fn invalidate_pending(&self) {
@@ -830,18 +893,17 @@ impl ActivePicker {
     }
     pub fn refresh(&self, catalogs: &CatalogService, worker: &PickerSearchWorker) {
         let Some(id) = self.request_id else { return };
-        let Some(local) = catalogs.get(&self.root) else {
-            worker.invalidate_pending();
+        let Some(local) = catalogs.get_for(self.pane_id, &self.root) else {
+            worker.source_unavailable(self.pane_id, id, &self.query);
             return;
         };
         let mut sources = vec![(local, self.include_hidden)];
         if workspace_query(&self.query).is_some() {
             for (pane, root, hidden) in &self.other_roots {
-                if catalogs.pane_roots.get(pane) == Some(root)
-                    && !sources
-                        .iter()
-                        .any(|(catalog, _)| catalog.root.as_ref() == root)
-                    && let Some(catalog) = catalogs.get(root)
+                if !sources
+                    .iter()
+                    .any(|(catalog, _)| catalog.root.as_ref() == root)
+                    && let Some(catalog) = catalogs.get_for(*pane, root)
                 {
                     sources.push((catalog, *hidden));
                 }
@@ -1083,23 +1145,60 @@ mod tests {
     }
 
     #[test]
+    fn delayed_first_catalog_cannot_bind_replacement_of_the_panes_opened_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let opened = fyler_fsops::catalog::current_root_identity(&root).unwrap();
+        std::fs::rename(&root, dir.path().join("old")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("unrelated.txt"), "test").unwrap();
+        let replacement = fyler_fsops::catalog::current_root_identity(&root).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut service = CatalogService::new(CountingSender::new(tx, Arc::new(QueueGauge::new())));
+        let [first, fresh] = [1, 2].map(PaneId::new);
+        service.register_pane(first, root.clone(), Some(opened));
+        let old = service.get_for(first, &root).unwrap();
+        let event = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(
+            event,
+            AppEvent::CatalogChanged { error: Some(_), .. }
+        ));
+        assert!(old.failed.load(Ordering::Acquire));
+        assert!(old.chunks().is_empty());
+        // A new, explicitly bound pane at the same spelling gets a separate
+        // catalog; its rows, size and selection never flow to the first.
+        service.register_pane(fresh, root.clone(), Some(replacement));
+        let new = service.get_for(fresh, &root).unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert!(!old.owns(&new.root));
+        assert!(new.readable());
+        service.register_pane(first, root.clone(), None);
+        assert!(service.get_for(first, &root).is_none());
+        assert!(service.get_for(fresh, &root).is_some());
+    }
+
+    #[test]
     fn catalog_is_shared_until_the_last_pane_leaves_the_root() {
         let gauge = Arc::new(QueueGauge::new());
         let (tx, _rx) = mpsc::channel();
         let mut service = CatalogService::new(CountingSender::new(tx, gauge));
         let root = PathBuf::from("shared-root");
         let catalog = catalog(Vec::new());
-        service.catalogs.insert(root.clone(), Arc::clone(&catalog));
-        // register_paneはensureで背景buildを起動しうるが、既存catalogがあれば再利用する。
-        service.pane_roots.insert(PaneId::new(1), root.clone());
-        service.pane_roots.insert(PaneId::new(2), root.clone());
+        let key = RootKey {
+            path: root.clone(),
+            identity: FileIdentity { volume: 2, file: 3 },
+        };
+        service.catalogs.insert(key.clone(), Arc::clone(&catalog));
+        service.pane_roots.insert(PaneId::new(1), key.clone());
+        service.pane_roots.insert(PaneId::new(2), key);
 
         service.remove_pane(PaneId::new(1));
-        assert!(service.get(&root).is_some());
+        assert!(service.get_for(PaneId::new(2), &root).is_some());
         assert!(!catalog.cancel.load(Ordering::Relaxed));
 
         service.remove_pane(PaneId::new(2));
-        assert!(service.get(&root).is_none());
+        assert!(service.catalogs.is_empty());
         assert!(catalog.cancel.load(Ordering::Relaxed));
     }
 
@@ -1488,10 +1587,14 @@ mod tests {
             std::fs::write(root.join("same.txt"), b"test").unwrap();
             let mut source = catalog(vec![file("same.txt")]);
             Arc::get_mut(&mut source).unwrap().root = Arc::from(root.as_path());
+            let key = RootKey {
+                identity: fyler_fsops::catalog::current_root_identity(&root).unwrap(),
+                path: root,
+            };
             service
                 .pane_roots
-                .insert(PaneId::new(n as u64 + 1), root.clone());
-            service.catalogs.insert(root, source.clone());
+                .insert(PaneId::new(n as u64 + 1), key.clone());
+            service.catalogs.insert(key, source.clone());
             sources.push(source);
         }
         let mut picker = ActivePicker {

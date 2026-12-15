@@ -1296,7 +1296,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             let mut git = GitRefresher::new(event_tx.clone());
             let mut catalogs = CatalogService::new(event_tx.clone());
             for (pane_id, pane) in &panes {
-                if pane.unavailable.is_none() { catalogs.register_pane(*pane_id, pane.root.clone()); }
+                if pane.unavailable.is_none() { catalogs.register_pane(*pane_id, pane.root.clone(),pane.save_controller.bound_root_identity()); }
             }
             let mut active_picker: Option<ActivePicker> = None;
             let mut picker_selection_pending = false;
@@ -2579,7 +2579,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     let root = session.root.clone();
                                     let include_hidden =
                                         session.save_controller.scan_options().show_hidden;
-                                    catalogs.ensure(&root);
+                                    catalogs.ensure_for(pane_id);
                                     picker_search.invalidate_pending();
                                     let other_roots=panes.iter()
                                         .filter(|(id,pane)|**id!=pane_id && pane.root!=root && available_for_navigation(pane))
@@ -4240,7 +4240,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                         picker_selection_pending = true;
                         let root = target.root.clone();
-                        let catalog = catalogs.get(&root);
+                        let catalog = catalogs.get_for(pane_id,&root);
                         let relative = target.path.to_string();
                         let expected_kind = target.kind;
                         let worker_events = event_tx.clone();
@@ -4299,7 +4299,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         if session.save_controller.scan_options().show_hidden!=include_hidden
                             || (owner!=pane_id && !available_for_navigation(session))
                             || active != owner
-                            || !catalogs.get(&target.root).is_some_and(|catalog|catalog.owns(&target.root))
+                            || !catalogs.get_for(pane_id,&target.root).is_some_and(|catalog|catalog.owns(&target.root))
                             || session.root != target.root.as_ref()
                             || session.crashed
                             || session.save_controller.is_offline()
@@ -4442,6 +4442,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                     }
                     AppEvent::CatalogChanged { root, error } => {
                         if let Some(error) = error
+                            && catalogs.current_source(active,&root)
                             && send_gui_message(
                                 &gui_event_tx,
                                 active,
@@ -4455,7 +4456,9 @@ pub(super) fn run() -> anyhow::Result<()> {
                         let Some(picker) = active_picker.as_ref() else {
                             continue;
                         };
-                        if picker.owner(&root).is_some() { picker.refresh(&catalogs,&picker_search); }
+                        if picker.owner(&root).is_some_and(|(owner,_)|catalogs.current_source(owner,&root)) {
+                            picker.refresh(&catalogs,&picker_search);
+                        }
                     }
                     AppEvent::Confirm(choice) => {
                         if pending_eject.as_ref().is_some_and(|(owner, _)| dialog_owner == Some(*owner))
@@ -6091,19 +6094,9 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 event => pending_events.push_back(event),
                             }
                         }
-                        let mut catalog_changes = HashMap::<PathBuf, BTreeSet<PathBuf>>::new();
-                        for (changed_id, paths) in &by_pane {
-                            if let Some(session) = panes.get(changed_id) {
-                                catalog_changes
-                                    .entry(session.root.clone())
-                                    .or_default()
-                                    .extend(paths.iter().cloned());
-                            }
-                        }
-                        for (root, paths) in catalog_changes {
-                            if catalogs.update(&root, &paths)
-                                && let Some(picker) = active_picker.as_ref()
-                                && picker.owner(&root).is_some()
+                        for source in catalogs.update_sources(&by_pane) {
+                            if let Some(picker)=active_picker.as_ref()
+                                && picker.owner(&source).is_some_and(|(owner,_)|catalogs.current_source(owner,&source))
                             {
                                 picker.refresh(&catalogs,&picker_search);
                             }
@@ -6205,9 +6198,9 @@ pub(super) fn run() -> anyhow::Result<()> {
                             continue;
                         };
                         let root = session.root.clone();
-                        catalogs.invalidate(&root);
+                        catalogs.invalidate(pane_id);
                         // 背景indexを冷めさせないよう、picker表示の有無に関わらず再起動する。
-                        catalogs.ensure(&root);
+                        catalogs.ensure_for(pane_id);
                         if let Some(picker)=active_picker.as_ref()
                             && picker.owner(&root).is_some(){
                             picker.refresh(&catalogs,&picker_search);
@@ -6268,7 +6261,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                         if updated {
                             if session.unavailable.take().is_some() {
-                                catalogs.register_pane(pane_id,session.root.clone());
+                                catalogs.register_pane(pane_id,session.root.clone(),session.save_controller.bound_root_identity());
                             }
                             session.computed_dir_sizes.clear();
                             if reconnected || moved_root.is_some() || session.watcher.is_none() || session.watch_degraded {
@@ -6284,7 +6277,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 session.git_branch = None;
                                 session.git_badges.clear();
                                 session.raw_git_statuses.clear();
-                                catalogs.change_root(pane_id, session.root.clone());
+                                catalogs.register_pane(pane_id, session.root.clone(),session.save_controller.bound_root_identity());
                                 if after_root_change(
                                     pane_id, &gui_event_tx, &mut session.save_controller,
                                     &mut git, &session.root, &session.computed_dir_sizes,
@@ -6713,7 +6706,11 @@ fn handle_pane_action(
             )?;
             git.request(new_session.id, new_session.root.clone());
             panes.insert(new_id, new_session);
-            catalogs.register_pane(new_id, panes[&new_id].root.clone());
+            catalogs.register_pane(
+                new_id,
+                panes[&new_id].root.clone(),
+                panes[&new_id].save_controller.bound_root_identity(),
+            );
             *layout = new_layout;
             workspaces::pinned_first(layout, panes);
             *last_active = if action == PaneAction::TabNew {
@@ -8526,7 +8523,11 @@ fn finish_session_root_change(
             )?;
         }
     }
-    catalogs.change_root(pane_id, session.root.clone());
+    catalogs.register_pane(
+        pane_id,
+        session.root.clone(),
+        session.save_controller.bound_root_identity(),
+    );
     if let Err(error) = super::config::record_recent_root(&session.root) {
         send_gui_message(
             gui_event_tx,
