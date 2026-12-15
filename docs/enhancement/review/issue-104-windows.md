@@ -2,6 +2,8 @@
 
 [ロードマップ](../ROADMAP.md)の Phase 3 / 4 向け。クロスコンパイル、ヘッドレスの Neovim、Windows 上の自動試験、実際のキー・表示・Shell 操作は別の証拠として扱う。試験が通っただけで [AT-01〜22](05-acceptance-test-gaps.md) が全て完了したとはしない。
 
+[AT-01〜22 の自動確認範囲・残件と Q05 計測コマンド](issue-104-matrix.md)
+
 ## 1. 破棄できる VM だけで自動試験を行う
 
 Windows 11 x64、一般ユーザーの新規プロファイル、変更のない checkout、MSVC の Rust stable と Visual Studio C++ / Windows SDK、PowerShell 7.4 以上、Neovim 0.12 系を用意する。Neovim は PATH または `FYLER_NVIM_EXE` に設定。GUI ビルドでは固定した GPUI のシェーダーを生成できること。インストール試験には Inno Setup 6 を使う。普段の PC や共有プロファイルでは実行しない。

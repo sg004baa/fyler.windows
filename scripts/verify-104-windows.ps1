@@ -106,8 +106,12 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'MSVC release build failed' }
     Note "fyler.exe SHA256 $((Get-FileHash -LiteralPath $exe).Hash)"
     foreach ($filter in 'launch::','launch_broker::','session::','explorer_registration::',
+        'dirty_checkpoint::','window_layout::','undo_journal::',
         'picker::','save_flow::filter','save_flow::tests::filter','save_host::recycle','preview::') {
         Test-Cargo -Suite @('-p','fyler-app','--bin','fyler',$filter)
+    }
+    foreach ($filter in 'compress::','extract::') {
+        Test-Cargo -Suite @('-p','fyler-fsops','--lib',$filter)
     }
     Test-Cargo -Suite @('-p','fyler-app','--test','preview_process')
     Test-Cargo -Suite @('-p','fyler-engine-nvim','--test','headless_rpc') -Ignored
@@ -115,6 +119,8 @@ try {
     if ($WithShell) {
         # Generated fixtures only. These tests use the real Recycle Bin of this VM.
         Test-Cargo -Suite @('-p','fyler-fsops','--test','recycle_purge_shell')
+        Test-Cargo -Suite @('-p','fyler-fsops','--test','recycle_restore_shell')
+        Test-Cargo -Suite @('-p','fyler-app','--bin','fyler','save_host::transport::')
         Test-Cargo -Suite @('-p','fyler-app','--test','save_host_process')
     } else { Note 'SKIPPED: Recycle Bin and Host process fixtures' }
     if ($WithInstaller) { Test-Installer } else { Note 'SKIPPED: D-08 installer' }
