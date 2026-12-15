@@ -19,11 +19,12 @@ if ($who.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
 $roaming = Join-Path $env:APPDATA fyler
 $local = Join-Path $env:LOCALAPPDATA fyler
 $app = Join-Path $env:LOCALAPPDATA 'Programs\fyler'
-foreach ($path in @($roaming,$local,$app,
-    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{93358674-85C3-456A-81DC-DB8BB2EE9A09}_is1',
+$uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{93358674-85C3-456A-81DC-DB8BB2EE9A09}_is1'
+$verbs = @(
     'HKCU:\Software\Classes\Directory\shell\fyler.open.93358674',
     'HKCU:\Software\Classes\Directory\Background\shell\fyler.open.93358674',
-    'HKCU:\Software\Classes\Drive\shell\fyler.open.93358674')) {
+    'HKCU:\Software\Classes\Drive\shell\fyler.open.93358674')
+foreach ($path in (@($roaming,$local,$app,$uninstall) + $verbs)) {
     if (Test-Path -LiteralPath $path) { throw "This profile is not clean: $path" }
 }
 if (Get-Process -Name fyler -ErrorAction SilentlyContinue) { throw 'An existing desktop is running.' }
@@ -57,9 +58,16 @@ function Test-Installer {
     $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
     $stage = (New-Item -ItemType Directory -Path (Join-Path $dir stage)).FullName
     Copy-Item -LiteralPath $exe,LICENSE-MIT,LICENSE-APACHE,README.md -Destination $stage
-    & $iscc "/O$dir" '/DAppVersion=0.0.0' "/DStageDir=$stage" 'installer\fyler.iss'
-    if ($LASTEXITCODE -ne 0) { throw 'Installer compile failed' }
-    $setup = Join-Path $dir 'fyler-v0.0.0-windows-x64-setup.exe'
+    # Distinct setup payloads: checking the marker and DisplayVersion catches
+    # a noop upgrade even though both packages use the same candidate binary.
+    $setups = @{}
+    foreach ($version in '0.0.0','0.0.1') {
+        [IO.File]::WriteAllText("$stage\fixture-version.txt",$version)
+        & $iscc "/O$dir" "/DAppVersion=$version" "/DStageDir=$stage" 'installer\fyler.iss'
+        if ($LASTEXITCODE -ne 0) { throw 'Installer compile failed' }
+        $setups[$version] = Join-Path $dir "fyler-v$version-windows-x64-setup.exe"
+        Note "Setup $version SHA256 $((Get-FileHash -LiteralPath $setups[$version]).Hash)"
+    }
     $files = @{}
     foreach ($file in @("$roaming\config.toml","$roaming\recent.toml",
             "$roaming\session.toml","$roaming\session.recovered.toml","$roaming\workspaces.toml",
@@ -70,19 +78,32 @@ function Test-Installer {
         try { $handle.Write([guid]::NewGuid().ToByteArray(),0,16) } finally { $handle.Dispose() }
         $files[$file] = (Get-FileHash -LiteralPath $file).Hash
     }
-    foreach ($program in @($setup,$setup,"$app\unins000.exe")) {
+    foreach ($version in '0.0.0','0.0.1','0.0.1','remove') {
+        $program = if ($version -eq 'remove') { "$app\unins000.exe" } else { $setups[$version] }
         $opts = @('/VERYSILENT','/NORESTART','/SUPPRESSMSGBOXES')
-        if ($program -eq $setup) { $opts += '/TASKS=!contextmenu' }
+        if ($version -ne 'remove') { $opts += '/TASKS=!contextmenu' }
         $run = Start-Process -FilePath $program -ArgumentList $opts -Wait -PassThru
         if ($run.ExitCode -ne 0) { throw "Installer failed: $program" }
+        if ($version -ne 'remove') {
+            $display = Get-ItemPropertyValue -LiteralPath $uninstall -Name DisplayVersion
+            if ($display -ne $version -or [IO.File]::ReadAllText("$app\fixture-version.txt") -ne $version) {
+                throw "Expected installation $version, found $display"
+            }
+            if ((Get-FileHash -LiteralPath "$app\fyler.exe").Hash -ne (Get-FileHash -LiteralPath $exe).Hash) {
+                throw 'Installed program differs from the recorded candidate'
+            }
+        }
+        foreach ($verb in $verbs) {
+            if (Test-Path -LiteralPath $verb) { throw "Unexpected Explorer registration: $verb" }
+        }
         foreach ($file in $files.Keys) {
             if ((Get-FileHash -LiteralPath $file).Hash -ne $files[$file]) { throw "Changed: $file" }
         }
         Note "$program : $($files.Count) fixture hashes preserved"
     }
     for ($i = 0; $i -lt 30 -and (Test-Path -LiteralPath $app); $i++) { Start-Sleep 1 }
-    if (Test-Path -LiteralPath $app) { throw 'Uninstall did not finish.' }
-    Note 'D-08 silent install/reinstall/uninstall passed. No Explorer registration or interactive uninstall tested.'
+    if ((Test-Path -LiteralPath $app) -or (Test-Path -LiteralPath $uninstall)) { throw 'Uninstall did not finish.' }
+    Note 'D-08 silent fixture install/upgrade/reinstall/uninstall passed. Explorer opt-in and interactive uninstall not tested.'
 }
 
 Push-Location $repo
