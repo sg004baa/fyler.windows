@@ -60,7 +60,7 @@ Windows の「インストールされているアプリ」からアンインス
 `?` で現在のキー設定を表示します。文字を入力して絞り込み、Esc で戻れます。キーマップの設定名は `tab_new`、`tab_next`、`tab_previous`、`tab_move_left`、`tab_move_right`、`tab_close` です。
 
 - `<leader>e` でブックマーク、ドライブ、最近開いた場所を検索し、Enter で移動します。Git 管理下ではブランチと作業ツリーの変更種別をバッファの外に表示します。
-- `<leader>w` または `:FylerMoveWindow` でタブを別ウィンドウへ移します。2 窓の一方を閉じると、編集内容を保ったままタブを合流します。
+- `<leader>w` または `:FylerMoveWindow` でタブを別ウィンドウへ移します。2 窓の一方を閉じると、編集内容を保ったままタブを合流します。合流後、構成を変えずに終了すると、セッション復元時は元の 2 窓に戻ります。2 窓のまま保存した名前付き構成も、開くときにタブを振り分けます。保存先モニターがなくなった場合はメイン画面に収めます。
 - フォルダー行で `:FylerTab open`（新しいタブ）、`background`（背面）、`window`（別窓）、`split`（上下）、`vsplit`（左右）。`:FylerTab ratio 60` で上または左を 60% に調整し、`:FylerTab goto 2` で 2 番目に移ります。
 - `:FylerTab name 名前` で名前を付け、`:FylerTab pin` で固定を切り替えます。`duplicate` は場所の複製、`reopen` は閉じたタブの復元、`only` / `right` は他のタブ / 右側のタブの整理です。
 - `:FylerWorkspace save 名前` で現在の構成を保存。`:FylerWorkspace` で一覧を絞り込み、Enter で固定以外を置換、Shift+Enter で追加、Ctrl+Enter で別ウィンドウに開きます。未保存の編集は名前付きの構成には含みません。置換できないときは元の編集を残します。

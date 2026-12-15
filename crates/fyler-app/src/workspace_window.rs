@@ -56,6 +56,8 @@ pub struct WorkspaceWindow {
 
 impl WorkspaceWindow {
     fn observe_focus(window: &mut Window, cx: &mut Context<Self>) {
+        cx.observe_window_bounds(window, |this, window, _| this.record_geometry(window))
+            .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.workspace.ime.interrupt();
@@ -503,7 +505,7 @@ impl WorkspaceWindow {
     }
 
     fn record_geometry(&self, window: &Window) {
-        let bounds = window.bounds();
+        let bounds = window.window_bounds().get_bounds();
         let Some(geometry) = WindowGeometry::new(
             bounds.size.width.into(),
             bounds.size.height.into(),
@@ -579,6 +581,52 @@ impl Render for WorkspaceWindow {
     }
 }
 
+fn restore_bounds(
+    initial: Option<StartupWindow>,
+    cx: &App,
+) -> (WindowBounds, Option<gpui::DisplayId>) {
+    use crate::window_layout::fit_axis;
+    let saved = initial.map(|w| w.geometry);
+    let anchor = initial.filter(|w| w.apply_position).and_then(|w| {
+        let (id, physical_width) =
+            fyler_fsops::display::intersecting_monitor(w.geometry.physical_outer_rect())?;
+        let display = cx
+            .displays()
+            .into_iter()
+            .find(|d| u64::from(d.id()) == id)?;
+        let scale = physical_width as f32 / display.bounds().size.width.as_f32();
+        (scale.is_finite() && scale > 0.).then_some((display, w.geometry.scale / scale))
+    });
+    let ratio = anchor.as_ref().map(|(_, factor)| *factor);
+    let display = anchor.map(|(d, _)| d).or_else(|| cx.primary_display());
+    let width = saved.map_or(INITIAL_WIDTH, |s| s.inner_width);
+    let height = saved.map_or(INITIAL_HEIGHT, |s| s.inner_height);
+    let bounds = if let Some(screen) = &display {
+        let work = screen.visible_bounds();
+        let (x, width) = fit_axis(
+            saved.map(|s| s.outer_x).zip(ratio),
+            width,
+            work.origin.x.as_f32(),
+            work.size.width.as_f32(),
+        );
+        let (y, height) = fit_axis(
+            saved.map(|s| s.outer_y).zip(ratio),
+            height,
+            work.origin.y.as_f32(),
+            work.size.height.as_f32(),
+        );
+        Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+    } else {
+        Bounds::centered(None, size(px(INITIAL_WIDTH), px(INITIAL_HEIGHT)), cx)
+    };
+    let bounds = if saved.is_some_and(|g| g.maximized) {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    };
+    (bounds, display.map(|d| d.id()))
+}
+
 /// Start the GPUI production workspace and bridge its GUI events without polling.
 pub(super) fn run(
     event_rx: mpsc::Receiver<GuiEvent>,
@@ -586,7 +634,7 @@ pub(super) fn run(
     gui_options: GuiOptions,
     event_dequeued: Arc<dyn Fn() + Send + Sync>,
     initial_window: Option<StartupWindow>,
-    window_geometry: Arc<Mutex<Option<WindowGeometry>>>,
+    windows: crate::session::WindowBook,
 ) -> anyhow::Result<()> {
     let (bridge_tx, bridge_rx) = async_channel::unbounded::<BridgeMessage>();
     let forwarding_tx = bridge_tx.clone();
@@ -610,27 +658,9 @@ pub(super) fn run(
     let startup_error_for_run = Arc::clone(&startup_error);
     let app = Application::with_platform(Rc::new(gpui_windows::WindowsPlatform::new(false)?));
     app.run(move |cx: &mut App| {
-        let initial_bounds = initial_window.map_or_else(
-            || Bounds::centered(None, size(px(INITIAL_WIDTH), px(INITIAL_HEIGHT)), cx),
-            |startup| {
-                let geometry = startup.geometry;
-                let restore_size = size(px(geometry.inner_width), px(geometry.inner_height));
-                let origin = if startup.apply_position {
-                    point(px(geometry.outer_x), px(geometry.outer_y))
-                } else {
-                    Bounds::centered(None, restore_size, cx).origin
-                };
-                Bounds::new(origin, restore_size)
-            },
-        );
-        let bounds = initial_window.map_or(WindowBounds::Windowed(initial_bounds), |startup| {
-            if startup.geometry.maximized {
-                WindowBounds::Maximized(initial_bounds)
-            } else {
-                WindowBounds::Windowed(initial_bounds)
-            }
-        });
+        let (bounds, display_id) = restore_bounds(initial_window, cx);
         let options = WindowOptions {
+            display_id,
             window_bounds: Some(bounds),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("fyler".into()),
@@ -640,7 +670,8 @@ pub(super) fn run(
         };
         let event_rx = bridge_rx.clone();
         let action_tx = action_tx.clone();
-        let window_geometry = Arc::clone(&window_geometry);
+        let window_geometry = windows.primary.clone();
+        let book = windows.clone();
         let startup_error_for_window = Arc::clone(&startup_error_for_run);
         let wake_tx = bridge_tx.clone();
         let opened = cx.open_window(options, move |window, cx| {
@@ -708,7 +739,7 @@ pub(super) fn run(
             let bridge_view = view.downgrade();
             window
                 .spawn(cx, async move |cx| {
-                    let mut desktop = desktop::Desktop::default();
+                    let mut desktop = desktop::Desktop::new(book);
                     while let Ok(message) = event_rx.recv().await {
                         let result = cx.update(|window, cx| {
                             bridge_view.update(cx, |this, view_cx| {

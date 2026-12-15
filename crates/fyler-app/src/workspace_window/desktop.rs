@@ -12,6 +12,7 @@ pub(super) struct Desktop {
     placement: Placement,
     other: Option<WindowHandle<WorkspaceWindow>>,
     dialog_secondary: bool,
+    book: crate::session::WindowBook,
 }
 
 fn native(
@@ -30,26 +31,35 @@ fn native(
 }
 
 impl Desktop {
+    pub fn new(book: crate::session::WindowBook) -> Self {
+        Self {
+            book,
+            ..Self::default()
+        }
+    }
     fn create(
         &mut self,
         main: &mut WorkspaceWindow,
         cx: &mut Context<WorkspaceWindow>,
+        startup: Option<StartupWindow>,
     ) -> anyhow::Result<()> {
+        let (bounds, display_id) = restore_bounds(startup, cx);
         let options = WindowOptions {
+            display_id,
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("fyler · Workspace 2".into()),
                 ..Default::default()
             }),
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(INITIAL_WIDTH), px(INITIAL_HEIGHT)),
-                cx,
-            ))),
+            window_bounds: Some(bounds),
             ..Default::default()
         };
         let actions = main.action_tx.clone();
         let tx = main.events.clone();
         let mut error = None;
+        let geometry = self.book.secondary.clone();
+        if let Ok(mut previous) = geometry.lock() {
+            *previous = startup.map(|w| w.geometry)
+        }
         let other = cx.open_window(options, |window, cx| {
             let target = native(window, tx.clone()).map_err(|e| error = Some(e)).ok();
             let view = cx.new(|cx: &mut Context<WorkspaceWindow>| {
@@ -61,7 +71,7 @@ impl Desktop {
                     events: tx,
                     paired: true,
                     action_tx: actions,
-                    window_geometry: Arc::new(Mutex::new(None)),
+                    window_geometry: geometry,
                     native_drop: target,
                     close_approved: false,
                     close_after_discard: false,
@@ -141,6 +151,7 @@ impl Desktop {
                 self.dialog_secondary = false;
             }
         }
+        self.book.project(self.placement.detached.clone(), false);
         main.paired = self.other.is_some();
         main.receive(
             GuiEvent::LayoutChanged {
@@ -182,7 +193,7 @@ impl Desktop {
             return;
         }
         if self.other.is_none()
-            && let Err(e) = self.create(main, cx)
+            && let Err(e) = self.create(main, cx, None)
         {
             self.placement = Default::default();
             main.receive(
@@ -213,14 +224,16 @@ impl Desktop {
             }
             BridgeMessage::Join => {
                 if !self.paired_modal(main, cx) {
+                    let previous = self.placement.detached.clone();
                     self.placement = Default::default();
                     self.project(main, window, cx);
+                    self.book.project(previous, true);
                     window.activate_window();
                 }
                 return;
             }
         };
-        if let GuiEvent::MoveGroup(ids) = event {
+        if let GuiEvent::MoveGroup(ids, startup) = event {
             if self.paired_modal(main, cx) {
                 return;
             }
@@ -244,7 +257,7 @@ impl Desktop {
                 }
             }
             if self.other.is_none()
-                && let Err(e) = self.create(main, cx)
+                && let Err(e) = self.create(main, cx, startup)
             {
                 self.placement.detached = before;
                 main.receive(

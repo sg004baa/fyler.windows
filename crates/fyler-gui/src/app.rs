@@ -245,7 +245,7 @@ pub enum GuiEvent {
         operation: String,
         modified: Vec<String>,
     },
-    MoveGroup(Vec<PaneId>),
+    MoveGroup(Vec<PaneId>, Option<StartupWindow>),
     ActivateWindow(PaneId),
     TabDetails {
         pane_id: PaneId,
@@ -1025,7 +1025,7 @@ impl FylerApp {
                     }
                 }
                 GuiEvent::ActivateWindow(_)
-                | GuiEvent::MoveGroup(_)
+                | GuiEvent::MoveGroup(..)
                 | GuiEvent::TabDetails { .. }
                 | GuiEvent::Workspaces { .. }
                 | GuiEvent::ReviewTabs { .. } => {}

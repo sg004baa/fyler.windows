@@ -201,6 +201,7 @@ mod tests {
         SessionState {
             layout: PaneLayout::leaf(id),
             active: id,
+            secondary: None,
             window: None,
             panes: BTreeMap::from([(
                 id,

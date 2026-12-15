@@ -72,8 +72,32 @@ impl Placement {
     }
 }
 
+/// Work in physical coordinates to recover the saved origin, then convert
+/// back to this monitor's current logical space. Keep the title bar reachable
+/// even if the taskbar, scale or available resolution changed.
+pub fn fit_axis(saved: Option<(f32, f32)>, size: f32, start: f32, extent: f32) -> (f32, f32) {
+    let size = size.clamp(1., extent.max(1.));
+    let margin = (extent - size).max(0.);
+    let preferred = saved
+        .map(|(origin, scale)| origin * scale)
+        .filter(|x| x.is_finite())
+        .unwrap_or(start + margin / 2.);
+    (preferred.clamp(start, start + margin), size)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restore_negative_origins_after_dpi_change_and_clamp_to_work_area() {
+        assert_eq!(
+            fit_axis(Some((-900., 1.5 / 1.25)), 600., -1536., 1536.),
+            (-1080., 600.)
+        );
+        assert_eq!(fit_axis(Some((-900., 1.5)), 2000., 0., 1200.), (0., 1200.));
+        assert_eq!(fit_axis(Some((800., 1.)), 600., 10., 1000.), (410., 600.));
+        assert_eq!(fit_axis(None, 400., 10., 1000.), (310., 400.));
+    }
+
     use super::*;
     use fyler_core::pane::SplitDirection;
     #[test]

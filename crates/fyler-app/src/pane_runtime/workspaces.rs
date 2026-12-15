@@ -254,6 +254,7 @@ impl Selected {
         SessionState {
             layout: PaneLayout::leaf(id),
             active: id,
+            secondary: None,
             window: None,
             panes: BTreeMap::from([(
                 id,
@@ -382,6 +383,7 @@ pub(super) fn run(
     closed: &mut VecDeque<SessionState>,
     approval: Option<Approval>,
     store: Option<&crate::dirty_checkpoint::Store>,
+    book: &session::WindowBook,
 ) -> Result<()> {
     ensure!(
         source == *active && panes.contains_key(&source),
@@ -527,8 +529,9 @@ pub(super) fn run(
             Some(with_catalog(&profile()?, false, |c| c.get(name))?)
         }
         _ => {
-            let state =
-                (verb == "save").then(|| capture_session(panes, layout.clone(), *active, None));
+            let state = (verb == "save").then(|| {
+                book.capture(capture_session(panes, layout.clone(), *active, None), false)
+            });
             with_catalog(&profile()?, true, |c| c.edit(verb, name, confirmed, state))?;
             return message("Workspace catalog updated");
         }
@@ -611,6 +614,7 @@ pub(super) fn run(
         source
     };
     let mut move_group = Vec::new();
+    let mut placement = None;
     if let Some(state) = incoming {
         let mut ids = BTreeMap::new();
         for (old, hint) in state.panes {
@@ -640,6 +644,11 @@ pub(super) fn run(
         let added = tabs(&translated(&state.layout, &ids), focus);
         if verb == "window" || window {
             move_group = added.iter().map(|t| t.active).collect();
+        } else if verb == "open"
+            && let Some(group) = state.secondary
+        {
+            placement = resolve_startup_window(group.geometry);
+            move_group = group.members.iter().map(|old| ids[old]).collect();
         }
         if let Some(item) = selected {
             item.check(&panes[&source], &ready[0])?;
@@ -717,7 +726,7 @@ pub(super) fn run(
         active: focus,
     })?;
     if !move_group.is_empty() {
-        send(GuiEvent::MoveGroup(move_group))?;
+        send(GuiEvent::MoveGroup(move_group, placement))?;
     }
     send(details(&panes[&focus], !background))
 }
@@ -804,6 +813,7 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
     )?;
     let mut panes = BTreeMap::from([(first, original)]);
     let mut layout = PaneLayout::leaf(first);
+    let windows = session::WindowBook::default();
     macro_rules! action {
         ($name:expr) => {
             action!($name, None)
@@ -831,6 +841,7 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
                 &mut closed,
                 $approval,
                 None,
+                &windows,
             )
         };
     }
@@ -869,6 +880,10 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
     action!("tab duplicate")?;
     assert_eq!(panes.len(), 2);
     let second = active;
+    windows.project(BTreeSet::from([second]), false);
+    *windows.secondary.lock().unwrap() = WindowGeometry::new(800., 600., 500., 50., false, 1.25);
+    action!("save Pair")?;
+    windows.project(BTreeSet::new(), false);
     let pinned = panes[&first].engine.clone();
     let changed = panes[&second].engine.clone();
     wait(&changed, false)?;
@@ -921,6 +936,29 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
     action!("tab close", Some(Approval::Discard(review)))?;
     assert_eq!(panes.len(), 2);
     assert!(Arc::ptr_eq(&pinned, &panes[&first].engine));
+    action!("open Pair")?;
+    assert_ne!(active, second);
+    assert!(_gui.try_iter().any(|event|matches!(event,GuiEvent::MoveGroup(ids,Some(startup)) if ids==[active] && startup.geometry.scale==1.25)));
+    for pane in panes.values() {
+        wait(&pane.engine, false)?
+    }
+    let imported = panes
+        .keys()
+        .find(|id| **id != first && **id != active)
+        .copied()
+        .unwrap();
+    if panes[&imported].tab.pinned {
+        let index = tabs(&layout, active)
+            .iter()
+            .position(|t| t.layout.contains(imported))
+            .unwrap()
+            + 1;
+        action!(&format!("tab goto {index}"))?;
+        action!("tab pin")?;
+    }
+    action!("open Layout")?;
+    assert_eq!(panes.len(), 2);
+    wait(&panes[&active].engine, false)?;
     let folder = root.join("nested");
     std::fs::create_dir(&folder)?;
     std::fs::write(folder.join("example.txt"), "nested")?;

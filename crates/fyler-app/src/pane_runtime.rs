@@ -840,6 +840,7 @@ fn capture_session(
         layout,
         active,
         panes,
+        secondary: None,
         window,
     }
 }
@@ -892,8 +893,22 @@ pub(super) fn run() -> anyhow::Result<()> {
                 None
             }
         };
-    let window_geometry = Arc::new(Mutex::new(initial_window));
-    let startup_window = resolve_startup_window(initial_window);
+    let book = session::WindowBook::default();
+    if let Ok(mut current) = book.primary.lock() {
+        *current = restored_session
+            .as_ref()
+            .and_then(|s| s.window)
+            .or(initial_window);
+    }
+    let window_geometry = book.primary.clone();
+    #[cfg(all(windows, target_env = "msvc"))]
+    let gui_book = book.clone();
+    let startup_window = resolve_startup_window(
+        restored_session
+            .as_ref()
+            .and_then(|s| s.window)
+            .or(initial_window),
+    );
     let mut feedback_endpoint = resolve_endpoint(
         config.feedback_url.as_deref(),
         option_env!("FYLER_FEEDBACK_URL"),
@@ -1228,6 +1243,16 @@ pub(super) fn run() -> anyhow::Result<()> {
         active: initial_active,
     })?;
 
+    if let Some(group) = restored_session
+        .as_ref()
+        .and_then(|state| state.secondary.as_ref())
+        && group.fits(&initial_layout)
+    {
+        gui_event_tx.send(GuiEvent::MoveGroup(
+            group.members.iter().copied().collect(),
+            resolve_startup_window(group.geometry),
+        ))?;
+    }
     let storage_events = app_event_tx.clone();
     let _volume_notifications = fyler_fsops::eject::VolumeNotifications::register(move || {
         let _ = storage_events.send(AppEvent::OfflineRetryTick {
@@ -1579,7 +1604,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             let _=send_gui_message(&gui_event_tx,pane_id,MessageKind::Warn,"Finish the current job or dialog before changing workspaces");
                             continue;
                         }
-                        if let Err(e)=workspaces::run(crate::config::config_dir,&command,confirmed,pane_id,&runtime,&nvim_exe,&bindings,config_sort,&shared_ids,&event_tx,&gui_event_tx,&mut panes,&mut layout,&mut active,&mut last_active,&mut next_pane_id,&mut git,&mut catalogs,&mut closed_tabs,approval,checkpoint_store.as_ref().ok()){
+                        if let Err(e)=workspaces::run(crate::config::config_dir,&command,confirmed,pane_id,&runtime,&nvim_exe,&bindings,config_sort,&shared_ids,&event_tx,&gui_event_tx,&mut panes,&mut layout,&mut active,&mut last_active,&mut next_pane_id,&mut git,&mut catalogs,&mut closed_tabs,approval,checkpoint_store.as_ref().ok(),&book){
                             if let Some(review)=e.downcast_ref::<workspaces::Review>() {
                                 tab_token=tab_token.wrapping_add(1);
                                 if gui_event_tx.send(review.dialog(tab_token)).is_err() {return;}
@@ -6411,7 +6436,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                         // A one-off Shell or command-line selection must not replace a saved workspace.
                         let result = if save_session && !explicit {
-                            session::save(&capture_session(&panes, layout, active, window))
+                            session::save(&book.capture(capture_session(&panes, layout, active, window),true))
                         } else {
                             Ok(())
                         };
@@ -6443,7 +6468,7 @@ pub(super) fn run() -> anyhow::Result<()> {
         gui_options,
         Arc::new(move || gui_dequeue_gauge.dequeue()),
         startup_window,
-        Arc::clone(&window_geometry),
+        gui_book,
     );
     #[cfg(not(all(windows, target_env = "msvc")))]
     let gui_result = fyler_gui::app::run(
@@ -9163,6 +9188,7 @@ mod tests {
                     scan_options: ScanOptions::default(),
                 },
             )]),
+            secondary: None,
             window: Some(window),
         };
         let loaded_session = Some(session);

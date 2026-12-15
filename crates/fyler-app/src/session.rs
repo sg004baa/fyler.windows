@@ -32,6 +32,64 @@ pub struct SessionState {
     pub active: PaneId,
     pub panes: BTreeMap<PaneId, SessionPane>,
     pub window: Option<WindowGeometry>,
+    pub secondary: Option<Secondary>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Secondary {
+    pub members: BTreeSet<PaneId>,
+    pub geometry: Option<WindowGeometry>,
+}
+
+impl Secondary {
+    pub fn fits(&self, layout: &PaneLayout) -> bool {
+        !self.members.is_empty()
+            && self.members.len() < layout.leaves().len()
+            && self.members.iter().all(|id| {
+                layout.contains(*id)
+                    && layout
+                        .visible(*id)
+                        .leaves()
+                        .iter()
+                        .all(|p| self.members.contains(p))
+            })
+            && self.geometry.is_none_or(|geometry| geometry.is_valid())
+    }
+}
+
+// No process IDs, HWNDs, live buffers or jobs are persisted. Suspended
+// membership is used only for normal exit directly after rejoining windows.
+type Geometry = std::sync::Arc<std::sync::Mutex<Option<WindowGeometry>>>;
+#[derive(Default, Clone)]
+pub struct WindowBook {
+    pub primary: Geometry,
+    pub secondary: Geometry,
+    members: std::sync::Arc<std::sync::Mutex<(BTreeSet<PaneId>, bool)>>,
+}
+impl WindowBook {
+    #[cfg(any(test, all(windows, target_env = "msvc")))]
+    pub fn project(&self, members: BTreeSet<PaneId>, suspended: bool) {
+        if let Ok(mut state) = self.members.lock() {
+            *state = (members, suspended)
+        }
+    }
+    pub fn capture(&self, mut state: SessionState, shutdown: bool) -> SessionState {
+        if let Ok(primary) = self.primary.lock() {
+            state.window = state.window.or(*primary)
+        }
+        if let Ok(membership) = self.members.lock()
+            && (shutdown || !membership.1)
+        {
+            let group = Secondary {
+                members: membership.0.clone(),
+                geometry: self.secondary.lock().ok().and_then(|g| *g),
+            };
+            if group.fits(&state.layout) {
+                state.secondary = Some(group)
+            }
+        }
+        state
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +232,24 @@ fn encode(state: &SessionState) -> anyhow::Result<toml::Table> {
     }
     if let Some(window) = state.window {
         table.insert("window".to_owned(), encode_window(window));
+    }
+    if let Some(group) = &state.secondary {
+        let mut second = toml::Table::new();
+        second.insert(
+            "members".to_owned(),
+            toml::Value::Array(
+                group
+                    .members
+                    .iter()
+                    .copied()
+                    .map(pane_id_value)
+                    .collect::<anyhow::Result<_>>()?,
+            ),
+        );
+        if let Some(geometry) = group.geometry {
+            second.insert("window".into(), encode_window(geometry));
+        }
+        table.insert("secondary".into(), toml::Value::Table(second));
     }
     let panes = state
         .panes
@@ -351,7 +427,30 @@ fn parse(source: &str) -> anyhow::Result<SessionState> {
         *retained.first().context("session contains no panes")?
     };
     let window = table.get("window").map(parse_window).transpose()?;
+    let secondary = table
+        .get("secondary")
+        .map(|value| -> anyhow::Result<Secondary> {
+            let data = value
+                .as_table()
+                .context("secondary window must be a table")?;
+            let ids = required(data, "members")?
+                .as_array()
+                .context("members must be a pane list")?;
+            let members = ids
+                .iter()
+                .map(parse_pane_id)
+                .collect::<anyhow::Result<BTreeSet<_>>>()?;
+            if members.len() != ids.len() {
+                bail!("duplicate secondary pane")
+            }
+            Ok(Secondary {
+                members,
+                geometry: data.get("window").map(parse_window).transpose()?,
+            })
+        })
+        .transpose()?;
     let state = SessionState {
+        secondary,
         layout,
         active,
         panes,
@@ -383,6 +482,13 @@ fn validate(state: &SessionState) -> anyhow::Result<()> {
     }
     if !leaf_set.contains(&state.active) {
         bail!("active pane is not present in layout");
+    }
+    if state
+        .secondary
+        .as_ref()
+        .is_some_and(|s| !s.fits(&state.layout))
+    {
+        bail!("secondary window must contain complete tabs and leave a primary tab")
     }
     if state.window.is_some_and(|window| !window.is_valid()) {
         bail!("session window geometry is invalid");
@@ -710,10 +816,32 @@ mod tests {
                 (b, pane(absolute_root("beta").to_str().unwrap())),
                 (c, pane(absolute_root("gamma").to_str().unwrap())),
             ]),
+            secondary: None,
             window: None,
         };
         let mut encoded = encode(&state).unwrap();
         assert_eq!(parse(&encoded.to_string()).unwrap(), state);
+        let book = WindowBook::default();
+        *book.secondary.lock().unwrap() = WindowGeometry::new(840., 660., -900., 50., true, 1.5);
+        book.project(BTreeSet::from([a, b]), false);
+        let paired = book.capture(state.clone(), false);
+        assert_eq!(
+            paired.secondary.as_ref().unwrap().members,
+            BTreeSet::from([a, b])
+        );
+        assert_eq!(
+            parse(&encode(&paired).unwrap().to_string()).unwrap(),
+            paired
+        );
+        book.project(BTreeSet::from([a, b]), true);
+        assert_eq!(book.capture(state.clone(), false), state);
+        assert_eq!(book.capture(state.clone(), true), paired);
+        for members in [vec![a], vec![a, b, c], vec![PaneId::new(99)], vec![]] {
+            let mut invalid = paired.clone();
+            invalid.secondary.as_mut().unwrap().members = members.into_iter().collect();
+            assert!(validate(&invalid).is_err());
+            assert!(parse(&encode(&invalid).unwrap().to_string()).is_err());
+        }
         let partial = retain_available_layout(&state.layout, &BTreeSet::from([a, c])).unwrap();
         assert_eq!(partial.sibling_leaf(c), Some(a));
         encoded.remove("tabs");
@@ -746,6 +874,7 @@ mod tests {
                 (two, pane("//server/share/長い path")),
                 (three, pane(absolute_root("three").to_str().unwrap())),
             ]),
+            secondary: None,
             window: WindowGeometry::new(1280.0, 720.0, 30.0, 40.0, true, 1.25),
         };
         let encoded = encode(&state).unwrap().to_string();
@@ -814,6 +943,7 @@ root = "{root}"
                 .copied()
                 .map(|id| (id, pane(absolute_root(&id.to_string()).to_str().unwrap())))
                 .collect(),
+            secondary: None,
             window: None,
         };
         let parsed = parse(&encode(&state).unwrap().to_string()).unwrap();
@@ -840,6 +970,7 @@ root = "{root}"
                     .copied()
                     .map(|id| (id, pane(absolute_root(&id.to_string()).to_str().unwrap())))
                     .collect(),
+                secondary: None,
                 window: None,
             };
             assert_eq!(parse(&encode(&state).unwrap().to_string()).unwrap(), state);
@@ -853,6 +984,7 @@ root = "{root}"
             layout: PaneLayout::Leaf(id),
             active: id,
             panes: BTreeMap::from([(id, pane(absolute_root("clean").to_str().unwrap()))]),
+            secondary: None,
             window: None,
         };
         let table = encode(&state).unwrap();
@@ -901,6 +1033,7 @@ root = "{root}"
             layout: PaneLayout::Leaf(id),
             active: id,
             panes: BTreeMap::from([(id, pane(root.to_str().unwrap()))]),
+            secondary: None,
             window: None,
         };
         save_to(directory.path(), &state).unwrap();

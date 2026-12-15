@@ -196,7 +196,7 @@ pub(super) fn open(
             active: target,
         })?;
         if !detached.is_empty() {
-            gui.send(GuiEvent::MoveGroup(detached))?;
+            gui.send(GuiEvent::MoveGroup(detached, None))?;
         }
     }
     gui.send(GuiEvent::ActivateWindow(*active))?;
@@ -328,7 +328,7 @@ fn forwarding_reuses_clean_location_but_does_not_disturb_live_edits() -> anyhow:
     assert_ne!(active, clean);
     assert!(
         _gui.try_iter()
-            .any(|e| matches!(e,GuiEvent::MoveGroup(ids) if ids == [active]))
+            .any(|e| matches!(e,GuiEvent::MoveGroup(ids,_) if ids == [active]))
     );
     assert!(!panes[&clean].save_controller.scan_options().show_hidden);
     assert!(panes[&active].save_controller.scan_options().show_hidden);

@@ -13,7 +13,14 @@ use fyler_core::window::PhysicalRect;
 /// `true`を返したら、呼び出し側は保存位置を使わずサイズ・maximizedだけを
 /// 復元すること(DESIGN.md「オフスクリーンガード」)。
 pub fn is_offscreen(rect: PhysicalRect) -> bool {
+    intersecting_monitor(rect).is_none()
+}
+
+/// Current-process identifier (never persisted) and monitor width in device
+/// pixels. GPUI's pinned Windows backend uses the HMONITOR value as DisplayId.
+pub fn intersecting_monitor(rect: PhysicalRect) -> Option<(u64, i32)> {
     use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
 
     let win_rect = RECT {
@@ -23,7 +30,18 @@ pub fn is_offscreen(rect: PhysicalRect) -> bool {
         bottom: rect.y.saturating_add(rect.height),
     };
     let monitor = unsafe { MonitorFromRect(&raw const win_rect, MONITOR_DEFAULTTONULL) };
-    monitor.is_invalid()
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+        return None;
+    }
+    let width = info.rcMonitor.right.checked_sub(info.rcMonitor.left)?;
+    (width > 0).then_some((monitor.0 as u64, width))
 }
 
 // 実際のモニタ配置を伴う検証(複数モニタ・DPI混在)はWindows実機側の責務。
