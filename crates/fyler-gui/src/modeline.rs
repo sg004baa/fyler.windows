@@ -65,7 +65,7 @@ pub fn draw(
 }
 
 /// ステータスライン各項目が参照する、1フレーム分の表示値。
-struct StatusContext {
+pub struct StatusContext {
     mode: String,
     branch: Option<String>,
     path: String,
@@ -77,7 +77,25 @@ struct StatusContext {
 }
 
 impl StatusContext {
-    fn new(
+    /// Render a configured cluster without reading the filesystem on the UI thread.
+    pub fn cluster(&self, items: &[StatusItem]) -> String {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                StatusItem::Mode => Some(self.mode.clone()),
+                StatusItem::Branch => self.branch.clone(),
+                StatusItem::Path => Some(self.path.clone()),
+                StatusItem::Line => Some(format!("ln {}", self.line)),
+                StatusItem::Column => Some(format!("col {}", self.column)),
+                StatusItem::Percent => Some(format!("{}%", self.percent)),
+                StatusItem::Size => self.size.clone(),
+                StatusItem::Modified => self.modified.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    pub fn new(
         snapshot: &EditorSnapshot,
         root: &Path,
         branch: Option<&str>,
@@ -232,7 +250,27 @@ fn cursor_size_and_modified(
 
 #[cfg(test)]
 mod tests {
-    use super::health_label;
+    use super::{StatusContext, StatusItem, health_label};
+
+    #[test]
+    fn cluster_preserves_configured_order_and_omits_unavailable_items() {
+        let context = StatusContext {
+            mode: "NORMAL".into(),
+            branch: None,
+            path: "repo".into(),
+            line: 5,
+            column: 2,
+            percent: 40,
+            size: Some("2 B".into()),
+            modified: None,
+        };
+        use StatusItem::*;
+        assert_eq!(
+            context.cluster(&[Column, Branch, Line, Modified, Mode, Size]),
+            "col 2 · ln 5 · NORMAL · 2 B"
+        );
+        assert_eq!(context.cluster(&[]), "");
+    }
 
     #[test]
     fn pane_health_prefers_crash_then_offline_then_unreadable() {

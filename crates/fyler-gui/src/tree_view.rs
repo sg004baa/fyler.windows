@@ -237,9 +237,9 @@ pub fn draw(
                 );
                 (galley, color)
             });
-            let badge = badge_for_line(&line.text, git_badges);
+            let badge = GitBadge::for_line(&line.text, git_badges);
             let badge_galley = painter.layout_no_wrap(
-                badge.map(badge_character).unwrap_or(" ").to_owned(),
+                badge.map(GitBadge::character).unwrap_or(" ").to_owned(),
                 font_id.clone(),
                 badge_color(ui.visuals(), badge),
             );
@@ -773,13 +773,6 @@ fn translucent_selection_fill() -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(theme::BLUE.r(), theme::BLUE.g(), theme::BLUE.b(), 72)
 }
 
-fn badge_for_line(raw: &str, git_badges: &HashMap<EntryId, GitBadge>) -> Option<GitBadge> {
-    let PrefixParse::WithId { id, .. } = fyler_core::grammar::split_id_prefix(raw) else {
-        return None;
-    };
-    git_badges.get(&id).copied()
-}
-
 fn file_info_for_line<'a>(
     raw: &str,
     file_infos: &'a HashMap<EntryId, FileInfo>,
@@ -841,17 +834,6 @@ fn layout_metadata_cluster(
         incomplete_x,
         modified_x,
         size_x,
-    }
-}
-
-fn badge_character(badge: GitBadge) -> &'static str {
-    match badge {
-        GitBadge::Modified => "M",
-        GitBadge::Added => "A",
-        GitBadge::Deleted => "D",
-        GitBadge::Renamed => "R",
-        GitBadge::Untracked => "?",
-        GitBadge::Conflicted => "!",
     }
 }
 
@@ -1064,12 +1046,12 @@ mod tests {
 
     #[test]
     fn git_badge_characters_match_decoration_contract() {
-        assert_eq!(badge_character(GitBadge::Modified), "M");
-        assert_eq!(badge_character(GitBadge::Added), "A");
-        assert_eq!(badge_character(GitBadge::Deleted), "D");
-        assert_eq!(badge_character(GitBadge::Renamed), "R");
-        assert_eq!(badge_character(GitBadge::Untracked), "?");
-        assert_eq!(badge_character(GitBadge::Conflicted), "!");
+        assert_eq!(GitBadge::character(GitBadge::Modified), "M");
+        assert_eq!(GitBadge::character(GitBadge::Added), "A");
+        assert_eq!(GitBadge::character(GitBadge::Deleted), "D");
+        assert_eq!(GitBadge::character(GitBadge::Renamed), "R");
+        assert_eq!(GitBadge::character(GitBadge::Untracked), "?");
+        assert_eq!(GitBadge::character(GitBadge::Conflicted), "!");
     }
 
     #[test]
@@ -1118,11 +1100,11 @@ mod tests {
         let badges = HashMap::from([(EntryId(7), GitBadge::Modified)]);
 
         assert_eq!(
-            badge_for_line("/007 src/main.rs", &badges),
+            GitBadge::for_line("/007 src/main.rs", &badges),
             Some(GitBadge::Modified)
         );
-        assert_eq!(badge_for_line("new.txt", &badges), None);
-        assert_eq!(badge_for_line("/0", &badges), None);
+        assert_eq!(GitBadge::for_line("new.txt", &badges), None);
+        assert_eq!(GitBadge::for_line("/0", &badges), None);
     }
 
     #[test]

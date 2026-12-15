@@ -15,9 +15,10 @@ use fyler_gui::{
 use gpui::{AnyElement, Context, Keystroke, div, prelude::*, px, rgb};
 
 enum Dialog {
-    Workspaces {
+    Choices {
         pane_id: PaneId,
-        names: Vec<String>,
+        locations: bool,
+        items: Vec<(String, String)>,
         query: String,
         selected: usize,
     },
@@ -124,6 +125,16 @@ impl Dialogs {
 
     pub fn ask_close(&mut self, active: PaneId, can_save: bool) {
         self.dialog = Some(Dialog::CloseUnsaved { active, can_save });
+    }
+
+    pub fn show_locations(&mut self, pane_id: PaneId, items: Vec<(String, String)>) {
+        self.dialog = Some(Dialog::Choices {
+            pane_id,
+            locations: true,
+            items,
+            query: String::new(),
+            selected: 0,
+        });
     }
 
     pub fn show_help(&mut self, entries: Vec<fyler_core::keymap::HelpEntry>) {
@@ -375,9 +386,10 @@ impl Dialogs {
                 ))
             }
             GuiEvent::Workspaces { pane_id, names } => {
-                self.dialog = Some(Dialog::Workspaces {
+                self.dialog = Some(Dialog::Choices {
                     pane_id,
-                    names,
+                    locations: false,
+                    items: names.into_iter().map(|name| (name.clone(), name)).collect(),
                     query: String::new(),
                     selected: 0,
                 });
@@ -472,7 +484,7 @@ impl Dialogs {
         if key == "escape" {
             match self.dialog.as_ref()? {
                 Dialog::CloseUnsaved { .. }
-                | Dialog::Workspaces { .. }
+                | Dialog::Choices { .. }
                 | Dialog::Help { .. }
                 | Dialog::Report { .. }
                 | Dialog::Validation(_) => {
@@ -559,14 +571,17 @@ impl Dialogs {
                     None
                 }
             }
-            Dialog::Workspaces {
+            Dialog::Choices {
                 pane_id,
-                names,
+                locations,
+                items,
                 query,
                 selected,
             } => {
                 let needle = query.to_lowercase();
-                let mut hits = names.iter().filter(|n| n.to_lowercase().contains(&needle));
+                let mut hits = items
+                    .iter()
+                    .filter(|(n, _)| n.to_lowercase().contains(&needle));
                 match key {
                     "up" => *selected = selected.saturating_sub(1),
                     "down" => *selected = (*selected + 1).min(hits.count().saturating_sub(1)),
@@ -578,7 +593,12 @@ impl Dialogs {
                         } else {
                             "open"
                         };
-                        return Some(workspace_action(*pane_id, verb, hits.nth(*selected)?));
+                        return Some(choice_action(
+                            *pane_id,
+                            *locations,
+                            verb,
+                            &hits.nth(*selected)?.1,
+                        ));
                     }
                     _ => {
                         if edit_text(query, stroke) {
@@ -691,6 +711,7 @@ impl Dialogs {
             GuiAction::Editor {
                 event:
                     fyler_core::EditorEvent::SaveAndCloseRequested
+                    | fyler_core::EditorEvent::ChangeDirectory { .. }
                     | fyler_core::EditorEvent::Workspace { .. },
                 ..
             } => {
@@ -994,23 +1015,33 @@ impl Dialogs {
                         cx,
                     ))
                 }
-                Dialog::Workspaces {
+                Dialog::Choices {
                     pane_id,
-                    names,
+                    locations,
+                    items,
                     query,
                     selected,
                 } => {
                     let needle = query.to_lowercase();
                     let mut view = panel
-                        .child(div().text_xl().child("Workspaces"))
+                        .child(div().text_xl().child(if *locations {
+                            "Bookmarks · drives · recent"
+                        } else {
+                            "Workspaces"
+                        }))
                         .child(format!("Search: {query}"))
-                        .child(
+                        .when(*locations, |view| {
+                            view.child("Enter opens in this pane · Esc returns to the editor")
+                        })
+                        .when(!*locations, |view| {
+                            view.child(
                             "Enter replaces unpinned tabs · Shift adds · Ctrl opens another window",
                         )
-                        .child("Save with :FylerWorkspace save NAME · Esc cancels");
-                    for (i, name) in names
+                        .child("Save with :FylerWorkspace save NAME · Esc cancels")
+                        });
+                    for (i, (name, target)) in items
                         .iter()
-                        .filter(|n| n.to_lowercase().contains(&needle))
+                        .filter(|(n, _)| n.to_lowercase().contains(&needle))
                         .enumerate()
                         .skip(selected.saturating_sub(6))
                         .take(12)
@@ -1018,7 +1049,7 @@ impl Dialogs {
                         let label = format!("{} {}", if i == *selected { "›" } else { " " }, name);
                         view = view.child(action_button(
                             &label,
-                            workspace_action(*pane_id, "open", name),
+                            choice_action(*pane_id, *locations, "open", target),
                             false,
                             cx,
                         ));
@@ -1289,7 +1320,15 @@ fn render_line(line: &Line) -> gpui::Div {
     div().py_1().text_color(rgb(color)).child(line.text.clone())
 }
 
-fn workspace_action(pane_id: PaneId, verb: &str, name: &str) -> GuiAction {
+fn choice_action(pane_id: PaneId, locations: bool, verb: &str, name: &str) -> GuiAction {
+    if locations {
+        return GuiAction::Editor {
+            pane_id,
+            event: fyler_core::EditorEvent::ChangeDirectory {
+                query: Some(name.to_owned()),
+            },
+        };
+    }
     GuiAction::Editor {
         pane_id,
         event: fyler_core::EditorEvent::Workspace {

@@ -171,13 +171,19 @@ pub fn with_catalog<T>(
         .truncate(false)
         .open(dir.join("workspaces.lock"))?;
     lock.try_lock().context("Workspace list is busy; retry")?;
-    let file = dir.join("workspaces.toml");
-    let mut catalog = Catalog::load(&file)?;
-    let result = run(&mut catalog)?;
-    if write {
-        catalog.save(&file)?;
-    }
-    Ok(result)
+    let result = (|| {
+        let file = dir.join("workspaces.toml");
+        let mut catalog = Catalog::load(&file)?;
+        let result = run(&mut catalog)?;
+        if write {
+            catalog.save(&file)?;
+        }
+        Ok(result)
+    })();
+    // Closing alone may leave flock held by a concurrent fork until exec.
+    // Release on validation / write errors too, without retrying real contention.
+    lock.unlock().context("Unlocking workspace list")?;
+    result
 }
 
 #[cfg(test)]
@@ -210,6 +216,20 @@ mod tests {
             )]),
         }
     }
+    #[test]
+    fn catalog_releases_after_an_error_but_refuses_a_second_writer() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        assert!(
+            with_catalog(dir, true, |_| -> Result<()> {
+                assert!(with_catalog(dir, true, |_| Ok(())).is_err());
+                bail!("simulated validation failure")
+            })
+            .is_err()
+        );
+        with_catalog(dir, true, |_| Ok(()))
+    }
+
     #[test]
     fn explicit_catalog_updates_preserve_order_and_refuse_silent_overwrites() -> Result<()> {
         let tmp = tempfile::tempdir()?;

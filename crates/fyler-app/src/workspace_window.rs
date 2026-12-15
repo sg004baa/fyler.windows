@@ -202,6 +202,14 @@ impl WorkspaceWindow {
                     cx.notify();
                     return;
                 }
+                EditorEvent::ToggleDockFocus
+                    if !self.has_modal() && self.workspace.active() == Some(*pane_id) =>
+                {
+                    self.dialogs
+                        .show_locations(*pane_id, self.workspace.locations());
+                    cx.notify();
+                    return;
+                }
                 EditorEvent::ShowHelp if !self.has_modal() => {
                     self.dialogs.show_help(self.workspace.help_entries());
                     cx.notify();

@@ -2,15 +2,16 @@
 mod shell_ui;
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
 };
 
 use fyler_core::{
-    EditorCommand, EditorEngine, EditorEvent, PaneId, PaneLayout,
+    EditorCommand, EditorEngine, EditorEvent, EntryId, PaneId, PaneLayout,
     editor::{EditorSnapshot, Key, KeyInput, Modifiers},
+    gitstatus::GitBadge,
     pane::SplitDirection,
     shell_menu::ShellSelection,
 };
@@ -51,6 +52,8 @@ struct Pane {
     offline: bool,
     unreadable: usize,
     branch: Option<String>,
+    badges: HashMap<EntryId, GitBadge>,
+    infos: HashMap<EntryId, fyler_core::fileinfo::FileInfo>,
     grid_size: Rc<Cell<Option<(u16, u16)>>>,
 }
 
@@ -147,6 +150,8 @@ impl Workspace {
                         offline: false,
                         unreadable: 0,
                         branch: None,
+                        badges: HashMap::new(),
+                        infos: HashMap::new(),
                         grid_size: Rc::default(),
                     },
                 );
@@ -201,11 +206,31 @@ impl Workspace {
                 }
             }
             GuiEvent::ReloadOptions(options) => self.options = *options,
+            GuiEvent::FileInfos { pane_id, infos } => {
+                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    pane.infos = infos;
+                }
+            }
+            GuiEvent::GitBadges {
+                pane_id,
+                branch,
+                badges,
+            } => {
+                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    pane.branch = branch;
+                    pane.badges = badges;
+                }
+            }
             GuiEvent::RootChanged { pane_id, root } => {
                 if self.ime.owns(pane_id) {
                     self.ime.interrupt();
                 }
                 if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    if pane.root != root {
+                        pane.branch = None;
+                        pane.badges.clear();
+                        pane.infos.clear();
+                    }
                     pane.root = root;
                     self.drag = None;
                     self.shell_ui.close();
@@ -290,6 +315,29 @@ impl Workspace {
 
     pub(super) fn close_context(&mut self) {
         self.shell_ui.close();
+    }
+
+    pub(super) fn locations(&self) -> Vec<(String, String)> {
+        let mut entries = Vec::new();
+        let mut add = |label: &str, path: &std::path::Path| {
+            // Do not replace invalid UTF-16 with a different, actionable path.
+            if let Some(target) = path.to_str() {
+                let entry = (format!("{label} · {target}"), target.to_owned());
+                if !entries.contains(&entry) {
+                    entries.push(entry);
+                }
+            }
+        };
+        for (label, path) in &self.options.bookmarks {
+            add(label, path);
+        }
+        for path in &self.options.drives {
+            add("Drive", path);
+        }
+        for path in &self.options.recent_roots {
+            add("Recent", path);
+        }
+        entries
     }
 
     pub(super) fn help_entries(&self) -> Vec<fyler_core::keymap::HelpEntry> {
@@ -555,20 +603,37 @@ impl Workspace {
         let snapshot = pane.engine.snapshot();
         let root = pane.root.display();
         let active = self.active == Some(id);
-        let status = pane
-            .command
-            .clone()
-            .or_else(|| pane.message.clone())
-            .unwrap_or_else(|| {
-                format!(
-                    "{:?} · {}",
-                    snapshot.mode,
-                    if snapshot.dirty { "Modified" } else { "Ready" }
-                )
-            });
+        let empty = HashMap::new();
+        let status = fyler_gui::modeline::StatusContext::new(
+            &snapshot,
+            &pane.root,
+            pane.branch.as_deref(),
+            if snapshot.dirty || pane.offline {
+                &empty
+            } else {
+                &pane.infos
+            },
+        );
+        let left = pane.command.clone().unwrap_or_else(|| {
+            let mut text = status.cluster(&self.options.statusline_left);
+            if snapshot.dirty {
+                text.insert_str(0, "Modified · ");
+            }
+            if let Some(message) = &pane.message {
+                text = format!("{message} · {text}");
+            }
+            text
+        });
+        let right = status.cluster(&self.options.statusline_right);
         let bounds_map = Rc::clone(&self.bounds);
         let last_size = Rc::clone(&pane.grid_size);
         let engine = Arc::clone(&pane.engine);
+        // The decoration column never enters the editable buffer or the IME range.
+        let gutter = if pane.branch.is_some() || !pane.badges.is_empty() {
+            2. * CELL_WIDTH
+        } else {
+            0.
+        };
         let painted = grid.as_ref().and_then(|grid| {
             if grid.changedtick != Some(snapshot.changedtick)
                 || grid.wrapped_rows.iter().any(|&wrapped| wrapped)
@@ -599,7 +664,8 @@ impl Workspace {
                 } else {
                     bounds_map.borrow_mut().remove(&id);
                 }
-                let columns = ((bounds.size.width / px(CELL_WIDTH)) as u16).clamp(12, 512);
+                let columns =
+                    (((bounds.size.width - px(gutter)) / px(CELL_WIDTH)) as u16).clamp(12, 512);
                 let rows = ((bounds.size.height / px(ROW_HEIGHT)) as u16).clamp(4, 256);
                 if last_size.get() != Some((columns, rows))
                     && engine
@@ -625,7 +691,9 @@ impl Workspace {
             let input = cx.entity();
             div()
                 .absolute()
-                .left(px(col as f32 * CELL_WIDTH + if command { 8. } else { 0. }))
+                .left(px(
+                    col as f32 * CELL_WIDTH + if command { 8. } else { gutter }
+                ))
                 .top(px(row as f32 * ROW_HEIGHT + if command { 4. } else { 0. }))
                 .when(self.ime.owns(id), |layer| {
                     layer
@@ -840,11 +908,36 @@ impl Workspace {
                                     runs.push((fg, bg, cell.text.to_string()));
                                 }
                             }
-                            rendered.push(div().h(px(ROW_HEIGHT)).flex_none().flex().children(
-                                runs.into_iter().map(|(fg, bg, text)| {
-                                    div().bg(rgb(bg)).text_color(rgb(fg)).child(text)
-                                }),
-                            ));
+                            let badge = painted
+                                .filter(|&(_, _, count)| !snapshot.dirty && y < count)
+                                .and_then(|(_, first, _)| snapshot.lines.get(first + y))
+                                .and_then(|line| GitBadge::for_line(&line.text, &pane.badges));
+                            let color = match badge {
+                                Some(GitBadge::Modified | GitBadge::Renamed) => 0xf2ce75,
+                                Some(GitBadge::Added) => 0x85e0a3,
+                                Some(GitBadge::Deleted | GitBadge::Conflicted) => 0xff7878,
+                                _ => 0x95adbd,
+                            };
+                            rendered.push(
+                                div()
+                                    .h(px(ROW_HEIGHT))
+                                    .flex_none()
+                                    .flex()
+                                    .when(gutter > 0., |r| {
+                                        r.child(
+                                            div()
+                                                .flex_none()
+                                                .w(px(gutter))
+                                                .text_color(rgb(color))
+                                                .child(
+                                                    badge.map(GitBadge::character).unwrap_or(" "),
+                                                ),
+                                        )
+                                    })
+                                    .children(runs.into_iter().map(|(fg, bg, text)| {
+                                        div().bg(rgb(bg)).text_color(rgb(fg)).child(text)
+                                    })),
+                            );
                         }
                         rendered
                     }))
@@ -858,7 +951,10 @@ impl Workspace {
                     .font_family("Consolas")
                     .text_size(px(15.))
                     .bg(rgb(0x1b2b38))
-                    .child(status)
+                    .flex()
+                    .justify_between()
+                    .child(div().min_w_0().truncate().child(left))
+                    .when(!command, |d| d.child(div().pl_2().flex_none().child(right)))
                     .children(caret),
             )
             .into_any_element()
@@ -895,6 +991,10 @@ fn editor_key(stroke: &gpui::Keystroke) -> Option<EditorCommand> {
         "end" => Key::End,
         "pageup" => Key::PageUp,
         "pagedown" => Key::PageDown,
+        key if key.starts_with('f') && key.len() > 1 => {
+            let n = key[1..].parse::<u8>().ok()?;
+            Key::F((1..=24).contains(&n).then_some(n)?)
+        }
         key => {
             let text = stroke
                 .key_char

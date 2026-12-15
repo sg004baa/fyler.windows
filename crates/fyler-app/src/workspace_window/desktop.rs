@@ -289,6 +289,7 @@ impl Desktop {
             | GuiEvent::ReloadOptions(_)
             | GuiEvent::RootChanged { .. }
             | GuiEvent::GitBadges { .. }
+            | GuiEvent::FileInfos { .. }
             | GuiEvent::HistoryState { .. }
             | GuiEvent::PaneHealth { .. }
             | GuiEvent::NativeDropFinished { .. }
