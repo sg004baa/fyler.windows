@@ -1,4 +1,4 @@
-//! Shared read-only popup and panel; one worker request and one decoded image.
+//! Shared read-only popup and panel; one worker request and at most three page textures.
 use super::WorkspaceWindow;
 use crate::preview::{Lease, Target};
 use fyler_fsops::preview::{Document, Header};
@@ -9,7 +9,17 @@ use gpui::{
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+struct Page {
+    index: u32,
+    image: Arc<RenderImage>,
+    width: u32,
+    height: u32,
+}
 enum Content {
+    Pdf {
+        pages: u32,
+        strip: Vec<Page>,
+    },
     Text {
         label: String,
         lines: Vec<String>,
@@ -18,13 +28,30 @@ enum Content {
         image: Arc<RenderImage>,
         width: u32,
         height: u32,
-        pages: u32,
     },
     Unavailable,
 }
 impl Content {
     fn from_doc(doc: Document) -> Option<Self> {
+        doc.validate().ok()?;
         match doc.header {
+            Header::Pdf { page, pages, sizes } => {
+                let mut bytes = doc.data.as_slice();
+                let mut strip = Vec::with_capacity(sizes.len());
+                for (i, (width, height)) in sizes.into_iter().enumerate() {
+                    let (raw, rest) = bytes.split_at((width * height * 4) as usize);
+                    bytes = rest;
+                    let frame =
+                        image::Frame::new(image::RgbaImage::from_raw(width, height, raw.to_vec())?);
+                    strip.push(Page {
+                        index: page.saturating_sub(1) + i as u32,
+                        image: Arc::new(RenderImage::new([frame])),
+                        width,
+                        height,
+                    });
+                }
+                Some(Self::Pdf { pages, strip })
+            }
             Header::Text { encoding, partial } => {
                 let body = String::from_utf8(doc.data).ok()?;
                 let lines: Vec<_> = body
@@ -40,18 +67,13 @@ impl Content {
                     lines,
                 })
             }
-            Header::Bitmap {
-                width,
-                height,
-                pages,
-            } => {
+            Header::Bitmap { width, height } => {
                 let frame = image::Frame::new(image::RgbaImage::from_raw(width, height, doc.data)?);
                 let image = Arc::new(RenderImage::new([frame]));
                 Some(Self::Bitmap {
                     image,
                     width,
                     height,
-                    pages,
                 })
             }
         }
@@ -71,14 +93,57 @@ pub(super) struct View {
     zoom: i8,
     pub width: i8,
     reload: bool,
-    waiting: bool,
+    displayed: Option<u64>,
+    jump: String,
+    anchor: bool,
     scroll: ScrollHandle,
 }
 impl View {
     fn clear(&mut self, window: &mut Window) {
-        if let Some(Content::Bitmap { image, .. }) = self.content.take() {
-            let _ = window.drop_image(image);
+        self.displayed = None;
+        match self.content.take() {
+            Some(Content::Bitmap { image, .. }) => {
+                let _ = window.drop_image(image);
+            }
+            Some(Content::Pdf { strip, .. }) => {
+                for page in strip {
+                    let _ = window.drop_image(page.image);
+                }
+            }
+            _ => (),
         }
+    }
+
+    fn dimensions(&self) -> (f32, f32, f32) {
+        let bounds = self.scroll.bounds().size;
+        let viewport: f32 = bounds.height.into();
+        let measured: f32 = bounds.width.into();
+        let base = if measured > 1. {
+            measured
+        } else if self.popup {
+            740.
+        } else {
+            320. + f32::from(self.width) * 32.
+        };
+        let width = (base - 4.).max(1.) * 1.25_f32.powi(i32::from(self.zoom));
+        (width, (width * 1.414 + 10.).max(viewport + 1.), viewport)
+    }
+    fn sync_page(&mut self) -> bool {
+        let Some(Content::Pdf { pages, .. }) = &self.content else {
+            return false;
+        };
+        let mut pos = self.scroll.offset();
+        let (_, slot, viewport) = self.dimensions();
+        if std::mem::take(&mut self.anchor) {
+            pos.y = px(-(self.page as f32) * slot);
+            self.scroll.set_offset(pos);
+        }
+        let next = crate::preview::visible_page(pos.y.into(), viewport, slot, *pages);
+        if next == self.page {
+            return false;
+        }
+        self.page = next;
+        true
     }
     pub fn key(&mut self, stroke: &Keystroke) -> bool {
         if !self.focused {
@@ -86,9 +151,41 @@ impl View {
         }
         let mut pos = self.scroll.offset();
         let pages = match &self.content {
-            Some(Content::Bitmap { pages, .. }) => *pages,
+            Some(Content::Pdf { pages, .. }) => *pages,
             _ => 0,
         };
+        if pages > 0 {
+            match stroke.key.as_str() {
+                "enter" if !self.jump.is_empty() => {
+                    if let Some(page) = crate::preview::jump(&self.jump, pages) {
+                        self.page = page;
+                        self.anchor = true;
+                        self.reload = true;
+                    }
+                    self.jump.clear();
+                    return true;
+                }
+                "backspace" => {
+                    self.jump.pop();
+                    return true;
+                }
+                "escape" if !self.jump.is_empty() => {
+                    self.jump.clear();
+                    return true;
+                }
+                key if key.len() == 1
+                    && key.as_bytes()[0].is_ascii_digit()
+                    && (key != "0" || !self.jump.is_empty()) =>
+                {
+                    if self.jump.len() < 10 {
+                        self.jump.push_str(key);
+                    }
+                    return true;
+                }
+                "+" | "=" | "-" | "0" | "[" | "]" => self.anchor = true,
+                _ => self.jump.clear(),
+            }
+        }
         match stroke.key.as_str() {
             "escape" | "q" => {
                 self.popup = false;
@@ -114,11 +211,13 @@ impl View {
             "pagedown" | "n" if self.page + 1 < pages => {
                 self.page += 1;
                 self.reload = true;
+                self.anchor = true;
                 pos = Default::default();
             }
-            "pageup" | "p" if self.page > 0 => {
+            "pageup" | "p" if pages > 0 && self.page > 0 => {
                 self.page -= 1;
                 self.reload = true;
+                self.anchor = true;
                 pos = Default::default();
             }
             _ => {}
@@ -141,15 +240,37 @@ impl View {
             .overflow_scroll()
             .track_scroll(&self.scroll);
         match &self.content {
+            Some(Content::Pdf { pages, strip }) => {
+                title.push_str(&format!(" · PDF {}/{}", self.page + 1, pages));
+                if !self.jump.is_empty() {
+                    title.push_str(&format!(" · Go to {} ↵", self.jump));
+                }
+                let (width, slot, _) = self.dimensions();
+                body = body
+                    .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .w(px(width))
+                            .h(px(slot * *pages as f32))
+                            .children(strip.iter().map(|page| {
+                                let h = width * page.height as f32 / page.width as f32;
+                                let scale = ((slot - 8.) / h).min(1.);
+                                img(page.image.clone())
+                                    .absolute()
+                                    .left(px(width * (1. - scale) / 2.))
+                                    .top(px(slot * page.index as f32))
+                                    .w(px(width * scale))
+                                    .h(px(h * scale))
+                            })),
+                    );
+            }
             Some(Content::Bitmap {
                 image,
                 width,
                 height,
-                pages,
             }) => {
-                if *pages > 0 {
-                    title.push_str(&format!(" · PDF {}/{}", self.page + 1, pages));
-                }
                 let factor = 1.25_f32.powi(i32::from(self.zoom));
                 let w = (if self.popup {
                     740.
@@ -228,7 +349,7 @@ impl View {
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(0xa6bbce))
-                    .child("hjkl pan · +/- zoom · r rotate · n/p PDF · [ ] width"),
+                    .child("hjkl pan · +/- zoom · r rotate · PDF n/p or # Enter"),
             );
         if self.popup {
             div()
@@ -273,10 +394,19 @@ impl WorkspaceWindow {
             view.zoom = 0;
             view.rotation = 0;
             view.page = 0;
+            view.anchor = false;
+            view.jump.clear();
             view.scroll.set_offset(Default::default());
         }
-        if view.lease.change(current, std::mem::take(&mut view.reload)) {
-            view.clear(window);
+        let same_target = view.lease.target == current && current.is_some();
+        let moved = same_target && view.sync_page();
+        let reload = std::mem::take(&mut view.reload);
+        if view.lease.change(current, reload || moved) {
+            // Neighbour pages stay visible while the next bounded strip
+            // arrives, but never beyond the originating three-second lease.
+            if !same_target || !matches!(view.content, Some(Content::Pdf { .. })) {
+                view.clear(window);
+            }
             if let Some(Target {
                 pane,
                 revision,
@@ -323,7 +453,6 @@ impl WorkspaceWindow {
         }
         let Some(path) = path else {
             view.clear(window);
-            view.waiting = false;
             view.content = Some(Content::Unavailable);
             cx.notify();
             return;
@@ -346,9 +475,9 @@ impl WorkspaceWindow {
                             return false;
                         }
                         this.preview.clear(window);
-                        this.preview.waiting = false;
                         let result = doc.and_then(Content::from_doc);
                         let ok = result.is_some();
+                        this.preview.displayed = ok.then_some(request);
                         this.preview.content = Some(result.unwrap_or(Content::Unavailable));
                         cx.notify();
                         ok
@@ -373,7 +502,6 @@ impl WorkspaceWindow {
                             {
                                 lease.change(lease.target.clone(), true);
                                 let next = lease.serial;
-                                this.preview.waiting = true;
                                 this.send(GuiAction::ResolvePreview {
                                     pane_id: pane,
                                     request: next,
@@ -388,9 +516,8 @@ impl WorkspaceWindow {
                         .await;
                     let _ = cx.update(|window, cx| {
                         weak.update(cx, |this, cx| {
-                            if this.preview.lease.current(request.wrapping_add(1))
-                                && this.preview.waiting
-                            {
+                            if this.preview.displayed == Some(request) {
+                                this.preview.anchor = true;
                                 this.preview.clear(window);
                                 cx.notify();
                             }

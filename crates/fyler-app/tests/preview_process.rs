@@ -2,8 +2,12 @@
 use std::{fs, path::Path, process::Command};
 
 fn preview(path: &Path) -> std::io::Result<std::process::Output> {
+    preview_page(path, "0")
+}
+
+fn preview_page(path: &Path, page: &str) -> std::io::Result<std::process::Output> {
     Command::new(env!("CARGO_BIN_EXE_fyler"))
-        .args(["--internal-shell-dialog", "preview", "0", "0"])
+        .args(["--internal-shell-dialog", "preview", page, "0"])
         .arg(path)
         .output()
 }
@@ -59,11 +63,13 @@ fn generated_pdf_page_is_rendered_by_windows_data_pdf() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("blank.pdf");
     let mut data = String::from("%PDF-1.4\n");
-    let mut xref = String::from("xref\n0 4\n0000000000 65535 f \n");
+    let mut xref = String::from("xref\n0 6\n0000000000 65535 f \n");
     for (index, object) in [
         "/Type /Catalog /Pages 2 0 R",
-        "/Type /Pages /Kids [3 0 R] /Count 1",
+        "/Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3",
         "/Type /Page /Parent 2 0 R /MediaBox [0 0 240 300] /Resources << >>",
+        "/Type /Page /Parent 2 0 R /MediaBox [0 0 300 240] /Resources << >>",
+        "/Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << >>",
     ]
     .iter()
     .enumerate()
@@ -74,24 +80,36 @@ fn generated_pdf_page_is_rendered_by_windows_data_pdf() -> anyhow::Result<()> {
     let offset = data.len();
     writeln!(
         data,
-        "{xref}trailer\n<< /Root 1 0 R /Size 4 >>\nstartxref\n{offset}\n%%EOF"
+        "{xref}trailer\n<< /Root 1 0 R /Size 6 >>\nstartxref\n{offset}\n%%EOF"
     )?;
     fs::write(&path, data)?;
-    let out = preview(&path)?;
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let split = out.stdout.iter().position(|b| *b == b'\n').unwrap();
-    let doc = fyler_fsops::preview::Document {
-        header: serde_json::from_slice(&out.stdout[..split])?,
-        data: out.stdout[split + 1..].to_owned(),
-    };
-    doc.validate()?;
-    assert!(matches!(
-        doc.header,
-        fyler_fsops::preview::Header::Bitmap { pages: 1, .. }
-    ));
+    for (page, expected) in [(0, 2), (1, 3), (2, 2)] {
+        let out = preview_page(&path, &page.to_string())?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let split = out.stdout.iter().position(|b| *b == b'\n').unwrap();
+        let doc = fyler_fsops::preview::Document {
+            header: serde_json::from_slice(&out.stdout[..split])?,
+            data: out.stdout[split + 1..].to_owned(),
+        };
+        doc.validate()?;
+        let fyler_fsops::preview::Header::Pdf {
+            page: index,
+            pages: 3,
+            sizes,
+        } = doc.header
+        else {
+            anyhow::bail!("Not a page strip")
+        };
+        assert_eq!(index, page);
+        assert_eq!(sizes.len(), expected);
+        if page == 1 {
+            assert!(sizes[0].0 < sizes[0].1 && sizes[1].0 > sizes[1].1 && sizes[2].0 == sizes[2].1);
+        }
+    }
+    assert!(!preview_page(&path, "3")?.status.success());
     Ok(())
 }

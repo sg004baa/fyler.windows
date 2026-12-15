@@ -52,9 +52,38 @@ impl Drop for Lease {
         self.cancel.store(true, Ordering::Release);
     }
 }
+// The viewport is virtual: these coordinates describe all page slots,
+// while the renderer owns at most three actual page textures.
+pub fn visible_page(offset: f32, viewport: f32, slot: f32, pages: u32) -> u32 {
+    if !offset.is_finite() || !slot.is_finite() || slot <= 0.0 || pages == 0 {
+        return 0;
+    }
+    (((-offset + viewport.clamp(0., slot) / 2.) / slot).floor() as u32).min(pages - 1)
+}
+pub fn jump(text: &str, pages: u32) -> Option<u32> {
+    text.parse::<u32>()
+        .ok()?
+        .checked_sub(1)
+        .filter(|p| *p < pages)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn continuous_pdf_selects_the_visible_page_and_checks_one_based_jumps() {
+        assert_eq!(visible_page(0., 300., 500., 50), 0);
+        assert_eq!(visible_page(-349., 300., 500., 50), 0);
+        assert_eq!(visible_page(-350., 300., 500., 50), 1);
+        assert_eq!(visible_page(-1500., 300., 500., 50), 3);
+        assert_eq!(visible_page(-9999., 300., 500., 4), 3);
+        assert_eq!(jump("1", 4), Some(0));
+        assert_eq!(jump("4", 4), Some(3));
+        for invalid in ["0", "5", "", "12345678901234"] {
+            assert_eq!(jump(invalid, 4), None);
+        }
+    }
+
     #[test]
     fn switching_back_or_refreshing_access_does_not_revive_a_stale_result() {
         let target = Target {

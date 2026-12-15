@@ -12,23 +12,59 @@ use std::{
 const TEXT: usize = 48 * 1024;
 const MEDIA: usize = 16 * 1024 * 1024;
 const EDGE: u32 = 1280;
+// Three uncompressed page surfaces still fit in a single response envelope.
+fn pdf_edge(page: u32, focus: u32, pages: u32) -> u32 {
+    if pages == 1 {
+        EDGE
+    } else if page == focus {
+        1024
+    } else {
+        512
+    }
+}
 pub const MAX_RESPONSE: usize = (EDGE * EDGE * 4) as usize + 512 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub enum Header {
-    Text { encoding: String, partial: bool },
-    Bitmap { width: u32, height: u32, pages: u32 },
+    Text {
+        encoding: String,
+        partial: bool,
+    },
+    Bitmap {
+        width: u32,
+        height: u32,
+    },
+    Pdf {
+        page: u32,
+        pages: u32,
+        sizes: Vec<(u32, u32)>,
+    },
 }
 
 pub struct Document {
     pub header: Header,
-    /// UTF-8, or exactly width * height BGRA pixels. Never compressed data.
+    /// UTF-8, or exactly width * height BGRA pixels per surface. Never compressed data.
     pub data: Vec<u8>,
 }
 
 impl Document {
     pub fn validate(&self) -> Result<()> {
         match self.header {
+            Header::Pdf {
+                page,
+                pages,
+                ref sizes,
+            } => {
+                let range = page_range(page, pages)?;
+                ensure!(sizes.len() == range.len());
+                let mut expected = 0;
+                for (i, &(w, h)) in range.zip(sizes) {
+                    let edge = pdf_edge(i, page, pages);
+                    ensure!((1..=edge).contains(&w) && (1..=edge).contains(&h));
+                    expected += (w * h * 4) as usize;
+                }
+                ensure!(self.data.len() == expected && expected < MAX_RESPONSE);
+            }
             Header::Text { .. } => {
                 ensure!(self.data.len() <= TEXT * 4);
                 std::str::from_utf8(&self.data)?;
@@ -195,10 +231,9 @@ pub fn read(path: &Path, page: u32, rotation: u8) -> Result<Document> {
         ensure!(!partial);
         if ext == "pdf" {
             ensure!(bytes.starts_with(b"%PDF-"));
-            let (bitmap, pages) = pdf(&bytes, page)?;
-            raster(&bitmap, pages, 0)?
+            pdf(&bytes, page)?
         } else {
-            raster(&bytes, 0, rotation)?
+            raster(&bytes, rotation)?
         }
     } else {
         text(&bytes, partial)?
@@ -275,7 +310,7 @@ fn text(bytes: &[u8], partial: bool) -> Result<Document> {
     })
 }
 
-fn raster(bytes: &[u8], pages: u32, rotation: u8) -> Result<Document> {
+fn raster(bytes: &[u8], rotation: u8) -> Result<Document> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16384);
@@ -300,22 +335,23 @@ fn raster(bytes: &[u8], pages: u32, rotation: u8) -> Result<Document> {
         pixel.swap(0, 2);
     }
     Ok(Document {
-        header: Header::Bitmap {
-            width,
-            height,
-            pages,
-        },
+        header: Header::Bitmap { width, height },
         data,
     })
 }
 
+fn page_range(index: u32, pages: u32) -> Result<std::ops::Range<u32>> {
+    ensure!(index < pages, "Page outside document");
+    Ok(index.saturating_sub(1)..index.saturating_add(2).min(pages))
+}
+
 #[cfg(not(windows))]
-fn pdf(_: &[u8], _: u32) -> Result<(Vec<u8>, u32)> {
+fn pdf(_: &[u8], _: u32) -> Result<Document> {
     anyhow::bail!("requires Windows.Data.Pdf")
 }
 
 #[cfg(windows)]
-fn pdf(bytes: &[u8], index: u32) -> Result<(Vec<u8>, u32)> {
+fn pdf(bytes: &[u8], index: u32) -> Result<Document> {
     use windows::{
         Data::Pdf::{PdfDocument, PdfPageRenderOptions},
         Storage::Streams::{
@@ -340,29 +376,53 @@ fn pdf(bytes: &[u8], index: u32) -> Result<(Vec<u8>, u32)> {
     let doc = PdfDocument::LoadFromStreamAsync(&input)?.join()?;
     let pages = doc.PageCount()?;
     ensure!(!doc.IsPasswordProtected()? && index < pages);
-    let page = doc.GetPage(index)?;
-    let size = page.Size()?;
-    ensure!(
-        size.Width.is_finite() && size.Height.is_finite() && size.Width > 0. && size.Height > 0.
-    );
-    let scale = EDGE as f32 / size.Width.max(size.Height);
-    let opts = PdfPageRenderOptions::new()?;
-    opts.SetDestinationWidth(((size.Width * scale) as u32).clamp(1, EDGE))?;
-    opts.SetDestinationHeight(((size.Height * scale) as u32).clamp(1, EDGE))?;
-    let output = InMemoryRandomAccessStream::new()?;
-    page.RenderWithOptionsToStreamAsync(&output, &opts)?
-        .join()?;
-    page.Close()?;
-    let len = u32::try_from(output.Size()?)?;
-    ensure!(len > 0 && len <= MEDIA as u32);
-    output.Seek(0)?;
-    let buffer = output
-        .ReadAsync(&Buffer::Create(len)?, len, InputStreamOptions::None)?
-        .join()?;
-    ensure!(buffer.Length()? == len);
-    let mut data = vec![0u8; len as usize];
-    DataReader::FromBuffer(&buffer)?.ReadBytes(&mut data)?;
-    Ok((data, pages))
+    let mut sizes = Vec::with_capacity(3);
+    let mut pixels = Vec::new();
+    // Load the file once and decode only the requested page and its
+    // immediate neighbours. One identity and access recheck covers all.
+    for i in page_range(index, pages)? {
+        let page = doc.GetPage(i)?;
+        let size = page.Size()?;
+        ensure!(
+            size.Width.is_finite()
+                && size.Height.is_finite()
+                && size.Width > 0.
+                && size.Height > 0.
+        );
+        let edge = pdf_edge(i, index, pages);
+        let scale = edge as f32 / size.Width.max(size.Height);
+        let opts = PdfPageRenderOptions::new()?;
+        opts.SetDestinationWidth(((size.Width * scale) as u32).clamp(1, edge))?;
+        opts.SetDestinationHeight(((size.Height * scale) as u32).clamp(1, edge))?;
+        let output = InMemoryRandomAccessStream::new()?;
+        page.RenderWithOptionsToStreamAsync(&output, &opts)?
+            .join()?;
+        page.Close()?;
+        let len = u32::try_from(output.Size()?)?;
+        ensure!(len > 0 && len <= MEDIA as u32);
+        output.Seek(0)?;
+        let buffer = output
+            .ReadAsync(&Buffer::Create(len)?, len, InputStreamOptions::None)?
+            .join()?;
+        ensure!(buffer.Length()? == len);
+        let mut data = vec![0u8; len as usize];
+        DataReader::FromBuffer(&buffer)?.ReadBytes(&mut data)?;
+        let surface = raster(&data, 0)?;
+        let Header::Bitmap { width, height, .. } = surface.header else {
+            anyhow::bail!("Invalid page")
+        };
+        ensure!(width <= edge && height <= edge);
+        sizes.push((width, height));
+        pixels.extend_from_slice(&surface.data);
+    }
+    Ok(Document {
+        header: Header::Pdf {
+            page: index,
+            pages,
+            sizes,
+        },
+        data: pixels,
+    })
 }
 
 #[cfg(test)]
@@ -386,6 +446,33 @@ mod tests {
     }
 
     #[test]
+    fn pdf_strip_is_bounded_and_rejects_partial_or_extra_pages() -> Result<()> {
+        assert_eq!(page_range(0, 1)?, 0..1);
+        assert_eq!(pdf_edge(0, 0, 1), EDGE);
+        let bytes: usize = (0..3).map(|i| 4 * pdf_edge(i, 1, 3).pow(2) as usize).sum();
+        assert!(bytes + 256 < MAX_RESPONSE);
+        assert_eq!(page_range(0, 5000)?, 0..2);
+        assert_eq!(page_range(4500, 5000)?, 4499..4502);
+        assert_eq!(page_range(4999, 5000)?, 4998..5000);
+        assert_eq!(page_range(u32::MAX - 1, u32::MAX)?, u32::MAX - 2..u32::MAX);
+        assert!(page_range(4, 4).is_err());
+        let make = |sizes| Document {
+            header: Header::Pdf {
+                page: 1,
+                pages: 8,
+                sizes,
+            },
+            data: vec![0; 12],
+        };
+        make(vec![(1, 1); 3]).validate()?;
+        assert!(make(vec![(1, 1); 2]).validate().is_err());
+        assert!(make(vec![(1, 1); 4]).validate().is_err());
+        assert!(make(vec![(u32::MAX, 1); 3]).validate().is_err());
+        assert!(make(vec![(2, 1); 3]).validate().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn rejected_input_never_reaches_a_viewer() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("no.exe");
@@ -401,7 +488,6 @@ mod tests {
             header: Header::Bitmap {
                 width: u32::MAX,
                 height: 1024,
-                pages: 1,
             },
             data: vec![],
         };
@@ -420,7 +506,6 @@ mod tests {
             Header::Bitmap {
                 width: 4,
                 height: 8,
-                pages: 0
             }
         );
         assert_eq!(&doc.data[..4], &[3, 2, 1, 255]);
