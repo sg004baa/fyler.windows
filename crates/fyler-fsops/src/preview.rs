@@ -95,7 +95,7 @@ fn check_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open_checked(path: &Path) -> Result<fs::File> {
+pub(crate) fn open_checked(path: &Path) -> Result<fs::File> {
     check_path(path)?;
     let physical = crate::long_path::to_fs(path);
     ensure!(fs::symlink_metadata(&physical)?.is_file());

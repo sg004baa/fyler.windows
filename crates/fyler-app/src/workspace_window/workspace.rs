@@ -68,6 +68,7 @@ pub(super) struct Workspace {
     font: GridFont,
     bounds: Rc<RefCell<BTreeMap<PaneId, PaintedPane>>>,
     shell_ui: shell_ui::ShellUi,
+    icons: RefCell<crate::shell_icons::Cache<Arc<gpui::RenderImage>>>,
     drag: Option<RowDrag>,
 }
 
@@ -135,6 +136,7 @@ impl Workspace {
             options,
             bounds: Rc::default(),
             shell_ui: shell_ui::ShellUi::default(),
+            icons: Default::default(),
             drag: None,
         }
     }
@@ -228,6 +230,19 @@ impl Workspace {
                     .borrow_mut()
                     .select(options.font_path.as_deref(), cx.text_system());
                 self.options = *options;
+            }
+            GuiEvent::ShellIcon { key, rgba } => {
+                self.icons.borrow_mut().receive(
+                    &key,
+                    || {
+                        let edge = fyler_core::shell_menu::SHELL_ICON_EDGE as u32;
+                        let pixels = crate::shell_icons::bgra(rgba?)?;
+                        let frame =
+                            image::Frame::new(image::RgbaImage::from_raw(edge, edge, pixels)?);
+                        Some(Arc::new(gpui::RenderImage::new([frame])))
+                    },
+                    std::time::Instant::now(),
+                );
             }
             GuiEvent::FileInfos { pane_id, infos } => {
                 if let Some(pane) = self.panes.get_mut(&pane_id) {
@@ -428,11 +443,20 @@ impl Workspace {
             .is_some_and(|pane| pane.engine.snapshot().changedtick == drag.changedtick)
     }
 
+    pub(super) fn icon_requests(&self) -> Vec<fyler_core::shell_menu::ShellIcon> {
+        self.icons.borrow_mut().requests()
+    }
+
     pub(super) fn render(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> AnyElement {
+        self.icons
+            .borrow_mut()
+            .begin_frame(std::time::Instant::now(), |image| {
+                let _ = window.drop_image(image);
+            });
         let body = self
             .layout
             .as_ref()
@@ -655,11 +679,13 @@ impl Workspace {
         let last_size = Rc::clone(&pane.grid_size);
         let engine = Arc::clone(&pane.engine);
         // The decoration column never enters the editable buffer or the IME range.
-        let gutter = if pane.branch.is_some() || !pane.badges.is_empty() {
+        const ICON_WIDTH: f32 = 22.;
+        let git_width = if pane.branch.is_some() || !pane.badges.is_empty() {
             2. * cell_width
         } else {
             0.
         };
+        let gutter = git_width + ICON_WIDTH;
         let painted = grid.as_ref().and_then(|grid| {
             if grid.changedtick != Some(snapshot.changedtick)
                 || grid.wrapped_rows.iter().any(|&wrapped| wrapped)
@@ -938,10 +964,68 @@ impl Workspace {
                                     runs.push((fg, bg, cell.text.to_string(), 1));
                                 }
                             }
-                            let badge = painted
-                                .filter(|&(_, _, count)| !snapshot.dirty && y < count)
-                                .and_then(|(_, first, _)| snapshot.lines.get(first + y))
+                            let index = painted
+                                .filter(|&(_, _, count)| {
+                                    !snapshot.dirty && !pane.offline && y < count
+                                })
+                                .map(|(_, first, _)| first + y);
+                            let badge = index
+                                .and_then(|i| snapshot.lines.get(i))
                                 .and_then(|line| GitBadge::for_line(&line.text, &pane.badges));
+                            let decoration = index.and_then(|i| {
+                                crate::shell_icons::key(
+                                    id,
+                                    snapshot.changedtick,
+                                    snapshot.lines.get(i)?,
+                                    snapshot.lines.get(i + 1),
+                                    &pane.infos,
+                                )
+                            });
+                            let icon = div()
+                                .w(px(ICON_WIDTH))
+                                .h(px(ROW_HEIGHT))
+                                .relative()
+                                .flex_none()
+                                .flex()
+                                .justify_center()
+                                .items_center()
+                                .when_some(decoration, |slot, (key, cloud)| {
+                                    let folder = matches!(
+                                        key,
+                                        fyler_core::shell_menu::ShellIcon::Folder { .. }
+                                    );
+                                    let native = self
+                                        .icons
+                                        .borrow_mut()
+                                        .lookup(key, std::time::Instant::now());
+                                    let slot = if let Some(image) = native {
+                                        slot.child(gpui::img(image).size(px(16.)))
+                                    } else {
+                                        slot.child(
+                                            div()
+                                                .w(px(if folder { 14. } else { 10. }))
+                                                .h(px(if folder { 10. } else { 13. }))
+                                                .border_1()
+                                                .border_color(rgb(if folder {
+                                                    0xd8bc7a
+                                                } else {
+                                                    0x8da5b8
+                                                }))
+                                                .rounded_sm(),
+                                        )
+                                    };
+                                    slot.when(cloud, |slot| {
+                                        slot.child(
+                                            div()
+                                                .absolute()
+                                                .right_0()
+                                                .bottom_0()
+                                                .size(px(6.))
+                                                .rounded_full()
+                                                .bg(rgb(0x6dc9ff)),
+                                        )
+                                    })
+                                });
                             let color = match badge {
                                 Some(GitBadge::Modified | GitBadge::Renamed) => 0xf2ce75,
                                 Some(GitBadge::Added) => 0x85e0a3,
@@ -953,11 +1037,12 @@ impl Workspace {
                                     .h(px(ROW_HEIGHT))
                                     .flex_none()
                                     .flex()
-                                    .when(gutter > 0., |r| {
+                                    .child(icon)
+                                    .when(git_width > 0., |r| {
                                         r.child(
                                             div()
                                                 .flex_none()
-                                                .w(px(gutter))
+                                                .w(px(git_width))
                                                 .text_color(rgb(color))
                                                 .child(
                                                     badge.map(GitBadge::character).unwrap_or(" "),

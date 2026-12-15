@@ -302,6 +302,7 @@ impl Desktop {
             | GuiEvent::ReloadOptions(_)
             | GuiEvent::RootChanged { .. }
             | GuiEvent::GitBadges { .. }
+            | GuiEvent::ShellIcon { .. }
             | GuiEvent::FileInfos { .. }
             | GuiEvent::HistoryState { .. }
             | GuiEvent::PaneHealth { .. }

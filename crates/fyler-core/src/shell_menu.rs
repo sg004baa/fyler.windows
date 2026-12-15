@@ -15,6 +15,9 @@ pub enum ShellIcon {
     FileType(String),
     Individual {
         pane: u64,
+        /// Do not reuse a late response after the buffer was reconciled.
+        #[serde(default)]
+        changedtick: Option<u64>,
         entry: crate::id::EntryId,
         extension: String,
     },

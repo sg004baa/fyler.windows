@@ -1,4 +1,5 @@
 //! Rasterizes a Windows type icon without opening a filesystem entry.
+//! Optional local EXE/ICO overrides require the same safe read as Preview.
 
 use fyler_core::shell_menu::ShellIcon;
 use std::path::Path;
@@ -47,8 +48,22 @@ pub fn render(key: &ShellIcon, individual: Option<&Path>) -> anyhow::Result<Vec<
             (path.as_str(), FILE_ATTRIBUTE_NORMAL)
         }
     };
-    let filename = match (key, individual) {
-        (ShellIcon::Individual { extension, .. }, Some(path)) if can_read_icon(path, extension) => {
+    // Retain the checked handle through the Shell call. Unreadable,
+    // cloud, marked or reparse paths use the synthetic type name only.
+    let held = match (key, individual) {
+        (ShellIcon::Individual { extension, .. }, Some(path))
+            if matches!(extension.as_str(), "exe" | "ico")
+                && path
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(extension)) =>
+        {
+            crate::preview::open_checked(path).ok()
+        }
+        _ => None,
+    };
+    let filename = match (&held, individual) {
+        (Some(_), Some(path)) => {
             use std::os::windows::ffi::OsStrExt;
             flags = SHGFI_ICON | SHGFI_ADDOVERLAYS;
             crate::long_path::from_fs(path)
@@ -75,27 +90,6 @@ pub fn render(key: &ShellIcon, individual: Option<&Path>) -> anyhow::Result<Vec<
         "Windows returned no type icon"
     );
     raster::render(&icon)
-}
-
-#[cfg(windows)]
-fn can_read_icon(path: &Path, extension: &str) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
-    };
-    let skip = FILE_ATTRIBUTE_OFFLINE
-        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-        | FILE_ATTRIBUTE_RECALL_ON_OPEN
-        | FILE_ATTRIBUTE_REPARSE_POINT;
-    path.is_absolute()
-        && matches!(extension, "exe" | "ico")
-        && path
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case(extension))
-        && std::fs::symlink_metadata(crate::long_path::to_fs(path))
-            .is_ok_and(|info| info.is_file() && info.file_attributes() & skip.0 == 0)
 }
 
 #[cfg(windows)]

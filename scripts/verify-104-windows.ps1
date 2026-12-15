@@ -128,12 +128,12 @@ try {
     & cargo build --locked --release --target $target -p fyler-app
     if ($LASTEXITCODE -ne 0) { throw 'MSVC release build failed' }
     Note "fyler.exe SHA256 $((Get-FileHash -LiteralPath $exe).Hash)"
-    foreach ($filter in 'launch::','launch_broker::','config::','session::','explorer_registration::',
+    foreach ($filter in 'launch::','launch_broker::','config::','shell_icons::','session::','explorer_registration::',
         'dirty_checkpoint::','window_layout::','undo_journal::',
         'picker::','save_flow::filter','save_flow::tests::filter','save_host::recycle','preview::') {
         Test-Cargo -Suite @('-p','fyler-app','--bin','fyler',$filter)
     }
-    foreach ($filter in 'compress::','extract::') {
+    foreach ($filter in 'compress::','extract::','shell_icon::') {
         Test-Cargo -Suite @('-p','fyler-fsops','--lib',$filter)
     }
     Test-Cargo -Suite @('-p','fyler-app','--test','preview_process')

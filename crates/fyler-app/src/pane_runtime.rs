@@ -3969,8 +3969,14 @@ pub(super) fn run() -> anyhow::Result<()> {
                     }
                     AppEvent::ShellIconRequest(key) => {
                         let path = match &key {
-                            fyler_core::shell_menu::ShellIcon::Individual { pane, entry, .. } =>
-                                panes.get(&PaneId::new(*pane)).and_then(|pane| pane.save_controller.icon_path(*entry)),
+                            fyler_core::shell_menu::ShellIcon::Individual { pane, changedtick, entry, .. } =>
+                                panes.get(&PaneId::new(*pane)).and_then(|pane| {
+                                    let snap=pane.engine.snapshot();
+                                    if snap.dirty || changedtick.is_some_and(|tick|tick!=snap.changedtick) {
+                                        return None;
+                                    }
+                                    pane.save_controller.icon_path(*entry)
+                                }),
                             _ => None,
                         };
                         if let Err(mpsc::TrySendError::Full((key, _)) | mpsc::TrySendError::Disconnected((key, _))) = icon_tx.try_send((key, path)) {

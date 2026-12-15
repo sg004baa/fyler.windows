@@ -137,6 +137,7 @@ pub(crate) fn native_texture(
             Some((pane, entry)) if matches!(extension.as_str(), "exe" | "ico") => {
                 ShellIcon::Individual {
                     pane: pane.get(),
+                    changedtick: None,
                     entry,
                     extension,
                 }
