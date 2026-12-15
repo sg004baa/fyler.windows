@@ -165,6 +165,7 @@ try {
         [Environment]::SetEnvironmentVariable('FYLER_TEST_FULL_SAVE_JOURNAL',$injection,'Process')
     }
     Test-Cargo -Suite @('-p','fyler-app','--test','preview_process')
+    Test-Cargo -Suite @('-p','fyler-app','--test','preview_process','revoked_acl_hides_candidate') -Ignored
     Test-Cargo -Suite @('-p','fyler-engine-nvim','--test','headless_rpc') -Ignored
     Test-Cargo -Suite @('-p','fyler-app','--bin','fyler','pane_runtime::') -Ignored
     Test-Cargo -Suite @('-p','fyler-app','--test','save_host_process','vim_range_substitution') -Ignored

@@ -168,3 +168,100 @@ fn generated_pdf_page_is_rendered_by_windows_data_pdf() -> anyhow::Result<()> {
     assert!(!preview_page(&path, "3")?.status.success());
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a clean disposable Windows profile and an NTFS fixture"]
+fn revoked_acl_hides_candidate_and_real_preview_while_control_remains_available()
+-> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use fyler_core::tree::EntryKind;
+    use fyler_fsops::catalog::{current_candidate_identity, current_root_identity};
+
+    // Never accept an input path or alter a directory / owner ACL. Only this
+    // generated file receives a narrowly scoped deny ACE for the test SID.
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("source");
+    fs::create_dir(&root)?;
+    let selected = root.join("selected.txt");
+    let control = root.join("control.txt");
+    fs::write(&selected, b"Original")?;
+    fs::write(&control, b"Control")?;
+    let identity = current_root_identity(&root).context("Cannot bind generated NTFS root")?;
+    let expected = current_candidate_identity(&root, "selected.txt", EntryKind::File, false)
+        .context("Cannot bind generated candidate")?;
+    let encoded = serde_json::to_string(&identity)?;
+    let rooted_preview = |path: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_fyler"))
+            .args(["--internal-shell-dialog", "preview-rooted", "0", "0"])
+            .arg(path)
+            .arg(&root)
+            .arg(&encoded)
+            .output()
+    };
+
+    let script = fixture.path().join("file-acl.ps1");
+    fs::write(
+        &script,
+        r#"
+param(
+    [Parameter(Mandatory)][string] $Target,
+    [Parameter(Mandatory)][ValidateSet('deny','restore')][string] $Mode
+)
+$ErrorActionPreference = 'Stop'
+if ((Split-Path -Leaf $Target) -cne 'selected.txt') { throw 'Not the generated fixture' }
+$id = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$rights = [Security.AccessControl.FileSystemRights]::ReadData -bor [Security.AccessControl.FileSystemRights]::ReadAttributes -bor [Security.AccessControl.FileSystemRights]::ReadExtendedAttributes
+$ace = [Security.AccessControl.FileSystemAccessRule]::new($id,$rights,[Security.AccessControl.AccessControlType]::Deny)
+$acl = Get-Acl -LiteralPath $Target
+if ($Mode -eq 'deny') { $acl.AddAccessRule($ace) }
+else { $acl.RemoveAccessRuleSpecific($ace) }
+Set-Acl -LiteralPath $Target -AclObject $acl
+"#,
+    )?;
+    let set_access = |mode: &str| -> anyhow::Result<()> {
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(&script)
+            .arg("-Target")
+            .arg(&selected)
+            .args(["-Mode", mode])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "Generated ACL {mode} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+
+    let before = rooted_preview(&selected)?;
+    ensure!(before.status.success() && before.stdout.ends_with(b"Original"));
+    set_access("deny")?;
+    let denied = (|| -> anyhow::Result<()> {
+        ensure!(
+            current_candidate_identity(&root, "selected.txt", EntryKind::File, false).is_none(),
+            "Denied file metadata was advertised"
+        );
+        let out = rooted_preview(&selected)?;
+        ensure!(
+            !out.status.success() && out.stdout.is_empty(),
+            "Denied bytes were published"
+        );
+        ensure!(current_candidate_identity(&root, "control.txt", EntryKind::File, false).is_some());
+        let other = rooted_preview(&control)?;
+        ensure!(
+            other.status.success() && other.stdout.ends_with(b"Control"),
+            "Independent candidate unavailable"
+        );
+        Ok(())
+    })();
+    set_access("restore")?;
+    denied?;
+    assert_eq!(
+        current_candidate_identity(&root, "selected.txt", EntryKind::File, false),
+        Some(expected)
+    );
+    assert_eq!(fs::read(selected)?, b"Original");
+    Ok(())
+}
