@@ -54,6 +54,24 @@ function Test-Cargo([string[]] $Suite, [switch] $Ignored) {
     } | Tee-Object -FilePath $log -Append | Out-Host
     if ($LASTEXITCODE -ne 0 -or -not $passed) { throw "Failed or empty test suite: $Suite" }
 }
+function New-NavigationFixture([string] $Parent, [string] $Settings) {
+    $navigation = (New-Item -ItemType Directory -Path (Join-Path $Parent 'navigation')).FullName
+    $source = (New-Item -ItemType Directory -Path (Join-Path $navigation 'source')).FullName
+    New-Item -ItemType Directory -Path (Join-Path $navigation 'destination') | Out-Null
+    & git -C $navigation init --quiet '--template=' '--initial-branch=at-18'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not initialize AT-18 fixture.' }
+    foreach ($file in 'copy.fylerfixture','move.fylerfixture') {
+        [IO.File]::WriteAllText((Join-Path $source $file), "Generated fixture: $file")
+    }
+    [IO.Directory]::CreateDirectory($Settings) | Out-Null
+    $handle = [IO.File]::Open((Join-Path $Settings 'config.toml'), [IO.FileMode]::CreateNew)
+    try {
+        $quoted = ConvertTo-Json -InputObject $navigation -Compress
+        $bytes = [Text.Encoding]::UTF8.GetBytes("[bookmarks]`nnav = $quoted`n")
+        $handle.Write($bytes,0,$bytes.Length)
+    } finally { $handle.Dispose() }
+    return $navigation
+}
 function Test-Installer {
     $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
     $stage = (New-Item -ItemType Directory -Path (Join-Path $dir stage)).FullName
@@ -133,7 +151,7 @@ try {
         'picker::','save_flow::filter','save_flow::tests::filter','save_host::recycle','preview::') {
         Test-Cargo -Suite @('-p','fyler-app','--bin','fyler',$filter)
     }
-    foreach ($filter in 'compress::','extract::','shell_icon::') {
+    foreach ($filter in 'compress::','extract::','shell_icon::','gitstatus::','terminal::') {
         Test-Cargo -Suite @('-p','fyler-fsops','--lib',$filter)
     }
     Test-Cargo -Suite @('-p','fyler-app','--test','preview_process')
@@ -154,6 +172,9 @@ try {
         foreach ($file in 'a.txt','b.txt','c.txt','.hidden.txt') {
             [IO.File]::WriteAllText((Join-Path $tree $file), "Generated fixture: $file")
         }
+        $env:FYLER_CONFIG_DIR = Join-Path $dir 'desktop-settings'
+        $navigation = New-NavigationFixture $dir $env:FYLER_CONFIG_DIR
+        Note "AT-18: :FylerBookmark nav / $navigation / FYLER_CONFIG_DIR=$env:FYLER_CONFIG_DIR"
         $process = Start-Process -FilePath $exe -WorkingDirectory $tree -PassThru -ArgumentList @(
             ('"{0}\a.txt"' -f $tree), ('"{0}\c.txt"' -f $tree))
         Note "MANUAL: PID $($process.Id) / $tree / verify a+c only. Close the test desktop normally."

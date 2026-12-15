@@ -8912,6 +8912,128 @@ mod tests {
         }
     }
 
+    // AT-18: consume the real editor events without opening an external
+    // terminal. The exact selected cwd is checked in a generated Git tree.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires compatible Neovim and Git; no terminal emulator is started"]
+    async fn generated_navigation_preserves_git_and_selected_terminal_directory()
+    -> anyhow::Result<()> {
+        use fyler_core::editor::{Key, KeyInput, Modifiers};
+        use fyler_fsops::gitstatus;
+        use tokio::time::{sleep, timeout};
+        const LIMIT: Duration = Duration::from_secs(5);
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("project");
+        let child = root.join("child");
+        std::fs::create_dir_all(&child)?;
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["init", "--quiet", "--template=", "--initial-branch=at-18"])
+            .status()?;
+        assert!(git.success());
+        std::fs::write(child.join("item.fylerfixture"), "generated")?;
+        std::fs::write(root.join("control.fylerfixture"), "outside")?;
+        let exe = std::env::var_os("FYLER_NVIM_EXE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "nvim".into());
+        let (engine, mut events) = NvimEngine::start(NvimConfig::new(exe, root.clone())).await?;
+        let mut ids = IdAllocator::new();
+        let baseline = fyler_fsops::scan::scan_baseline(&root, &mut ids)?;
+        let mut controller = SaveController::new(root.clone(), ids, baseline, engine.clone());
+        controller.collapse_all_dirs();
+        let initial = controller.visible_lines();
+        engine.set_initial_lines(initial.clone())?;
+        timeout(LIMIT, async {
+            while engine.snapshot().lines.as_ref() != initial {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let type_keys = |keys: &str| -> anyhow::Result<()> {
+            for c in keys.chars() {
+                let key = if c == '\n' { Key::Enter } else { Key::Char(c) };
+                engine.send(EditorCommand::Key(KeyInput {
+                    key,
+                    mods: Modifiers::default(),
+                }))?;
+            }
+            Ok(())
+        };
+        type_keys(":FylerBookmark proj\n")?;
+        let query = timeout(LIMIT, async {
+            loop {
+                if let EditorEvent::JumpBookmark { query: Some(query) } =
+                    events.recv().await.unwrap()
+                {
+                    break query;
+                }
+            }
+        })
+        .await?;
+        assert!(
+            matches!(resolve_bookmark_query(&query,&[("project".into(),root.clone())],&[]),BookmarkResolution::Resolved(path) if path==root)
+        );
+        type_keys("g/")?;
+        timeout(LIMIT, async {
+            while !matches!(events.recv().await.unwrap(), EditorEvent::OpenFilePicker) {}
+        })
+        .await?;
+        let (tx, _rx) = mpsc::channel();
+        let gui = CountingSender::new(tx, Arc::new(QueueGauge::new()));
+        let target = TreePath::parse("child/item.fylerfixture");
+        crate::handle_picker_select_with(
+            PaneId::new(1),
+            target.clone(),
+            PickerAction::Jump,
+            &mut controller,
+            engine.as_ref(),
+            &root,
+            &gui,
+            &HashMap::new(),
+            &mut |_| panic!("Jump must not open an external file"),
+        )
+        .unwrap();
+        timeout(LIMIT, async {
+            loop {
+                let snap = engine.snapshot();
+                if snap
+                    .lines
+                    .get(snap.cursor.line)
+                    .is_some_and(|row| row.text.ends_with("item.fylerfixture"))
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        type_keys(":terminal\n")?;
+        let line = timeout(LIMIT, async {
+            loop {
+                if let EditorEvent::OpenTerminal { line } = events.recv().await.unwrap() {
+                    break line;
+                }
+            }
+        })
+        .await?;
+        let cwd = crate::resolve_terminal_cwd(&controller, &engine.snapshot().lines, line, &root);
+        assert_eq!(cwd, child);
+        assert_eq!(gitstatus::branch(&cwd).as_deref(), Some("at-18"));
+        let badges = gitstatus::status_badges(&cwd)?;
+        assert_eq!(badges.len(), 1);
+        assert_eq!(
+            badges.get(Path::new("item.fylerfixture")),
+            Some(&GitBadge::Untracked)
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("item.fylerfixture"))?,
+            "generated"
+        );
+        assert!(!engine.snapshot().dirty);
+        Ok(())
+    }
+
     // AT-20. The same persisted file must drive Help and the live mapping,
     // both after replacement and in a new editor with no inherited keymaps.
     #[tokio::test(flavor = "multi_thread")]

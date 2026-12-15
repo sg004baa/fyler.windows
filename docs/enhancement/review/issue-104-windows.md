@@ -15,12 +15,12 @@ pwsh -NoProfile -File ./scripts/verify-104-windows.ps1 -DisposableVm
 - 対象は通常の MSVC release バイナリ。コミット、バイナリの SHA-256、Windows / Rust / Neovim バージョン、試験結果のログを、表示された一時ディレクトリの `verification.txt` に残す。生成した設定・状態はその配下に隔離する。テストが 0 件なら成功としない。
 - 既定ではパス要求・同時起動の名前付きパイプ、セッション、レジストリの代替実装での復元・競合、検索、固定集合の処理記録、プレビュー子プロセス（PDF、Zone.Identifier を含む）、実 Neovim と複数ペインの試験を実行する。範囲置換の試験では生成した 3 ファイルのうち 2 件を表示し、編集 undo、再編集、保存要求、承認した改名の Host 実行、実操作 Undo を通して全 3 件の識別子と内容を照合する。承認・キー入力は自動化しており、GUI の実キー試験とは別。既定ブラウザーや Explorer への登録、Win+E、実データの変更は行わない。
 - **VM を初期スナップショットに戻してから**、必要なスイッチを同じコマンドの末尾に加える。`-WithShell` は VM の本物のごみ箱に生成したファイルを入れて復元・完全削除する試験と、独立 Host の停止・再確認試験。`-WithInstaller` は設定・通常/復旧セッション・最近の場所・名前付き構成・Undo・処理中の記録・編集チェックポイントの 8 個のダミーファイルを作り、コンテキストメニュー登録なしのサイレント導入（0.0.0）、更新（0.0.1）、同版再導入、削除の各段階でハッシュとメニュー項目の不在を検査する。版ごとの識別ファイル、登録された版数、インストール先の実行物の SHA-256 も確認する。同じ実行物で作る試験用の最小構成であり、旧製品からの移行や配布物そのものの検証ではない。
-- `-StartDesktop` で試験後に生成した日本語名フォルダーから通常の GUI を起動する。プロセス ID と場所を記録するだけで、目視結果は自動判定しない。終了後に必要なログを確認し、VM を破棄する。複数回の起動を手動で試す際は同じバイナリ・環境変数・非昇格ユーザーで行う。スクリプト終了時には元の環境変数に戻るため二度目の起動にも明示する。
+- `-StartDesktop` で試験後に生成した日本語名フォルダーから通常の GUI を起動する。プロセス ID と場所を記録するだけで、目視結果は自動判定しない。終了後に必要なログを確認し、VM を破棄する。複数回の起動を手動で試す際は同じバイナリ・環境変数・非昇格ユーザーで行う。スクリプト終了時には元の環境変数に戻るため二度目の起動にも明示する。デスクトップ起動用の `FYLER_CONFIG_DIR` はログの `desktop-settings` を使う。
 
 ```powershell
 # 一時フォルダーの実際のパスを指定。新しい PowerShell で実行する。
 $dir = Read-Host 'Evidence directory'
-$env:FYLER_CONFIG_DIR = Join-Path $dir settings
+$env:FYLER_CONFIG_DIR = Join-Path $dir 'desktop-settings'
 $env:FYLER_UNDO_DIR = Join-Path $dir undo
 # PATH 外の nvim.exe を使った場合は同じ FYLER_NVIM_EXE も設定する
 $env:XDG_CONFIG_HOME = Join-Path $dir config
@@ -56,3 +56,11 @@ $exe = Resolve-Path target/x86_64-pc-windows-msvc/release/fyler.exe
 - 合計 4 ペイン、1 タブにつき最大 2 ペイン、同時表示 2 窓。Dirty なタブは対象確認後、順に保存または明示破棄を選べる。保存の途中で中止・失敗したときは、既に保存した分を巻き戻さず、タブ構成を残す。名前付き構成は編集や実操作の Undo のバックアップではない。
 - パスだけの転送は受付と表示完了が異なる。応答を失った後の自動再送はしない。現時点の Explorer 登録は任意のコンテキストメニューであり、既定のフォルダーハンドラー、COM、Win+E の独立登録やフォールバックを検証した証拠ではない。
 - PDF は表示位置のページと前後の最大 3 ページだけを描画する。縦横の異なるページ間でスクロール、数字 + Enter の移動、ページ境界での拡大、別ファイル切替を確認。表示・操作の品質、クラウド、アクセス権変更、標準 Shell 画面の動作、実機キー、性能受入は目視・実測の記録が必要。
+
+
+### AT-18 の生成リポジトリ（`-StartDesktop`）
+
+1. AT-07 後の未保存変更を解決し、`:FylerBookmark nav` で生成リポジトリに移る。`:cd source` → `:back` → `:forward` で表示位置とブランチ `at-18`、未追跡 2 件の表示を確認。
+2. `g/` で `exact:copy.fylerfixture` を選び、`:terminal` の作業先が `navigation/source` になるか確認して端末を閉じる。
+3. 再び `:FylerBookmark nav` で `destination` の行へ移り、`:FylerTab vsplit` で開く。F6 で元のペインに戻って `:cd source`。転送先の表示が生成した空の `destination` と一致した場合のみ、`copy.fylerfixture` を `gc`、`move.fylerfixture` を `gm` で個別に承認する。
+4. 元に copy だけ、先に両方があり、内容がそれぞれ `Generated fixture: <ファイル名>` と一致すること。未編集時の `u` で直近の操作を確認して戻す。もう一度検索し、一覧・検索・Git 表示に古い結果が残らないか記録する。タブ・別窓へ移した場合も新しい fixture で試す。

@@ -32,6 +32,31 @@ pub fn status_badges(root: &Path) -> anyhow::Result<HashMap<PathBuf, GitBadge>> 
     };
 
     let prefix = trim_line_ending(&prefix_output.stdout);
+    // A whole untracked ancestor is reported as a single "?? dir/"
+    // even when Git was launched from inside it. Query just the direct
+    // children in this case. Do not walk every untracked subtree.
+    if !prefix.is_empty()
+        && status_output.stdout.split(|b| *b == 0).any(|record| {
+            record
+                .strip_prefix(b"?? ")
+                .is_some_and(|dir| dir.ends_with(b"/") && prefix.starts_with(dir))
+        })
+    {
+        let rows = git_output(
+            root,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--",
+                ":(glob)*",
+            ],
+        )?;
+        if rows.status.success() {
+            return Ok(parse_porcelain(&rows.stdout, prefix));
+        }
+    }
     Ok(parse_porcelain(&status_output.stdout, prefix))
 }
 
@@ -64,6 +89,8 @@ pub fn branch(root: &Path) -> Option<String> {
 fn git_output(root: &Path, arguments: &[&str]) -> std::io::Result<Output> {
     let mut command = Command::new("git");
     command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
         .arg(root)
         .args(arguments)
