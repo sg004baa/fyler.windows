@@ -19,6 +19,8 @@ pub struct RecycleEntry {
     pub deleted_at: Option<String>,
     pub size_bytes: Option<u64>,
     pub kind: Option<String>,
+    #[serde(default)]
+    pub is_folder: Option<bool>,
     pub(crate) identity: Vec<u16>,
     /// Identity is captured in the bounded Shell process, never by the UI.
     /// A row that cannot be bound remains readable but cannot be changed.
@@ -42,6 +44,7 @@ pub fn list_recycle_bin(drive: Option<char>) -> anyhow::Result<Vec<RecycleEntry>
     use windows::Win32::Foundation::{PROPERTYKEY, SYSTEMTIME};
     use windows::Win32::Storage::EnhancedStorage::{PKEY_FileName, PKEY_ItemTypeText, PKEY_Size};
     use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToBSTR};
+    use windows::Win32::System::SystemServices::SFGAO_FOLDER;
     use windows::Win32::System::Time::FileTimeToSystemTime;
     use windows::Win32::UI::Shell::{
         BHID_EnumItems, FOLDERID_RecycleBinFolder, IEnumShellItems, IShellItem, IShellItem2,
@@ -124,6 +127,10 @@ pub fn list_recycle_bin(drive: Option<char>) -> anyhow::Result<Vec<RecycleEntry>
                     windows::Win32::System::Com::CoTaskMemFree(Some(value.0.cast()));
                     result
                 }),
+                is_folder: item
+                    .GetAttributes(SFGAO_FOLDER)
+                    .ok()
+                    .map(|flags| flags.contains(SFGAO_FOLDER)),
                 identity,
                 target: None,
             };

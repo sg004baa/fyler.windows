@@ -443,6 +443,15 @@ impl Workspace {
             .is_some_and(|pane| pane.engine.snapshot().changedtick == drag.changedtick)
     }
 
+    pub(super) fn shell_icon(
+        &self,
+        key: fyler_core::shell_menu::ShellIcon,
+    ) -> Option<Arc<gpui::RenderImage>> {
+        self.icons
+            .borrow_mut()
+            .lookup(key, std::time::Instant::now())
+    }
+
     pub(super) fn icon_requests(&self) -> Vec<fyler_core::shell_menu::ShellIcon> {
         self.icons.borrow_mut().requests()
     }

@@ -408,7 +408,10 @@ impl View {
         self.selected = self.selected.min(self.matches.len().saturating_sub(1));
     }
 
-    pub fn render(&self) -> gpui::AnyElement {
+    pub fn render(
+        &self,
+        mut lookup: impl FnMut(fyler_core::shell_menu::ShellIcon) -> Option<Arc<gpui::RenderImage>>,
+    ) -> gpui::AnyElement {
         let title = self.drive.map_or_else(
             || "Recycle Bin — all drives".to_owned(),
             |d| format!("Recycle Bin — {d}:"),
@@ -545,42 +548,55 @@ impl View {
                     );
                     for match_index in start..end {
                         let entry = &entries[self.matches[match_index]];
-                        let text =
-                            div()
-                                .flex()
-                                .child(div().w(px(190.)).overflow_hidden().child(
-                                    if self.marked.contains(&self.matches[match_index]) {
-                                        format!("✓ {}", entry.name)
-                                    } else {
-                                        entry.name.clone()
-                                    },
-                                ))
-                                .child(
+                        let text = div()
+                            .flex()
+                            .child(
+                                div().w(px(190.)).overflow_hidden().child(
                                     div()
-                                        .w(px(270.))
-                                        .overflow_hidden()
-                                        .child(entry.original_parent.display().to_string()),
-                                )
-                                .child(
-                                    div().w(px(170.)).overflow_hidden().child(
-                                        entry
-                                            .deleted_at
-                                            .as_deref()
-                                            .unwrap_or("Unavailable")
-                                            .to_owned(),
-                                    ),
-                                )
-                                .child(
-                                    div().w(px(110.)).child(
-                                        entry
-                                            .size_bytes
-                                            .map(|size| format!("{size} bytes"))
-                                            .unwrap_or_else(|| "Unavailable".into()),
-                                    ),
-                                )
-                                .child(div().flex_1().overflow_hidden().child(
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(div().flex_none().w(px(16.)).h(px(16.)).when_some(
+                                            lookup(recycle_listing::icon_key(entry)),
+                                            |slot, img| slot.child(gpui::img(img).size_full()),
+                                        ))
+                                        .child(
+                                            if self.marked.contains(&self.matches[match_index]) {
+                                                format!("✓ {}", entry.name)
+                                            } else {
+                                                entry.name.clone()
+                                            },
+                                        ),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(270.))
+                                    .overflow_hidden()
+                                    .child(entry.original_parent.display().to_string()),
+                            )
+                            .child(
+                                div().w(px(170.)).overflow_hidden().child(
+                                    entry
+                                        .deleted_at
+                                        .as_deref()
+                                        .unwrap_or("Unavailable")
+                                        .to_owned(),
+                                ),
+                            )
+                            .child(
+                                div().w(px(110.)).child(
+                                    entry
+                                        .size_bytes
+                                        .map(|size| format!("{size} bytes"))
+                                        .unwrap_or_else(|| "Unavailable".into()),
+                                ),
+                            )
+                            .child(
+                                div().flex_1().overflow_hidden().child(
                                     entry.kind.as_deref().unwrap_or("Unavailable").to_owned(),
-                                ));
+                                ),
+                            );
                         panel = panel.child(
                             div()
                                 .py_1()

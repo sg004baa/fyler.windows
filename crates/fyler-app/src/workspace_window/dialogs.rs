@@ -843,6 +843,9 @@ impl Dialogs {
         &self,
         focus: Option<gpui::FocusHandle>,
         ime: &crate::ime::Composition,
+        recycle_icon: impl FnMut(
+            fyler_core::shell_menu::ShellIcon,
+        ) -> Option<std::sync::Arc<gpui::RenderImage>>,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> Option<AnyElement> {
         let dialog = self.dialog.as_ref()?;
@@ -895,7 +898,7 @@ impl Dialogs {
                     .child(div().py_2().text_color(rgb(0x77afdb)).child(hint))
                     .child("Emergency recovery without the GUI: fyler.exe --restore-explorer")
             }
-            Dialog::RecycleBin(view) => panel.w(px(940.)).p_0().child(view.render()),
+            Dialog::RecycleBin(view) => panel.w(px(940.)).p_0().child(view.render(recycle_icon)),
             Dialog::Plan {
                 title,
                 approve_label,

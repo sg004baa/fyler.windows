@@ -638,12 +638,15 @@ impl Render for WorkspaceWindow {
         self.record_geometry(window);
         let preview = self.draw_preview(window, cx);
         let workspace = self.workspace.render(window, cx);
+        let dialog = self.dialogs.render(
+            self.workspace.input_focus(),
+            &self.workspace.ime,
+            |key| self.workspace.shell_icon(key),
+            cx,
+        );
         for key in self.workspace.icon_requests() {
             self.send(GuiAction::ShellIconRequest(key));
         }
-        let dialog = self
-            .dialogs
-            .render(self.workspace.input_focus(), &self.workspace.ime, cx);
         div()
             .size_full()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
