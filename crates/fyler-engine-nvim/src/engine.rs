@@ -754,6 +754,9 @@ impl NvimEngine {
                             "fyler_close" => {
                                 let _ = event_tx.send(EditorEvent::WindowCloseRequested);
                             }
+                            "fyler_move_tab_window" => {
+                                let _ = event_tx.send(EditorEvent::MoveTabWindow);
+                            }
                             "fyler_maximize" => {
                                 let _ = event_tx.send(EditorEvent::WindowMaximizeRequested);
                             }

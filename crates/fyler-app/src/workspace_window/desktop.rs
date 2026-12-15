@@ -1,0 +1,294 @@
+//! Each HWND has its own focus handles, IME, preview, OLE receiver and painted
+//! bounds. Both render from the same immutable engine snapshots. A move is
+//! solely a layout projection; the Application owns every edit and operation.
+use super::*;
+use crate::window_layout::Placement;
+use fyler_core::{PaneId, PaneLayout};
+use gpui::WindowHandle;
+
+#[derive(Default)]
+pub(super) struct Desktop {
+    all: Option<(PaneLayout, PaneId)>,
+    placement: Placement,
+    other: Option<WindowHandle<WorkspaceWindow>>,
+    dialog_secondary: bool,
+}
+
+fn native(
+    window: &Window,
+    tx: async_channel::Sender<BridgeMessage>,
+) -> anyhow::Result<Box<dyn NativeFileDrop>> {
+    let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window)?.as_raw() else {
+        bail!("Expected a native Windows handle");
+    };
+    fyler_fsops::drop_target::replace(
+        raw.hwnd.get(),
+        Arc::new(move || {
+            let _ = tx.try_send(BridgeMessage::OtherWake);
+        }),
+    )
+}
+
+impl Desktop {
+    fn create(
+        &mut self,
+        main: &mut WorkspaceWindow,
+        cx: &mut Context<WorkspaceWindow>,
+    ) -> anyhow::Result<()> {
+        let options = WindowOptions {
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("fyler · Workspace 2".into()),
+                ..Default::default()
+            }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(INITIAL_WIDTH), px(INITIAL_HEIGHT)),
+                cx,
+            ))),
+            ..Default::default()
+        };
+        let actions = main.action_tx.clone();
+        let tx = main.events.clone();
+        let mut error = None;
+        let other = cx.open_window(options, |window, cx| {
+            let target = native(window, tx.clone()).map_err(|e| error = Some(e)).ok();
+            let view = cx.new(|cx: &mut Context<WorkspaceWindow>| {
+                WorkspaceWindow::observe_focus(window, cx);
+                WorkspaceWindow {
+                    workspace: main.workspace.mirror(cx),
+                    preview: Default::default(),
+                    dialogs: Dialogs::new(),
+                    events: tx,
+                    paired: true,
+                    action_tx: actions,
+                    window_geometry: Arc::new(Mutex::new(None)),
+                    native_drop: target,
+                    close_approved: false,
+                    close_after_discard: false,
+                    close_after_save_pending: false,
+                    recycle_query: 0,
+                    recycle_loading: false,
+                }
+            });
+            let close = view.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                close
+                    .update(cx, |this, cx| this.should_close(window, cx))
+                    .unwrap_or(true)
+            });
+            view
+        })?;
+        if let Some(error) = error {
+            let _ = other.update(cx, |_, window, _| window.remove_window());
+            return Err(error);
+        }
+        self.other = Some(other);
+        Ok(())
+    }
+
+    fn paired_modal(&self, main: &WorkspaceWindow, cx: &mut Context<WorkspaceWindow>) -> bool {
+        main.has_modal()
+            || self.other.is_some_and(|handle| {
+                handle
+                    .update(cx, |view, _, _| view.has_modal())
+                    .unwrap_or(true)
+            })
+    }
+
+    fn project(
+        &mut self,
+        main: &mut WorkspaceWindow,
+        window: &mut Window,
+        cx: &mut Context<WorkspaceWindow>,
+    ) {
+        let Some((layout, active)) = &self.all else {
+            return;
+        };
+        let Some((a, b)) = self.placement.project(layout, *active) else {
+            return;
+        };
+        let was_active = window.is_window_active();
+        let mut other_active = false;
+        if let Some(handle) = self.other {
+            if let Some(b) = b {
+                let update = handle.update(cx, |view, w, c| {
+                    other_active = w.is_window_active();
+                    view.receive(
+                        GuiEvent::LayoutChanged {
+                            layout: b.layout,
+                            active: b.active,
+                        },
+                        w,
+                        c,
+                    );
+                    if was_active && self.placement.detached.contains(active) {
+                        w.activate_window();
+                    }
+                });
+                if update.is_err() {
+                    self.other = None;
+                    self.placement = Default::default();
+                    self.project(main, window, cx);
+                    return;
+                }
+            } else {
+                let _ = handle.update(cx, |view, w, _| {
+                    other_active = w.is_window_active();
+                    view.native_drop.take();
+                    w.remove_window();
+                });
+                self.other = None;
+                self.dialog_secondary = false;
+            }
+        }
+        main.paired = self.other.is_some();
+        main.receive(
+            GuiEvent::LayoutChanged {
+                layout: a.layout,
+                active: a.active,
+            },
+            window,
+            cx,
+        );
+        if other_active && !self.placement.detached.contains(active) {
+            window.activate_window();
+        }
+    }
+
+    fn move_tab(
+        &mut self,
+        pane: PaneId,
+        main: &mut WorkspaceWindow,
+        window: &mut Window,
+        cx: &mut Context<WorkspaceWindow>,
+    ) {
+        if self.paired_modal(main, cx) {
+            return;
+        }
+        let Some((layout, active)) = &self.all else {
+            return;
+        };
+        if *active != pane {
+            return;
+        }
+        if !self.placement.move_tab(layout, pane) {
+            main.receive(
+                GuiEvent::FatalError(
+                    "Keep a tab in the main window. Ctrl+T creates another tab.".into(),
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
+        if self.other.is_none()
+            && let Err(e) = self.create(main, cx)
+        {
+            self.placement = Default::default();
+            main.receive(
+                GuiEvent::FatalError(format!("Could not move tab: {e:#}")),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.project(main, window, cx);
+    }
+
+    pub fn dispatch(
+        &mut self,
+        message: BridgeMessage,
+        main: &mut WorkspaceWindow,
+        window: &mut Window,
+        cx: &mut Context<WorkspaceWindow>,
+    ) {
+        let event = match message {
+            BridgeMessage::Gui(event) => event,
+            BridgeMessage::Wake => return main.handle_native_wake(window, cx),
+            BridgeMessage::OtherWake => {
+                if let Some(handle) = self.other {
+                    let _ = handle.update(cx, |v, w, c| v.handle_native_wake(w, c));
+                }
+                return;
+            }
+            BridgeMessage::Join => {
+                if !self.paired_modal(main, cx) {
+                    self.placement = Default::default();
+                    self.project(main, window, cx);
+                    window.activate_window();
+                }
+                return;
+            }
+        };
+        if let GuiEvent::LayoutChanged { layout, active } = event {
+            self.all = Some((layout, active));
+            self.project(main, window, cx);
+            return;
+        }
+        if let GuiEvent::Editor {
+            pane_id,
+            event: EditorEvent::MoveTabWindow,
+        } = event
+        {
+            self.move_tab(pane_id, main, window, cx);
+            return;
+        }
+        let Some(handle) = self.other else {
+            return main.receive(event, window, cx);
+        };
+        let child_active = self
+            .all
+            .as_ref()
+            .is_some_and(|(_, id)| self.placement.detached.contains(id));
+        let secondary = match &event {
+            // Keep non-rendering pane metadata in sync in both frames. Only
+            // the owning frame renders it or accepts pointer and key input.
+            GuiEvent::AddPane { .. }
+            | GuiEvent::RemovePane(_)
+            | GuiEvent::ReloadOptions(_)
+            | GuiEvent::RootChanged { .. }
+            | GuiEvent::GitBadges { .. }
+            | GuiEvent::HistoryState { .. }
+            | GuiEvent::PaneHealth { .. }
+            | GuiEvent::NativeDropFinished { .. }
+            | GuiEvent::Editor {
+                event:
+                    EditorEvent::CmdlineShow(_)
+                    | EditorEvent::CmdlineHide
+                    | EditorEvent::EngineCrashed { .. }
+                    | EditorEvent::Message(_),
+                ..
+            } => {
+                let _ = handle.update(cx, |v, w, c| v.receive(event.clone(), w, c));
+                return main.receive(event, window, cx);
+            }
+            GuiEvent::Editor { pane_id, .. }
+            | GuiEvent::PreviewSource { pane_id, .. }
+            | GuiEvent::TreeShellMenu { pane_id, .. }
+            | GuiEvent::ShowFilePicker { pane_id }
+            | GuiEvent::PickerResults { pane_id, .. } => self.placement.detached.contains(pane_id),
+            GuiEvent::ShowPlan { .. }
+            | GuiEvent::ShowUndoPlan { .. }
+            | GuiEvent::ShowActionConfirm { .. }
+            | GuiEvent::ShowTransferPlan { .. }
+            | GuiEvent::ShowImportPlan { .. }
+            | GuiEvent::ShowLoaderProgress { .. }
+            | GuiEvent::ShowDragCleanupConfirm { .. }
+            | GuiEvent::ShowFeedback
+            | GuiEvent::ShowValidationErrors(_) => {
+                self.dialog_secondary = child_active;
+                child_active
+            }
+            GuiEvent::ShowRecycleBin { .. } | GuiEvent::FatalError(_) => child_active,
+            GuiEvent::CloseAfterSave
+            | GuiEvent::CloseAfterDiscard
+            | GuiEvent::ShowUndoRecovery { .. } => false,
+            _ => self.dialog_secondary,
+        };
+        if secondary {
+            let _ = handle.update(cx, |v, w, c| v.receive(event, w, c));
+        } else {
+            main.receive(event, window, cx);
+        }
+    }
+}

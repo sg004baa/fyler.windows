@@ -1,5 +1,6 @@
 //! GPUI host for the production workspace on Windows MSVC.
 
+mod desktop;
 mod dialogs;
 mod input;
 mod preview;
@@ -33,10 +34,14 @@ const INITIAL_HEIGHT: f32 = 760.0;
 enum BridgeMessage {
     Gui(GuiEvent),
     Wake,
+    OtherWake,
+    Join,
 }
 
 pub struct WorkspaceWindow {
     workspace: Workspace,
+    events: async_channel::Sender<BridgeMessage>,
+    paired: bool,
     preview: preview::View,
     dialogs: Dialogs,
     action_tx: mpsc::Sender<GuiAction>,
@@ -50,6 +55,30 @@ pub struct WorkspaceWindow {
 }
 
 impl WorkspaceWindow {
+    fn observe_focus(window: &mut Window, cx: &mut Context<Self>) {
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.workspace.ime.interrupt();
+            } else if this.paired
+                && !this.has_modal()
+                && let Some(pane_id) = this.workspace.active()
+            {
+                this.send(GuiAction::RequestPaneFocus { pane_id });
+            }
+            cx.notify();
+        })
+        .detach();
+    }
+    fn rejoin_on_close(&self) -> bool {
+        if !self.paired {
+            return false;
+        }
+        if !self.has_modal() {
+            let _ = self.events.try_send(BridgeMessage::Join);
+        }
+        true
+    }
+
     fn send(&self, action: GuiAction) {
         let _ = self.action_tx.send(action);
     }
@@ -181,7 +210,7 @@ impl WorkspaceWindow {
             }
         }
         match event {
-            GuiEvent::PreviewSource { request, path } => {
+            GuiEvent::PreviewSource { request, path, .. } => {
                 self.preview_source(request, path, window, cx)
             }
             GuiEvent::ShowRecycleBin { drive } => {
@@ -265,6 +294,9 @@ impl WorkspaceWindow {
     }
 
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rejoin_on_close() {
+            return;
+        }
         if self.has_modal() {
             return;
         }
@@ -281,6 +313,9 @@ impl WorkspaceWindow {
         self.close_now(window, cx);
     }
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.rejoin_on_close() {
+            return false;
+        }
         if self.close_approved && (self.close_after_discard || !self.workspace.is_dirty()) {
             self.record_geometry(window);
             self.native_drop.take();
@@ -396,12 +431,12 @@ impl Render for WorkspaceWindow {
                         }
                         recycle_bin::Key::Close => this.dialogs.close_recycle_bin(),
                         recycle_bin::Key::Refresh => {
-                            if !this.recycle_loading {
-                                if let Some((drive, _)) = this.dialogs.recycle_bin() {
-                                    this.recycle_query += 1;
-                                    this.dialogs.refresh_recycle_bin(this.recycle_query);
-                                    this.load_recycle_bin(drive, window, cx);
-                                }
+                            if !this.recycle_loading
+                                && let Some((drive, _)) = this.dialogs.recycle_bin()
+                            {
+                                this.recycle_query += 1;
+                                this.dialogs.refresh_recycle_bin(this.recycle_query);
+                                this.load_recycle_bin(drive, window, cx);
                             }
                         }
                     }
@@ -527,14 +562,10 @@ pub(super) fn run(
                 }
             };
             let view = cx.new(|cx: &mut Context<WorkspaceWindow>| {
-                cx.observe_window_activation(window, |this, window, cx| {
-                    if !window.is_window_active() {
-                        this.workspace.ime.interrupt();
-                    }
-                    cx.notify();
-                })
-                .detach();
+                WorkspaceWindow::observe_focus(window, cx);
                 WorkspaceWindow {
+                    events: wake_tx,
+                    paired: false,
                     workspace: Workspace::new(gui_options, cx),
                     preview: Default::default(),
                     dialogs: Dialogs::new(),
@@ -557,11 +588,11 @@ pub(super) fn run(
             let bridge_view = view.downgrade();
             window
                 .spawn(cx, async move |cx| {
+                    let mut desktop = desktop::Desktop::default();
                     while let Ok(message) = event_rx.recv().await {
                         let result = cx.update(|window, cx| {
-                            bridge_view.update(cx, |this, view_cx| match message {
-                                BridgeMessage::Gui(event) => this.receive(event, window, view_cx),
-                                BridgeMessage::Wake => this.handle_native_wake(window, view_cx),
+                            bridge_view.update(cx, |this, view_cx| {
+                                desktop.dispatch(message, this, window, view_cx)
                             })
                         });
                         if !matches!(result, Ok(Ok(()))) {

@@ -384,7 +384,10 @@ impl IDropTarget_Impl for Target_Impl {
             if state.closed || state.receipt.is_some() {
                 return Ok(());
             }
-            state.id = state.id.wrapping_add(1);
+            // Receipts are routed through a shared GUI event channel. Never
+            // acknowledge another window's request on an equal local counter.
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            state.id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             state.receipt = Some((state.id, None));
             state.id
         };

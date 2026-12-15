@@ -3583,7 +3583,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             let (path,EntryKind::File)=pane.save_controller.resolve_line(&snapshot.lines,line)? else{return None};
                             Some(path.to_fs_path(&pane.root))
                         });
-                        if gui_event_tx.send(GuiEvent::PreviewSource{request,path}).is_err(){return;}
+                        if gui_event_tx.send(GuiEvent::PreviewSource{pane_id,request,path}).is_err(){return;}
                     }
                     AppEvent::RequestPaneFocus(pane_id) => {
                         if pane_id != active && panes.contains_key(&pane_id) {

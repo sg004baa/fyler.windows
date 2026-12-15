@@ -2815,3 +2815,43 @@ async fn preview_key_and_popup_command_only_request_read_only_views() -> anyhow:
     assert!(!engine.snapshot().dirty);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn moving_a_tab_requests_the_same_live_dirty_editor() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![EditorLine::new("/001 first")])?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .first()
+            .is_some_and(|l| l.text.as_ref() == "/001 first")
+    })
+    .await?;
+    engine.send(key_command(Key::Char('A')))?;
+    wait_for_mode(&engine, Mode::Insert).await?;
+    engine.send(EditorCommand::Text("★".into()))?;
+    engine.send(key_command(Key::Esc))?;
+    wait_for_mode(&engine, Mode::Normal).await?;
+    let tick = engine.snapshot().changedtick;
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_mode(&engine, Mode::Cmdline).await?;
+    engine.send(EditorCommand::Text("FylerMoveWindow".into()))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |e| matches!(e, EditorEvent::MoveTabWindow)).await?;
+    assert!(engine.snapshot().dirty);
+    assert_eq!(engine.snapshot().changedtick, tick);
+    assert_eq!(engine.snapshot().lines[0].text.as_ref(), "/001 first★");
+    engine.send(key_command(Key::Char('u')))?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .first()
+            .is_some_and(|l| l.text.as_ref() == "/001 first")
+    })
+    .await?;
+    Ok(())
+}

@@ -15,11 +15,22 @@ pub struct Target {
     pub revision: u64,
     pub line: usize,
 }
-#[derive(Default)]
 pub struct Lease {
     pub target: Option<Target>,
     pub serial: u64,
     pub cancel: Arc<AtomicBool>,
+}
+impl Default for Lease {
+    fn default() -> Self {
+        // A tab can migrate while its old window still has a request in flight.
+        // Give each newly created preview a separate generation range.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            target: None,
+            serial: NEXT.fetch_add(1, Ordering::Relaxed) << 32,
+            cancel: Default::default(),
+        }
+    }
 }
 impl Lease {
     pub fn change(&mut self, next: Option<Target>, force: bool) -> bool {

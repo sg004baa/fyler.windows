@@ -37,6 +37,7 @@ struct PaintedPane {
     first_line: usize,
     row_count: usize,
 }
+#[derive(Clone)]
 struct Pane {
     engine: Arc<dyn EditorEngine>,
     focus: gpui::FocusHandle,
@@ -64,6 +65,21 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    pub(super) fn mirror(&self, cx: &mut Context<super::WorkspaceWindow>) -> Self {
+        let mut copy = Self::new(self.options.clone(), cx);
+        for (&id, pane) in &self.panes {
+            copy.panes.insert(
+                id,
+                Pane {
+                    focus: cx.focus_handle(),
+                    grid_size: Rc::default(),
+                    ..pane.clone()
+                },
+            );
+        }
+        copy
+    }
+
     pub(super) fn text_owner(&self, window: &Window) -> Option<PaneId> {
         let id = self.active?;
         let pane = self.panes.get(&id)?;
@@ -158,6 +174,15 @@ impl Workspace {
             GuiEvent::LayoutChanged { layout, active } => {
                 if self.active != Some(active) {
                     self.ime.interrupt();
+                }
+                if let Some(old) = self.layout.as_ref() {
+                    for id in layout.visible(active).leaves() {
+                        if !old.contains(id)
+                            && let Some(pane) = self.panes.get(&id)
+                        {
+                            pane.grid_size.set(None);
+                        }
+                    }
                 }
                 self.layout = Some(layout);
                 self.active = Some(active);

@@ -47,6 +47,7 @@ fn binding_payload(action: EditorAction) -> BindingPayload {
         ClipboardCut => ("clipboard", Some("cut"), &["n", "x"]),
         ClipboardPaste => ("clipboard", Some("paste"), &["n", "x"]),
         ToggleDockFocus => ("dock_focus", None, &["n"]),
+        MoveTabWindow => ("move_tab_window", None, &["n"]),
         Help => ("help", None, &["n"]),
         Preview => ("preview", Some("side"), &["n"]),
         PreviewPopup => ("preview", Some("popup"), &["n"]),
@@ -235,7 +236,7 @@ vim.bo[buffer].cindent = false
 vim.bo[buffer].indentexpr = ""
 
 local group = vim.api.nvim_create_augroup("fyler_guards", { clear = true })
-for _, name in ipairs({ "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerRecover", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract", "FylerCompress", "FylerRecycleBin", "FylerPreview" }) do
+for _, name in ipairs({ "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerRecover", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract", "FylerCompress", "FylerRecycleBin", "FylerPreview", "FylerMoveWindow" }) do
   pcall(vim.api.nvim_buf_del_user_command, buffer, name)
 end
 
@@ -388,6 +389,8 @@ local function dispatch(binding)
     vim.rpcnotify(channel, "fyler_dock_focus")
   elseif binding.kind == "preview" then
     vim.rpcnotify(channel, "fyler_preview", binding.arg)
+  elseif binding.kind == "move_tab_window" then
+    vim.rpcnotify(channel, "fyler_move_tab_window")
   elseif binding.kind == "help" then
     vim.rpcnotify(channel, "fyler_help")
   elseif binding.kind == "pane" then
@@ -571,6 +574,9 @@ vim.api.nvim_buf_create_user_command(buffer, "FylerCompress", function(opts)
   local destination = opts.fargs[1]
   vim.rpcnotify(channel, "fyler_compress", opts.line1 - 1, opts.line2 - 1, destination)
 end, { range = true, nargs = "?", complete = "file" })
+vim.api.nvim_buf_create_user_command(buffer, "FylerMoveWindow", function()
+  vim.rpcnotify(channel, "fyler_move_tab_window")
+end, {})
 vim.api.nvim_buf_create_user_command(buffer, "FylerPreview", function(opts)
   vim.rpcnotify(channel, "fyler_preview", opts.bang and "popup" or "side")
 end, { bang = true })
@@ -735,6 +741,7 @@ mod tests {
             (ClipboardCut, "clipboard", Some("cut"), &["n", "x"][..]),
             (ClipboardPaste, "clipboard", Some("paste"), &["n", "x"][..]),
             (ToggleDockFocus, "dock_focus", None, &["n"][..]),
+            (MoveTabWindow, "move_tab_window", None, &["n"][..]),
             (Help, "help", None, &["n"][..]),
             (Preview, "preview", Some("side"), &["n"][..]),
             (PreviewPopup, "preview", Some("popup"), &["n"][..]),
@@ -788,7 +795,7 @@ mod tests {
     fn defaults_split_into_normal_maps_and_ctrl_w_trie() {
         let bindings = fyler_core::keymap::default_bindings(fyler_core::keymap::default_leader());
         let (normal, _keys, trie) = binding_values(&bindings);
-        assert_eq!(normal.as_array().unwrap().len(), 34);
+        assert_eq!(normal.as_array().unwrap().len(), 35);
         let trie = trie.as_map().unwrap();
         assert_eq!(trie.len(), 12);
         assert!(trie.iter().any(|(key, _)| key.as_str() == Some("<C-w>")));

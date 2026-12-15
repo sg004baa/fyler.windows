@@ -525,6 +525,8 @@ pub enum EditorEvent {
     ReloadConfigRequested,
     /// Request normal application shutdown.
     WindowCloseRequested,
+    /// Move the active tab intact between native windows.
+    MoveTabWindow,
     /// Maximize the application window.
     WindowMaximizeRequested,
     /// Minimize the application window.

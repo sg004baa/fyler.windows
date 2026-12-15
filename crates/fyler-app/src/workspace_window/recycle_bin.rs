@@ -107,11 +107,13 @@ impl View {
                 }
                 return Key::Consume;
             }
-            if !stroke.modifiers.control && !stroke.modifiers.alt && !stroke.modifiers.platform {
-                if let Some(value) = stroke.key_char.as_deref().filter(|value| !value.is_empty()) {
-                    self.filter.push_str(value);
-                    self.recompute_matches();
-                }
+            if !stroke.modifiers.control
+                && !stroke.modifiers.alt
+                && !stroke.modifiers.platform
+                && let Some(value) = stroke.key_char.as_deref().filter(|value| !value.is_empty())
+            {
+                self.filter.push_str(value);
+                self.recompute_matches();
             }
             return Key::Consume;
         }

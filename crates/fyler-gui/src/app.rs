@@ -238,6 +238,7 @@ struct AppOptions {
 #[derive(Clone)]
 pub enum GuiEvent {
     PreviewSource {
+        pane_id: PaneId,
         request: u64,
         path: Option<PathBuf>,
     },
@@ -886,6 +887,7 @@ impl FylerApp {
                     EditorEvent::GridUpdated => {}
                     EditorEvent::ActivateLine { .. } => {}
                     EditorEvent::OpenConfigRequested | EditorEvent::ReloadConfigRequested => {}
+                    EditorEvent::MoveTabWindow => {}
                     EditorEvent::WindowCloseRequested => self.viewport_close_requested = true,
                     EditorEvent::WindowMaximizeRequested => self.viewport_maximize_requested = true,
                     EditorEvent::WindowMinimizeRequested => self.viewport_minimize_requested = true,
