@@ -1,8 +1,11 @@
 //! Window ownership is a projection of the single runtime tab list. Moving
 //! never closes a pane, copies its buffers or reallocates its identity.
-use fyler_core::{PaneId, PaneLayout, pane::Tab};
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+use fyler_core::pane::Tab;
+use fyler_core::{PaneId, PaneLayout};
 use std::collections::BTreeSet;
 
+#[cfg(any(test, all(windows, target_env = "msvc")))]
 #[derive(Default)]
 pub struct Placement {
     pub detached: BTreeSet<PaneId>,
@@ -10,11 +13,13 @@ pub struct Placement {
     pub secondary: Option<PaneId>,
 }
 
+#[cfg(any(test, all(windows, target_env = "msvc")))]
 pub struct View {
     pub layout: PaneLayout,
     pub active: PaneId,
 }
 
+#[cfg(any(test, all(windows, target_env = "msvc")))]
 fn view(tabs: Vec<Tab>, active: PaneId, previous: Option<PaneId>) -> Option<View> {
     let first = tabs.first()?.active;
     let layout = PaneLayout::from_tabs(tabs)?;
@@ -29,6 +34,7 @@ fn view(tabs: Vec<Tab>, active: PaneId, previous: Option<PaneId>) -> Option<View
     })
 }
 
+#[cfg(any(test, all(windows, target_env = "msvc")))]
 impl Placement {
     pub fn move_tab(&mut self, layout: &PaneLayout, id: PaneId) -> bool {
         if !layout.contains(id) {
@@ -72,9 +78,75 @@ impl Placement {
     }
 }
 
+/// Partition by whole tabs just as the HWND projection does. If the
+/// primary's last tab has closed, the remaining tabs become primary.
+pub fn tab_scope(
+    layout: &PaneLayout,
+    source: PaneId,
+    detached: &BTreeSet<PaneId>,
+) -> Option<BTreeSet<PaneId>> {
+    if !layout.contains(source) {
+        return None;
+    }
+    let PaneLayout::Tabs(tabs) = layout else {
+        return Some(layout.leaves().into_iter().collect());
+    };
+    let owner = |layout: &PaneLayout| layout.leaves().iter().any(|p| detached.contains(p));
+    let issuing = owner(layout.visible(source));
+    Some(
+        tabs.iter()
+            .filter(|t| owner(&t.layout) == issuing)
+            .flat_map(|t| t.layout.leaves())
+            .collect(),
+    )
+}
+
+pub fn change_tab_in_window(
+    layout: &mut PaneLayout,
+    source: PaneId,
+    scope: &BTreeSet<PaneId>,
+    forward: bool,
+    reorder: bool,
+) -> Option<PaneId> {
+    let PaneLayout::Tabs(tabs) = layout else {
+        return None;
+    };
+    let slots: Vec<_> = tabs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| scope.contains(&t.active).then_some(i))
+        .collect();
+    if slots.len() < 2 {
+        return None;
+    }
+    let here = slots
+        .iter()
+        .position(|&i| tabs[i].layout.contains(source))?;
+    tabs[slots[here]].active = source;
+    let target = if forward {
+        (here + 1) % slots.len()
+    } else {
+        (here + slots.len() - 1) % slots.len()
+    };
+    if !reorder {
+        return Some(tabs[slots[target]].active);
+    }
+    if target > here {
+        for i in here..target {
+            tabs.swap(slots[i], slots[i + 1]);
+        }
+    } else {
+        for i in (target..here).rev() {
+            tabs.swap(slots[i], slots[i + 1]);
+        }
+    }
+    Some(source)
+}
+
 /// Work in physical coordinates to recover the saved origin, then convert
 /// back to this monitor's current logical space. Keep the title bar reachable
 /// even if the taskbar, scale or available resolution changed.
+#[cfg(any(test, all(windows, target_env = "msvc")))]
 pub fn fit_axis(saved: Option<(f32, f32)>, size: f32, start: f32, extent: f32) -> (f32, f32) {
     let size = size.clamp(1., extent.max(1.));
     let margin = (extent - size).max(0.);
@@ -100,6 +172,41 @@ mod tests {
 
     use super::*;
     use fyler_core::pane::SplitDirection;
+    #[test]
+    fn tab_order_wraps_within_its_native_window_and_leaves_other_slots() {
+        let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(PaneId::new);
+        let mut layout = PaneLayout::Leaf(a)
+            .with_tab(a, b)
+            .unwrap()
+            .with_tab(b, c)
+            .unwrap()
+            .with_tab(c, d)
+            .unwrap()
+            .split(b, SplitDirection::Vertical, e)
+            .unwrap();
+        let scope = tab_scope(&layout, e, &BTreeSet::from([b, d])).unwrap();
+        assert_eq!(scope, BTreeSet::from([b, d, e]));
+        assert_eq!(
+            change_tab_in_window(&mut layout, e, &scope, false, false),
+            Some(d)
+        );
+        assert_eq!(
+            change_tab_in_window(&mut layout, e, &scope, false, true),
+            Some(e)
+        );
+        assert_eq!(layout.leaves(), [a, d, c, b, e]);
+        let one = tab_scope(&layout, a, &BTreeSet::from([b, c, d, e])).unwrap();
+        assert_eq!(
+            change_tab_in_window(&mut layout, a, &one, true, false),
+            None
+        );
+        let book = crate::session::WindowBook::default();
+        book.project(BTreeSet::from([b, d]), false);
+        assert_eq!(book.tab_scope(&layout, e), Some(scope));
+        book.project(BTreeSet::from([b, d]), true);
+        assert_eq!(book.tab_scope(&layout, e).unwrap().len(), 5);
+    }
+
     #[test]
     fn every_live_pane_has_one_owner_even_on_split_or_close() {
         let [a, b, c, d] = [1, 2, 3, 4].map(PaneId::new);

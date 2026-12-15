@@ -73,6 +73,20 @@ impl WindowBook {
             *state = (members, suspended)
         }
     }
+    // Resolve whole tabs against the last projection. New split siblings
+    // inherit their tab's owner even before the GUI has published its layout.
+    // Saved shutdown-only membership must not affect a rejoined desktop.
+    pub fn tab_scope(&self, layout: &PaneLayout, source: PaneId) -> Option<BTreeSet<PaneId>> {
+        let membership = self.members.lock().ok()?;
+        let detached = if membership.1 {
+            BTreeSet::new()
+        } else {
+            membership.0.clone()
+        };
+        drop(membership);
+        crate::window_layout::tab_scope(layout, source, &detached)
+    }
+
     pub fn capture(&self, mut state: SessionState, shutdown: bool) -> SessionState {
         if let Ok(primary) = self.primary.lock() {
             state.window = state.window.or(*primary)

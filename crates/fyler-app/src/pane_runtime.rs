@@ -1506,7 +1506,8 @@ pub(super) fn run() -> anyhow::Result<()> {
                         let Some(review)=tab_review.take() else {continue;};
                         if decision==TabDecision::Cancel {continue;}
                         if removal_busy || !save_before_close.is_empty() || saved_tabs.is_some()
-                            || !review.current(&panes,&layout,active) {
+                            || !review.current(&panes,&layout,active)
+                            || !review.same_window(&book,&layout) {
                             let _ = send_gui_message(&gui_event_tx,id,MessageKind::Warn,"Tabs changed or are busy. All edits were kept.");
                             continue;
                         }
@@ -1650,6 +1651,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             &mut git,
                             &mut catalogs,
                             dialog_owner,
+                            &book,
                             apply_owner.is_some()
                                 || transfer.is_awaiting()
                                 || transfer.is_running()
@@ -6560,6 +6562,7 @@ fn handle_pane_action(
     git: &mut GitRefresher,
     catalogs: &mut CatalogService,
     dialog_owner: Option<PaneId>,
+    window_book: &session::WindowBook,
     workspace_applying: bool,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
     if source != *active {
@@ -6570,8 +6573,13 @@ fn handle_pane_action(
         | PaneAction::TabPrevious
         | PaneAction::TabMoveLeft
         | PaneAction::TabMoveRight => {
-            if let Some(id) = layout.change_tab(
+            let Some(scope) = window_book.tab_scope(layout, source) else {
+                return Ok(());
+            };
+            if let Some(id) = crate::window_layout::change_tab_in_window(
+                layout,
                 source,
+                &scope,
                 matches!(action, PaneAction::TabNext | PaneAction::TabMoveRight),
                 matches!(action, PaneAction::TabMoveLeft | PaneAction::TabMoveRight),
             ) {

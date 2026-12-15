@@ -48,7 +48,6 @@ mod transfer_approval;
 mod transfer_flow;
 mod undo_format;
 mod undo_journal;
-#[cfg(any(test, all(windows, target_env = "msvc")))]
 mod window_layout;
 #[cfg(all(windows, target_env = "msvc"))]
 mod workspace_window;

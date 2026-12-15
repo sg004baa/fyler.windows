@@ -16,6 +16,19 @@ fn tabs(layout: &PaneLayout, active: PaneId) -> Vec<Tab> {
     }
 }
 
+fn keep_outside_close_scope(
+    tab: &Tab,
+    scope: Option<&BTreeSet<PaneId>>,
+    source: PaneId,
+    right: bool,
+    before_source: bool,
+    only: bool,
+) -> bool {
+    scope.is_some_and(|ids| !ids.contains(&tab.active))
+        || (right && before_source)
+        || (only && tab.layout.contains(source))
+}
+
 pub(super) fn pinned_first(layout: &mut PaneLayout, panes: &BTreeMap<PaneId, PaneSession>) {
     if let PaneLayout::Tabs(tabs) = layout {
         tabs.sort_by_key(|tab| !panes[&tab.active].tab.pinned);
@@ -77,6 +90,7 @@ pub(super) struct Review {
     layout: PaneLayout,
     incoming: Option<SessionState>,
     closing: BTreeMap<PaneId, (PathBuf, u64, bool)>,
+    window_scope: Option<BTreeSet<PaneId>>,
 }
 impl std::fmt::Display for Review {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -96,6 +110,7 @@ impl Review {
             layout: layout.clone(),
             incoming: None,
             command: String::new(),
+            window_scope: None,
             closing: panes
                 .iter()
                 .map(|(&id, pane)| {
@@ -161,6 +176,12 @@ impl Review {
                 .collect(),
         }
     }
+    pub fn same_window(&self, book: &session::WindowBook, layout: &PaneLayout) -> bool {
+        self.window_scope
+            .as_ref()
+            .is_none_or(|scope| book.tab_scope(layout, self.source).as_ref() == Some(scope))
+    }
+
     pub fn current(
         &self,
         panes: &BTreeMap<PaneId, PaneSession>,
@@ -236,6 +257,7 @@ impl Review {
         self.source == next.source
             && self.command == next.command
             && self.incoming == next.incoming
+            && self.window_scope == next.window_scope
             && self.layout == next.layout
             && self.closing.len() == next.closing.len()
             && self.closing.iter().all(|(id, (root, _, _))| {
@@ -426,7 +448,7 @@ pub(super) fn freeze_clean(
     panes: &BTreeMap<PaneId, PaneSession>,
     closing: &[PaneId],
 ) -> Result<()> {
-    freeze_reviewed(runtime, panes, closing, None, None)
+    freeze_reviewed(runtime, panes, closing, None, None, || true)
 }
 /// Reload can replace a buffer, just like a workspace swap. Keep these
 /// gates live until all replacement commands have been queued. Never
@@ -484,8 +506,16 @@ fn freeze_reviewed(
     closing: &[PaneId],
     discard: Option<&Review>,
     store: Option<&crate::dirty_checkpoint::Store>,
+    current_scope: impl FnOnce() -> bool,
 ) -> Result<()> {
     let mut guard = lock_reviewed(runtime, panes, closing, discard)?;
+    // The last changedtick check may wait for Neovim. Recheck ownership
+    // after that wait while the editors are still frozen. A rejection drops
+    // the guard and leaves all checkpoint data and editors in place.
+    ensure!(
+        current_scope(),
+        "Window ownership changed. No tabs were closed."
+    );
     // Retire only this process's checkpoints, after every engine has passed
     // the live changedtick gate. A failed retirement keeps the buffers open.
     if let (Some(review), Some(store)) = (discard, store) {
@@ -543,6 +573,7 @@ pub(super) fn run(
     let mut background = false;
     let mut window = false;
     let mut close_one = false;
+    let mut tab_scope = None;
     let mut replace = false;
     let mut only = false;
     let mut right = false;
@@ -558,9 +589,14 @@ pub(super) fn run(
                         .ok()
                         .and_then(|i| i.checked_sub(1))
                         .context("Use :FylerTab goto NUMBER")?;
+                    let scope = book
+                        .tab_scope(layout, source)
+                        .context("Window ownership changed; retry")?;
                     let next = tabs(layout, source)
-                        .get(index)
-                        .context("Tab number out of range")?
+                        .iter()
+                        .filter(|t| scope.contains(&t.active))
+                        .nth(index)
+                        .context("Tab number out of range in this window")?
                         .active;
                     *active = next;
                     *last_active = layout.visible(next).sibling_leaf(next).unwrap_or(next);
@@ -649,6 +685,10 @@ pub(super) fn run(
                     right = op == "right";
                     only = true;
                     replace = true;
+                    tab_scope = Some(
+                        book.tab_scope(layout, source)
+                            .context("Window ownership changed; retry")?,
+                    );
                     None
                 }
                 _ => bail!(
@@ -677,6 +717,11 @@ pub(super) fn run(
     };
     let mut keep = tabs(layout, *active);
     if let Some(Approval::Partial(original)) = &approval {
+        ensure!(
+            original.same_window(book, layout),
+            "Window ownership changed; saved tabs were kept."
+        );
+        tab_scope = original.window_scope.clone();
         keep.retain(|tab| !original.may_retire(tab, panes));
         if keep.is_empty() || keep.len() == tabs(layout, *active).len() {
             return Ok(());
@@ -693,8 +738,7 @@ pub(super) fn run(
             if tab.layout.contains(source) {
                 before = false;
             }
-            (right && left)
-                || (only && tab.layout.contains(source))
+            keep_outside_close_scope(tab, tab_scope.as_ref(), source, right, left, only)
                 || tab.layout.leaves().iter().any(|id| panes[id].tab.pinned)
         });
     }
@@ -720,6 +764,7 @@ pub(super) fn run(
     let review = Review {
         source,
         command: command.to_owned(),
+        window_scope: tab_scope,
         layout: layout.clone(),
         incoming: incoming.clone(),
         closing: closing
@@ -836,7 +881,15 @@ pub(super) fn run(
         .filter(|t| closing.contains(&t.active))
         .map(|t| snapshot(layout, t.active, panes))
         .collect();
-    freeze_reviewed(runtime, panes, &closing, discard, store)?;
+    // The window may have reprojected independently while the command ran.
+    // Do not take down any engines if the group being reviewed changed.
+    ensure!(
+        review.same_window(book, layout),
+        "Window ownership changed. No tabs were closed."
+    );
+    freeze_reviewed(runtime, panes, &closing, discard, store, || {
+        review.same_window(book, layout)
+    })?;
     for state in dismissed {
         if closed.len() == 10 {
             closed.pop_front();
@@ -890,6 +943,63 @@ pub(super) fn run(
 mod tests {
     use super::*;
     #[test]
+    fn review_is_invalidated_when_window_ownership_changes_without_layout_changes() {
+        let [a, b, c] = [1, 2, 3].map(PaneId::new);
+        let layout = PaneLayout::Leaf(a)
+            .with_tab(a, b)
+            .unwrap()
+            .with_tab(b, c)
+            .unwrap();
+        let book = session::WindowBook::default();
+        book.project(BTreeSet::from([b, c]), false);
+        let review = Review {
+            source: b,
+            command: "tab only".into(),
+            layout: layout.clone(),
+            incoming: None,
+            window_scope: book.tab_scope(&layout, b),
+            closing: BTreeMap::from([(c, (PathBuf::from("fixture"), 1, true))]),
+        };
+        assert!(review.same_window(&book, &layout));
+        book.project(BTreeSet::from([b]), false);
+        assert!(!review.same_window(&book, &layout));
+        // Rejoining for shutdown leaves all tabs in one live window.
+        book.project(BTreeSet::from([b, c]), true);
+        assert!(!review.same_window(&book, &layout));
+    }
+
+    #[test]
+    fn close_only_and_right_retain_tabs_in_other_windows() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(PaneId::new);
+        let tabs = [a, b, c, d].map(|active| Tab {
+            layout: PaneLayout::leaf(active),
+            active,
+        });
+        let secondary = BTreeSet::from([b, d]);
+        let choose = |source, right| {
+            let mut before = true;
+            tabs.iter()
+                .filter_map(|tab| {
+                    let left = before;
+                    if tab.layout.contains(source) {
+                        before = false;
+                    }
+                    keep_outside_close_scope(tab, Some(&secondary), source, right, left, true)
+                        .then_some(tab.active)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(choose(b, false), [a, b, c]);
+        assert_eq!(choose(d, false), [a, c, d]);
+        assert_eq!(choose(d, true), [a, b, c, d]);
+        assert_eq!(choose(b, true), [a, b, c]);
+        // A named workspace replacement is application-wide and separate.
+        assert!(!keep_outside_close_scope(
+            &tabs[2], None, b, false, false, false
+        ));
+    }
+
+    #[test]
     fn interrupted_save_only_retires_complete_tabs_and_never_replays_the_command() {
         let [a, b, c, d] = [1, 2, 3, 4].map(PaneId::new);
         let layout = PaneLayout::from_tabs(vec![
@@ -913,6 +1023,7 @@ mod tests {
         ])
         .unwrap();
         let base = Review {
+            window_scope: None,
             source: a,
             command: "open Other".into(),
             layout,
@@ -1363,4 +1474,147 @@ fn missing_location_keeps_exact_hints_and_only_binds_on_explicit_retry() -> Resu
         "Did not restore the nested cursor: {:?}",
         session.engine.snapshot()
     )
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires compatible Neovim; emulates window membership without opening a native desktop"]
+fn generated_tab_only_review_cannot_remove_edits_in_a_different_window() -> Result<()> {
+    use fyler_core::{
+        editor::{Key, KeyInput, Modifiers},
+        keymap::{default_bindings, default_leader},
+    };
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let fixture = root.join("control.txt");
+    std::fs::write(&fixture, "generated")?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "nvim".into());
+    let bindings = default_bindings(default_leader());
+    let ids = Arc::new(Mutex::new(IdAllocator::new()));
+    let (tx, rx) = mpsc::channel();
+    let events = CountingSender::new(tx, Arc::new(QueueGauge::new()));
+    let (tx, _gui) = mpsc::channel();
+    let gui = CountingSender::new(tx, Arc::new(QueueGauge::new()));
+    let mut git = GitRefresher::new(events.clone());
+    let mut catalogs = CatalogService::new(events.clone());
+    let mut closed = VecDeque::new();
+    let [a, b, c, d] = [1, 2, 3, 4].map(PaneId::new);
+    let mut active = b;
+    let mut last = b;
+    let mut next = 5;
+    let sort = (SortKey::Name, false);
+    let mut panes = BTreeMap::new();
+    for id in [a, b, c, d] {
+        let pane = create_pane(
+            &runtime,
+            id,
+            root.into(),
+            &exe,
+            &bindings,
+            ScanOptions::default(),
+            sort,
+            false,
+            ids.clone(),
+            &events,
+            None,
+            None,
+        )?;
+        panes.insert(id, pane);
+    }
+    let wait = |pane: &PaneSession, dirty| {
+        for _ in 0..200 {
+            let snap = pane.engine.snapshot();
+            if snap.dirty == dirty
+                && (dirty || snap.lines.iter().any(|l| l.text.contains("control.txt")))
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        bail!("Expected generated editor to have dirty={dirty}");
+    };
+    for id in [b, c, d] {
+        wait(&panes[&id], false)?;
+    }
+    for id in [c, d] {
+        panes[&id].engine.send(EditorCommand::Text("X".into()))?;
+        wait(&panes[&id], true)?;
+    }
+    let mut layout = PaneLayout::leaf(a)
+        .with_tab(a, b)
+        .unwrap()
+        .with_tab(b, c)
+        .unwrap()
+        .with_tab(c, d)
+        .unwrap();
+    let book = session::WindowBook::default();
+    book.project(BTreeSet::from([b, d]), false);
+    for ch in ":FylerTab only\n".chars() {
+        let key = if ch == '\n' {
+            Key::Enter
+        } else {
+            Key::Char(ch)
+        };
+        panes[&b].engine.send(EditorCommand::Key(KeyInput {
+            key,
+            mods: Modifiers::default(),
+        }))?;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let command = loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))? {
+            AppEvent::Editor(
+                pane,
+                EditorEvent::Workspace {
+                    command,
+                    confirmed: false,
+                },
+            ) if pane == b => break command,
+            _ => {}
+        }
+    };
+    assert_eq!(command, "tab only");
+    let mut perform = |approval| {
+        run(
+            || Ok(tmp.path().join("profile")),
+            &command,
+            false,
+            b,
+            &runtime,
+            &exe,
+            &bindings,
+            sort,
+            &ids,
+            &events,
+            &gui,
+            &mut panes,
+            &mut layout,
+            &mut active,
+            &mut last,
+            &mut next,
+            &mut git,
+            &mut catalogs,
+            &mut closed,
+            approval,
+            None,
+            &book,
+        )
+    };
+    let review = perform(None).unwrap_err().downcast::<Review>()?;
+    assert_eq!(review.dirty().collect::<Vec<_>>(), [d]);
+    book.project(BTreeSet::from([b]), false);
+    assert!(perform(Some(Approval::Discard(review.clone()))).is_err());
+    book.project(BTreeSet::from([b, d]), false);
+    perform(Some(Approval::Discard(review)))?;
+    assert_eq!(layout.leaves(), [a, b, c]);
+    assert_eq!(active, b);
+    assert!(panes[&c].engine.snapshot().dirty);
+    assert_eq!(std::fs::read_to_string(fixture)?, "generated");
+    Ok(())
 }
