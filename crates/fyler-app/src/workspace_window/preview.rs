@@ -1,13 +1,17 @@
 //! Shared read-only popup and panel; one worker request and at most three page textures.
 use super::WorkspaceWindow;
-use crate::preview::{Lease, Target};
+use crate::preview::{Freshness, Lease, Target};
 use fyler_fsops::preview::{Document, Header};
 use fyler_gui::app::GuiAction;
 use gpui::{
     AnyElement, Context, Keystroke, RenderImage, ScrollHandle, Window, div, img, prelude::*, px,
     relative, rgb,
 };
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 struct Page {
     index: u32,
@@ -93,7 +97,7 @@ pub(super) struct View {
     zoom: i8,
     pub width: i8,
     reload: bool,
-    displayed: Option<u64>,
+    displayed: Option<Freshness>,
     jump: String,
     anchor: bool,
     scroll: ScrollHandle,
@@ -390,6 +394,15 @@ impl WorkspaceWindow {
             None
         };
         let view = &mut self.preview;
+        // A timer only schedules repaint. Never render an expired frame
+        // while the main event queue is catching up.
+        if view
+            .displayed
+            .is_some_and(|proof| !proof.valid(Instant::now()))
+        {
+            view.anchor = true;
+            view.clear(window);
+        }
         if view.lease.target != current {
             view.zoom = 0;
             view.rotation = 0;
@@ -463,21 +476,28 @@ impl WorkspaceWindow {
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
-                let doc =
-                    cx.background_executor()
-                        .spawn(async move {
-                            crate::shell_host::preview(path, page, rotation, &cancel).ok()
-                        })
-                        .await;
+                let (proof, doc) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let proof = Freshness::new(request, Instant::now());
+                        (
+                            proof,
+                            crate::shell_host::preview(path, page, rotation, &cancel).ok(),
+                        )
+                    })
+                    .await;
                 let received = cx.update(|window, cx| {
                     weak.update(cx, |this, cx| {
                         if !this.preview.lease.current(request) {
                             return false;
                         }
                         this.preview.clear(window);
-                        let result = doc.and_then(Content::from_doc);
+                        let result = doc
+                            .filter(|_| proof.valid(Instant::now()))
+                            .and_then(Content::from_doc)
+                            .filter(|_| proof.valid(Instant::now()));
                         let ok = result.is_some();
-                        this.preview.displayed = ok.then_some(request);
+                        this.preview.displayed = ok.then_some(proof);
                         this.preview.content = Some(result.unwrap_or(Content::Unavailable));
                         cx.notify();
                         ok
@@ -487,7 +507,7 @@ impl WorkspaceWindow {
                     // Refresh before expiry. Clear if the fresh worker is delayed,
                     // even if a watcher missed a permission/content change.
                     cx.background_executor()
-                        .timer(Duration::from_millis(2500))
+                        .timer(proof.refresh_after(Instant::now()))
                         .await;
                     let _ = cx.update(|_, cx| {
                         weak.update(cx, |this, _| {
@@ -512,11 +532,11 @@ impl WorkspaceWindow {
                         })
                     });
                     cx.background_executor()
-                        .timer(Duration::from_millis(500))
+                        .timer(proof.expires_after(Instant::now()))
                         .await;
                     let _ = cx.update(|window, cx| {
                         weak.update(cx, |this, cx| {
-                            if this.preview.displayed == Some(request) {
+                            if this.preview.displayed.is_some_and(|p| p.serial == request) {
                                 this.preview.anchor = true;
                                 this.preview.clear(window);
                                 cx.notify();

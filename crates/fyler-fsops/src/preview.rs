@@ -2,6 +2,7 @@
 //! extension. Decoders consume bounded bytes, never paths, URIs or markup.
 use crate::identity::capture_identity;
 use anyhow::{Result, ensure};
+use fyler_core::undo::FileIdentity;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -151,21 +152,55 @@ pub(crate) fn open_checked(path: &Path) -> Result<fs::File> {
     ensure!(file.metadata()?.is_file());
     #[cfg(windows)]
     {
-        use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
-        use windows::Win32::Foundation::HANDLE;
+        use std::os::windows::fs::MetadataExt;
         ensure!(file.metadata()?.file_attributes() & 0x0044_1400 == 0);
-        ensure!(
-            crate::identity::capture_handle_identity(HANDLE(file.as_raw_handle()))?
-                == capture_identity(path)?
-        );
     }
     check_path(path)?;
+    ensure!(read_identity(&file, path)? == capture_identity(path)?);
     Ok(file)
 }
 
+fn read_identity(file: &fs::File, _path: &Path) -> Result<FileIdentity> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        crate::identity::capture_handle_identity(HANDLE(file.as_raw_handle()))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok(FileIdentity {
+            volume: meta.dev(),
+            file: u128::from(meta.ino()),
+        })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = file;
+        capture_identity(_path)
+    }
+}
+
 pub fn read(path: &Path, page: u32, rotation: u8) -> Result<Document> {
+    read_matching(path, page, rotation, None)
+}
+
+// A caller with the captured identity of one selected object (e.g. a
+// Recycle Bin item) can refuse replacement before reading any of its bytes.
+pub fn read_matching(
+    path: &Path,
+    page: u32,
+    rotation: u8,
+    expected: Option<&FileIdentity>,
+) -> Result<Document> {
     let file = open_checked(path)?;
-    let id = capture_identity(path)?;
+    let id = read_identity(&file, path)?;
+    ensure!(
+        expected.is_none_or(|expected| *expected == id),
+        "Preview source was replaced"
+    );
     let meta = file.metadata()?;
     let ext = path
         .extension()
@@ -259,9 +294,11 @@ pub fn read(path: &Path, page: u32, rotation: u8) -> Result<Document> {
     doc.validate()?;
     // Re-open after decoding: an ACL revocation during rendering must hide
     // the result even when an old handle can still read it.
-    let after = open_checked(path)?.metadata()?;
+    let again = open_checked(path)?;
+    let after = again.metadata()?;
     ensure!(
-        capture_identity(path)? == id
+        read_identity(&again, path)? == id
+            && capture_identity(path)? == id
             && after.len() == meta.len()
             && after.modified()? == meta.modified()?
     );
@@ -533,6 +570,24 @@ fn render_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn approved_preview_refuses_a_different_open_handle_at_the_same_path() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("file.txt");
+        let old = tmp.path().join("old.txt");
+        fs::write(&path, "Original")?;
+        let expected = capture_identity(&path)?;
+        assert_eq!(
+            read_matching(&path, 0, 0, Some(&expected))?.data,
+            b"Original"
+        );
+        fs::rename(&path, &old)?;
+        fs::write(&path, "Replaced")?;
+        assert_eq!(read(&path, 0, 0)?.data, b"Replaced");
+        assert!(read_matching(&path, 0, 0, Some(&expected)).is_err());
+        Ok(())
+    }
+
     #[test]
     fn bounded_text_handles_bom_and_split_characters_but_not_binary() -> Result<()> {
         let dir = tempfile::tempdir()?;

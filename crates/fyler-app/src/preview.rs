@@ -52,6 +52,31 @@ impl Drop for Lease {
         self.cancel.store(true, Ordering::Release);
     }
 }
+/// Cap how long a picture can be displayed from the start of the read
+/// that authorized it, not from delivery to a busy GUI/render callback.
+#[derive(Clone, Copy)]
+pub struct Freshness {
+    pub serial: u64,
+    until: std::time::Instant,
+}
+impl Freshness {
+    pub fn new(serial: u64, started: std::time::Instant) -> Self {
+        Self {
+            serial,
+            until: started + std::time::Duration::from_secs(3),
+        }
+    }
+    pub fn valid(self, now: std::time::Instant) -> bool {
+        now < self.until
+    }
+    pub fn refresh_after(self, now: std::time::Instant) -> std::time::Duration {
+        (self.until - std::time::Duration::from_millis(500)).saturating_duration_since(now)
+    }
+    pub fn expires_after(self, now: std::time::Instant) -> std::time::Duration {
+        self.until.saturating_duration_since(now)
+    }
+}
+
 // The viewport is virtual: these coordinates describe all page slots,
 // while the renderer owns at most three actual page textures.
 pub fn visible_page(offset: f32, viewport: f32, slot: f32, pages: u32) -> u32 {
@@ -70,6 +95,28 @@ pub fn jump(text: &str, pages: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slow_delivery_cannot_renew_the_content_lease() {
+        use std::time::{Duration, Instant};
+        let at = Instant::now();
+        let lease = Freshness::new(20, at);
+        assert_eq!(lease.serial, 20);
+        assert!(lease.valid(at + Duration::from_millis(2999)));
+        assert!(!lease.valid(at + Duration::from_secs(3)));
+        assert_eq!(
+            lease.refresh_after(at + Duration::from_millis(2200)),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            lease.refresh_after(at + Duration::from_millis(2900)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            lease.expires_after(at + Duration::from_millis(2900)),
+            Duration::from_millis(100)
+        );
+    }
+
     #[test]
     fn continuous_pdf_selects_the_visible_page_and_checks_one_based_jumps() {
         assert_eq!(visible_page(0., 300., 500., 50), 0);

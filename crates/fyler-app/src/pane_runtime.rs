@@ -3863,7 +3863,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                     }
                     AppEvent::ResolvePreview{pane_id,request,revision,line}=>{
-                        let path=panes.get(&pane_id).filter(|pane|pane_id==active&&!pane.crashed).and_then(|pane|{
+                        let path=panes.get(&pane_id).filter(|pane|pane_id==active&&!pane.crashed&&!pane.save_controller.is_offline()).and_then(|pane|{
                             let snapshot=pane.engine.snapshot();
                             if snapshot.dirty || snapshot.revision!=revision{return None}
                             let (path,EntryKind::File)=pane.save_controller.resolve_line(&snapshot.lines,line)? else{return None};
