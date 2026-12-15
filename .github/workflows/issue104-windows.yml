@@ -24,13 +24,17 @@ jobs:
       - name: Compile the production MSVC app with the pinned GPUI shaders
         shell: pwsh
         run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable runner required' }
           rustc -Vv
           cargo build --locked --release -p fyler-app
           if ($LASTEXITCODE -ne 0) { throw "MSVC build failed" }
           New-Item -ItemType Directory -Path stage,dist | Out-Null
           Copy-Item target/release/fyler.exe,LICENSE-MIT,LICENSE-APACHE,README.md -Destination stage
+          Copy-Item docs/enhancement/review/issue-104-windows.md,docs/enhancement/review/issue-104-matrix.md -Destination stage
           $hash = (Get-FileHash stage/fyler.exe).Hash
           "Commit $env:GITHUB_SHA · SHA256 $hash" | Tee-Object -FilePath stage/build.txt
+          "Windows $([Environment]::OSVersion.Version) / $(rustc -V) / MSVC release" | Add-Content stage/build.txt
+          'Test binary only. Bring Neovim 0.12. No GUI, IME, DPI, or Explorer acceptance is implied.' | Add-Content stage/build.txt
       - name: D-08 · preserve generated settings, workspace, Undo and pending recovery
         shell: pwsh
         run: |
@@ -46,13 +50,14 @@ jobs:
           $setup = (Resolve-Path 'dist/fyler-v0.0.0-windows-x64-setup.exe').Path
           $silent = @('/VERYSILENT','/NORESTART','/SUPPRESSMSGBOXES')
           $hashes = @{}
-          foreach ($path in @("$roaming\config.toml","$roaming\session.toml","$local\undo\resolved\backup.bin","$local\undo\pending\save-items.jsonl","$local\edit-checkpoints\pending\1.json")) {
+          foreach ($path in @("$roaming\config.toml","$roaming\session.toml","$roaming\session.recovered.toml","$roaming\recent.toml","$roaming\workspaces.toml","$local\undo\resolved\backup.bin","$local\undo\pending\save-items.jsonl","$local\edit-checkpoints\pending\1.json")) {
             New-Item -ItemType Directory -Path (Split-Path $path) -Force | Out-Null
             [IO.File]::WriteAllText($path, [Guid]::NewGuid().ToString())
             $hashes[$path] = (Get-FileHash $path).Hash
           }
           foreach ($exe in @($setup,$setup,"$app\unins000.exe")) {
-            $process = Start-Process -FilePath $exe -ArgumentList $silent -Wait -PassThru
+            $options = if ($exe -eq $setup) { $silent + '/TASKS=!contextmenu' } else { $silent }
+            $process = Start-Process -FilePath $exe -ArgumentList $options -Wait -PassThru
             if ($process.ExitCode -ne 0) { throw "Failed: $exe" }
             foreach ($path in $hashes.Keys) {
               if ((Get-FileHash -LiteralPath $path -ErrorAction Stop).Hash -ne $hashes[$path]) { throw "Changed: $path" }
@@ -67,12 +72,30 @@ jobs:
           path: stage/
           if-no-files-found: error
           retention-days: 2
-      - name: D-03 and D-07 · isolated per-item receipts and real Shell fixture
+      - name: Generated Windows fixtures · profile, launch, preview, Host and Recycle Bin
         shell: pwsh
         run: |
           $env:FYLER_CONFIG_DIR = Join-Path $env:RUNNER_TEMP 'fyler-settings'
           $env:XDG_STATE_HOME = Join-Path $env:RUNNER_TEMP 'fyler-state'
-          cargo test --locked --release -p fyler-app save_host::recycle -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Receipt tests failed' }
-          cargo test --locked --release -p fyler-fsops --test recycle_purge_shell -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { throw 'Shell fixture failed' }
+          $env:FYLER_UNDO_DIR = Join-Path $env:RUNNER_TEMP 'fyler-undo'
+          $env:FYLER_TEST_APP_EXE = (Resolve-Path stage/fyler.exe).Path
+          function Invoke-Fixture([string[]] $Suite) {
+            $passed = $false
+            & cargo test --locked --release @Suite -- --test-threads=1 2>&1 | ForEach-Object {
+              if ("$_" -match '^test result: ok\. [1-9][0-9]* passed; 0 failed;') { $passed = $true }
+              "$_"
+            }
+            if ($LASTEXITCODE -ne 0 -or !$passed) { throw "Failed or empty fixture: $Suite" }
+          }
+          foreach ($filter in 'config::','session::','launch::','launch_broker::','window_layout::',
+            'explorer_registration::','picker::','dirty_checkpoint::','undo_journal::','save_flow::filter',
+            'pane_runtime::workspaces::tests','save_host::recycle') {
+            Invoke-Fixture -Suite @('-p','fyler-app','--bin','fyler',$filter)
+          }
+          foreach ($suite in 'preview_process','save_host_process') {
+            Invoke-Fixture -Suite @('-p','fyler-app','--test',$suite)
+          }
+          foreach ($suite in 'recycle_restore_shell','recycle_purge_shell') {
+            Invoke-Fixture -Suite @('-p','fyler-fsops','--test',$suite)
+          }
+          Write-Host 'No interactive desktop, Neovim, IME, default Explorer or Win+E test in this job.'
