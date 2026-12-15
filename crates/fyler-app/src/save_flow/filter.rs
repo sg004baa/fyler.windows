@@ -6,7 +6,7 @@ use fyler_core::tree::Projection;
 use std::time::SystemTime;
 
 #[derive(Default)]
-struct Query {
+pub(crate) struct Query {
     terms: Vec<String>,
     extensions: HashSet<String>,
     kinds: HashSet<EntryKind>,
@@ -54,7 +54,7 @@ impl Comparison {
 }
 
 impl Query {
-    fn parse(raw: &str) -> Result<Self> {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
         ensure!(raw.len() <= 2048, "Query too long");
         let mut q = Self::default();
         for word in raw.split_whitespace() {
@@ -92,30 +92,44 @@ impl Query {
         Ok(q)
     }
 
+    pub(crate) fn matches_name(&self, name: &str, kind: EntryKind) -> bool {
+        if !self.kinds.is_empty() && !self.kinds.contains(&kind) {
+            return false;
+        }
+        if self.terms.is_empty() && self.extensions.is_empty() {
+            return true;
+        }
+        let name = name.to_lowercase();
+        self.terms.iter().all(|q| name.contains(q))
+            && (self.extensions.is_empty()
+                || kind == EntryKind::File
+                    && name.rsplit_once('.').is_some_and(|(stem, ext)| {
+                        !stem.is_empty() && self.extensions.contains(ext)
+                    }))
+    }
+    pub(crate) fn matches_metadata(
+        &self,
+        kind: EntryKind,
+        meta: Option<&fyler_core::fileinfo::EntryMeta>,
+        now: SystemTime,
+    ) -> bool {
+        (self.cloud.is_empty() || meta.is_some_and(|m| self.cloud.contains(&m.is_placeholder)))
+            && (self.sizes.is_empty()
+                || kind == EntryKind::File
+                    && meta
+                        .and_then(|m| m.size)
+                        .is_some_and(|n| self.sizes.iter().any(|s| s.matches(n))))
+            && (self.ages.is_empty()
+                || meta
+                    .and_then(|m| m.modified)
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|d| self.ages.iter().any(|a| a.matches(d.as_secs()))))
+    }
     fn project(&self, baseline: &BaselineTree, now: SystemTime) -> Projection {
         let mut scope = Projection::default();
         for entry in baseline.entries().iter().filter(|e| e.path.depth() == 1) {
-            let name = entry.path.name().unwrap_or_default().to_lowercase();
-            let meta = baseline.meta(entry.id);
-            if !self.terms.iter().all(|q| name.contains(q))
-                || !self.kinds.is_empty() && !self.kinds.contains(&entry.kind)
-                || !self.extensions.is_empty()
-                    && !(entry.kind == EntryKind::File
-                        && name.rsplit_once('.').is_some_and(|(stem, ext)| {
-                            !stem.is_empty() && self.extensions.contains(ext)
-                        }))
-                || !self.cloud.is_empty()
-                    && !meta.is_some_and(|m| self.cloud.contains(&m.is_placeholder))
-                || !self.sizes.is_empty()
-                    && !(entry.kind == EntryKind::File
-                        && meta
-                            .and_then(|m| m.size)
-                            .is_some_and(|n| self.sizes.iter().any(|s| s.matches(n))))
-                || !self.ages.is_empty()
-                    && !meta
-                        .and_then(|m| m.modified)
-                        .and_then(|t| now.duration_since(t).ok())
-                        .is_some_and(|d| self.ages.iter().any(|a| a.matches(d.as_secs())))
+            if !self.matches_name(entry.path.name().unwrap_or_default(), entry.kind)
+                || !self.matches_metadata(entry.kind, baseline.meta(entry.id), now)
             {
                 continue;
             }

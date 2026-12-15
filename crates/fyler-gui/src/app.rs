@@ -326,6 +326,7 @@ pub enum GuiEvent {
     },
     /// 検索workerが返した最新のpicker結果。
     PickerResults {
+        query_error: Option<Box<str>>,
         /// None when list permission or root identity cannot be confirmed.
         fresh_until: Option<std::time::Instant>,
         pane_id: PaneId,
@@ -1083,6 +1084,7 @@ impl FylerApp {
                     ));
                 }
                 GuiEvent::PickerResults {
+                    query_error: _,
                     fresh_until,
                     pane_id,
                     request_id,
@@ -5780,6 +5782,7 @@ mod tests {
 
         event_tx
             .send(GuiEvent::PickerResults {
+                query_error: None,
                 fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: 1,
@@ -5811,6 +5814,7 @@ mod tests {
         app.receive_events();
         event_tx
             .send(GuiEvent::PickerResults {
+                query_error: None,
                 fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: 1,
@@ -5924,6 +5928,7 @@ mod tests {
         };
         event_tx
             .send(GuiEvent::PickerResults {
+                query_error: None,
                 fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: first_id,
@@ -5970,6 +5975,7 @@ mod tests {
         };
         event_tx
             .send(GuiEvent::PickerResults {
+                query_error: None,
                 fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: old_id,
@@ -6007,6 +6013,7 @@ mod tests {
         ));
         event_tx
             .send(GuiEvent::PickerResults {
+                query_error: None,
                 fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: current_id,
@@ -6047,6 +6054,7 @@ mod tests {
             .unwrap();
         event_tx
             .send(GuiEvent::PickerResults {
+                query_error: None,
                 fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: old_id,

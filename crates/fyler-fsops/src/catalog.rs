@@ -79,6 +79,16 @@ pub fn current_candidate_identity(
     expected_kind: EntryKind,
     include_hidden: bool,
 ) -> Option<FileIdentity> {
+    current_candidate(root, relative, expected_kind, include_hidden).map(|(id, _)| id)
+}
+
+/// Read attributes from the same handle or stat as the verified identity.
+pub fn current_candidate(
+    root: &Path,
+    relative: &str,
+    expected_kind: EntryKind,
+    include_hidden: bool,
+) -> Option<(FileIdentity, fyler_core::fileinfo::EntryMeta)> {
     if !root.is_absolute()
         || relative.is_empty()
         || relative.starts_with('/')
@@ -140,7 +150,7 @@ pub fn current_candidate_identity(
 
     (super::scan::kind_from_metadata(&metadata) == expected_kind
         && (include_hidden || !super::scan::is_hidden(std::ffi::OsStr::new(leaf), &metadata)))
-    .then_some(identity)
+    .then(|| (identity, super::scan::meta_from_metadata(&metadata)))
 }
 
 /// Identify the same directory handle that granted list access, before consulting

@@ -9,6 +9,7 @@ pub(crate) struct View {
     pub session: u64,
     current: u64,
     pub query: String,
+    pub query_error: Option<String>,
     pub selected: usize,
     hits: Vec<PickerHit>,
     pub indexing: bool,
@@ -22,6 +23,7 @@ impl View {
             session: NEXT.fetch_add(1, Ordering::Relaxed),
             current: 0,
             query: String::new(),
+            query_error: None,
             selected: 0,
             hits: vec![],
             indexing: true,
@@ -42,12 +44,14 @@ impl View {
     }
     pub fn edited(&mut self) -> GuiAction {
         self.selected = 0;
+        self.query_error = None;
         self.hits.clear();
         self.until = None;
         self.request()
     }
     pub fn receive(&mut self, event: GuiEvent, now: Instant) {
         let GuiEvent::PickerResults {
+            query_error,
             pane_id,
             request_id,
             query,
@@ -60,6 +64,14 @@ impl View {
             return;
         };
         if pane_id != self.pane || request_id != self.current || query != self.query {
+            return;
+        }
+        self.query_error = query_error.map(String::from);
+        if self.query_error.is_some() {
+            self.hits.clear();
+            self.until = None;
+            self.refresh = None;
+            self.indexing = false;
             return;
         }
         self.until = fresh_until.filter(|&t| t > now);
@@ -145,6 +157,7 @@ mod tests {
             identity: FileIdentity { volume: 1, file: 2 },
         };
         GuiEvent::PickerResults {
+            query_error: None,
             pane_id: *pane_id,
             request_id: *request_id,
             query: query.clone(),
@@ -156,6 +169,24 @@ mod tests {
             indexed_count: 99,
             indexing: false,
         }
+    }
+    #[test]
+    fn invalid_pattern_hides_hits_and_never_retries_as_a_fuzzy_query() {
+        let now = Instant::now();
+        let (mut view, initial) = View::open(PaneId::new(1));
+        view.receive(response(&initial, "old", now), now);
+        view.query = "re:[".into();
+        let action = view.edited();
+        let mut error = response(&action, "unintended", now);
+        if let GuiEvent::PickerResults { query_error, .. } = &mut error {
+            *query_error = Some("Invalid pattern".into());
+        }
+        view.receive(error, now);
+        assert_eq!(view.query_error.as_deref(), Some("Invalid pattern"));
+        assert!(view.choose(0, true, now).is_none());
+        assert!(view.tick(now + Duration::from_secs(4)).1.is_none());
+        let _ = view.edited();
+        assert_eq!(view.query_error, None);
     }
     #[test]
     fn reopen_refresh_and_slow_checks_never_expose_a_previous_query() {

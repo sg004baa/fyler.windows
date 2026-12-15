@@ -1502,7 +1502,7 @@ fn collation_rank(character: char) -> (u8, u32) {
     }
 }
 
-fn meta_from_metadata(metadata: &Metadata) -> EntryMeta {
+pub(crate) fn meta_from_metadata(metadata: &Metadata) -> EntryMeta {
     EntryMeta {
         size: (!metadata.is_dir()).then_some(metadata.len()),
         modified: metadata.modified().ok(),

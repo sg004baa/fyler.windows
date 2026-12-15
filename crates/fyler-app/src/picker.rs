@@ -4,8 +4,10 @@
 //! 高レベル`nucleo`のinjector runtimeは使えない。従来のchunk+overlay+latest-wins
 //! worker構成を維持し、スコアリングだけを差し替える。
 
+mod query;
 #[cfg(any(test, all(windows, target_env = "msvc")))]
 pub(crate) mod view;
+use query::Query;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -104,12 +106,13 @@ impl SearchCatalog {
         relative: &str,
         kind: EntryKind,
         hidden: bool,
+        query: &str,
     ) -> Option<FileIdentity> {
         if !self.owns(root) || !self.readable() {
             return None;
         }
-        let identity =
-            fyler_fsops::catalog::current_candidate_identity(root, relative, kind, hidden)?;
+        let parsed = Query::parse(workspace_query(query).unwrap_or(query)).ok()?;
+        let identity = parsed.check(root, relative, kind, hidden)?;
         self.readable().then_some(identity)
     }
 
@@ -406,6 +409,7 @@ impl Job {
             }
         }
         let _ = tx.send(GuiEvent::PickerResults {
+            query_error: None,
             pane_id: self.request.pane_id,
             request_id: self.request.request_id,
             query: self.original_query.to_string(),
@@ -431,7 +435,6 @@ impl PickerSearchWorker {
             let tx = gui_event_tx.clone();
             thread::Builder::new()
                 .name(format!("fyler-picker-search-{lane}"))
-                .stack_size(256 * 1024)
                 .spawn(move || {
                     let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
                     while let Ok(mut job) = request_rx.recv() {
@@ -444,17 +447,39 @@ impl PickerSearchWorker {
                         if cancelled() {
                             continue;
                         }
+                        let parsed = match Query::parse(&request.query) {
+                            Ok(query) => query,
+                            Err(error) => {
+                                if lane == 0 && !cancelled() {
+                                    let _ = tx.send(GuiEvent::PickerResults {
+                                        pane_id: request.pane_id,
+                                        request_id: request.request_id,
+                                        query: job.original_query.to_string(),
+                                        query_error: Some(error.to_string().into_boxed_str()),
+                                        results: vec![],
+                                        indexed_count: 0,
+                                        indexing: false,
+                                        fresh_until: None,
+                                    });
+                                }
+                                continue;
+                            }
+                        };
                         let mut hits = if request.catalog.readable() {
-                            let Some(results) =
-                                run_search(request, &mut matcher, cancelled, |candidate| {
-                                    fyler_fsops::catalog::current_candidate_identity(
+                            let Some(results) = run_search(
+                                request,
+                                &parsed,
+                                &mut matcher,
+                                cancelled,
+                                |candidate| {
+                                    parsed.check(
                                         &request.catalog.root,
                                         &candidate.display,
                                         candidate.kind,
                                         request.include_hidden,
                                     )
-                                })
-                            else {
+                                },
+                            ) else {
                                 continue;
                             };
                             results
@@ -464,7 +489,7 @@ impl PickerSearchWorker {
                         if cancelled() {
                             continue;
                         }
-                        let until = validate_publication(request, &mut hits, cancelled);
+                        let until = validate_publication(request, &parsed, &mut hits, cancelled);
                         if !cancelled() {
                             job.publish(
                                 lane,
@@ -533,6 +558,7 @@ impl PickerSearchWorker {
 
 fn validate_publication(
     request: &SearchRequest,
+    parsed: &Query,
     results: &mut Vec<PickerHit>,
     cancelled: impl Fn() -> bool,
 ) -> Option<Instant> {
@@ -540,7 +566,7 @@ fn validate_publication(
     results.retain(|hit| {
         !cancelled()
             && Instant::now() < deadline
-            && fyler_fsops::catalog::current_candidate_identity(
+            && parsed.check(
                 &request.catalog.root,
                 &hit.display,
                 hit.target.kind,
@@ -561,6 +587,7 @@ fn validate_publication(
 /// 走査順の先頭N件をscore 0で返す。matchのみをsortし、候補全体はsortしない。
 fn run_search(
     request: &SearchRequest,
+    parsed: &Query,
     matcher: &mut Matcher,
     mut is_cancelled: impl FnMut() -> bool,
     mut accepts: impl FnMut(&SearchCandidate) -> Option<FileIdentity>,
@@ -603,7 +630,7 @@ fn run_search(
     // ghostを許容する。選択時のbaseline再解決でstale Warnとなり、次のwatch更新または
     // catalog再構築で収束するため、検索毎の全件走査はしない。
     let include = |candidate: &SearchCandidate, is_cancelled: &mut dyn FnMut() -> bool| {
-        if !request.include_hidden && candidate.hidden {
+        if (!request.include_hidden && candidate.hidden) || !parsed.eligible(candidate) {
             return Some(false);
         }
         for directory in &removed_directories {
@@ -621,15 +648,9 @@ fn run_search(
         Some(true)
     };
 
-    let (query, path_scope) = request
-        .query
-        .strip_prefix("path:")
-        .map_or((request.query.as_str(), false), |query| {
-            (query.trim_start(), true)
-        });
-    let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
+    let path_scope = parsed.path;
     // 空query: 走査順の先頭N件。sortしない。
-    if pattern.atoms.is_empty() {
+    if parsed.empty() {
         let mut hits = Vec::with_capacity(PICKER_RESULT_LIMIT);
         for chunk in &chunks {
             for candidate in chunk.candidates.iter() {
@@ -691,7 +712,7 @@ fn run_search(
             } else {
                 haystack.slice(chunk.basename_starts[index]..)
             };
-            if let Some(score) = pattern.score(haystack, matcher) {
+            if let Some(score) = parsed.score(candidate, haystack, matcher) {
                 matches.push((candidate, score));
             }
         }
@@ -710,7 +731,7 @@ fn run_search(
                 path.rsplit_once('/').map_or(path, |(_, name)| name)
             };
             let haystack = Utf32String::from(text);
-            if let Some(score) = pattern.score(haystack.slice(..), matcher) {
+            if let Some(score) = parsed.score(candidate, haystack.slice(..), matcher) {
                 matches.push((candidate, score));
             }
         }
@@ -872,6 +893,7 @@ mod tests {
         };
         run_search(
             &request,
+            &Query::parse(&request.query).unwrap(),
             &mut matcher,
             || false,
             |_| Some(FileIdentity { volume: 0, file: 0 }),
@@ -900,6 +922,33 @@ mod tests {
         let mut path_matches = matched(candidates, "path:foo", true);
         path_matches.sort();
         assert_eq!(path_matches, ["docs/foo.txt", "foo/other.txt"]);
+    }
+    #[test]
+    fn explicit_modes_and_attributes_apply_to_catalog_and_overlay() {
+        let c = catalog(vec![
+            file("src/資料.txt"),
+            file("src/資料1.TXT"),
+            file("src/資料.md"),
+            file("no.bin"),
+        ]);
+        c.overlay
+            .lock()
+            .unwrap()
+            .entries
+            .insert("報告 doc.txt".into(), Some(file("報告 doc.txt")));
+        c.overlay.lock().unwrap().order.push("報告 doc.txt".into());
+        let hits = |query: &str| {
+            searched(&c, query, false)
+                .into_iter()
+                .map(|h| h.display)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hits("exact:資料.txt"), ["src/資料.txt"]);
+        assert_eq!(hits("kind:file ext:txt glob:資料?.*"), ["src/資料1.TXT"]);
+        assert_eq!(hits("path:contains:src/資料1"), ["src/資料1.TXT"]);
+        assert_eq!(hits(r"ext:md,txt re:^報告 .*\.txt$"), ["報告 doc.txt"]);
+        assert_eq!(hits("資料 ext:md"), ["src/資料.md"]);
+        assert!(hits("kind:dir ext:txt").is_empty());
     }
     #[test]
     fn whitespace_tokens_all_must_match() {
@@ -1178,6 +1227,7 @@ mod tests {
         assert!(
             run_search(
                 &request,
+                &Query::parse(&request.query).unwrap(),
                 &mut matcher,
                 || true,
                 |_| { Some(FileIdentity { volume: 0, file: 0 }) }
@@ -1224,6 +1274,7 @@ mod tests {
                 let mut scan_checks = 0;
                 let result = run_search(
                     &request,
+                    &Query::parse(&request.query).unwrap(),
                     &mut matcher,
                     || {
                         if catalog.overlay.try_lock().is_err() {
@@ -1319,7 +1370,10 @@ mod tests {
         }
         std::fs::rename(root.join("old.txt"), root.join("renamed")).unwrap();
         std::fs::write(root.join("old.txt"), b"new file").unwrap();
-        assert!(validate_publication(&request, &mut hits, || false).is_some());
+        assert!(
+            validate_publication(&request, &Query::parse("").unwrap(), &mut hits, || false)
+                .is_some()
+        );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].display, "control.txt");
         std::fs::rename(&root, dir.path().join("previous")).unwrap();
@@ -1330,7 +1384,10 @@ mod tests {
             root.join("control.txt"),
         )
         .unwrap();
-        assert!(validate_publication(&request, &mut hits, || false).is_none());
+        assert!(
+            validate_publication(&request, &Query::parse("").unwrap(), &mut hits, || false)
+                .is_none()
+        );
         assert!(hits.is_empty());
     }
 
@@ -1444,19 +1501,37 @@ mod tests {
         }
         let hit = &hits[1].target;
         assert_eq!(
-            sources[1].check_selection(&hit.root, "same.txt", hit.kind, true),
+            sources[1].check_selection(
+                &hit.root,
+                "same.txt",
+                hit.kind,
+                true,
+                "workspace: path:same"
+            ),
             Some(hit.identity.clone())
         );
         let replacement = SearchCatalog::new(&hit.root);
         assert!(
             replacement
-                .check_selection(&hit.root, "same.txt", hit.kind, true)
+                .check_selection(
+                    &hit.root,
+                    "same.txt",
+                    hit.kind,
+                    true,
+                    "workspace: path:same"
+                )
                 .is_none()
         );
         service.remove_pane(PaneId::new(2));
         assert!(
             sources[1]
-                .check_selection(&hit.root, "same.txt", hit.kind, true)
+                .check_selection(
+                    &hit.root,
+                    "same.txt",
+                    hit.kind,
+                    true,
+                    "workspace: path:same"
+                )
                 .is_none()
         );
         picker.request_id = Some(13);

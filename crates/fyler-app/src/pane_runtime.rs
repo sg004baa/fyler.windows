@@ -4179,6 +4179,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         if picker.pane_id!=pane_id {continue}
                         let owner=pane_id;
                         let destination=picker.owner(&target.root);
+                        let query=picker.query.clone();
                         active_picker=None;
                         picker_search.invalidate_pending();
                         let Some((pane_id,include_hidden))=destination else {continue};
@@ -4205,6 +4206,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     &relative,
                                     expected_kind,
                                     include_hidden,
+                                    &query,
                                 ));
                                 let _ = worker_events.send(AppEvent::PickerSelectionChecked {
                                     owner,

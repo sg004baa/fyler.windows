@@ -1034,7 +1034,7 @@ impl Dialogs {
                     );
                 let label = match rows {
                     None if composing => "Composing · confirm text before selecting a result".to_owned(),
-                    None => "Checking access · results unavailable".to_owned(),
+                    None => picker.query_error.clone().unwrap_or_else(||"Checking access · results unavailable".to_owned()),
                     Some(rows) if !rows.is_empty() && picker.selected >= rows.len() => {
                         "Selection changed · use arrows to select again".to_owned()
                     }

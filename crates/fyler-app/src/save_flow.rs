@@ -24,7 +24,7 @@ use fyler_core::validate::ValidateError;
 use fyler_fsops::scan::ScanOptions;
 use fyler_gui::confirm::ConfirmChoice;
 
-mod filter;
+pub(crate) mod filter;
 mod retry;
 
 /// 保存フローから配線層へ返す結果。
