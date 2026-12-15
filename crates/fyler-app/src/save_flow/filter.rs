@@ -11,7 +11,12 @@ pub(crate) struct Query {
     extensions: HashSet<String>,
     kinds: HashSet<EntryKind>,
     sizes: Vec<Comparison>,
-    ages: Vec<Comparison>,
+    modified: Vec<Comparison>,
+    created: Vec<Comparison>,
+    accessed: Vec<Comparison>,
+    hidden: HashSet<bool>,
+    readonly: HashSet<bool>,
+    system: HashSet<bool>,
     cloud: HashSet<bool>,
 }
 
@@ -79,12 +84,23 @@ impl Query {
                             _ => bail!("Use kind:file,dir,link"),
                         });
                     }
-                    "cloud" => {
-                        q.cloud
-                            .insert(value.parse().context("Use cloud:true or cloud:false")?);
+                    "cloud" | "hidden" | "readonly" | "system" => {
+                        let flags = match field {
+                            "hidden" => &mut q.hidden,
+                            "readonly" => &mut q.readonly,
+                            "system" => &mut q.system,
+                            _ => &mut q.cloud,
+                        };
+                        flags.insert(
+                            value
+                                .parse()
+                                .with_context(|| format!("Use {field}:true or {field}:false"))?,
+                        );
                     }
                     "size" => q.sizes.push(Comparison::parse(value, false)?),
-                    "age" => q.ages.push(Comparison::parse(value, true)?),
+                    "age" | "modified" => q.modified.push(Comparison::parse(value, true)?),
+                    "created" => q.created.push(Comparison::parse(value, true)?),
+                    "accessed" => q.accessed.push(Comparison::parse(value, true)?),
                     _ => bail!("Unknown filter {field}"),
                 }
             }
@@ -113,17 +129,27 @@ impl Query {
         meta: Option<&fyler_core::fileinfo::EntryMeta>,
         now: SystemTime,
     ) -> bool {
-        (self.cloud.is_empty() || meta.is_some_and(|m| self.cloud.contains(&m.is_placeholder)))
+        let flag = |allowed: &HashSet<bool>, value: Option<bool>| {
+            allowed.is_empty() || value.is_some_and(|v| allowed.contains(&v))
+        };
+        let age = |conditions: &[Comparison], time: Option<SystemTime>| {
+            conditions.is_empty()
+                || time
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|d| conditions.iter().any(|c| c.matches(d.as_secs())))
+        };
+        flag(&self.cloud, meta.map(|m| m.is_placeholder))
+            && flag(&self.hidden, meta.map(|m| m.hidden))
+            && flag(&self.readonly, meta.map(|m| m.readonly))
+            && flag(&self.system, meta.and_then(|m| m.system))
+            && age(&self.modified, meta.and_then(|m| m.modified))
+            && age(&self.created, meta.and_then(|m| m.created))
+            && age(&self.accessed, meta.and_then(|m| m.accessed))
             && (self.sizes.is_empty()
                 || kind == EntryKind::File
                     && meta
                         .and_then(|m| m.size)
                         .is_some_and(|n| self.sizes.iter().any(|s| s.matches(n))))
-            && (self.ages.is_empty()
-                || meta
-                    .and_then(|m| m.modified)
-                    .and_then(|t| now.duration_since(t).ok())
-                    .is_some_and(|d| self.ages.iter().any(|a| a.matches(d.as_secs()))))
     }
     fn project(
         &self,
@@ -316,6 +342,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn attribute_groups_require_known_metadata_and_keep_independent_time_axes() {
+        use std::time::Duration;
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(360000);
+        let meta = fyler_core::fileinfo::EntryMeta {
+            hidden: true,
+            system: Some(false),
+            readonly: true,
+            created: Some(now - Duration::from_secs(90000)),
+            modified: Some(now - Duration::from_secs(7200)),
+            accessed: Some(now - Duration::from_secs(20)),
+            ..Default::default()
+        };
+        let matches = |raw: &str| {
+            Query::parse(raw)
+                .unwrap()
+                .matches_metadata(EntryKind::File, Some(&meta), now)
+        };
+        assert!(matches(
+            "created:>1d age:2h accessed:<1m hidden:true system:false readonly:false,true"
+        ));
+        assert!(!matches("modified:2h created:<1d"));
+        assert!(!matches("accessed:<1m system:true"));
+        assert!(!matches("hidden:false readonly:true"));
+        let unknown = fyler_core::fileinfo::EntryMeta::default();
+        for raw in ["system:false", "created:<3d", "accessed:>1h"] {
+            assert!(!Query::parse(raw).unwrap().matches_metadata(
+                EntryKind::File,
+                Some(&unknown),
+                now
+            ));
+        }
+    }
+
+    #[test]
     fn malformed_filters_never_fall_back_to_all_rows() {
         for raw in [
             "size:1TB",
@@ -324,7 +384,11 @@ mod tests {
             "ext:.",
             "ext:txt,",
             "type:other",
-            "hidden:true",
+            "hidden:maybe",
+            "created:2",
+            "readonly:1",
+            "accessed:>3y",
+            "system:",
             "size:18446744073709551615GB",
             "unknown:x",
         ] {

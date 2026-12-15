@@ -447,6 +447,17 @@ Use `:reload` and reopen the picker to apply changes.
   pattern (`exact:`, `glob:`, `contains:` or `re:`) last. Otherwise the
   picker matches fuzzy terms. This is not an index of all drives.
 
+The picker and `:Filter` share metadata predicates. For example,
+`kind:file ext:rs,toml size:<1MB modified:<7d readonly:false` uses AND
+between fields, OR within each field. `age:` is an alias for `modified:`.
+`created:`, `modified:` and `accessed:` are elapsed times in seconds, minutes,
+hours or days (`s`, `m`, `h`, `d`); last-access updates can be delayed or
+disabled by the filesystem. `cloud:`, `hidden:`, `readonly:` and `system:`
+take `true` or `false`. Unknown attributes do not match even a negative
+predicate. Hidden items still require showing hidden files first. The picker
+checks live metadata before publishing and selecting; `:Filter` works on
+scanned rows, not on unread subtrees.
+
 The side preview keeps the editor active until you click the panel or issue
 `:FylerPreview focus`. Use `<Esc>` to return to the list.
 

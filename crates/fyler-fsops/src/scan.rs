@@ -1199,7 +1199,7 @@ fn read_sorted_entries_impl(
         let name = name.to_owned();
         let extension_key = extension_sort_key(&name).to_owned();
         let kind = kind_from_metadata(&metadata);
-        let meta = meta_from_metadata(&metadata);
+        let meta = meta_from_metadata(&file_name, &metadata);
         entries.push(ScannedEntry {
             path,
             file_name,
@@ -1502,8 +1502,20 @@ fn collation_rank(character: char) -> (u8, u32) {
     }
 }
 
-pub(crate) fn meta_from_metadata(metadata: &Metadata) -> EntryMeta {
+pub(crate) fn meta_from_metadata(name: &OsStr, metadata: &Metadata) -> EntryMeta {
+    #[cfg(windows)]
+    let system = Some(
+        metadata.file_attributes() & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SYSTEM.0
+            != 0,
+    );
+    #[cfg(not(windows))]
+    let system = None;
     EntryMeta {
+        created: metadata.created().ok(),
+        accessed: metadata.accessed().ok(),
+        hidden: is_hidden(name, metadata),
+        readonly: metadata.permissions().readonly(),
+        system,
         size: (!metadata.is_dir()).then_some(metadata.len()),
         modified: metadata.modified().ok(),
         is_placeholder: is_placeholder(metadata),
@@ -1608,6 +1620,7 @@ mod tests {
                 modified: modified_seconds
                     .map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)),
                 is_placeholder: false,
+                ..Default::default()
             },
         }
     }

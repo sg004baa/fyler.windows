@@ -150,7 +150,12 @@ pub fn current_candidate(
 
     (super::scan::kind_from_metadata(&metadata) == expected_kind
         && (include_hidden || !super::scan::is_hidden(std::ffi::OsStr::new(leaf), &metadata)))
-    .then(|| (identity, super::scan::meta_from_metadata(&metadata)))
+    .then(|| {
+        (
+            identity,
+            super::scan::meta_from_metadata(std::ffi::OsStr::new(leaf), &metadata),
+        )
+    })
 }
 
 /// Identify the same directory handle that granted list access, before consulting

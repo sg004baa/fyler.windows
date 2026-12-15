@@ -3537,6 +3537,7 @@ mod tests {
                 size: Some(4096),
                 modified: None,
                 is_placeholder: true,
+                ..Default::default()
             },
         );
         let plan = OperationPlan {

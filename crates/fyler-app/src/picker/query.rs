@@ -111,7 +111,11 @@ impl Query {
             }
             let (word, next) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             match word.split_once(':') {
-                Some(("age" | "size" | "ext" | "kind" | "type" | "cloud", _)) => fields.push(word),
+                Some((
+                    "age" | "modified" | "created" | "accessed" | "hidden" | "system" | "readonly"
+                    | "size" | "ext" | "kind" | "type" | "cloud",
+                    _,
+                )) => fields.push(word),
                 Some(_) => bail!("Unknown search field"),
                 None => words.push(word),
             }
@@ -218,6 +222,22 @@ mod tests {
         ] {
             assert!(Query::parse(q).is_err(), "{q}");
         }
+    }
+
+    #[test]
+    fn metadata_search_does_not_override_hidden_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let name = ".control.txt";
+        std::fs::write(root.path().join(name), "data").unwrap();
+        let q = Query::parse("hidden:true readonly:false exact:.control.txt").unwrap();
+        assert!(q.check(root.path(), name, EntryKind::File, false).is_none());
+        assert!(q.check(root.path(), name, EntryKind::File, true).is_some());
+        assert!(
+            Query::parse("hidden:false")
+                .unwrap()
+                .check(root.path(), name, EntryKind::File, true)
+                .is_none()
+        );
     }
 
     #[test]

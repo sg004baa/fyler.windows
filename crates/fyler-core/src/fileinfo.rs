@@ -16,8 +16,14 @@ pub struct FileInfo {
 /// [`FileInfo`] との違いは、更新日時を未整形の [`std::time::SystemTime`] で
 /// 保持すること。整形は表示対象に限定して行う(全エントリ分の文字列生成を
 /// スキャン時に発生させない)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EntryMeta {
+    /// 列挙時点の属性。取得できない日時やシステム属性を false 扱いにしない。
+    pub created: Option<std::time::SystemTime>,
+    pub accessed: Option<std::time::SystemTime>,
+    pub hidden: bool,
+    pub readonly: bool,
+    pub system: Option<bool>,
     /// バイトサイズ。ディレクトリはNone。
     pub size: Option<u64>,
     /// 更新日時。取得できないファイルシステムではNone。
