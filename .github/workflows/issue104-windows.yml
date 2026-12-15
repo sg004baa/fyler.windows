@@ -1,0 +1,78 @@
+name: Issue 104 disposable Windows acceptance
+on:
+  push:
+    branches: [dot/fyler-104-phase4]
+    # A new check requires a deliberate update of this file, not every commit.
+    paths: [.github/workflows/issue104-windows.yml]
+permissions:
+  contents: read
+concurrency:
+  group: fyler-104-windows
+  cancel-in-progress: true
+jobs:
+  acceptance:
+    if: github.repository == 'sg004baa/fyler.windows'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Compile the production MSVC app with the pinned GPUI shaders
+        shell: pwsh
+        run: |
+          rustc -Vv
+          cargo build --locked --release -p fyler-app
+          if ($LASTEXITCODE -ne 0) { throw "MSVC build failed" }
+          New-Item -ItemType Directory -Path stage,dist | Out-Null
+          Copy-Item target/release/fyler.exe,LICENSE-MIT,LICENSE-APACHE,README.md -Destination stage
+          $hash = (Get-FileHash stage/fyler.exe).Hash
+          "Commit $env:GITHUB_SHA · SHA256 $hash" | Tee-Object -FilePath stage/build.txt
+      - name: D-08 · preserve generated settings, workspace, Undo and pending recovery
+        shell: pwsh
+        run: |
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\fyler'
+          $roaming = Join-Path $env:APPDATA 'fyler'
+          $local = Join-Path $env:LOCALAPPDATA 'fyler'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or (Test-Path $app) -or (Test-Path $roaming) -or (Test-Path $local)) {
+            throw 'Requires a clean disposable GitHub-hosted runner'
+          }
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          & $iscc '/DAppVersion=0.0.0' "/DStageDir=$(Resolve-Path stage)" 'installer\fyler.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
+          $setup = (Resolve-Path 'dist/fyler-v0.0.0-windows-x64-setup.exe').Path
+          $silent = @('/VERYSILENT','/NORESTART','/SUPPRESSMSGBOXES')
+          $hashes = @{}
+          foreach ($path in @("$roaming\config.toml","$roaming\session.toml","$local\undo\resolved\backup.bin","$local\undo\pending\save-items.jsonl","$local\edit-checkpoints\pending\1.json")) {
+            New-Item -ItemType Directory -Path (Split-Path $path) -Force | Out-Null
+            [IO.File]::WriteAllText($path, [Guid]::NewGuid().ToString())
+            $hashes[$path] = (Get-FileHash $path).Hash
+          }
+          foreach ($exe in @($setup,$setup,"$app\unins000.exe")) {
+            $process = Start-Process -FilePath $exe -ArgumentList $silent -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "Failed: $exe" }
+            foreach ($path in $hashes.Keys) {
+              if ((Get-FileHash -LiteralPath $path -ErrorAction Stop).Hash -ne $hashes[$path]) { throw "Changed: $path" }
+            }
+          }
+          for ($i=0; $i -lt 30 -and (Test-Path $app); $i++) { Start-Sleep 1 }
+          if (Test-Path $app) { throw 'Uninstall did not complete' }
+      - name: Test executable for manual acceptance (bring Neovim; not a release)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fyler-104-msvc-${{ github.sha }}
+          path: stage/
+          if-no-files-found: error
+          retention-days: 2
+      - name: D-03 and D-07 · isolated per-item receipts and real Shell fixture
+        shell: pwsh
+        run: |
+          $env:FYLER_CONFIG_DIR = Join-Path $env:RUNNER_TEMP 'fyler-settings'
+          $env:XDG_STATE_HOME = Join-Path $env:RUNNER_TEMP 'fyler-state'
+          cargo test --locked --release -p fyler-app save_host::recycle -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Receipt tests failed' }
+          cargo test --locked --release -p fyler-fsops --test recycle_purge_shell -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Shell fixture failed' }
