@@ -319,6 +319,7 @@ pub enum GuiEvent {
     /// 指定paneのファイルpickerを候補待ち状態で即座に開く。
     ShowFilePicker {
         pane_id: PaneId,
+        initial_query: &'static str,
     },
     /// Open the Windows Recycle Bin view.
     ShowRecycleBin {
@@ -1065,12 +1066,15 @@ impl FylerApp {
                     }
                 }
                 GuiEvent::ShowRecycleBin { .. } => {}
-                GuiEvent::ShowFilePicker { pane_id } => {
+                GuiEvent::ShowFilePicker {
+                    pane_id,
+                    initial_query,
+                } => {
                     let request_id = next_picker_request_id(&mut self.next_picker_request_id);
                     self.dialog = Some(DialogState::FilePicker {
                         pane_id,
                         request_id,
-                        query: String::new(),
+                        query: initial_query.to_owned(),
                         selected: 0,
                         results: Vec::new(),
                         indexed_count: 0,
@@ -1080,7 +1084,7 @@ impl FylerApp {
                     let _ = self.action_tx.send(picker_query_action(
                         pane_id,
                         request_id,
-                        String::new(),
+                        initial_query.to_owned(),
                     ));
                 }
                 GuiEvent::PickerResults {
@@ -5760,7 +5764,10 @@ mod tests {
         let pane = PaneId::new(3);
         let (mut app, event_tx, action_rx) = empty_test_app();
         event_tx
-            .send(GuiEvent::ShowFilePicker { pane_id: pane })
+            .send(GuiEvent::ShowFilePicker {
+                pane_id: pane,
+                initial_query: "",
+            })
             .unwrap();
         app.receive_events();
         assert!(matches!(
@@ -5809,7 +5816,10 @@ mod tests {
         let pane = PaneId::new(3);
         let (mut app, event_tx, _) = empty_test_app();
         event_tx
-            .send(GuiEvent::ShowFilePicker { pane_id: pane })
+            .send(GuiEvent::ShowFilePicker {
+                pane_id: pane,
+                initial_query: "",
+            })
             .unwrap();
         app.receive_events();
         event_tx
@@ -5916,7 +5926,10 @@ mod tests {
         let (mut app, event_tx, action_rx) = empty_test_app();
         let context = egui::Context::default();
         event_tx
-            .send(GuiEvent::ShowFilePicker { pane_id: pane })
+            .send(GuiEvent::ShowFilePicker {
+                pane_id: pane,
+                initial_query: "",
+            })
             .unwrap();
         app.receive_events();
         let GuiAction::PickerQuery {
@@ -5961,7 +5974,10 @@ mod tests {
         let (mut app, event_tx, action_rx) = empty_test_app();
         let context = egui::Context::default();
         event_tx
-            .send(GuiEvent::ShowFilePicker { pane_id: pane })
+            .send(GuiEvent::ShowFilePicker {
+                pane_id: pane,
+                initial_query: "",
+            })
             .unwrap();
         app.receive_events();
         action_rx.try_recv().unwrap();
@@ -6039,7 +6055,10 @@ mod tests {
         let pane = PaneId::new(3);
         let (mut app, event_tx, action_rx) = empty_test_app();
         event_tx
-            .send(GuiEvent::ShowFilePicker { pane_id: pane })
+            .send(GuiEvent::ShowFilePicker {
+                pane_id: pane,
+                initial_query: "",
+            })
             .unwrap();
         app.receive_events();
         let GuiAction::PickerQuery {
@@ -6050,7 +6069,10 @@ mod tests {
         };
         event_tx.send(GuiEvent::CloseDialog).unwrap();
         event_tx
-            .send(GuiEvent::ShowFilePicker { pane_id: pane })
+            .send(GuiEvent::ShowFilePicker {
+                pane_id: pane,
+                initial_query: "",
+            })
             .unwrap();
         event_tx
             .send(GuiEvent::PickerResults {
@@ -6277,7 +6299,10 @@ mod tests {
                 })
                 .unwrap();
             event_tx
-                .send(GuiEvent::ShowFilePicker { pane_id: pane })
+                .send(GuiEvent::ShowFilePicker {
+                    pane_id: pane,
+                    initial_query: "",
+                })
                 .unwrap();
             app.receive_events();
             assert!(matches!(app.dialog, Some(DialogState::FilePicker { .. })));

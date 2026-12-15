@@ -11,7 +11,50 @@ enum Mode {
     Fuzzy(Pattern),
     Explicit(Regex),
 }
+/// Restrict the current catalog. These strings never become filesystem
+/// arguments; a scope cannot cause another root to be scanned.
+struct DirectoryScope {
+    prefix: String,
+    recursive: bool,
+}
+impl DirectoryScope {
+    fn parse(text: &str, recursive: bool) -> Result<(Self, &str)> {
+        let (raw, next) = if let Some(quoted) = text.strip_prefix('"') {
+            let (raw, tail) = quoted
+                .split_once('"')
+                .ok_or_else(|| anyhow::anyhow!("Close the directory quote"))?;
+            ensure!(
+                tail.is_empty() || tail.starts_with(char::is_whitespace),
+                "Separate the directory and query"
+            );
+            (raw, tail)
+        } else {
+            text.split_once(char::is_whitespace).unwrap_or((text, ""))
+        };
+        let mut prefix = raw.replace('\\', "/");
+        if prefix == "." {
+            prefix.clear();
+        } else {
+            ensure!(
+                !prefix.contains([':', '"'])
+                    && prefix
+                        .split('/')
+                        .all(|part| !matches!(part, "" | "." | "..")),
+                "Use a root-relative folder or ."
+            );
+            prefix.push('/');
+        }
+        Ok((Self { prefix, recursive }, next.trim_start()))
+    }
+    fn includes(&self, relative: &str) -> bool {
+        relative
+            .strip_prefix(&self.prefix)
+            .is_some_and(|tail| !tail.is_empty() && (self.recursive || !tail.contains('/')))
+    }
+}
+
 pub(super) struct Query {
+    scope: Option<DirectoryScope>,
     pub path: bool,
     attrs: Attributes,
     mode: Mode,
@@ -21,10 +64,18 @@ impl Query {
         ensure!(input.len() <= 2048, "Query exceeds 2048 bytes");
         let mut rest = input.trim_start();
         let mut path = false;
+        let mut scope = None;
         let mut fields = Vec::new();
         let mut words = Vec::new();
         let mut explicit = None;
         while !rest.is_empty() {
+            if let Some((mode @ ("in" | "under"), text)) = rest.split_once(':') {
+                ensure!(scope.is_none(), "Specify just one directory scope");
+                let (directory, next) = DirectoryScope::parse(text, mode == "under")?;
+                scope = Some(directory);
+                rest = next;
+                continue;
+            }
             if let Some(next) = rest.strip_prefix("path:") {
                 ensure!(!path, "Specify path: once");
                 path = true;
@@ -74,7 +125,12 @@ impl Query {
                 Normalization::Smart,
             ))
         });
-        Ok(Self { path, attrs, mode })
+        Ok(Self {
+            scope,
+            path,
+            attrs,
+            mode,
+        })
     }
 
     pub fn empty(&self) -> bool {
@@ -82,8 +138,12 @@ impl Query {
     }
 
     pub fn eligible(&self, candidate: &SearchCandidate) -> bool {
-        self.attrs
-            .matches_name(basename(&candidate.display), candidate.kind)
+        self.scope
+            .as_ref()
+            .is_none_or(|scope| scope.includes(&candidate.display))
+            && self
+                .attrs
+                .matches_name(basename(&candidate.display), candidate.kind)
     }
     pub fn score(
         &self,
@@ -111,6 +171,13 @@ impl Query {
         kind: EntryKind,
         hidden: bool,
     ) -> Option<FileIdentity> {
+        if self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.includes(relative))
+        {
+            return None;
+        }
         let (identity, metadata) =
             fyler_fsops::catalog::current_candidate(root, relative, kind, hidden)?;
         (self.attrs.matches_name(basename(relative), kind)
@@ -130,6 +197,15 @@ mod tests {
     #[test]
     fn never_fallback_to_broader_search_after_input_errors() {
         for q in [
+            "in:",
+            "in:/tmp",
+            "in:../other",
+            "under:C:/temp",
+            "under:a//b",
+            "in:. under:foo",
+            "under:\"unterminated",
+            "in:\"dir\"tail",
+            "in:\"\"",
             "unknown:foo",
             "size:",
             "kind:video",
@@ -149,7 +225,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("same.txt");
         std::fs::write(&file, b"abc").unwrap();
-        let q = Query::parse("ext:txt size:>=3B kind:file age:<1d same").unwrap();
+        let outside = Query::parse("under:subfolder").unwrap();
+        assert_eq!(
+            outside.check(dir.path(), "same.txt", EntryKind::File, false),
+            None
+        );
+        let q = Query::parse("in:. ext:txt size:>=3B kind:file age:<1d same").unwrap();
         let check = || q.check(dir.path(), "same.txt", EntryKind::File, false);
         let first = check().unwrap();
         std::fs::write(&file, b"x").unwrap();

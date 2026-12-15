@@ -1290,6 +1290,7 @@ fn handle_create_shortcut(
 #[allow(clippy::too_many_arguments)]
 fn handle_open_file_picker(
     pane_id: PaneId,
+    initial_query: &'static str,
     save_controller: &SaveController,
     crashed: bool,
     dialog_open: bool,
@@ -1309,7 +1310,10 @@ fn handle_open_file_picker(
         send_gui_message(gui_event_tx, pane_id, MessageKind::Info, message)?;
         return Ok(false);
     }
-    gui_event_tx.send(GuiEvent::ShowFilePicker { pane_id })?;
+    gui_event_tx.send(GuiEvent::ShowFilePicker {
+        pane_id,
+        initial_query,
+    })?;
     Ok(true)
 }
 
@@ -2037,6 +2041,7 @@ mod tests {
         assert!(
             handle_open_file_picker(
                 PaneId::new(1),
+                "in:. ",
                 &controller,
                 false,
                 false,
@@ -2048,9 +2053,14 @@ mod tests {
             .unwrap()
         );
 
-        let GuiEvent::ShowFilePicker { pane_id } = gui_rx.recv().unwrap() else {
+        let GuiEvent::ShowFilePicker {
+            pane_id,
+            initial_query,
+        } = gui_rx.recv().unwrap()
+        else {
             panic!("expected picker event")
         };
+        assert_eq!(initial_query, "in:. ");
         assert_eq!(pane_id, PaneId::new(1));
     }
 

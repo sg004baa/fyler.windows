@@ -619,6 +619,12 @@ fn help_entries(bindings: &[KeyBinding]) -> Vec<HelpEntry> {
     entries.extend(keys_entries);
     entries.extend([
         HelpEntry {
+            command: "Picker".into(),
+            description:
+                "in:. direct · under:folder recursive · workspace: open roots · path: relative path"
+                    .into(),
+        },
+        HelpEntry {
             command: ":FylerTab".into(),
             description:
                 "Directory: open / background / split / vsplit / window · goto N · ratio 20..80"
@@ -915,6 +921,7 @@ pub(super) fn run() -> anyhow::Result<()> {
     );
     #[cfg(windows)]
     let mut external_open = config.external_open;
+    let mut picker_prefix = config.picker_prefix;
     let mut terminal_kind = config.terminal;
     let mut scan_options = ScanOptions {
         show_hidden: config.show_hidden,
@@ -2135,6 +2142,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         bindings = runtime_config.bindings.clone();
                         #[cfg(windows)]
                         { external_open = runtime_config.external_open; }
+                        picker_prefix = runtime_config.picker_prefix;
                         terminal_kind = runtime_config.terminal;
                         feedback_endpoint = resolve_endpoint(
                             runtime_config.feedback_url.as_deref(), option_env!("FYLER_FEEDBACK_URL"),
@@ -2542,7 +2550,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     continue;
                                 }
                                 let opened = match handle_open_file_picker(
-                                    pane_id,
+                                    pane_id, picker_prefix,
                                     &session.save_controller,
                                     session.crashed,
                                     dialog_owner.is_some(),

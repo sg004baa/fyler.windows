@@ -132,8 +132,8 @@ impl Dialogs {
         self.dialog = Some(Dialog::CloseUnsaved { active, can_save });
     }
 
-    pub fn open_picker(&mut self, pane: PaneId) -> (u64, GuiAction) {
-        let (view, action) = PickerView::open(pane);
+    pub fn open_picker(&mut self, pane: PaneId, prefix: &str) -> (u64, GuiAction) {
+        let (view, action) = PickerView::open(pane, prefix);
         let session = view.session;
         self.dialog = Some(Dialog::Picker(view));
         (session, action)

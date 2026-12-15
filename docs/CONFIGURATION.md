@@ -431,6 +431,22 @@ In the GPUI location picker, type to narrow locations and use `<C-j>` / `<C-k>` 
 the arrow keys to move. `<CR>` changes the active root and `<Esc>` dismisses the picker.
 In the file picker, `workspace:` expands the search to other open, clean and available
 roots. Use `path:` to include relative paths. Uncommitted IME text is not a query.
+
+The top-level setting `picker_scope = "root"` searches recursively below the
+active root. Alternatives are `"direct"` and `"workspace"`: these prefill
+`in:. ` and `workspace: ` respectively. The prefix is visible and editable.
+Use `:reload` and reopen the picker to apply changes.
+
+- `in:.` limits matches to immediate children. `in:"日本語 folder" ext:txt`
+  selects direct children of a folder whose name contains a space.
+- `under:src glob:*.rs` searches a subtree. Spell the relative directory as
+  displayed; either path separator works. This never opens a new root.
+  Absolute paths, parent traversal and multiple directory scopes are rejected.
+- `workspace: in:. kind:file exact:notes.txt` applies the restriction to each
+  participating root. Put `workspace:` first and use at most one explicit
+  pattern (`exact:`, `glob:`, `contains:` or `re:`) last. Otherwise the
+  picker matches fuzzy terms. This is not an index of all drives.
+
 The side preview keeps the editor active until you click the panel or issue
 `:FylerPreview focus`. Use `<Esc>` to return to the list.
 

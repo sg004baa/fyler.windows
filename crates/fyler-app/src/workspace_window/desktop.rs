@@ -325,7 +325,7 @@ impl Desktop {
             | GuiEvent::TabDetails { pane_id, .. }
             | GuiEvent::PreviewSource { pane_id, .. }
             | GuiEvent::TreeShellMenu { pane_id, .. }
-            | GuiEvent::ShowFilePicker { pane_id }
+            | GuiEvent::ShowFilePicker { pane_id, .. }
             | GuiEvent::PickerResults { pane_id, .. } => self.placement.detached.contains(pane_id),
             GuiEvent::ShowPlan { .. }
             | GuiEvent::ShowUndoPlan { .. }

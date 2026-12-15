@@ -299,8 +299,11 @@ impl WorkspaceWindow {
                     cx,
                 );
             }
-            GuiEvent::ShowFilePicker { pane_id } => {
-                let (session, initial) = self.dialogs.open_picker(pane_id);
+            GuiEvent::ShowFilePicker {
+                pane_id,
+                initial_query,
+            } => {
+                let (session, initial) = self.dialogs.open_picker(pane_id, initial_query);
                 self.send(initial);
                 cx.notify();
                 let weak = cx.entity().downgrade();

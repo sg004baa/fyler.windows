@@ -44,6 +44,7 @@ pub struct Config {
     /// 正常終了した前回セッションのpane配置と表示状態を復元するか。
     pub restore_session: bool,
     pub startup_workspace: Option<String>,
+    pub picker_prefix: &'static str,
     pub external_open: ExternalOpen,
     /// 外部terminal emulatorの起動方法。
     pub terminal: TerminalKind,
@@ -72,6 +73,7 @@ impl Default for Config {
             sort_reverse: false,
             restore_session: false,
             startup_workspace: None,
+            picker_prefix: "",
             external_open: ExternalOpen::Tab,
             terminal: TerminalKind::Auto,
             feedback_url: None,
@@ -175,6 +177,14 @@ pub(crate) fn load_file(path: &Path) -> (Config, Vec<String>) {
         match value.as_bool() {
             Some(restore_session) => config.restore_session = restore_session,
             None => warnings.push("restore_session must be true or false".to_owned()),
+        }
+    }
+    if let Some(value) = table.get("picker_scope") {
+        match value.as_str() {
+            Some("root") => config.picker_prefix = "",
+            Some("direct") => config.picker_prefix = "in:. ",
+            Some("workspace") => config.picker_prefix = "workspace: ",
+            _ => warnings.push("picker_scope must be root, direct or workspace".to_owned()),
         }
     }
     if let Some(value) = table.get("external_open") {
@@ -330,6 +340,7 @@ pub(crate) fn load_file(path: &Path) -> (Config, Vec<String>) {
                 | "sort_reverse"
                 | "restore_session"
                 | "startup_workspace"
+                | "picker_scope"
                 | "external_open"
                 | "terminal"
                 | "feedback_url"
@@ -745,6 +756,17 @@ mod tests {
             fs::write(&path, format!("external_open = '{value}'")).unwrap();
             let (config, warnings) = load();
             assert_eq!(config.external_open, expected);
+            assert_eq!(warnings.is_empty(), value != "invalid");
+        }
+        for (value, expected) in [
+            ("root", ""),
+            ("direct", "in:. "),
+            ("workspace", "workspace: "),
+            ("invalid", ""),
+        ] {
+            fs::write(&path, format!("picker_scope = '{value}'")).unwrap();
+            let (config, warnings) = load();
+            assert_eq!(config.picker_prefix, expected);
             assert_eq!(warnings.is_empty(), value != "invalid");
         }
         assert!(!Config::default().restore_session);

@@ -17,12 +17,12 @@ pub(crate) struct View {
     refresh: Option<Instant>,
 }
 impl View {
-    pub fn open(pane: PaneId) -> (Self, GuiAction) {
+    pub fn open(pane: PaneId, prefix: &str) -> (Self, GuiAction) {
         let mut view = Self {
             pane,
             session: NEXT.fetch_add(1, Ordering::Relaxed),
             current: 0,
-            query: String::new(),
+            query: prefix.to_owned(),
             query_error: None,
             selected: 0,
             hits: vec![],
@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn invalid_pattern_hides_hits_and_never_retries_as_a_fuzzy_query() {
         let now = Instant::now();
-        let (mut view, initial) = View::open(PaneId::new(1));
+        let (mut view, initial) = View::open(PaneId::new(1), "");
         view.receive(response(&initial, "old", now), now);
         view.query = "re:[".into();
         let action = view.edited();
@@ -189,11 +189,20 @@ mod tests {
         assert_eq!(view.query_error, None);
     }
     #[test]
+    fn first_request_uses_the_visible_scope_and_can_be_cleared() {
+        let (mut view, first) = View::open(PaneId::new(1), "in:. ");
+        assert!(
+            matches!(first,GuiAction::PickerQuery{query,..} if query == view.query && query=="in:. ")
+        );
+        view.query.clear();
+        assert!(matches!(view.edited(),GuiAction::PickerQuery{query,..} if query.is_empty()));
+    }
+    #[test]
     fn reopen_refresh_and_slow_checks_never_expose_a_previous_query() {
         let now = Instant::now();
         let pane = PaneId::new(8);
-        let (_, old) = View::open(pane);
-        let (mut view, current) = View::open(pane);
+        let (_, old) = View::open(pane, "");
+        let (mut view, current) = View::open(pane, "");
         assert!(view.session > 0);
         view.receive(response(&old, "stale", now), now);
         assert!(view.visible(now).is_none());

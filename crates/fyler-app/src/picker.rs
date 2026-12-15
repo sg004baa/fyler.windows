@@ -924,6 +924,41 @@ mod tests {
         assert_eq!(path_matches, ["docs/foo.txt", "foo/other.txt"]);
     }
     #[test]
+    fn directory_scope_is_component_exact_and_does_not_expand_the_catalog() {
+        let c = catalog(vec![
+            file("root.txt"),
+            file("src/a.txt"),
+            file("src/日本語 folder/b.txt"),
+            file("src-copy/a.txt"),
+        ]);
+        let added = "src/new.txt";
+        c.overlay
+            .lock()
+            .unwrap()
+            .entries
+            .insert(added.into(), Some(file(added)));
+        c.overlay.lock().unwrap().order.push(added.into());
+        let hits = |query: &str| {
+            let mut names = searched(&c, query, false)
+                .into_iter()
+                .map(|h| h.display)
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        assert_eq!(hits("in:."), ["root.txt"]);
+        assert_eq!(hits("in:src ext:txt"), ["src/a.txt", "src/new.txt"]);
+        assert_eq!(
+            hits("under:src glob:?.txt"),
+            ["src/a.txt", "src/日本語 folder/b.txt"]
+        );
+        assert_eq!(
+            hits(r#"in:"src\日本語 folder" b"#),
+            ["src/日本語 folder/b.txt"]
+        );
+        assert!(hits("under:sr").is_empty());
+    }
+    #[test]
     fn explicit_modes_and_attributes_apply_to_catalog_and_overlay() {
         let c = catalog(vec![
             file("src/資料.txt"),
