@@ -103,7 +103,8 @@ projects = 'D:\projects'
 | `sort` | string | `"dirs_first"` | `"dirs_first"` or `"mixed"` |
 | `sort_key` | string | `"name"` | `"name"`, `"date"`, `"size"`, or `"ext"` |
 | `sort_reverse` | boolean | `false` | Reverse the selected sort key |
-| `restore_session` | boolean | `true` | Restore pane layout, roots, cursor hints, folds, and per-pane display settings |
+| `restore_session` | boolean | `false` | Restore pane layout, roots, cursor hints, folds, and per-pane display settings |
+| `startup_workspace` | string | unset | Name saved with `:FylerWorkspace save NAME`, preferred to session restore |
 | `terminal` | string | `"auto"` | `"auto"`, `"windows_terminal"`, `"powershell"`, or `"cmd"` |
 | `confirm_detail` | string | `"full"` | `"full"` or `"summary"` |
 | `font` | string | unset | Absolute path to a text font that overrides the built-in default; icons are unaffected |
@@ -162,19 +163,23 @@ values are ignored with a warning. Pending-change and health indicators (`[offli
 
 ### Session and window restoration
 
-With `restore_session = true`, a normally closed fyler window writes `session.toml` beside
-`config.toml`; the saved session is restored on the next startup. It uses schema version 1 and
-contains only display state: the binary pane layout and split ratios, each pane's root, the active
-pane, root-relative cursor and fold hints, per-pane hidden-file and sorting settings, and native
-window size, position, and maximized state. Dirty buffer text, editor mode, dialogs, in-flight
-apply/transfer state, clipboard data, Neovim/RPC state, and undo transactions are never stored.
+The default is one tab with one pane. Set `restore_session = true` to reopen the
+last normally closed layout, or `startup_workspace = "Work"` to open a named
+snapshot created with `:FylerWorkspace save Work`. A named snapshot takes
+precedence. A missing or damaged snapshot warns and opens one pane instead of
+restoring an unrelated session. Normal shutdown never updates a named snapshot.
 
-An explicit command-line root always starts one pane and bypasses `session.toml` entirely.
-`restore_session = false` also starts one pane without reading the session. When session loading
-is enabled and no command-line root was supplied, invalid TOML and unknown schema versions produce
-a warning and use the default root. If one saved root is missing or inaccessible, fyler tries its
-nearest available ancestor and then the default root without discarding other valid panes. Invalid
-data above the four-pane limit is pruned to four panes.
+Explicit command-line locations take precedence over both settings. These
+one-off launches do not replace the last session. Window geometry can still
+be restored independently. Otherwise, normal shutdown records display state
+in `session.toml` beside `config.toml`: tab and split layouts, roots, active
+pane, root-relative cursor and fold hints, display settings, and geometry.
+Dirty buffer text, jobs, clipboard, Neovim state and Undo are not in the layout.
+
+An unavailable restored location stays at its original path in read-only mode.
+Check the destination before using `:refresh` to reopen it, or choose another
+location with `:cd`. Neither an ancestor nor a replacement drive is opened
+automatically in response to a missing startup path.
 
 Session writes use a same-directory temporary file, flush it, and atomically rename it only during
 normal shutdown. A truncated temporary write therefore does not replace the previous session.

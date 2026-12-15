@@ -35,6 +35,7 @@ pub struct Config {
     pub sort_reverse: bool,
     /// 正常終了した前回セッションのpane配置と表示状態を復元するか。
     pub restore_session: bool,
+    pub startup_workspace: Option<String>,
     /// 外部terminal emulatorの起動方法。
     pub terminal: TerminalKind,
     /// 匿名フィードバック送信endpoint。空文字列は明示的無効化を表す。
@@ -60,7 +61,8 @@ impl Default for Config {
             sort: SortOrder::DirsFirst,
             sort_key: SortKey::Name,
             sort_reverse: false,
-            restore_session: true,
+            restore_session: false,
+            startup_workspace: None,
             terminal: TerminalKind::Auto,
             feedback_url: None,
             confirm_detail: ConfirmDetail::Full,
@@ -159,6 +161,14 @@ pub fn load() -> (Config, Vec<String>) {
         match value.as_bool() {
             Some(restore_session) => config.restore_session = restore_session,
             None => warnings.push("restore_session must be true or false".to_owned()),
+        }
+    }
+    if let Some(value) = table.get("startup_workspace") {
+        match value.as_str() {
+            Some(name) if super::session::named::valid_name(name) => {
+                config.startup_workspace = Some(name.to_owned())
+            }
+            _ => warnings.push("startup_workspace must name a saved workspace".to_owned()),
         }
     }
     if let Some(value) = table.get("terminal") {
@@ -297,6 +307,7 @@ pub fn load() -> (Config, Vec<String>) {
                 | "sort_key"
                 | "sort_reverse"
                 | "restore_session"
+                | "startup_workspace"
                 | "terminal"
                 | "feedback_url"
                 | "confirm_detail"
@@ -654,6 +665,21 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("sort_reverse"))
         );
+        assert!(!Config::default().restore_session);
+        fs::write(&path, "restore_session = true\nstartup_workspace = '作業'").unwrap();
+        let (config, warnings) = load();
+        assert!(config.restore_session);
+        assert_eq!(config.startup_workspace.as_deref(), Some("作業"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        fs::write(&path, "startup_workspace = ' bad '").unwrap();
+        let (config, warnings) = load();
+        assert!(config.startup_workspace.is_none());
+        assert!(
+            warnings
+                .iter()
+                .any(|message| message.contains("startup_workspace"))
+        );
+
         fs::write(&path, "restore_session = false\n").unwrap();
         let (config, warnings) = load();
         assert!(!config.restore_session);
@@ -661,7 +687,7 @@ mod tests {
 
         fs::write(&path, "restore_session = 'no'\n").unwrap();
         let (config, warnings) = load();
-        assert!(config.restore_session);
+        assert!(!config.restore_session);
         assert!(
             warnings
                 .iter()

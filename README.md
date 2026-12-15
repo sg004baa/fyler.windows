@@ -63,6 +63,10 @@ Windows の「インストールされているアプリ」からアンインス
 - `:FylerWorkspace save 名前` で現在の構成を保存。`:FylerWorkspace` で一覧を絞り込み、Enter で固定以外を置換、Shift+Enter で追加、Ctrl+Enter で別ウィンドウに開きます。未保存の編集は名前付きの構成には含みません。置換できないときは元の編集を残します。
 - `:FylerWorkspace rename 旧名 -> 新名`、`copy 旧名 -> 新名`、`up 名前`、`down 名前` で整理。保存済みの構成を上書きする場合は `:FylerWorkspace! save 名前`、構成だけを削除する場合は `:FylerWorkspace! delete 名前` と明示します。
 
+既定は1タブ・1ペインです。`config.toml` で `restore_session = true` にすると前回の構成、`startup_workspace = "作業"` にすると保存済みの「作業」を開きます。優先順は起動時のパス指定、名前付きの構成、前回の構成です。
+
+復元先が利用できないときは、親フォルダーなどに置き換えず、元のパスのまま読み取り専用で保持します。接続先を確認したうえで `:refresh` で同じ場所を開き直すか、`:cd 場所` で別の場所を選べます。
+
 ## 一覧の絞り込み
 
 `:Filter 作業 ext:txt,md size:>=1KB` のように、現在のペインの直下だけを絞り込めます。索引の完成を待ちません。空の `:Filter` で解除します。

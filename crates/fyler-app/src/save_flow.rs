@@ -290,6 +290,48 @@ pub(super) struct OfflineScan {
 }
 
 impl OfflineScan {
+    // A session stores locations and expansion hints, never a trusted listing.
+    // An explicit retry on a missing startup path is a new open, not automatic
+    // reconnection of a prior device and never a replay of a pending mutation.
+    pub(super) fn retry_missing(
+        self,
+        mut expanded: Vec<TreePath>,
+    ) -> anyhow::Result<(FileIdentity, BaselineTree)> {
+        let identity = super::save_recovery::capture_root(&self.root);
+        #[cfg(windows)]
+        let identity = identity.or_else(|error| {
+            if fyler_fsops::network::requires_credentials(&error)
+                && fyler_fsops::network::reconnect(&self.root)?
+            {
+                return super::save_recovery::capture_root(&self.root);
+            }
+            Err(error)
+        });
+        let identity = identity?;
+        let mut ids = self
+            .ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut baseline =
+            fyler_fsops::scan::scan_baseline_shallow_with(&self.root, &mut ids, &self.options)?;
+        expanded.sort_by_key(TreePath::depth);
+        for dir in expanded {
+            if baseline.is_unloaded(&dir)
+                && let Ok(tree) = fyler_fsops::scan::load_directory(
+                    &self.root,
+                    &dir,
+                    &mut ids,
+                    &baseline,
+                    &self.options,
+                )
+            {
+                baseline = tree;
+            }
+        }
+        verify_root_identity(&self.root, Some(&identity))?;
+        Ok((identity, baseline))
+    }
+
     pub(super) fn run(self, interactive: bool) -> anyhow::Result<BaselineTree> {
         let resolved = self.resolve_root();
         #[cfg(windows)]
@@ -1664,6 +1706,57 @@ impl SaveController {
     #[cfg(test)]
     fn retry_offline(&mut self) -> SaveFlowResult {
         self.finish_offline_scan(self.offline_scan().run(false))
+    }
+
+    pub(super) fn finish_initial_retry(
+        &mut self,
+        result: anyhow::Result<BaselineTree>,
+        identity: FileIdentity,
+        hint: &super::session::SessionPane,
+    ) -> SaveFlowResult {
+        if !self.is_offline()
+            || !self.is_idle()
+            || self.root != hint.root
+            || self.engine.snapshot().dirty
+        {
+            return SaveFlowResult::Ignored;
+        }
+        let baseline = match result.and_then(|baseline| {
+            anyhow::ensure!(baseline.root == self.root, "Unexpected retry location");
+            verify_root_identity(&self.root, Some(&identity))?;
+            Ok(baseline)
+        }) {
+            Ok(tree) => tree,
+            Err(error) => return SaveFlowResult::OfflineRejected(error.to_string()),
+        };
+        let mut context = context_with_unloaded_dirs(EditContext::default(), &baseline);
+        for path in &hint.collapsed {
+            if let Some(entry) = baseline.get_by_path(path)
+                && entry.kind == EntryKind::Dir
+            {
+                context.collapsed_dirs.insert(entry.id);
+            }
+        }
+        let cursor_line = hint.cursor.as_ref().and_then(|path| {
+            visible_entries(&baseline, &context)
+                .iter()
+                .position(|entry| entry.path == *path)
+        });
+        if let Err(error) = self.engine.send(EditorCommand::SetLines {
+            lines: baseline_to_lines(&baseline, &context),
+            cursor_line,
+        }) {
+            return SaveFlowResult::ExternalChangeFailed(error.to_string());
+        }
+        self.root_identity = Some(identity);
+        #[cfg(windows)]
+        {
+            self.volume = fyler_fsops::drives::VolumeLocation::capture(&self.root).ok();
+        }
+        self.context = context;
+        self.baseline = baseline;
+        self.offline = None;
+        SaveFlowResult::Reconnected(format!("Opened: {}", self.root.display()))
     }
 
     pub(super) fn finish_offline_scan(

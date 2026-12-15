@@ -60,11 +60,11 @@ pub(super) fn details(pane: &PaneSession, restore_preview: bool) -> GuiEvent {
     }
 }
 
-struct Frozen(Vec<Arc<NvimEngine>>);
+struct Frozen(Vec<(Arc<NvimEngine>, bool)>);
 impl Drop for Frozen {
     fn drop(&mut self) {
-        for engine in self.0.drain(..) {
-            let _ = engine.send(EditorCommand::SetModifiable(true));
+        for (engine, modifiable) in self.0.drain(..) {
+            let _ = engine.send(EditorCommand::SetModifiable(modifiable));
         }
     }
 }
@@ -81,7 +81,9 @@ pub(super) fn freeze_clean(
             !pane.crashed && !snap.dirty && pane.save_controller.is_idle(),
             "Save or discard changes before closing this tab"
         );
-        guard.0.push(pane.nvim.clone());
+        guard
+            .0
+            .push((pane.nvim.clone(), !pane.save_controller.is_offline()));
         let unchanged = runtime.block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(2),
@@ -314,8 +316,10 @@ pub(super) fn run(
         for warning in pane.restoration_warnings.drain(..) {
             let _ = send_gui_message(gui, id, MessageKind::Warn, warning);
         }
-        git.request(id, pane.root.clone());
-        catalogs.register_pane(id, pane.root.clone());
+        if pane.unavailable.is_none() {
+            git.request(id, pane.root.clone());
+            catalogs.register_pane(id, pane.root.clone());
+        }
         panes.insert(id, pane);
     }
     if reopen {
@@ -442,6 +446,19 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
     wait(&panes[&first].engine, false)?;
     action!("tab name 日常")?;
     action!("save Layout")?;
+    let startup = startup_layout(
+        false,
+        &crate::config::Config {
+            startup_workspace: Some("layout".into()),
+            ..Default::default()
+        },
+        None,
+        || Ok(tmp.path().join("profile")),
+    )?
+    .unwrap();
+    assert_eq!(startup.panes[&startup.active].tab.title, "日常");
+    assert_eq!(startup.panes[&startup.active].root, root);
+    assert_eq!(startup.window, None);
     action!("tab pin")?;
     action!("tab duplicate")?;
     assert_eq!(panes.len(), 2);
@@ -469,4 +486,122 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
         "original"
     );
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires compatible Neovim; uses a disposable profile"]
+fn missing_location_keeps_exact_hints_and_only_binds_on_explicit_retry() -> Result<()> {
+    use fyler_core::keymap::{default_bindings, default_leader};
+    let tmp = tempfile::tempdir()?;
+    std::fs::write(tmp.path().join("not-this.txt"), "ancestor")?;
+    let root = tmp.path().join("unavailable");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (tx, rx) = mpsc::channel();
+    let events = CountingSender::new(tx, Arc::new(QueueGauge::new()));
+    let id = PaneId::new(1);
+    let hint = SessionPane {
+        root: root.clone(),
+        tab: Default::default(),
+        cursor: Some(TreePath::parse("nested/item.txt")),
+        expanded: vec![TreePath::parse("nested")],
+        collapsed: vec![TreePath::parse("closed")],
+        scan_options: ScanOptions::default(),
+    };
+    let session = create_pane(
+        &runtime,
+        id,
+        root.clone(),
+        &exe,
+        &default_bindings(default_leader()),
+        hint.scan_options,
+        (SortKey::Name, false),
+        false,
+        Arc::new(Mutex::new(IdAllocator::new())),
+        &events,
+        None,
+        Some(&hint),
+    )?;
+    let mut panes = BTreeMap::from([(id, session)]);
+    assert_eq!(snapshot(&PaneLayout::leaf(id), id, &panes).panes[&id], hint);
+    let session = panes.get_mut(&id).unwrap();
+    assert!(session.save_controller.is_offline());
+    assert!(session.save_controller.visible_lines().is_empty());
+    assert!(session.watcher.is_none());
+    std::fs::create_dir(&root)?;
+    let stale = session
+        .save_controller
+        .offline_scan()
+        .retry_missing(Vec::new())?;
+    std::fs::rename(&root, tmp.path().join("replaced"))?;
+    std::fs::create_dir_all(root.join("nested"))?;
+    std::fs::create_dir(root.join("closed"))?;
+    std::fs::write(root.join("nested/item.txt"), "expected")?;
+    assert!(matches!(
+        session
+            .save_controller
+            .finish_initial_retry(Ok(stale.1), stale.0, &hint),
+        SaveFlowResult::OfflineRejected(_)
+    ));
+    assert!(session.save_controller.is_offline());
+    start_folder_scan(
+        session,
+        &events,
+        FolderScanReason::Retry { interactive: false },
+    );
+    assert!(session.offline_scan.is_none());
+    start_folder_scan(
+        session,
+        &events,
+        FolderScanReason::Retry { interactive: true },
+    );
+    let (identity, tree) = loop {
+        if let AppEvent::OfflineScanFinished {
+            request,
+            result,
+            initial_identity,
+            ..
+        } = rx.recv_timeout(Duration::from_secs(5))?
+        {
+            assert!(Arc::ptr_eq(
+                &request,
+                session.offline_scan.as_ref().unwrap()
+            ));
+            break (initial_identity.unwrap(), result?);
+        }
+    };
+    assert!(matches!(
+        session
+            .save_controller
+            .finish_initial_retry(Ok(tree), identity, &hint),
+        SaveFlowResult::Reconnected(_)
+    ));
+    assert!(!session.save_controller.is_offline());
+    let row = session
+        .save_controller
+        .visible_line_for_path(hint.cursor.as_ref().unwrap())
+        .unwrap();
+    for _ in 0..200 {
+        let snapshot = session.engine.snapshot();
+        if snapshot.cursor.line == row
+            && snapshot
+                .lines
+                .get(row)
+                .is_some_and(|l| l.text.contains("item.txt"))
+        {
+            assert!(!snapshot.lines.iter().any(|l| l.text.contains("not-this")));
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    bail!(
+        "Did not restore the nested cursor: {:?}",
+        session.engine.snapshot()
+    )
 }

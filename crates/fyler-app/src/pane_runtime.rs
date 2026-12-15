@@ -121,6 +121,7 @@ struct PaneSession {
     undo_slot: Option<UndoTransaction>,
     crashed: bool,
     restoration_warnings: Vec<String>,
+    unavailable: Option<SessionPane>,
     history: NavigationHistory,
     /// カーソル行dirサイズ計算(issue #38フォローアップ、案B)で完了済みの
     /// 上書きoverlay。baselineが変わる操作でクリアする(古いサイズを残さない)。
@@ -422,12 +423,25 @@ fn create_pane(
             ))
         })?;
     let mut restoration_warnings = Vec::new();
+    let mut unavailable = None;
     let baseline = {
         let mut ids = shared_ids
             .lock()
             .map_err(|_| anyhow::anyhow!("ID allocator lock is poisoned"))?;
-        let mut baseline =
-            fyler_fsops::scan::scan_baseline_shallow_with(&root, &mut ids, &scan_options)?;
+        let mut baseline = match fyler_fsops::scan::scan_baseline_shallow_with(
+            &root,
+            &mut ids,
+            &scan_options,
+        ) {
+            Ok(baseline) => baseline,
+            Err(error) if restored.is_some() => {
+                unavailable = restored.cloned();
+                restoration_warnings.push(format!(
+                    "{} is unavailable: {error:#}. :refresh to open that path again, or :cd to choose another folder.", root.display()));
+                BaselineTree::new(&root)
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(restored) = restored {
             let mut expanded = restored.expanded.clone();
             expanded.sort_by_key(TreePath::depth);
@@ -476,7 +490,22 @@ fn create_pane(
     // scanと初期行投入が成功した後にwatcherを作る。ここまでのどこかが失敗すれば
     // sessionを返さず、生成済みengineもdropされる。
     let (watch_tx, watch_rx) = mpsc::channel();
-    let watcher = fyler_fsops::watch::watch(&root, watch_tx.clone())?;
+    let watcher = if unavailable.is_some() {
+        save_controller.enter_offline("Restored location unavailable".into());
+        None
+    } else {
+        match fyler_fsops::watch::watch(&root, watch_tx.clone()) {
+            Ok(watcher) => Some(watcher),
+            Err(error) if restored.is_some() => {
+                restoration_warnings.push(format!(
+                    "Cannot watch {}: {error:#}. Use :refresh to retry.",
+                    root.display()
+                ));
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    };
 
     let editor_event_tx = app_event_tx.clone();
     thread::Builder::new()
@@ -519,9 +548,10 @@ fn create_pane(
         root,
         engine: save_engine,
         save_controller,
-        watcher: Some(watcher),
+        watch_degraded: watcher.is_none(),
+        watcher,
         watch_tx,
-        watch_degraded: false,
+        unavailable,
         offline_scan: None,
         next_offline_retry: None,
         offline_retry_delay: Duration::from_secs(5),
@@ -693,6 +723,25 @@ fn should_restore_session(explicit_root: bool, restore_session: bool) -> bool {
     !explicit_root && restore_session
 }
 
+// Keep the path-only launch and recovery boundaries independent from layout
+// selection. A missing named layout never silently restores a different one.
+fn startup_layout(
+    explicit: bool,
+    config: &crate::config::Config,
+    previous: Option<SessionState>,
+    profile: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<Option<SessionState>> {
+    if explicit {
+        return Ok(None);
+    }
+    if let Some(name) = &config.startup_workspace {
+        return session::named::with_catalog(&profile()?, false, |catalog| catalog.get(name))
+            .map(Some)
+            .with_context(|| format!("Cannot open startup workspace {name}"));
+    }
+    Ok(previous.filter(|_| should_restore_session(explicit, config.restore_session)))
+}
+
 /// window geometryはpane session復元のゲート([`should_restore_session`])から独立
 /// して常に読み込む。pane復元が無効(明示root起動や`restore_session=false`)でも、
 /// 直前に保存されたwindow位置・サイズ・maximizedはそのまま使う。
@@ -724,14 +773,6 @@ fn window_position_is_onscreen(_geometry: WindowGeometry) -> bool {
     true
 }
 
-fn existing_root_or_ancestor(requested: &Path, fallback: &Path) -> PathBuf {
-    requested
-        .ancestors()
-        .find(|candidate| candidate.is_dir())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| fallback.to_path_buf())
-}
-
 fn capture_session(
     panes: &BTreeMap<PaneId, PaneSession>,
     layout: PaneLayout,
@@ -741,6 +782,15 @@ fn capture_session(
     let panes = panes
         .iter()
         .map(|(id, pane)| {
+            if let Some(saved) = &pane.unavailable {
+                return (
+                    *id,
+                    SessionPane {
+                        tab: pane.tab.clone(),
+                        ..saved.clone()
+                    },
+                );
+            }
             let snapshot = pane.engine.snapshot();
             let cursor = pane
                 .save_controller
@@ -808,11 +858,14 @@ pub(super) fn run() -> anyhow::Result<()> {
     // して常に読み込む(明示root起動や`restore_session=false`でも位置は復元する)。
     // pane layout/rootの復元だけ従来どおりゲートする。
     let initial_window = resolve_initial_window(loaded_session.as_ref());
-    let restored_session = if should_restore_session(explicit, config.restore_session) {
-        loaded_session
-    } else {
-        None
-    };
+    let restored_session =
+        match startup_layout(explicit, &config, loaded_session, crate::config::config_dir) {
+            Ok(chosen) => chosen,
+            Err(error) => {
+                startup_warnings.push(format!("{error:#}. Starting with one pane."));
+                None
+            }
+        };
     let window_geometry = Arc::new(Mutex::new(initial_window));
     let startup_window = resolve_startup_window(initial_window);
     let mut feedback_endpoint = resolve_endpoint(
@@ -895,18 +948,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             .map(|l| l.root.as_path())
             .or_else(|| restored.map(|pane| pane.root.as_path()))
             .unwrap_or(&fallback_root);
-        let candidate = if explicit {
-            requested_root.to_path_buf()
-        } else {
-            existing_root_or_ancestor(requested_root, &fallback_root)
-        };
-        if candidate != requested_root {
-            startup_warnings.push(format!(
-                "Pane {id} root is unavailable; using {}",
-                candidate.display()
-            ));
-        }
-        let restored_hint = restored.filter(|pane| pane.root == candidate);
+        let candidate = requested_root.to_path_buf();
         let mut pane_options = restored.map_or(scan_options, |pane| pane.scan_options);
         pane_options.show_hidden |= location.is_some_and(|l| l.reveal_hidden);
         // 復元値がconfig既定と異なる場合のみ明示指定扱い(復元値が勝つ)。config既定と
@@ -925,32 +967,8 @@ pub(super) fn run() -> anyhow::Result<()> {
             Arc::clone(&shared_ids),
             &app_event_tx,
             Some(&resolved_nvim.diagnostics),
-            restored_hint,
-        )
-        .or_else(|error| {
-            if explicit || candidate == fallback_root {
-                return Err(error);
-            }
-            startup_warnings.push(format!(
-                "Pane {id} could not open {} ({error:#}); using {}",
-                candidate.display(),
-                fallback_root.display()
-            ));
-            create_pane(
-                &runtime,
-                id,
-                fallback_root.clone(),
-                &nvim_exe,
-                &bindings,
-                pane_options,
-                config_sort,
-                false,
-                Arc::clone(&shared_ids),
-                &app_event_tx,
-                Some(&resolved_nvim.diagnostics),
-                None,
-            )
-        });
+            restored,
+        );
         match created {
             Ok(pane) => {
                 if let Some(location) = location
@@ -1208,7 +1226,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             let mut git = GitRefresher::new(event_tx.clone());
             let mut catalogs = CatalogService::new(event_tx.clone());
             for (pane_id, pane) in &panes {
-                catalogs.register_pane(*pane_id, pane.root.clone());
+                if pane.unavailable.is_none() { catalogs.register_pane(*pane_id, pane.root.clone()); }
             }
             let mut active_picker: Option<ActivePicker> = None;
             let mut picker_selection_pending = false;
@@ -1279,7 +1297,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                 {
                     return;
                 }
-                git.request(*pane_id, pane.root.clone());
+                if pane.unavailable.is_none() { git.request(*pane_id, pane.root.clone()); }
             }
             let initial_id = active;
             if !config_warnings.is_empty()
@@ -6020,7 +6038,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             }
                         }
                     }
-                    AppEvent::OfflineScanFinished { pane_id, request, result, watcher, reason } => {
+                    AppEvent::OfflineScanFinished { pane_id, request, result, watcher, reason, initial_identity } => {
                         let after_transfer = matches!(reason, FolderScanReason::Transfer);
                         let interactive = matches!(reason, FolderScanReason::Retry { interactive: true });
                         let Some(session) = panes.get_mut(&pane_id) else {
@@ -6046,7 +6064,9 @@ pub(super) fn run() -> anyhow::Result<()> {
                             session.next_offline_retry = None;
                             session.offline_retry_delay = Duration::from_secs(5);
                         }
-                        let result = if after_transfer {
+                        let result = if let (Some(identity),Some(hint)) = (initial_identity,session.unavailable.as_ref()) {
+                            session.save_controller.finish_initial_retry(result, identity, hint)
+                        } else if after_transfer {
                             session.save_controller.finish_transfer_rescan(result)
                         } else {
                             session.save_controller.finish_offline_scan(result)
@@ -6057,6 +6077,9 @@ pub(super) fn run() -> anyhow::Result<()> {
                             return;
                         }
                         if updated {
+                            if session.unavailable.take().is_some() {
+                                catalogs.register_pane(pane_id,session.root.clone());
+                            }
                             session.computed_dir_sizes.clear();
                             if reconnected || moved_root.is_some() || session.watcher.is_none() || session.watch_degraded {
                                 session.watch_degraded = watcher.is_none();
@@ -6833,7 +6856,10 @@ fn start_folder_scan(
 ) {
     let after_transfer = matches!(reason, FolderScanReason::Transfer);
     let interactive = matches!(reason, FolderScanReason::Retry { interactive: true });
-    if session.offline_scan.is_some()
+    // An unavailable restored root has no trusted identity. Only an explicit
+    // retry may bind this path; a device notification must never open it.
+    if (session.unavailable.is_some() && !interactive)
+        || session.offline_scan.is_some()
         || session.crashed
         || !session.save_controller.is_idle()
         || (!after_transfer
@@ -6844,6 +6870,7 @@ fn start_folder_scan(
     {
         return;
     }
+    let initial = session.unavailable.clone();
     let scan = session.save_controller.offline_scan();
     let request = Arc::new(());
     let token = Arc::clone(&request);
@@ -6855,13 +6882,23 @@ fn start_folder_scan(
     match thread::Builder::new()
         .name("fyler-folder-scan".into())
         .spawn(move || {
-            let result = scan.run(interactive);
+            let mut initial_identity = None;
+            let result = if let Some(saved) = initial {
+                scan.retry_missing(saved.expanded)
+                    .map(|(identity, baseline)| {
+                        initial_identity = Some(identity);
+                        baseline
+                    })
+            } else {
+                scan.run(interactive)
+            };
             let watcher = result
                 .as_ref()
                 .ok()
                 .filter(|baseline| !keep_watcher || baseline.root != original_root)
                 .and_then(|baseline| fyler_fsops::watch::watch(&baseline.root, watch_tx).ok());
             let _ = events.send(AppEvent::OfflineScanFinished {
+                initial_identity,
                 pane_id,
                 request: token,
                 result,
@@ -8227,6 +8264,7 @@ fn finish_session_root_change(
     session.offline_scan = None;
     session.next_offline_retry = None;
     session.offline_retry_delay = Duration::from_secs(5);
+    session.unavailable = None;
     session.root = new_root;
     session.watcher = Some(new_watcher);
     session.watch_degraded = false;
@@ -8936,6 +8974,30 @@ mod tests {
     }
 
     #[test]
+    fn explicit_and_default_launch_do_not_probe_workspace_and_missing_named_layout_does_not_restore_previous()
+     {
+        let config = crate::config::Config {
+            startup_workspace: Some("missing".into()),
+            restore_session: true,
+            ..Default::default()
+        };
+        assert!(
+            startup_layout(true, &config, None, || panic!("explicit path must win"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            startup_layout(false, &Default::default(), None, || panic!(
+                "one pane by default"
+            ))
+            .unwrap()
+            .is_none()
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(startup_layout(false, &config, None, || Ok(tmp.path().to_owned())).is_err());
+    }
+
+    #[test]
     fn explicit_root_and_disabled_setting_bypass_session_restore() {
         assert!(!should_restore_session(true, true));
         assert!(!should_restore_session(false, false));
@@ -8996,17 +9058,6 @@ mod tests {
         // 非Windows(このテストの実行環境)にはオフスクリーン判定手段が存在せず、
         // fyler-fsopsのdisplayモジュール自体がcfg(windows)限定のため常に位置を適用する。
         assert!(startup.apply_position);
-    }
-
-    #[test]
-    fn unavailable_root_falls_back_to_nearest_existing_ancestor() {
-        let root = tempfile::tempdir().unwrap();
-        let requested = root.path().join("missing").join("nested");
-        let fallback = tempfile::tempdir().unwrap();
-        assert_eq!(
-            existing_root_or_ancestor(&requested, fallback.path()),
-            root.path()
-        );
     }
 
     #[test]

@@ -7,6 +7,14 @@ use std::{fs, path::Path};
 
 const MAX_CATALOG: u64 = 8 * 1024 * 1024;
 const LIMIT: usize = 128;
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && name.chars().count() <= 80
+        && !name.chars().any(char::is_control)
+        && !name.contains(" -> ")
+}
+
 #[derive(Default)]
 pub struct Catalog(Vec<(String, SessionState)>);
 impl Catalog {
@@ -24,11 +32,7 @@ impl Catalog {
     }
     fn fresh(&self, name: &str) -> Result<()> {
         ensure!(
-            !name.is_empty()
-                && name.trim() == name
-                && name.chars().count() <= 80
-                && !name.chars().any(char::is_control)
-                && !name.contains(" -> "),
+            valid_name(name),
             "Use a non-empty name of at most 80 characters"
         );
         ensure!(

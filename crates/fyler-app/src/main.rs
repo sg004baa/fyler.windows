@@ -133,6 +133,7 @@ enum AppEvent {
         result: Result<(), String>,
     },
     OfflineScanFinished {
+        initial_identity: Option<fyler_core::undo::FileIdentity>,
         pane_id: PaneId,
         request: Arc<()>,
         result: anyhow::Result<fyler_core::tree::BaselineTree>,
