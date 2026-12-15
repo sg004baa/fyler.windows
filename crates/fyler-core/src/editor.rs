@@ -527,6 +527,14 @@ pub enum EditorEvent {
     WindowCloseRequested,
     /// Move the active tab intact between native windows.
     MoveTabWindow,
+    Workspace {
+        command: String,
+        confirmed: bool,
+    },
+    PreviewPreferences {
+        side: bool,
+        width: i8,
+    },
     /// Maximize the application window.
     WindowMaximizeRequested,
     /// Minimize the application window.

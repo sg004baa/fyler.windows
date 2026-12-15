@@ -1,5 +1,6 @@
 //! 複数paneのセッション所有とイベント配線。
 
+mod workspaces;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
@@ -99,6 +100,8 @@ impl EjectPlan {
 
 /// 1 paneが独立所有する実行状態。
 struct PaneSession {
+    tab: fyler_core::pane::TabDetails,
+    nvim: Arc<NvimEngine>,
     id: PaneId,
     root: PathBuf,
     engine: Arc<dyn EditorEngine>,
@@ -508,6 +511,8 @@ fn create_pane(
         })?;
 
     Ok(PaneSession {
+        tab: restored.map(|s| s.tab.clone()).unwrap_or_default(),
+        nvim: engine,
         id,
         root,
         engine: save_engine,
@@ -743,6 +748,7 @@ fn capture_session(
             (
                 *id,
                 SessionPane {
+                    tab: pane.tab.clone(),
                     root: pane.root.clone(),
                     cursor,
                     collapsed,
@@ -1153,6 +1159,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             engine: Arc::clone(&pane.engine),
             root: pane.root.clone(),
         })?;
+        gui_event_tx.send(workspaces::details(pane, pane.id == initial_active))?;
         startup_warnings.append(&mut pane.restoration_warnings);
     }
     gui_event_tx.send(GuiEvent::LayoutChanged {
@@ -1179,6 +1186,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             let mut active = initial_active;
             let mut last_active = initial_active;
             let mut next_pane_id = next_pane_id;
+            let mut closed_tabs=VecDeque::new();
             let mut pending_events = VecDeque::new();
             let mut git = GitRefresher::new(event_tx.clone());
             let mut catalogs = CatalogService::new(event_tx.clone());
@@ -1411,7 +1419,24 @@ pub(super) fn run() -> anyhow::Result<()> {
                         };
                         let _ = send_gui_message(&gui_event_tx, pane_id, kind, message);
                     }
+                    AppEvent::Editor(pane_id,EditorEvent::PreviewPreferences{side,width})=>{
+                        if panes.contains_key(&pane_id){
+                            for id in layout.visible(pane_id).leaves(){
+                                if let Some(p)=panes.get_mut(&id){p.tab.preview=side;p.tab.preview_width=width.clamp(-3,4);}
+                            }
+                        }
+                    }
+                    AppEvent::Editor(pane_id,EditorEvent::Workspace{command,confirmed})=>{
+                        if removal_busy{
+                            let _=send_gui_message(&gui_event_tx,pane_id,MessageKind::Warn,"Finish the current job or dialog before changing workspaces");
+                            continue;
+                        }
+                        if let Err(e)=workspaces::run(crate::config::config_dir,&command,confirmed,pane_id,&runtime,&nvim_exe,&bindings,config_sort,&shared_ids,&event_tx,&gui_event_tx,&mut panes,&mut layout,&mut active,&mut last_active,&mut next_pane_id,&mut git,&mut catalogs,&mut closed_tabs){
+                            let _=send_gui_message(&gui_event_tx,pane_id,MessageKind::Warn,format!("Workspace: {e:#}"));
+                        }
+                    }
                     AppEvent::Editor(pane_id, EditorEvent::PaneAction(action)) => {
+                        let closing=(action==PaneAction::TabClose && pane_id==active).then(||workspaces::snapshot(&layout,active,&panes));
                         if handle_pane_action(
                             action,
                             pane_id,
@@ -1442,6 +1467,10 @@ pub(super) fn run() -> anyhow::Result<()> {
                         .is_err()
                         {
                             return;
+                        }
+                        if let Some(closed)=closing && !panes.contains_key(&pane_id){
+                            if closed_tabs.len()==10{closed_tabs.pop_front();}
+                            closed_tabs.push_back(closed);
                         }
                         if active_picker
                             .as_ref()
@@ -6380,6 +6409,10 @@ fn handle_pane_action(
                 root: new_session.root.clone(),
             })?;
             let mut new_session = new_session;
+            if action != PaneAction::TabNew {
+                new_session.tab = panes[&source].tab.clone();
+            }
+            gui_event_tx.send(workspaces::details(&new_session, false))?;
             send_view_state(
                 gui_event_tx,
                 new_session.id,
@@ -6445,6 +6478,16 @@ fn handle_pane_action(
                 };
                 focus = target;
                 next = after;
+            }
+            if closing.iter().all(|id| !panes[id].crashed)
+                && let Err(error) = workspaces::freeze_clean(runtime, panes, &closing)
+            {
+                return send_gui_message(
+                    gui_event_tx,
+                    source,
+                    MessageKind::Warn,
+                    format!("Tab kept open: {error:#}"),
+                );
             }
             for id in closing {
                 if let Some(mut session) = panes.remove(&id) {
@@ -8842,6 +8885,7 @@ mod tests {
             panes: BTreeMap::from([(
                 pane_id,
                 SessionPane {
+                    tab: Default::default(),
                     root,
                     cursor: None,
                     collapsed: Vec::new(),

@@ -1,0 +1,472 @@
+//! Named layouts and closed tabs store navigation hints, not live edits.
+//! Stage every new engine first, then freeze and revalidate only the clean
+//! panes that will close. Failed staging leaves old editors and Undo intact.
+use super::*;
+use anyhow::{Result, bail, ensure};
+use fyler_core::pane::Tab;
+use session::named::with_catalog;
+
+fn tabs(layout: &PaneLayout, active: PaneId) -> Vec<Tab> {
+    match layout {
+        PaneLayout::Tabs(tabs) => tabs.clone(),
+        _ => vec![Tab {
+            layout: layout.clone(),
+            active,
+        }],
+    }
+}
+
+pub(super) fn snapshot(
+    layout: &PaneLayout,
+    active: PaneId,
+    panes: &BTreeMap<PaneId, PaneSession>,
+) -> SessionState {
+    let mut state = capture_session(panes, layout.visible(active).clone(), active, None);
+    state.panes.retain(|id, _| state.layout.contains(*id));
+    state
+}
+
+fn translated(layout: &PaneLayout, ids: &BTreeMap<PaneId, PaneId>) -> PaneLayout {
+    match layout {
+        PaneLayout::Leaf(id) => PaneLayout::leaf(ids[id]),
+        PaneLayout::Split {
+            direction,
+            ratio,
+            first,
+            second,
+        } => PaneLayout::Split {
+            direction: *direction,
+            ratio: *ratio,
+            first: Box::new(translated(first, ids)),
+            second: Box::new(translated(second, ids)),
+        },
+        PaneLayout::Tabs(group) => PaneLayout::Tabs(
+            group
+                .iter()
+                .map(|tab| Tab {
+                    layout: translated(&tab.layout, ids),
+                    active: ids[&tab.active],
+                })
+                .collect(),
+        ),
+    }
+}
+
+pub(super) fn details(pane: &PaneSession, restore_preview: bool) -> GuiEvent {
+    GuiEvent::TabDetails {
+        pane_id: pane.id,
+        tab: pane.tab.clone(),
+        restore_preview,
+    }
+}
+
+struct Frozen(Vec<Arc<NvimEngine>>);
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        for engine in self.0.drain(..) {
+            let _ = engine.send(EditorCommand::SetModifiable(true));
+        }
+    }
+}
+pub(super) fn freeze_clean(
+    runtime: &tokio::runtime::Runtime,
+    panes: &BTreeMap<PaneId, PaneSession>,
+    closing: &[PaneId],
+) -> Result<()> {
+    let mut guard = Frozen(Vec::new());
+    for id in closing {
+        let pane = panes.get(id).context("Pane changed")?;
+        let snap = pane.engine.snapshot();
+        ensure!(
+            !pane.crashed && !snap.dirty && pane.save_controller.is_idle(),
+            "Save or discard changes before closing this tab"
+        );
+        guard.0.push(pane.nvim.clone());
+        let unchanged = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                pane.nvim.lock_for_commit(snap.changedtick),
+            )
+            .await
+        })??;
+        ensure!(unchanged, "The tab changed; no tabs were closed");
+    }
+    // Successful callers now remove every frozen pane from the runtime.
+    guard.0.clear();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run(
+    profile: impl FnOnce() -> Result<PathBuf>,
+    command: &str,
+    confirmed: bool,
+    source: PaneId,
+    runtime: &tokio::runtime::Runtime,
+    nvim_exe: &Path,
+    bindings: &[KeyBinding],
+    config_sort: (SortKey, bool),
+    shared_ids: &Arc<Mutex<IdAllocator>>,
+    events: &CountingSender<AppEvent>,
+    gui: &CountingSender<GuiEvent>,
+    panes: &mut BTreeMap<PaneId, PaneSession>,
+    layout: &mut PaneLayout,
+    active: &mut PaneId,
+    last_active: &mut PaneId,
+    next_id: &mut u64,
+    git: &mut GitRefresher,
+    catalogs: &mut CatalogService,
+    closed: &mut VecDeque<SessionState>,
+) -> Result<()> {
+    ensure!(
+        source == *active && panes.contains_key(&source),
+        "Select this pane first"
+    );
+    let command = command.trim();
+    let (verb, name) = command.split_once(' ').unwrap_or((command, ""));
+    let name = name.trim();
+    let send = |event| {
+        gui.send(event)
+            .map_err(|_| anyhow::anyhow!("Window closed"))
+    };
+    let message = |s: &str| {
+        send_gui_message(gui, source, MessageKind::Info, s)
+            .map_err(|_| anyhow::anyhow!("Window closed"))
+    };
+    let mut replace = false;
+    let mut only = false;
+    let mut right = false;
+    let mut reopen = false;
+    let incoming = match verb {
+        "tab" => {
+            let (op, value) = name.split_once(' ').unwrap_or((name, ""));
+            match op {
+                "pin" | "name" => {
+                    let title = value.trim();
+                    ensure!(
+                        title.chars().count() <= 80 && !title.chars().any(char::is_control),
+                        "Tab name is too long or contains control characters"
+                    );
+                    let pinned = !panes[&source].tab.pinned;
+                    for id in layout.visible(source).leaves() {
+                        let pane = panes.get_mut(&id).context("Tab changed")?;
+                        if op == "pin" {
+                            pane.tab.pinned = pinned;
+                        } else {
+                            pane.tab.title = title.to_owned();
+                        }
+                        send(details(pane, false))?;
+                    }
+                    if op == "pin" {
+                        let mut ordered = tabs(layout, source);
+                        ordered.sort_by_key(|t| !panes[&t.active].tab.pinned);
+                        *layout = PaneLayout::from_tabs(ordered).context("Tab order changed")?;
+                        send(GuiEvent::LayoutChanged {
+                            layout: layout.clone(),
+                            active: source,
+                        })?;
+                    }
+                    return message(if op == "name" {
+                        "Tab name updated"
+                    } else if pinned {
+                        "Tab pinned"
+                    } else {
+                        "Tab unpinned"
+                    });
+                }
+                "duplicate" => {
+                    let mut state = snapshot(layout, source, panes);
+                    for pane in state.panes.values_mut() {
+                        pane.tab.pinned = false;
+                    }
+                    Some(state)
+                }
+                "reopen" => {
+                    reopen = true;
+                    Some(closed.back().context("No recently closed tab")?.clone())
+                }
+                "only" | "right" => {
+                    right = op == "right";
+                    only = true;
+                    replace = true;
+                    None
+                }
+                _ => bail!("Use :FylerTab name, pin, duplicate, reopen, only or right"),
+            }
+        }
+        "" | "list" => {
+            let names = with_catalog(&profile()?, false, |c| Ok(c.list()))?;
+            return send(GuiEvent::Workspaces {
+                pane_id: source,
+                names,
+            });
+        }
+        "open" | "window" | "add" => {
+            replace = verb == "open";
+            Some(with_catalog(&profile()?, false, |c| c.get(name))?)
+        }
+        _ => {
+            let state =
+                (verb == "save").then(|| capture_session(panes, layout.clone(), *active, None));
+            with_catalog(&profile()?, true, |c| c.edit(verb, name, confirmed, state))?;
+            return message("Workspace catalog updated");
+        }
+    };
+    let mut keep = tabs(layout, *active);
+    if replace {
+        let mut before = true;
+        keep.retain(|tab| {
+            let left = before;
+            if tab.layout.contains(source) {
+                before = false;
+            }
+            (right && left)
+                || (only && tab.layout.contains(source))
+                || tab.layout.leaves().iter().any(|id| panes[id].tab.pinned)
+        });
+    }
+    let retained = keep
+        .iter()
+        .flat_map(|tab| tab.layout.leaves())
+        .collect::<BTreeSet<_>>();
+    let closing = panes
+        .keys()
+        .copied()
+        .filter(|id| !retained.contains(id))
+        .collect::<Vec<_>>();
+    ensure!(
+        retained.len() + incoming.as_ref().map_or(0, |s| s.panes.len()) <= MAX_PANES,
+        "Not enough free panes; close an unpinned tab first"
+    );
+    ensure!(
+        closing.iter().all(|id| !panes[id].engine.snapshot().dirty
+            && panes[id].save_controller.is_idle()
+            && !panes[id].crashed),
+        "Kept all tabs. Save or discard edits, or use ‘add’ instead"
+    );
+    let mut ready = Vec::new();
+    let mut focus = source;
+    let mut move_group = Vec::new();
+    if let Some(state) = incoming {
+        let mut ids = BTreeMap::new();
+        for (old, hint) in state.panes {
+            let id = PaneId::new(*next_id);
+            *next_id = next_id.checked_add(1).context("Pane IDs exhausted")?;
+            let pane = create_pane(
+                runtime,
+                id,
+                hint.root.clone(),
+                nvim_exe,
+                bindings,
+                hint.scan_options,
+                config_sort,
+                true,
+                shared_ids.clone(),
+                events,
+                None,
+                Some(&hint),
+            )
+            .with_context(|| {
+                format!("Could not open {}. Original tabs kept", hint.root.display())
+            })?;
+            ids.insert(old, id);
+            ready.push(pane);
+        }
+        focus = ids[&state.active];
+        let added = tabs(&translated(&state.layout, &ids), focus);
+        if verb == "window" {
+            move_group = added.iter().map(|t| t.active).collect();
+        }
+        keep.extend(added);
+    }
+    let next = PaneLayout::from_tabs(keep).context("Invalid workspace layout")?;
+    ensure!(next.contains(focus), "Invalid workspace focus");
+    let dismissed: Vec<_> = tabs(layout, source)
+        .iter()
+        .filter(|t| closing.contains(&t.active))
+        .map(|t| snapshot(layout, t.active, panes))
+        .collect();
+    freeze_clean(runtime, panes, &closing)?;
+    for state in dismissed {
+        if closed.len() == 10 {
+            closed.pop_front();
+        }
+        closed.push_back(state);
+    }
+    for id in closing {
+        if let Some(mut old) = panes.remove(&id) {
+            cancel_dir_size_job(&mut old.dir_size_job);
+        }
+        catalogs.remove_pane(id);
+        git.remove(id);
+        send(GuiEvent::RemovePane(id))?;
+    }
+    for mut pane in ready {
+        let id = pane.id;
+        send(GuiEvent::AddPane {
+            pane_id: id,
+            engine: pane.engine.clone(),
+            root: pane.root.clone(),
+        })?;
+        send(details(&pane, false))?;
+        send_view_state(gui, id, &mut pane.save_controller, &pane.computed_dir_sizes)
+            .map_err(|_| anyhow::anyhow!("Window closed"))?;
+        for warning in pane.restoration_warnings.drain(..) {
+            let _ = send_gui_message(gui, id, MessageKind::Warn, warning);
+        }
+        git.request(id, pane.root.clone());
+        catalogs.register_pane(id, pane.root.clone());
+        panes.insert(id, pane);
+    }
+    if reopen {
+        closed.pop_back();
+    }
+    *layout = next;
+    *active = focus;
+    *last_active = layout.visible(focus).sibling_leaf(focus).unwrap_or(focus);
+    send(GuiEvent::LayoutChanged {
+        layout: layout.clone(),
+        active: focus,
+    })?;
+    if !move_group.is_empty() {
+        send(GuiEvent::MoveGroup(move_group))?;
+    }
+    send(details(&panes[&focus], true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn duplicate_layout_never_reuses_editor_ids_or_loses_split_focus() {
+        let [a, b, c, d, e, f] = [1, 2, 3, 4, 5, 6].map(PaneId::new);
+        let original = PaneLayout::leaf(a)
+            .split(a, SplitDirection::Horizontal, b)
+            .unwrap()
+            .with_tab(b, c)
+            .unwrap();
+        let next = translated(&original, &BTreeMap::from([(a, d), (b, e), (c, f)]));
+        assert_eq!(next.leaves(), [d, e, f]);
+        assert_eq!(tabs(&next, f)[0].active, e);
+        assert_eq!(next.visible(d).sibling_leaf(d), Some(e));
+        assert_eq!(original.leaves(), [a, b, c]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires compatible Neovim; uses a disposable profile"]
+fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() -> Result<()> {
+    use fyler_core::keymap::{default_bindings, default_leader};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("fixture");
+    std::fs::create_dir(&root)?;
+    std::fs::write(root.join("example.txt"), "original")?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let bindings = default_bindings(default_leader());
+    let ids = Arc::new(Mutex::new(IdAllocator::new()));
+    let (tx, _rx) = mpsc::channel();
+    let events = CountingSender::new(tx, Arc::new(QueueGauge::new()));
+    let (tx, _gui) = mpsc::channel();
+    let gui = CountingSender::new(tx, Arc::new(QueueGauge::new()));
+    let mut git = GitRefresher::new(events.clone());
+    let mut catalogs = CatalogService::new(events.clone());
+    let mut closed = VecDeque::new();
+    let first = PaneId::new(1);
+    let mut active = first;
+    let mut last = first;
+    let mut next = 2;
+    let sort = (SortKey::Name, false);
+    let original = create_pane(
+        &runtime,
+        first,
+        root.clone(),
+        &exe,
+        &bindings,
+        ScanOptions::default(),
+        sort,
+        false,
+        ids.clone(),
+        &events,
+        None,
+        None,
+    )?;
+    let mut panes = BTreeMap::from([(first, original)]);
+    let mut layout = PaneLayout::leaf(first);
+    macro_rules! action {
+        ($name:expr) => {
+            run(
+                || Ok(tmp.path().join("profile")),
+                $name,
+                false,
+                active,
+                &runtime,
+                &exe,
+                &bindings,
+                sort,
+                &ids,
+                &events,
+                &gui,
+                &mut panes,
+                &mut layout,
+                &mut active,
+                &mut last,
+                &mut next,
+                &mut git,
+                &mut catalogs,
+                &mut closed,
+            )
+        };
+    }
+    let wait = |e: &Arc<dyn EditorEngine>, dirty: bool| -> Result<()> {
+        for _ in 0..200 {
+            let snap = e.snapshot();
+            if snap.dirty == dirty
+                && (dirty || snap.lines.iter().any(|l| l.text.contains("example.txt")))
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        bail!(
+            "Expected dirty={dirty} for generated fixture, got {:?}",
+            e.snapshot()
+        )
+    };
+    wait(&panes[&first].engine, false)?;
+    action!("tab name 日常")?;
+    action!("save Layout")?;
+    action!("tab pin")?;
+    action!("tab duplicate")?;
+    assert_eq!(panes.len(), 2);
+    let second = active;
+    let pinned = panes[&first].engine.clone();
+    let changed = panes[&second].engine.clone();
+    wait(&changed, false)?;
+    changed.send(EditorCommand::Text("X".into()))?;
+    wait(&changed, true)?;
+    assert!(action!("open Layout").is_err());
+    assert_eq!(active, second);
+    assert!(changed.snapshot().dirty);
+    changed.send(EditorCommand::Undo)?;
+    wait(&changed, false)?;
+    action!("open Layout")?;
+    assert_eq!(panes.len(), 2);
+    assert!(!panes.contains_key(&second));
+    assert!(Arc::ptr_eq(&pinned, &panes[&first].engine));
+    assert_eq!(panes[&active].tab.title, "日常");
+    action!("tab reopen")?;
+    assert_eq!(panes.len(), 3);
+    assert_ne!(active, second);
+    assert_eq!(
+        std::fs::read_to_string(root.join("example.txt"))?,
+        "original"
+    );
+    Ok(())
+}

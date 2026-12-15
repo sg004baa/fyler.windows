@@ -62,6 +62,15 @@ pub enum PaneAction {
     TabClose,
 }
 
+/// User choices travel with a tab; IDs and the editor sessions stay live.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct TabDetails {
+    pub title: String,
+    pub pinned: bool,
+    pub preview: bool,
+    pub preview_width: i8,
+}
+
 /// Layout and last focused pane live together when a tab moves.
 /// A tab owns an ordinary split tree; tabs never nest.
 #[derive(Debug, Clone, PartialEq)]

@@ -2855,3 +2855,26 @@ async fn moving_a_tab_requests_the_same_live_dirty_editor() -> anyhow::Result<()
     .await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn named_workspaces_require_explicit_bang_and_preserve_unicode_names() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    for (cmd, expected, bang) in [
+        ("FylerWorkspace", "", false),
+        ("FylerWorkspace! save 作業 1", "save 作業 1", true),
+        ("FylerTab pin", "tab pin", false),
+    ] {
+        engine.send(key_command(Key::Char(':')))?;
+        wait_for_mode(&engine, Mode::Cmdline).await?;
+        engine.send(EditorCommand::Text(cmd.into()))?;
+        engine.send(key_command(Key::Enter))?;
+        wait_for_event(&mut events,|e|matches!(e,EditorEvent::Workspace{command,confirmed} if command==expected && *confirmed==bang)).await?;
+    }
+    Ok(())
+}

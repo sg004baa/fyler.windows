@@ -69,7 +69,7 @@ pub(super) struct View {
     page: u32,
     rotation: u8,
     zoom: i8,
-    width: i8,
+    pub width: i8,
     reload: bool,
     waiting: bool,
     scroll: ScrollHandle,

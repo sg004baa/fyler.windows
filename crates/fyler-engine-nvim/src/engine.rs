@@ -754,6 +754,12 @@ impl NvimEngine {
                             "fyler_close" => {
                                 let _ = event_tx.send(EditorEvent::WindowCloseRequested);
                             }
+                            "fyler_workspace" => {
+                                if let [Value::String(value),Value::Boolean(confirmed)]=notification.args.as_slice()
+                                    && let Some(command)=value.as_str(){
+                                    let _=event_tx.send(EditorEvent::Workspace{command:command.into(),confirmed:*confirmed});
+                                }
+                            }
                             "fyler_move_tab_window" => {
                                 let _ = event_tx.send(EditorEvent::MoveTabWindow);
                             }

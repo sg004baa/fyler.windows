@@ -39,6 +39,7 @@ struct PaintedPane {
 }
 #[derive(Clone)]
 struct Pane {
+    tab: fyler_core::pane::TabDetails,
     engine: Arc<dyn EditorEngine>,
     focus: gpui::FocusHandle,
     root: PathBuf,
@@ -134,6 +135,7 @@ impl Workspace {
                 self.panes.insert(
                     pane_id,
                     Pane {
+                        tab: Default::default(),
                         engine,
                         focus: cx.focus_handle(),
                         root,
@@ -150,6 +152,11 @@ impl Workspace {
                 );
                 self.layout.get_or_insert(PaneLayout::Leaf(pane_id));
                 self.active.get_or_insert(pane_id);
+            }
+            GuiEvent::TabDetails { pane_id, tab, .. } => {
+                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    pane.tab = tab;
+                }
             }
             GuiEvent::RemovePane(id) => {
                 if self.ime.owns(id) {
@@ -470,7 +477,16 @@ impl Workspace {
                             .py_1()
                             .cursor_pointer()
                             .bg(rgb(if selected { 0x30485b } else { 0x1b2b38 }))
-                            .child(format!("{}{}", root, if dirty { " •" } else { "" }))
+                            .child(format!(
+                                "{}{}{}",
+                                if pane.tab.pinned { "◆ " } else { "" },
+                                if pane.tab.title.is_empty() {
+                                    root.as_ref()
+                                } else {
+                                    &pane.tab.title
+                                },
+                                if dirty { " •" } else { "" }
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -754,7 +770,11 @@ impl Workspace {
                 cx.stop_propagation();
             }))
             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                let before = this.preview.width;
                 if !this.dialogs.is_open() && this.preview.key(&event.keystroke) {
+                    if before != this.preview.width {
+                        this.remember_preview();
+                    }
                     cx.stop_propagation();
                     cx.notify();
                     return;

@@ -220,6 +220,43 @@ impl Desktop {
                 return;
             }
         };
+        if let GuiEvent::MoveGroup(ids) = event {
+            if self.paired_modal(main, cx) {
+                return;
+            }
+            let Some((layout, _)) = &self.all else {
+                return;
+            };
+            let before = self.placement.detached.clone();
+            for pane in ids {
+                if !self.placement.detached.contains(&pane)
+                    && !self.placement.move_tab(layout, pane)
+                {
+                    self.placement.detached = before;
+                    main.receive(
+                        GuiEvent::FatalError(
+                            "Could not move tabs. Workspace kept in this window.".into(),
+                        ),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+            }
+            if self.other.is_none()
+                && let Err(e) = self.create(main, cx)
+            {
+                self.placement.detached = before;
+                main.receive(
+                    GuiEvent::FatalError(format!("Workspace kept in this window: {e:#}")),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            self.project(main, window, cx);
+            return;
+        }
         if let GuiEvent::LayoutChanged { layout, active } = event {
             self.all = Some((layout, active));
             self.project(main, window, cx);
@@ -243,7 +280,11 @@ impl Desktop {
         let secondary = match &event {
             // Keep non-rendering pane metadata in sync in both frames. Only
             // the owning frame renders it or accepts pointer and key input.
-            GuiEvent::AddPane { .. }
+            GuiEvent::TabDetails {
+                restore_preview: false,
+                ..
+            }
+            | GuiEvent::AddPane { .. }
             | GuiEvent::RemovePane(_)
             | GuiEvent::ReloadOptions(_)
             | GuiEvent::RootChanged { .. }
@@ -263,6 +304,8 @@ impl Desktop {
                 return main.receive(event, window, cx);
             }
             GuiEvent::Editor { pane_id, .. }
+            | GuiEvent::Workspaces { pane_id, .. }
+            | GuiEvent::TabDetails { pane_id, .. }
             | GuiEvent::PreviewSource { pane_id, .. }
             | GuiEvent::TreeShellMenu { pane_id, .. }
             | GuiEvent::ShowFilePicker { pane_id }

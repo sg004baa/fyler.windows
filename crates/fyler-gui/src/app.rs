@@ -237,6 +237,16 @@ struct AppOptions {
 /// app層からGUIへ渡す描画指示。
 #[derive(Clone)]
 pub enum GuiEvent {
+    MoveGroup(Vec<PaneId>),
+    TabDetails {
+        pane_id: PaneId,
+        tab: fyler_core::pane::TabDetails,
+        restore_preview: bool,
+    },
+    Workspaces {
+        pane_id: PaneId,
+        names: Vec<String>,
+    },
     PreviewSource {
         pane_id: PaneId,
         request: u64,
@@ -887,6 +897,7 @@ impl FylerApp {
                     EditorEvent::GridUpdated => {}
                     EditorEvent::ActivateLine { .. } => {}
                     EditorEvent::OpenConfigRequested | EditorEvent::ReloadConfigRequested => {}
+                    EditorEvent::Workspace { .. } | EditorEvent::PreviewPreferences { .. } => {}
                     EditorEvent::MoveTabWindow => {}
                     EditorEvent::WindowCloseRequested => self.viewport_close_requested = true,
                     EditorEvent::WindowMaximizeRequested => self.viewport_maximize_requested = true,
@@ -999,6 +1010,9 @@ impl FylerApp {
                         pane.incomplete_dirs = dirs;
                     }
                 }
+                GuiEvent::MoveGroup(_)
+                | GuiEvent::TabDetails { .. }
+                | GuiEvent::Workspaces { .. } => {}
                 GuiEvent::PreviewSource { .. } => {}
                 GuiEvent::PaneHealth {
                     pane_id,

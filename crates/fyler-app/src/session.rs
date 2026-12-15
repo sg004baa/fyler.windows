@@ -17,6 +17,8 @@ use fyler_core::path::TreePath;
 use fyler_fsops::scan::ScanOptions;
 
 use crate::config;
+pub mod named;
+use fyler_core::pane::TabDetails;
 
 const SESSION_FILE: &str = "session.toml";
 const RECOVERED_SESSION_FILE: &str = "session.recovered.toml";
@@ -34,6 +36,7 @@ pub struct SessionState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPane {
+    pub tab: TabDetails,
     pub root: PathBuf,
     pub cursor: Option<TreePath>,
     pub collapsed: Vec<TreePath>,
@@ -179,6 +182,21 @@ fn encode(state: &SessionState) -> anyhow::Result<toml::Table> {
             let mut value = toml::Table::new();
             value.insert("id".to_owned(), pane_id_value(*id)?);
             value.insert("root".to_owned(), path_value(&pane.root)?);
+            if !pane.tab.title.is_empty() {
+                value.insert("title".into(), pane.tab.title.clone().into());
+            }
+            if pane.tab.pinned {
+                value.insert("pinned".into(), true.into());
+            }
+            if pane.tab.preview {
+                value.insert("preview".into(), true.into());
+            }
+            if pane.tab.preview_width != 0 {
+                value.insert(
+                    "preview_width".into(),
+                    i64::from(pane.tab.preview_width).into(),
+                );
+            }
             if let Some(cursor) = &pane.cursor {
                 value.insert("cursor".to_owned(), tree_path_value(cursor));
             }
@@ -292,6 +310,20 @@ fn parse(source: &str) -> anyhow::Result<SessionState> {
             .insert(
                 id,
                 SessionPane {
+                    tab: TabDetails {
+                        title: optional_str(pane_table, "title", "")?.to_owned(),
+                        pinned: optional_bool(pane_table, "pinned", false)?,
+                        preview: optional_bool(pane_table, "preview", false)?,
+                        preview_width: pane_table
+                            .get("preview_width")
+                            .map(|v| {
+                                v.as_integer()
+                                    .and_then(|n| i8::try_from(n).ok())
+                                    .context("invalid preview width")
+                            })
+                            .transpose()?
+                            .unwrap_or(0),
+                    },
                     root,
                     cursor,
                     collapsed,
@@ -330,6 +362,14 @@ fn parse(source: &str) -> anyhow::Result<SessionState> {
 }
 
 fn validate(state: &SessionState) -> anyhow::Result<()> {
+    for pane in state.panes.values() {
+        if pane.tab.title.chars().count() > 80
+            || pane.tab.title.chars().any(char::is_control)
+            || !(-3..=4).contains(&pane.tab.preview_width)
+        {
+            bail!("invalid tab preferences");
+        }
+    }
     let leaves = state.layout.leaves();
     if leaves.is_empty() || leaves.len() > MAX_SESSION_PANES {
         bail!("session must contain 1 to {MAX_SESSION_PANES} panes");
@@ -640,6 +680,7 @@ mod tests {
 
     fn pane(root: &str) -> SessionPane {
         SessionPane {
+            tab: Default::default(),
             root: PathBuf::from(root),
             cursor: Some(TreePath::from_components(["日本語", "file.txt"])),
             collapsed: vec![TreePath::parse("src/nested")],

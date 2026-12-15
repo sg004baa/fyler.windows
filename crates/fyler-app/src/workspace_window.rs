@@ -162,6 +162,18 @@ impl WorkspaceWindow {
         self.dialogs.is_open() || self.preview.popup
     }
 
+    fn remember_preview(&self) {
+        if let Some(pane_id) = self.workspace.active() {
+            self.send(GuiAction::Editor {
+                pane_id,
+                event: EditorEvent::PreviewPreferences {
+                    side: self.preview.side,
+                    width: self.preview.width,
+                },
+            });
+        }
+    }
+
     fn dialog_action(&mut self, action: GuiAction, cx: &mut Context<Self>) {
         self.dialogs.on_action(&action);
         self.send(action);
@@ -184,6 +196,7 @@ impl WorkspaceWindow {
                         self.preview.focused = true;
                     } else {
                         self.preview.side = !self.preview.side;
+                        self.remember_preview();
                         self.preview.focused = false;
                     }
                     cx.notify();
@@ -210,6 +223,26 @@ impl WorkspaceWindow {
             }
         }
         match event {
+            GuiEvent::TabDetails {
+                pane_id,
+                tab,
+                restore_preview,
+            } => {
+                if restore_preview {
+                    self.preview.side = tab.preview;
+                    self.preview.width = tab.preview_width;
+                    self.preview.focused = false;
+                }
+                self.workspace.event(
+                    GuiEvent::TabDetails {
+                        pane_id,
+                        tab,
+                        restore_preview,
+                    },
+                    window,
+                    cx,
+                );
+            }
             GuiEvent::PreviewSource { request, path, .. } => {
                 self.preview_source(request, path, window, cx)
             }

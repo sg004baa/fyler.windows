@@ -15,6 +15,12 @@ use fyler_gui::{
 use gpui::{AnyElement, Context, Keystroke, div, prelude::*, px, rgb};
 
 enum Dialog {
+    Workspaces {
+        pane_id: PaneId,
+        names: Vec<String>,
+        query: String,
+        selected: usize,
+    },
     Plan {
         title: String,
         approve_label: String,
@@ -368,6 +374,14 @@ impl Dialogs {
                     errors.iter().map(validation_label).collect(),
                 ))
             }
+            GuiEvent::Workspaces { pane_id, names } => {
+                self.dialog = Some(Dialog::Workspaces {
+                    pane_id,
+                    names,
+                    query: String::new(),
+                    selected: 0,
+                });
+            }
             GuiEvent::ShowFilePicker { pane_id } => {
                 self.dialog = Some(Dialog::Picker {
                     pane_id,
@@ -458,6 +472,7 @@ impl Dialogs {
         if key == "escape" {
             match self.dialog.as_ref()? {
                 Dialog::CloseUnsaved { .. }
+                | Dialog::Workspaces { .. }
                 | Dialog::Help { .. }
                 | Dialog::Report { .. }
                 | Dialog::Validation(_) => {
@@ -543,6 +558,35 @@ impl Dialogs {
                 } else {
                     None
                 }
+            }
+            Dialog::Workspaces {
+                pane_id,
+                names,
+                query,
+                selected,
+            } => {
+                let needle = query.to_lowercase();
+                let mut hits = names.iter().filter(|n| n.to_lowercase().contains(&needle));
+                match key {
+                    "up" => *selected = selected.saturating_sub(1),
+                    "down" => *selected = (*selected + 1).min(hits.count().saturating_sub(1)),
+                    "enter" => {
+                        let verb = if stroke.modifiers.control {
+                            "window"
+                        } else if stroke.modifiers.shift {
+                            "add"
+                        } else {
+                            "open"
+                        };
+                        return Some(workspace_action(*pane_id, verb, hits.nth(*selected)?));
+                    }
+                    _ => {
+                        if edit_text(query, stroke) {
+                            *selected = 0;
+                        }
+                    }
+                }
+                None
             }
             Dialog::Help { query, .. } => {
                 edit_text(query, stroke);
@@ -645,7 +689,9 @@ impl Dialogs {
                 self.dialog = None;
             }
             GuiAction::Editor {
-                event: fyler_core::EditorEvent::SaveAndCloseRequested,
+                event:
+                    fyler_core::EditorEvent::SaveAndCloseRequested
+                    | fyler_core::EditorEvent::Workspace { .. },
                 ..
             } => {
                 self.dialog = None;
@@ -948,6 +994,37 @@ impl Dialogs {
                         cx,
                     ))
                 }
+                Dialog::Workspaces {
+                    pane_id,
+                    names,
+                    query,
+                    selected,
+                } => {
+                    let needle = query.to_lowercase();
+                    let mut view = panel
+                        .child(div().text_xl().child("Workspaces"))
+                        .child(format!("Search: {query}"))
+                        .child(
+                            "Enter replaces unpinned tabs · Shift adds · Ctrl opens another window",
+                        )
+                        .child("Save with :FylerWorkspace save NAME · Esc cancels");
+                    for (i, name) in names
+                        .iter()
+                        .filter(|n| n.to_lowercase().contains(&needle))
+                        .enumerate()
+                        .skip(selected.saturating_sub(6))
+                        .take(12)
+                    {
+                        let label = format!("{} {}", if i == *selected { "›" } else { " " }, name);
+                        view = view.child(action_button(
+                            &label,
+                            workspace_action(*pane_id, "open", name),
+                            false,
+                            cx,
+                        ));
+                    }
+                    view
+                }
                 Dialog::Help { entries, query } => {
                     let needle = query.to_lowercase();
                     let mut view = panel
@@ -1210,6 +1287,16 @@ fn render_line(line: &Line) -> gpui::Div {
         0xc6d2dc
     };
     div().py_1().text_color(rgb(color)).child(line.text.clone())
+}
+
+fn workspace_action(pane_id: PaneId, verb: &str, name: &str) -> GuiAction {
+    GuiAction::Editor {
+        pane_id,
+        event: fyler_core::EditorEvent::Workspace {
+            command: format!("{verb} {name}"),
+            confirmed: false,
+        },
+    }
 }
 
 fn action_button(
