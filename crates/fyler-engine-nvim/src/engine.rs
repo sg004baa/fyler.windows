@@ -992,6 +992,21 @@ async fn handle_command(
                 .await
                 .map_err(|error| anyhow::anyhow!("Key input RPC failed: {error}"))?;
         }
+        EngineCommand::Editor(EditorCommand::ImeCommit(text)) => {
+            // GUI's mode snapshot can lag an Esc. Test and paste in one RPC;
+            // never interpret committed text as a Normal-mode command.
+            if !text.is_empty() && !text.chars().any(char::is_control) {
+                nvim.exec_lua(
+                    r#"local s=...
+                    local m=vim.fn.mode():sub(1,1)
+                    if m=='i' or m=='R' or m=='c' then return vim.api.nvim_paste(s,false,-1) end
+                    return false"#,
+                    vec![Value::from(text)],
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("IME commit RPC failed: {error}"))?;
+            }
+        }
         EngineCommand::Editor(EditorCommand::Text(text))
         | EngineCommand::Editor(EditorCommand::Paste(text)) => {
             nvim.paste(&text, false, -1)

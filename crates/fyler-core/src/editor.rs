@@ -53,6 +53,8 @@ pub enum EditorCommand {
     /// IME確定文字列・日本語入力。`Key` だけではWindows IME・デッドキーに
     /// 対応できないため、確定文字列はこちらで流す。
     Text(String),
+    /// 遅れて届いたIME確定文字列。エンジン側でも入力モードを再確認する。
+    ImeCommit(String),
     /// ペースト(NvimEngineでは `nvim_paste` 経由)。
     Paste(String),
     /// reconcile等でバッファ全体を差し替える。投入後は `dirty=false` に戻す。

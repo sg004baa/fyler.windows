@@ -42,6 +42,7 @@ struct Pane {
     focus: gpui::FocusHandle,
     root: PathBuf,
     command: Option<String>,
+    command_column: usize,
     message: Option<String>,
     can_go_back: bool,
     can_go_forward: bool,
@@ -52,6 +53,7 @@ struct Pane {
 }
 
 pub(super) struct Workspace {
+    pub(super) ime: crate::ime::Composition,
     panes: BTreeMap<PaneId, Pane>,
     layout: Option<PaneLayout>,
     active: Option<PaneId>,
@@ -62,6 +64,20 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    pub(super) fn text_owner(&self, window: &Window) -> Option<PaneId> {
+        let id = self.active?;
+        let pane = self.panes.get(&id)?;
+        (window.is_window_active()
+            && pane.focus.is_focused(window)
+            && (crate::ime::accepts(&pane.engine.snapshot().mode) || pane.command.is_some()))
+        .then_some(id)
+    }
+    pub(super) fn commit_ime(&self, id: PaneId, text: &str) {
+        if let Some(pane) = self.panes.get(&id) {
+            let _ = pane.engine.send(EditorCommand::ImeCommit(text.into()));
+        }
+    }
+
     pub(super) fn shell_selection_is_current(&mut self, pane_id: PaneId, changedtick: u64) -> bool {
         let Some(pane) = self.panes.get_mut(&pane_id) else {
             return false;
@@ -76,6 +92,7 @@ impl Workspace {
 
     pub(super) fn new(options: GuiOptions, _cx: &mut Context<super::WorkspaceWindow>) -> Self {
         Self {
+            ime: Default::default(),
             panes: BTreeMap::new(),
             layout: None,
             active: None,
@@ -105,6 +122,7 @@ impl Workspace {
                         focus: cx.focus_handle(),
                         root,
                         command: None,
+                        command_column: 0,
                         message: None,
                         can_go_back: false,
                         can_go_forward: false,
@@ -118,6 +136,9 @@ impl Workspace {
                 self.active.get_or_insert(pane_id);
             }
             GuiEvent::RemovePane(id) => {
+                if self.ime.owns(id) {
+                    self.ime.interrupt();
+                }
                 self.panes.remove(&id);
                 self.bounds.borrow_mut().remove(&id);
                 if let Some(layout) = &self.layout {
@@ -135,6 +156,9 @@ impl Workspace {
                 self.shell_ui.close();
             }
             GuiEvent::LayoutChanged { layout, active } => {
+                if self.active != Some(active) {
+                    self.ime.interrupt();
+                }
                 self.layout = Some(layout);
                 self.active = Some(active);
                 self.drag = None;
@@ -146,6 +170,9 @@ impl Workspace {
             }
             GuiEvent::ReloadOptions(options) => self.options = *options,
             GuiEvent::RootChanged { pane_id, root } => {
+                if self.ime.owns(pane_id) {
+                    self.ime.interrupt();
+                }
                 if let Some(pane) = self.panes.get_mut(&pane_id) {
                     pane.root = root;
                     self.drag = None;
@@ -199,6 +226,13 @@ impl Workspace {
             EditorEvent::SnapshotUpdated => pane.engine.acknowledge_snapshot_update(),
             EditorEvent::GridUpdated => pane.engine.acknowledge_grid_update(),
             EditorEvent::CmdlineShow(state) => {
+                pane.command_column = 1 + state
+                    .content
+                    .get(..state.cursor)
+                    .unwrap_or_default()
+                    .chars()
+                    .map(|c| if c.is_ascii() { 1 } else { 2 })
+                    .sum::<usize>();
                 pane.command = Some(format!("{}{}", state.prompt, state.content))
             }
             EditorEvent::CmdlineHide => pane.command = None,
@@ -525,6 +559,43 @@ impl Workspace {
         .absolute()
         .size_full();
         let focus = pane.focus.clone();
+        let command = pane.command.is_some();
+        let (row, col) = if command {
+            (0, pane.command_column)
+        } else {
+            grid.as_ref().map(|g| g.cursor).unwrap_or_default()
+        };
+        let mut caret = active.then(|| {
+            let handle = focus.clone();
+            let input = cx.entity();
+            div()
+                .absolute()
+                .left(px(col as f32 * CELL_WIDTH + if command { 8. } else { 0. }))
+                .top(px(row as f32 * ROW_HEIGHT + if command { 4. } else { 0. }))
+                .when(self.ime.owns(id), |layer| {
+                    layer
+                        .bg(rgb(0xb8dfff))
+                        .text_color(rgb(0x000000))
+                        .child(self.ime.marked.clone())
+                })
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, cx| {
+                            window.handle_input(
+                                &handle,
+                                gpui::ElementInputHandler::new(bounds, input),
+                                cx,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(CELL_WIDTH))
+                    .h(px(ROW_HEIGHT)),
+                )
+        });
         div()
             .id(("workspace-pane", id.get()))
             .track_focus(&focus)
@@ -646,6 +717,12 @@ impl Workspace {
                 if this.has_modal() {
                     return;
                 }
+                if this.workspace.active != Some(id) || this.workspace.ime.composing() {
+                    cx.stop_propagation();
+                    return;
+                }
+                // Consumed GPUI Windows accelerators skip TranslateMessage.
+                // Leave unhandled IME/packet keys for EntityInputHandler.
                 if let Some(command) = editor_key(&event.keystroke) {
                     if let Some(pane) = this.workspace.panes.get(&id) {
                         let _ = pane.engine.send(command);
@@ -705,9 +782,20 @@ impl Workspace {
                             ));
                         }
                         rendered
-                    })),
+                    }))
+                    .when(!command, |d| d.children(caret.take())),
             )
-            .child(div().px_2().py_1().bg(rgb(0x1b2b38)).child(status))
+            .child(
+                div()
+                    .relative()
+                    .px_2()
+                    .py_1()
+                    .font_family("Consolas")
+                    .text_size(px(15.))
+                    .bg(rgb(0x1b2b38))
+                    .child(status)
+                    .children(caret),
+            )
             .into_any_element()
     }
 }

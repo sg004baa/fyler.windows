@@ -1,6 +1,7 @@
 //! GPUI host for the production workspace on Windows MSVC.
 
 mod dialogs;
+mod input;
 mod recycle_bin;
 mod workspace;
 
@@ -351,6 +352,9 @@ impl WorkspaceWindow {
 
 impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.has_modal() || self.workspace.text_owner(window).is_none() {
+            self.workspace.ime.interrupt();
+        }
         self.record_geometry(window);
         let workspace = self.workspace.render(window, cx);
         let dialog = self.dialogs.render(cx);
@@ -495,17 +499,26 @@ pub(super) fn run(
                     None
                 }
             };
-            let view = cx.new(|cx| WorkspaceWindow {
-                workspace: Workspace::new(gui_options, cx),
-                dialogs: Dialogs::new(),
-                action_tx,
-                window_geometry,
-                native_drop,
-                close_approved: false,
-                close_after_discard: false,
-                close_after_save_pending: false,
-                recycle_query: 0,
-                recycle_loading: false,
+            let view = cx.new(|cx: &mut Context<WorkspaceWindow>| {
+                cx.observe_window_activation(window, |this, window, cx| {
+                    if !window.is_window_active() {
+                        this.workspace.ime.interrupt();
+                    }
+                    cx.notify();
+                })
+                .detach();
+                WorkspaceWindow {
+                    workspace: Workspace::new(gui_options, cx),
+                    dialogs: Dialogs::new(),
+                    action_tx,
+                    window_geometry,
+                    native_drop,
+                    close_approved: false,
+                    close_after_discard: false,
+                    close_after_save_pending: false,
+                    recycle_query: 0,
+                    recycle_loading: false,
+                }
             });
             let close = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {

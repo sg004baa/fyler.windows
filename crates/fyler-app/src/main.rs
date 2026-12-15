@@ -18,6 +18,8 @@ mod extract_job;
 mod feedback;
 #[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
 mod fixture_window;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod ime;
 mod import_flow;
 mod launch;
 mod nvim_locate;

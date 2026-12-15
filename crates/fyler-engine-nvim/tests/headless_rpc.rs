@@ -2731,3 +2731,43 @@ async fn tab_requests_are_pane_actions_not_neovim_buffer_changes() -> anyhow::Re
     assert_eq!(engine.snapshot().lines[0].text.as_ref(), "/001 first.txt");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn ime_commit_is_literal_and_delayed_result_after_escape_is_ignored() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, _events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![EditorLine::new("/001 first")])?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .first()
+            .is_some_and(|l| l.text.as_ref() == "/001 first")
+    })
+    .await?;
+    engine.send(key_command(Key::Char('A')))?;
+    wait_for_mode(&engine, Mode::Insert).await?;
+    engine.send(EditorCommand::ImeCommit("日本<CR>".into()))?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .first()
+            .is_some_and(|l| l.text.as_ref() == "/001 first日本<CR>")
+    })
+    .await?;
+    engine.send(key_command(Key::Esc))?;
+    wait_for_mode(&engine, Mode::Normal).await?;
+    engine.send(EditorCommand::ImeCommit("遅延".into()))?;
+    engine.send(key_command(Key::Char('A')))?;
+    wait_for_mode(&engine, Mode::Insert).await?;
+    engine.send(EditorCommand::ImeCommit("🌸".into()))?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .first()
+            .is_some_and(|l| l.text.as_ref() == "/001 first日本<CR>🌸")
+    })
+    .await?;
+    Ok(())
+}
