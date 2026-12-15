@@ -10,6 +10,7 @@ publish.workspace = true
 test-support = []
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 fyler-core.workspace = true
 anyhow.workspace = true
 trash.workspace = true
@@ -25,6 +26,7 @@ rustix = { version = "1.1", features = ["fs"] }
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Security",
+    "Win32_Globalization", "Win32_System_WinRT", "Data_Pdf", "Storage_Streams", "Foundation",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
     "Win32_System_IO",

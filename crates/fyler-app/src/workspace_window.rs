@@ -2,6 +2,7 @@
 
 mod dialogs;
 mod input;
+mod preview;
 mod recycle_bin;
 mod workspace;
 
@@ -36,6 +37,7 @@ enum BridgeMessage {
 
 pub struct WorkspaceWindow {
     workspace: Workspace,
+    preview: preview::View,
     dialogs: Dialogs,
     action_tx: mpsc::Sender<GuiAction>,
     window_geometry: Arc<Mutex<Option<WindowGeometry>>>,
@@ -128,7 +130,7 @@ impl WorkspaceWindow {
     }
 
     fn has_modal(&self) -> bool {
-        self.dialogs.is_open()
+        self.dialogs.is_open() || self.preview.popup
     }
 
     fn dialog_action(&mut self, action: GuiAction, cx: &mut Context<Self>) {
@@ -138,8 +140,26 @@ impl WorkspaceWindow {
     }
 
     fn receive(&mut self, event: GuiEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let GuiEvent::Editor { event, .. } = &event {
+        if let GuiEvent::Editor { event, pane_id } = &event {
             match event {
+                EditorEvent::Preview { popup, line }
+                    if !self.has_modal() && self.workspace.active() == Some(*pane_id) =>
+                {
+                    if *popup {
+                        let fixed = self.workspace.preview_target(*line);
+                        if line.is_some() && fixed.is_none() {
+                            return;
+                        }
+                        self.preview.fixed = line.and(fixed);
+                        self.preview.popup = true;
+                        self.preview.focused = true;
+                    } else {
+                        self.preview.side = !self.preview.side;
+                        self.preview.focused = false;
+                    }
+                    cx.notify();
+                    return;
+                }
                 EditorEvent::ShowHelp if !self.has_modal() => {
                     self.dialogs.show_help(self.workspace.help_entries());
                     cx.notify();
@@ -161,6 +181,9 @@ impl WorkspaceWindow {
             }
         }
         match event {
+            GuiEvent::PreviewSource { request, path } => {
+                self.preview_source(request, path, window, cx)
+            }
             GuiEvent::ShowRecycleBin { drive } => {
                 if self.has_modal() {
                     cx.notify();
@@ -352,10 +375,11 @@ impl WorkspaceWindow {
 
 impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.has_modal() || self.workspace.text_owner(window).is_none() {
+        if self.has_modal() || self.preview.focused || self.workspace.text_owner(window).is_none() {
             self.workspace.ime.interrupt();
         }
         self.record_geometry(window);
+        let preview = self.draw_preview(window, cx);
         let workspace = self.workspace.render(window, cx);
         let dialog = self.dialogs.render(cx);
         div()
@@ -392,7 +416,10 @@ impl Render for WorkspaceWindow {
                 }
                 cx.stop_propagation();
             }))
-            .child(workspace)
+            .relative()
+            .flex()
+            .child(div().flex_1().min_w_0().h_full().child(workspace))
+            .children(preview)
             .children(dialog)
     }
 }
@@ -509,6 +536,7 @@ pub(super) fn run(
                 .detach();
                 WorkspaceWindow {
                     workspace: Workspace::new(gui_options, cx),
+                    preview: Default::default(),
                     dialogs: Dialogs::new(),
                     action_tx,
                     window_geometry,

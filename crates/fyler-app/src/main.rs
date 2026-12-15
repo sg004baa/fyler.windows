@@ -27,6 +27,8 @@ mod nvim_locate;
 mod operation_host;
 mod pane_runtime;
 mod picker;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod preview;
 mod queue_stats;
 pub mod save_flow;
 mod save_host;
@@ -193,6 +195,12 @@ enum AppEvent {
     },
     /// ユーザーがpaneのツリー領域(行または空白部分)をクリックしてfocusを要求した。
     RequestPaneFocus(PaneId),
+    ResolvePreview {
+        pane_id: PaneId,
+        request: u64,
+        revision: u64,
+        line: usize,
+    },
     /// ツリー行のクリック(single/double/shift)。
     TreeRowClicked {
         pane_id: PaneId,

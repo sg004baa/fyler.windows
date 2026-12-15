@@ -48,6 +48,8 @@ fn binding_payload(action: EditorAction) -> BindingPayload {
         ClipboardPaste => ("clipboard", Some("paste"), &["n", "x"]),
         ToggleDockFocus => ("dock_focus", None, &["n"]),
         Help => ("help", None, &["n"]),
+        Preview => ("preview", Some("side"), &["n"]),
+        PreviewPopup => ("preview", Some("popup"), &["n"]),
         PaneSplitHorizontal => ("pane", Some("split_horizontal"), &["n"]),
         PaneSplitVertical => ("pane", Some("split_vertical"), &["n"]),
         PaneFocusLeft => ("pane", Some("focus_left"), &["n"]),
@@ -233,7 +235,7 @@ vim.bo[buffer].cindent = false
 vim.bo[buffer].indentexpr = ""
 
 local group = vim.api.nvim_create_augroup("fyler_guards", { clear = true })
-for _, name in ipairs({ "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerRecover", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract", "FylerCompress", "FylerRecycleBin" }) do
+for _, name in ipairs({ "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerRecover", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract", "FylerCompress", "FylerRecycleBin", "FylerPreview" }) do
   pcall(vim.api.nvim_buf_del_user_command, buffer, name)
 end
 
@@ -384,6 +386,8 @@ local function dispatch(binding)
     request_clipboard(binding.arg, vim.fn.mode():sub(1, 1) ~= "n")
   elseif binding.kind == "dock_focus" then
     vim.rpcnotify(channel, "fyler_dock_focus")
+  elseif binding.kind == "preview" then
+    vim.rpcnotify(channel, "fyler_preview", binding.arg)
   elseif binding.kind == "help" then
     vim.rpcnotify(channel, "fyler_help")
   elseif binding.kind == "pane" then
@@ -567,13 +571,16 @@ vim.api.nvim_buf_create_user_command(buffer, "FylerCompress", function(opts)
   local destination = opts.fargs[1]
   vim.rpcnotify(channel, "fyler_compress", opts.line1 - 1, opts.line2 - 1, destination)
 end, { range = true, nargs = "?", complete = "file" })
+vim.api.nvim_buf_create_user_command(buffer, "FylerPreview", function(opts)
+  vim.rpcnotify(channel, "fyler_preview", opts.bang and "popup" or "side")
+end, { bang = true })
 vim.api.nvim_buf_create_user_command(buffer, "FylerRecycleBin", function(opts)
   vim.rpcnotify(channel, "fyler_recycle_bin", opts.args)
 end, { nargs = "?" })
 
 
 vim.o.wildcharm = 26
-local command_aliases = { b = "FylerBookmark", cd = "FylerCd", feedback = "FylerFeedback", RecycleBin = "FylerRecycleBin", recyclebin = "FylerRecycleBin", sort = "FylerSort", terminal = "FylerTerminal", back = "FylerBack", forward = "FylerForward", config = "FylerConfig", refresh = "FylerRefresh", reload = "FylerReload", q = "FylerQuit", max = "FylerMax", min = "FylerMin", admin = "FylerAdmin", shortcut = "FylerShortcut", extract = "FylerExtract", compress = "FylerCompress" }
+local command_aliases = { preview = "FylerPreview", b = "FylerBookmark", cd = "FylerCd", feedback = "FylerFeedback", RecycleBin = "FylerRecycleBin", recyclebin = "FylerRecycleBin", sort = "FylerSort", terminal = "FylerTerminal", back = "FylerBack", forward = "FylerForward", config = "FylerConfig", refresh = "FylerRefresh", reload = "FylerReload", q = "FylerQuit", max = "FylerMax", min = "FylerMin", admin = "FylerAdmin", shortcut = "FylerShortcut", extract = "FylerExtract", compress = "FylerCompress" }
 -- nvim_paste経由ではcnoreabbrevが展開されないため、実行/補完直前に先頭語を正式コマンドへ書き換える。
 local function rewrite_command_alias()
   if vim.fn.getcmdtype() ~= ":" then return end
@@ -729,6 +736,8 @@ mod tests {
             (ClipboardPaste, "clipboard", Some("paste"), &["n", "x"][..]),
             (ToggleDockFocus, "dock_focus", None, &["n"][..]),
             (Help, "help", None, &["n"][..]),
+            (Preview, "preview", Some("side"), &["n"][..]),
+            (PreviewPopup, "preview", Some("popup"), &["n"][..]),
             (
                 PaneSplitHorizontal,
                 "pane",
@@ -779,7 +788,7 @@ mod tests {
     fn defaults_split_into_normal_maps_and_ctrl_w_trie() {
         let bindings = fyler_core::keymap::default_bindings(fyler_core::keymap::default_leader());
         let (normal, _keys, trie) = binding_values(&bindings);
-        assert_eq!(normal.as_array().unwrap().len(), 32);
+        assert_eq!(normal.as_array().unwrap().len(), 34);
         let trie = trie.as_map().unwrap();
         assert_eq!(trie.len(), 12);
         assert!(trie.iter().any(|(key, _)| key.as_str() == Some("<C-w>")));

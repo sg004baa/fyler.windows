@@ -1066,6 +1066,17 @@ pub(super) fn run() -> anyhow::Result<()> {
                         effect,
                         native_id,
                     },
+                    GuiAction::ResolvePreview {
+                        pane_id,
+                        request,
+                        revision,
+                        line,
+                    } => AppEvent::ResolvePreview {
+                        pane_id,
+                        request,
+                        revision,
+                        line,
+                    },
                     GuiAction::RequestPaneFocus { pane_id } => AppEvent::RequestPaneFocus(pane_id),
                     GuiAction::TreeRowClicked {
                         pane_id,
@@ -3564,6 +3575,15 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 }
                             }
                         }
+                    }
+                    AppEvent::ResolvePreview{pane_id,request,revision,line}=>{
+                        let path=panes.get(&pane_id).filter(|pane|pane_id==active&&!pane.crashed).and_then(|pane|{
+                            let snapshot=pane.engine.snapshot();
+                            if snapshot.dirty || snapshot.revision!=revision{return None}
+                            let (path,EntryKind::File)=pane.save_controller.resolve_line(&snapshot.lines,line)? else{return None};
+                            Some(path.to_fs_path(&pane.root))
+                        });
+                        if gui_event_tx.send(GuiEvent::PreviewSource{request,path}).is_err(){return;}
                     }
                     AppEvent::RequestPaneFocus(pane_id) => {
                         if pane_id != active && panes.contains_key(&pane_id) {

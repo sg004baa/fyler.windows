@@ -177,6 +177,13 @@ fn local_items(selection: ShellSelection, changedtick: u64) -> Vec<LocalItem> {
             });
             if first == last {
                 items.push(LocalItem {
+                    label: "Preview…",
+                    action: MenuAction::Editor(EditorEvent::Preview {
+                        popup: true,
+                        line: Some(first),
+                    }),
+                });
+                items.push(LocalItem {
                     label: "Open With…",
                     action: MenuAction::Editor(EditorEvent::OpenWith { line: first }),
                 });
@@ -274,6 +281,7 @@ fn menu_button(
                         event,
                         EditorEvent::Properties { .. }
                             | EditorEvent::OpenWith { .. }
+                            | EditorEvent::Preview { .. }
                             | EditorEvent::ShellDeleteRequested { .. }
                     );
                     if row_action

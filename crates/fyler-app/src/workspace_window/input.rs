@@ -8,7 +8,7 @@ use super::WorkspaceWindow;
 
 impl EntityInputHandler for WorkspaceWindow {
     fn accepts_text_input(&self, window: &mut Window, _: &mut Context<Self>) -> bool {
-        !self.has_modal() && self.workspace.text_owner(window).is_some()
+        !self.has_modal() && !self.preview.focused && self.workspace.text_owner(window).is_some()
     }
     fn text_for_range(
         &mut self,
@@ -52,6 +52,7 @@ impl EntityInputHandler for WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         if self.has_modal()
+            || self.preview.focused
             || range.is_some_and(|r| r.end > self.workspace.ime.marked.encode_utf16().count())
         {
             self.workspace.ime.interrupt();
@@ -73,6 +74,7 @@ impl EntityInputHandler for WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         if !self.has_modal()
+            && !self.preview.focused
             && let Some(pane) = self.workspace.text_owner(window)
         {
             self.workspace.ime.update(pane, text, selected);

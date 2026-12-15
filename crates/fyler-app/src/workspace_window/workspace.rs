@@ -264,6 +264,20 @@ impl Workspace {
         self.options.help_entries.clone()
     }
 
+    pub(super) fn preview_target(&self, line: Option<usize>) -> Option<crate::preview::Target> {
+        let pane = self.active?;
+        let state = self.panes.get(&pane)?;
+        let snapshot = state.engine.snapshot();
+        if state.offline || snapshot.dirty {
+            return None;
+        }
+        Some(crate::preview::Target {
+            pane,
+            root: state.root.clone(),
+            revision: snapshot.revision,
+            line: line.unwrap_or(snapshot.cursor.line),
+        })
+    }
     pub(super) fn active(&self) -> Option<PaneId> {
         self.active
     }
@@ -611,6 +625,7 @@ impl Workspace {
                     if this.has_modal() {
                         return;
                     }
+                    this.preview.focused = false;
                     this.workspace.close_context();
                     if let Some(pane) = this.workspace.panes.get(&id) {
                         window.focus(&pane.focus, cx);
@@ -714,6 +729,11 @@ impl Workspace {
                 cx.stop_propagation();
             }))
             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                if !this.dialogs.is_open() && this.preview.key(&event.keystroke) {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if this.has_modal() {
                     return;
                 }

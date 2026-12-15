@@ -677,6 +677,11 @@ impl NvimEngine {
                             "fyler_dock_focus" => {
                                 let _ = event_tx.send(EditorEvent::ToggleDockFocus);
                             }
+                            "fyler_preview" => {
+                                if let Some(kind @ ("side"|"popup"))=notification.args.first().and_then(Value::as_str){
+                                    let _=event_tx.send(EditorEvent::Preview{popup:kind=="popup",line:None});
+                                }
+                            }
                             "fyler_help" => {
                                 let _ = event_tx.send(EditorEvent::ShowHelp);
                             }

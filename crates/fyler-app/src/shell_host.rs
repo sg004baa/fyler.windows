@@ -111,12 +111,58 @@ pub(super) fn render_icon(
     Ok(bytes)
 }
 
+#[cfg(all(windows, target_env = "msvc"))]
+pub(super) fn preview(
+    path: PathBuf,
+    page: u32,
+    rotation: u8,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<fyler_fsops::preview::Document> {
+    use fyler_fsops::preview::{Document, MAX_RESPONSE};
+    let args = [
+        OsString::from("preview"),
+        page.to_string().into(),
+        rotation.to_string().into(),
+        path.into_os_string(),
+    ];
+    let bytes = query_cancellable(
+        args,
+        "preview",
+        MAX_RESPONSE,
+        Duration::from_secs(4),
+        Some(cancel),
+    )?;
+    let split = bytes
+        .iter()
+        .take(256)
+        .position(|b| *b == b'\n')
+        .context("No preview header")?;
+    let doc = Document {
+        header: serde_json::from_slice(&bytes[..split])?,
+        data: bytes[split + 1..].to_owned(),
+    };
+    doc.validate()?;
+    Ok(doc)
+}
+
 fn query_shell(
     args: impl IntoIterator<Item = OsString>,
     kind: &str,
     response_limit: usize,
     timeout: Duration,
 ) -> anyhow::Result<Vec<u8>> {
+    query_cancellable(args, kind, response_limit, timeout, None)
+}
+
+fn query_cancellable(
+    args: impl IntoIterator<Item = OsString>,
+    kind: &str,
+    response_limit: usize,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<Vec<u8>> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    ensure!(!cancelled(), "Superseded query");
     let mut child = Command::new(std::env::current_exe()?)
         .arg(ARGUMENT)
         .args(args)
@@ -148,7 +194,7 @@ fn query_shell(
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if Instant::now() >= expires {
+        if cancelled() || Instant::now() >= expires {
             let _ = child.kill();
             let _ = child.wait();
             anyhow::bail!("Windows Shell did not respond to the {kind} request");
@@ -235,6 +281,19 @@ pub(crate) fn run() -> anyhow::Result<()> {
     let dialog = match args.next().as_deref().and_then(OsStr::to_str) {
         Some("open-with") => Dialog::OpenWith,
         Some("properties") => Dialog::Properties,
+        Some("preview") => {
+            use std::io::Write;
+            let page = required_text(args.next())?.parse()?;
+            let rotation = required_text(args.next())?.parse()?;
+            let path = PathBuf::from(args.next().context("Missing preview target")?);
+            ensure!(args.next().is_none(), "Unexpected preview arguments");
+            let doc = fyler_fsops::preview::read(&path, page, rotation)?;
+            let mut out = std::io::stdout().lock();
+            serde_json::to_writer(&mut out, &doc.header)?;
+            out.write_all(b"\n")?;
+            out.write_all(&doc.data)?;
+            return Ok(());
+        }
         Some("render-icon") => {
             use std::io::Write;
             let key = serde_json::from_str(&required_text(args.next())?)?;

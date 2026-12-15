@@ -2771,3 +2771,47 @@ async fn ime_commit_is_literal_and_delayed_result_after_escape_is_ignored() -> a
     .await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn preview_key_and_popup_command_only_request_read_only_views() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.send(EditorCommand::Key(KeyInput {
+        key: Key::Char('p'),
+        mods: Modifiers {
+            alt: true,
+            ..Default::default()
+        },
+    }))?;
+    wait_for_event(&mut events, |e| {
+        matches!(
+            e,
+            EditorEvent::Preview {
+                popup: false,
+                line: None
+            }
+        )
+    })
+    .await?;
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_mode(&engine, Mode::Cmdline).await?;
+    engine.send(EditorCommand::Text("FylerPreview!".into()))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |e| {
+        matches!(
+            e,
+            EditorEvent::Preview {
+                popup: true,
+                line: None
+            }
+        )
+    })
+    .await?;
+    assert!(!engine.snapshot().dirty);
+    Ok(())
+}

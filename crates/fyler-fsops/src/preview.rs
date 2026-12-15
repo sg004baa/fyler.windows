@@ -1,0 +1,429 @@
+//! Read-only, single-request Preview worker. Never registered as a shell
+//! extension. Decoders consume bounded bytes, never paths, URIs or markup.
+use crate::identity::capture_identity;
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{Cursor, Read},
+    path::{Component, Path},
+};
+
+const TEXT: usize = 48 * 1024;
+const MEDIA: usize = 16 * 1024 * 1024;
+const EDGE: u32 = 1280;
+pub const MAX_RESPONSE: usize = (EDGE * EDGE * 4) as usize + 512 * 1024;
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub enum Header {
+    Text { encoding: String, partial: bool },
+    Bitmap { width: u32, height: u32, pages: u32 },
+}
+
+pub struct Document {
+    pub header: Header,
+    /// UTF-8, or exactly width * height BGRA pixels. Never compressed data.
+    pub data: Vec<u8>,
+}
+
+impl Document {
+    pub fn validate(&self) -> Result<()> {
+        match self.header {
+            Header::Text { .. } => {
+                ensure!(self.data.len() <= TEXT * 4);
+                std::str::from_utf8(&self.data)?;
+            }
+            Header::Bitmap { width, height, .. } => {
+                ensure!((1..=EDGE).contains(&width) && (1..=EDGE).contains(&height));
+                ensure!(self.data.len() == (width * height * 4) as usize);
+            }
+        }
+        Ok(())
+    }
+}
+
+// Attribute probes run parent first. Never follow a junction into a cloud
+// placeholder. A failed/ambiguous probe is not permission to try a data read.
+fn check_path(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute()
+            && path
+                .components()
+                .all(|c| !matches!(c, Component::ParentDir | Component::CurDir))
+    );
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        ensure!(
+            matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        );
+        ensure!(
+            path.components()
+                .all(|c| !matches!(c,Component::Normal(s) if s.to_string_lossy().contains(':')))
+        );
+    }
+    for item in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        #[cfg(windows)]
+        {
+            use crate::onedrive::{
+                FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+                FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            };
+            use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            let reject = FILE_ATTRIBUTE_REPARSE_POINT.0
+                | FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN;
+            ensure!(crate::winattr::get(item)? & reject == 0);
+        }
+        #[cfg(not(windows))]
+        ensure!(!fs::symlink_metadata(item)?.is_symlink());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        // Respect Mark of the Web; a denied stream probe also fails closed.
+        let mut zone = crate::long_path::to_fs(path).into_os_string();
+        zone.push(":Zone.Identifier");
+        ensure!(
+            matches!(fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_NO_RECALL.0|FILE_FLAG_OPEN_REPARSE_POINT.0).open(zone),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        );
+    }
+    Ok(())
+}
+
+fn open_checked(path: &Path) -> Result<fs::File> {
+    check_path(path)?;
+    let physical = crate::long_path::to_fs(path);
+    ensure!(fs::symlink_metadata(&physical)?.is_file());
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_NO_RECALL.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .share_mode(FILE_SHARE_READ.0);
+    }
+    let file = options.open(physical)?;
+    ensure!(file.metadata()?.is_file());
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+        use windows::Win32::Foundation::HANDLE;
+        ensure!(file.metadata()?.file_attributes() & 0x0044_1400 == 0);
+        ensure!(
+            crate::identity::capture_handle_identity(HANDLE(file.as_raw_handle()))?
+                == capture_identity(path)?
+        );
+    }
+    check_path(path)?;
+    Ok(file)
+}
+
+pub fn read(path: &Path, page: u32, rotation: u8) -> Result<Document> {
+    let file = open_checked(path)?;
+    let id = capture_identity(path)?;
+    let meta = file.metadata()?;
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let media = matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "pdf"
+    );
+    ensure!(
+        media
+            || matches!(
+                ext.as_str(),
+                "" | "txt"
+                    | "md"
+                    | "log"
+                    | "csv"
+                    | "tsv"
+                    | "json"
+                    | "xml"
+                    | "toml"
+                    | "ini"
+                    | "conf"
+                    | "yaml"
+                    | "yml"
+                    | "rs"
+                    | "c"
+                    | "cpp"
+                    | "h"
+                    | "hpp"
+                    | "cs"
+                    | "js"
+                    | "ts"
+                    | "tsx"
+                    | "jsx"
+                    | "go"
+                    | "html"
+                    | "css"
+                    | "sql"
+                    | "lua"
+                    | "java"
+                    | "py"
+                    | "rb"
+                    | "sh"
+                    | "ps1"
+                    | "bat"
+                    | "vim"
+                    | "gitignore"
+                    | "gitattributes"
+                    | "lock"
+                    | "env"
+                    | "properties"
+            )
+    );
+    let limit = if media { MEDIA } else { TEXT };
+    ensure!(!media || meta.len() <= limit as u64);
+    let mut bytes = Vec::new();
+    (&file).take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    let partial = bytes.len() > limit;
+    bytes.truncate(limit);
+    let doc = if media {
+        ensure!(!partial);
+        if ext == "pdf" {
+            ensure!(bytes.starts_with(b"%PDF-"));
+            let (bitmap, pages) = pdf(&bytes, page)?;
+            raster(&bitmap, pages, 0)?
+        } else {
+            raster(&bytes, 0, rotation)?
+        }
+    } else {
+        text(&bytes, partial)?
+    };
+    doc.validate()?;
+    // Re-open after decoding: an ACL revocation during rendering must hide
+    // the result even when an old handle can still read it.
+    let after = open_checked(path)?.metadata()?;
+    ensure!(
+        capture_identity(path)? == id
+            && after.len() == meta.len()
+            && after.modified()? == meta.modified()?
+    );
+    Ok(doc)
+}
+
+fn text(bytes: &[u8], partial: bool) -> Result<Document> {
+    let (encoding, body) = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        let le = bytes[0] == 0xff;
+        ensure!(bytes.len().is_multiple_of(2) || partial);
+        let mut units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| {
+                if le {
+                    u16::from_le_bytes([b[0], b[1]])
+                } else {
+                    u16::from_be_bytes([b[0], b[1]])
+                }
+            })
+            .collect();
+        if partial && units.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) {
+            units.pop();
+        }
+        (
+            if le { "UTF-16LE" } else { "UTF-16BE" },
+            String::from_utf16(&units)?,
+        )
+    } else {
+        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        match std::str::from_utf8(bytes) {
+            Ok(s) => ("UTF-8", s.to_owned()),
+            Err(e) if partial && e.error_len().is_none() => (
+                "UTF-8",
+                std::str::from_utf8(&bytes[..e.valid_up_to()])?.to_owned(),
+            ),
+            #[cfg(windows)]
+            Err(_) => {
+                use windows::Win32::Globalization::{MB_ERR_INVALID_CHARS, MultiByteToWideChar};
+                let mut out = vec![0u16; bytes.len()];
+                // SAFETY: both slices are bounded by TEXT; the binding derives their lengths.
+                let n = unsafe {
+                    MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, bytes, Some(&mut out))
+                };
+                ensure!(n > 0);
+                ("CP932", String::from_utf16(&out[..n as usize])?)
+            }
+            #[cfg(not(windows))]
+            Err(e) => return Err(e.into()),
+        }
+    };
+    ensure!(
+        !body
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    );
+    Ok(Document {
+        header: Header::Text {
+            encoding: encoding.into(),
+            partial,
+        },
+        data: body.into_bytes(),
+    })
+}
+
+fn raster(bytes: &[u8], pages: u32, rotation: u8) -> Result<Document> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode()?;
+    let img = if img.width().max(img.height()) > EDGE {
+        img.thumbnail(EDGE, EDGE)
+    } else {
+        img
+    };
+    let img = match rotation % 4 {
+        1 => img.rotate90(),
+        2 => img.rotate180(),
+        3 => img.rotate270(),
+        _ => img,
+    };
+    let (width, height) = (img.width(), img.height());
+    let mut data = img.into_rgba8().into_raw();
+    for pixel in data.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Ok(Document {
+        header: Header::Bitmap {
+            width,
+            height,
+            pages,
+        },
+        data,
+    })
+}
+
+#[cfg(not(windows))]
+fn pdf(_: &[u8], _: u32) -> Result<(Vec<u8>, u32)> {
+    anyhow::bail!("requires Windows.Data.Pdf")
+}
+
+#[cfg(windows)]
+fn pdf(bytes: &[u8], index: u32) -> Result<(Vec<u8>, u32)> {
+    use windows::{
+        Data::Pdf::{PdfDocument, PdfPageRenderOptions},
+        Storage::Streams::{
+            Buffer, DataReader, DataWriter, InMemoryRandomAccessStream, InputStreamOptions,
+        },
+        Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    };
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { RoUninitialize() };
+        }
+    }
+    // One isolated CLI worker owns this apartment for the lifetime of the call.
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
+    let _apt = Apartment;
+    let input = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::new()?;
+    writer.WriteBytes(bytes)?;
+    ensure!(input.WriteAsync(&writer.DetachBuffer()?)?.join()? as usize == bytes.len());
+    input.Seek(0)?;
+    let doc = PdfDocument::LoadFromStreamAsync(&input)?.join()?;
+    let pages = doc.PageCount()?;
+    ensure!(!doc.IsPasswordProtected()? && index < pages);
+    let page = doc.GetPage(index)?;
+    let size = page.Size()?;
+    ensure!(
+        size.Width.is_finite() && size.Height.is_finite() && size.Width > 0. && size.Height > 0.
+    );
+    let scale = EDGE as f32 / size.Width.max(size.Height);
+    let opts = PdfPageRenderOptions::new()?;
+    opts.SetDestinationWidth(((size.Width * scale) as u32).clamp(1, EDGE))?;
+    opts.SetDestinationHeight(((size.Height * scale) as u32).clamp(1, EDGE))?;
+    let output = InMemoryRandomAccessStream::new()?;
+    page.RenderWithOptionsToStreamAsync(&output, &opts)?
+        .join()?;
+    page.Close()?;
+    let len = u32::try_from(output.Size()?)?;
+    ensure!(len > 0 && len <= MEDIA as u32);
+    output.Seek(0)?;
+    let buffer = output
+        .ReadAsync(&Buffer::Create(len)?, len, InputStreamOptions::None)?
+        .join()?;
+    ensure!(buffer.Length()? == len);
+    let mut data = vec![0u8; len as usize];
+    DataReader::FromBuffer(&buffer)?.ReadBytes(&mut data)?;
+    Ok((data, pages))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_text_handles_bom_and_split_characters_but_not_binary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("example.txt");
+        fs::write(&path, [0xfe, 0xff, 0x65, 0xe5])?;
+        assert_eq!(read(&path, 0, 0)?.data, "日".as_bytes());
+        let mut big = "x".repeat(TEXT - 1);
+        big.push('🌸');
+        fs::write(&path, big)?;
+        let doc = read(&path, 0, 0)?;
+        assert_eq!(doc.data.len(), TEXT - 1);
+        assert!(matches!(doc.header, Header::Text { partial: true, .. }));
+        fs::write(&path, b"a\0b")?;
+        assert!(read(&path, 0, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_input_never_reaches_a_viewer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("no.exe");
+        fs::write(&path, "# not executable")?;
+        assert!(read(&path, 0, 0).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&path, &link)?;
+            assert!(read(&link, 0, 0).is_err());
+        }
+        let bad = Document {
+            header: Header::Bitmap {
+                width: u32::MAX,
+                height: 1024,
+                pages: 1,
+            },
+            data: vec![],
+        };
+        assert!(bad.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn first_frame_is_bounded_rotated_and_converted_to_bgra() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("image.png");
+        image::RgbaImage::from_pixel(8, 4, image::Rgba([1, 2, 3, 255])).save(&path)?;
+        let doc = read(&path, 0, 1)?;
+        assert_eq!(
+            doc.header,
+            Header::Bitmap {
+                width: 4,
+                height: 8,
+                pages: 0
+            }
+        );
+        assert_eq!(&doc.data[..4], &[3, 2, 1, 255]);
+        Ok(())
+    }
+}

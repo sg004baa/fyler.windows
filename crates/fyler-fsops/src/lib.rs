@@ -42,6 +42,7 @@ pub mod onedrive;
 pub mod open;
 pub mod openwith;
 pub mod preflight;
+pub mod preview;
 pub mod privilege;
 pub mod recycle;
 pub mod scan;

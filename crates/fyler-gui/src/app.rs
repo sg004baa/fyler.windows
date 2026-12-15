@@ -144,6 +144,12 @@ pub enum GuiAction {
     RequestPaneFocus {
         pane_id: PaneId,
     },
+    ResolvePreview {
+        pane_id: PaneId,
+        request: u64,
+        revision: u64,
+        line: usize,
+    },
     /// ツリー行のクリック(single/double/shift)をapp層へ伝える。
     TreeRowClicked {
         pane_id: PaneId,
@@ -231,6 +237,10 @@ struct AppOptions {
 /// app層からGUIへ渡す描画指示。
 #[derive(Clone)]
 pub enum GuiEvent {
+    PreviewSource {
+        request: u64,
+        path: Option<PathBuf>,
+    },
     /// paneをGUIの描画状態へ追加する。layout反映より先に送る。
     AddPane {
         pane_id: PaneId,
@@ -904,6 +914,7 @@ impl FylerApp {
                     EditorEvent::JumpBookmark { .. } => {}
                     EditorEvent::OpenFilePicker | EditorEvent::OpenRecycleBin { .. } => {}
                     EditorEvent::FeedbackRequested => {}
+                    EditorEvent::Preview { .. } => {}
                     EditorEvent::ShowHelp => {
                         self.dialog = Some(DialogState::Help {
                             query: String::new(),
@@ -986,6 +997,7 @@ impl FylerApp {
                         pane.incomplete_dirs = dirs;
                     }
                 }
+                GuiEvent::PreviewSource { .. } => {}
                 GuiEvent::PaneHealth {
                     pane_id,
                     offline,

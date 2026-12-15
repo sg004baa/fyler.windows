@@ -564,6 +564,12 @@ pub enum EditorEvent {
     ToggleDockFocus,
     /// ユーザーがヘルプ表示を要求した。
     ShowHelp,
+    /// Toggle side preview or open the popup. A context menu may target a
+    /// specific verified row instead of the current cursor.
+    Preview {
+        popup: bool,
+        line: Option<usize>,
+    },
     /// ユーザーがpaneの分割・focus移動・closeを要求した。
     PaneAction(PaneAction),
     /// ユーザーが指定行のエントリを別paneへ移動またはコピーするよう要求した。
