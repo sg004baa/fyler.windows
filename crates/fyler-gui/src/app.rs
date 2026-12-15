@@ -317,6 +317,8 @@ pub enum GuiEvent {
     },
     /// 検索workerが返した最新のpicker結果。
     PickerResults {
+        /// None when list permission or root identity cannot be confirmed.
+        fresh_until: Option<std::time::Instant>,
         pane_id: PaneId,
         request_id: u64,
         query: String,
@@ -1066,6 +1068,7 @@ impl FylerApp {
                     ));
                 }
                 GuiEvent::PickerResults {
+                    fresh_until,
                     pane_id,
                     request_id,
                     query,
@@ -1087,8 +1090,9 @@ impl FylerApp {
                         && *current_request_id == request_id
                         && *current_query == query
                     {
-                        *current = results;
-                        *current_count = indexed_count;
+                        let fresh = fresh_until.is_some_and(|t| t > std::time::Instant::now());
+                        *current = if fresh { results } else { Vec::new() };
+                        *current_count = if fresh { indexed_count } else { 0 };
                         *current_indexing = indexing;
                         *selected = (*selected).min(current.len().saturating_sub(1));
                     }
@@ -2934,7 +2938,7 @@ fn draw_file_picker(
 
         ui.add_space(6.0);
         if indexing {
-            ui.weak(format!("Indexing… {indexed_count} entries"));
+            ui.weak(format!("Indexing… {indexed_count} verified matches"));
             ui.add_space(4.0);
         }
         egui::ScrollArea::vertical()
@@ -5763,6 +5767,7 @@ mod tests {
 
         event_tx
             .send(GuiEvent::PickerResults {
+                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: 1,
                 query: String::new(),
@@ -5793,6 +5798,7 @@ mod tests {
         app.receive_events();
         event_tx
             .send(GuiEvent::PickerResults {
+                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: 1,
                 query: String::new(),
@@ -5905,6 +5911,7 @@ mod tests {
         };
         event_tx
             .send(GuiEvent::PickerResults {
+                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: first_id,
                 query: String::new(),
@@ -5950,6 +5957,7 @@ mod tests {
         };
         event_tx
             .send(GuiEvent::PickerResults {
+                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: old_id,
                 query: "a".to_owned(),
@@ -5986,6 +5994,7 @@ mod tests {
         ));
         event_tx
             .send(GuiEvent::PickerResults {
+                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: current_id,
                 query: "a".to_owned(),
@@ -6025,6 +6034,7 @@ mod tests {
             .unwrap();
         event_tx
             .send(GuiEvent::PickerResults {
+                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: old_id,
                 query: String::new(),

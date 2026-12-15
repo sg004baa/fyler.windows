@@ -4,11 +4,14 @@
 //! 高レベル`nucleo`のinjector runtimeは使えない。従来のchunk+overlay+latest-wins
 //! worker構成を維持し、スコアリングだけを差し替える。
 
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+pub(crate) mod view;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use fyler_core::pane::PaneId;
 use fyler_core::path::TreePath;
@@ -67,7 +70,8 @@ pub(super) struct SearchCatalog {
     // directoryは全entryの一部なので、display重複保持と引き換えにwatch処理をO(1)化する。
     dir_index: Mutex<HashSet<Box<str>>>,
     overlay: Mutex<CatalogOverlay>,
-    indexed_count: AtomicUsize,
+    source: OnceLock<FileIdentity>,
+    failed: AtomicBool,
     complete: AtomicBool,
     cancel: AtomicBool,
 }
@@ -79,10 +83,21 @@ impl SearchCatalog {
             chunks: Mutex::new(Vec::new()),
             dir_index: Mutex::new(HashSet::new()),
             overlay: Mutex::new(CatalogOverlay::default()),
-            indexed_count: AtomicUsize::new(0),
+            source: OnceLock::new(),
+            failed: AtomicBool::new(false),
             complete: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
         }
+    }
+
+    fn readable(&self) -> bool {
+        if self.cancel.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(actual) = fyler_fsops::catalog::current_root_identity(&self.root) else {
+            return false;
+        };
+        self.source.get_or_init(|| actual.clone()) == &actual
     }
 
     fn chunks(&self) -> Vec<Arc<SealedChunk>> {
@@ -92,7 +107,6 @@ impl SearchCatalog {
     }
 
     fn append_build_batch(&self, batch: Vec<SearchCandidate>) {
-        let count = batch.len();
         if let Ok(mut dir_index) = self.dir_index.lock() {
             dir_index.extend(
                 batch
@@ -104,7 +118,6 @@ impl SearchCatalog {
         let chunk = SealedChunk::new(batch);
         if let Ok(mut chunks) = self.chunks.lock() {
             chunks.push(chunk);
-            self.indexed_count.fetch_add(count, Ordering::Relaxed);
         }
     }
 
@@ -211,7 +224,12 @@ impl CatalogService {
 
     pub(super) fn ensure(&mut self, root: &Path) -> Arc<SearchCatalog> {
         if let Some(catalog) = self.catalogs.get(root) {
-            return Arc::clone(catalog);
+            if !catalog.failed.load(Ordering::Acquire) {
+                return Arc::clone(catalog);
+            }
+            // Reopening after an ACL or offline error retries. Never spin in the
+            // background, and never offer the old source's names while rebuilding.
+            catalog.cancel.store(true, Ordering::Release);
         }
         let root = root.to_path_buf();
         let catalog = Arc::new(SearchCatalog::new(&root));
@@ -232,6 +250,15 @@ impl CatalogService {
             .name("fyler-catalog-scan".to_owned())
             // filesystem再帰の深さが読めないため既定stackを維持する。
             .spawn(move || {
+                if !worker_catalog.readable() {
+                    worker_catalog.failed.store(true, Ordering::Release);
+                    worker_catalog.complete.store(true, Ordering::Release);
+                    let _ = event_tx.send(AppEvent::CatalogChanged {
+                        root: worker_root,
+                        error: Some("Search unavailable: folder cannot be verified".to_owned()),
+                    });
+                    return;
+                }
                 let result = fyler_fsops::catalog::build_catalog(
                     &worker_root,
                     &worker_catalog.cancel,
@@ -254,6 +281,7 @@ impl CatalogService {
                     }
                     Ok(None) => {}
                     Err(error) => {
+                        worker_catalog.failed.store(true, Ordering::Release);
                         worker_catalog.complete.store(true, Ordering::Release);
                         let _ = event_tx.send(AppEvent::CatalogChanged {
                             root: worker_root,
@@ -263,6 +291,7 @@ impl CatalogService {
                 }
             });
         if spawn.is_err() {
+            catalog.failed.store(true, Ordering::Release);
             catalog.complete.store(true, Ordering::Release);
             let _ = self.event_tx.send(AppEvent::CatalogChanged {
                 root,
@@ -316,30 +345,38 @@ impl PickerSearchWorker {
                     while let Ok(latest) = request_rx.try_recv() {
                         request = latest;
                     }
-                    let Some(results) = run_search(
-                        &request,
-                        &mut matcher,
-                        || worker_generation.load(Ordering::Acquire) != request.generation,
-                        |candidate| {
-                            fyler_fsops::catalog::current_candidate_identity(
-                                &request.catalog.root,
-                                &candidate.display,
-                                candidate.kind,
-                                request.include_hidden,
-                            )
-                        },
-                    ) else {
-                        continue;
+                    let cancelled =
+                        || worker_generation.load(Ordering::Acquire) != request.generation;
+                    let mut results = if request.catalog.readable() {
+                        let Some(results) =
+                            run_search(&request, &mut matcher, cancelled, |candidate| {
+                                fyler_fsops::catalog::current_candidate_identity(
+                                    &request.catalog.root,
+                                    &candidate.display,
+                                    candidate.kind,
+                                    request.include_hidden,
+                                )
+                            })
+                        else {
+                            continue;
+                        };
+                        results
+                    } else {
+                        vec![]
                     };
-                    if worker_generation.load(Ordering::Acquire) != request.generation {
+                    // Scoring or a candidate below the first match may take time.
+                    // Re-check the shortlist at publication and bound its GUI life.
+                    let fresh_until = validate_publication(&request, &mut results, cancelled);
+                    if cancelled() {
                         continue;
                     }
                     let _ = gui_event_tx.send(GuiEvent::PickerResults {
                         pane_id: request.pane_id,
                         request_id: request.request_id,
                         query: request.query,
+                        indexed_count: results.len(),
                         results,
-                        indexed_count: request.catalog.indexed_count.load(Ordering::Relaxed),
+                        fresh_until,
                         indexing: !request.catalog.complete.load(Ordering::Acquire),
                     });
                 }
@@ -372,6 +409,30 @@ impl PickerSearchWorker {
 
     pub(super) fn invalidate_pending(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn validate_publication(
+    request: &SearchRequest,
+    results: &mut Vec<PickerHit>,
+    cancelled: impl Fn() -> bool,
+) -> Option<Instant> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    results.retain(|hit| {
+        !cancelled()
+            && Instant::now() < deadline
+            && fyler_fsops::catalog::current_candidate_identity(
+                &request.catalog.root,
+                &hit.display,
+                hit.target.kind,
+                request.include_hidden,
+            ) == Some(hit.target.identity.clone())
+    });
+    if cancelled() || !request.catalog.readable() || Instant::now() >= deadline {
+        results.clear();
+        None
+    } else {
+        Some(deadline)
     }
 }
 
@@ -631,7 +692,8 @@ mod tests {
             .collect();
         Arc::new(SearchCatalog {
             root: Arc::from(PathBuf::new()),
-            indexed_count: AtomicUsize::new(candidates.len()),
+            source: OnceLock::new(),
+            failed: AtomicBool::new(false),
             complete: AtomicBool::new(true),
             chunks: Mutex::new(vec![SealedChunk::new(candidates)]),
             dir_index: Mutex::new(dir_index),
@@ -1074,6 +1136,51 @@ mod tests {
     }
 
     #[test]
+    fn publication_drops_changed_names_and_rejects_root_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut catalog = catalog(vec![]);
+        Arc::get_mut(&mut catalog).unwrap().root = Arc::from(root.as_path());
+        assert!(catalog.readable());
+        let request = SearchRequest {
+            generation: 1,
+            pane_id: PaneId::new(1),
+            request_id: 1,
+            query: String::new(),
+            include_hidden: false,
+            catalog,
+        };
+        let mut hits = vec![];
+        for name in ["old.txt", "control.txt"] {
+            std::fs::write(root.join(name), b"fixture").unwrap();
+            let id = fyler_fsops::catalog::current_candidate_identity(
+                &root,
+                name,
+                EntryKind::File,
+                false,
+            )
+            .unwrap();
+            hits.push(picker_hit(&request.catalog.root, &file(name), id));
+        }
+        std::fs::rename(root.join("old.txt"), root.join("renamed")).unwrap();
+        std::fs::write(root.join("old.txt"), b"new file").unwrap();
+        assert!(validate_publication(&request, &mut hits, || false).is_some());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].display, "control.txt");
+        std::fs::rename(&root, dir.path().join("previous")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        // Even matching file identity (a hard link) doesn't authorize a different root.
+        std::fs::hard_link(
+            dir.path().join("previous/control.txt"),
+            root.join("control.txt"),
+        )
+        .unwrap();
+        assert!(validate_publication(&request, &mut hits, || false).is_none());
+        assert!(hits.is_empty());
+    }
+
+    #[test]
     fn worker_filters_stale_top_ranks_and_backfills_live_hit() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("a-deleted")).unwrap();
@@ -1104,11 +1211,19 @@ mod tests {
                 Arc::clone(&catalog),
             );
             let event = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            let GuiEvent::PickerResults { results, .. } = event else {
+            let GuiEvent::PickerResults {
+                results,
+                indexed_count,
+                fresh_until,
+                ..
+            } = event
+            else {
                 panic!("unexpected event");
             };
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].display, "c-live/item.txt");
+            assert_eq!(indexed_count, 1);
+            assert!(fresh_until.is_some());
         }
     }
 }

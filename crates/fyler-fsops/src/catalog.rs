@@ -143,6 +143,33 @@ pub fn current_candidate_identity(
     .then_some(identity)
 }
 
+/// Identify the same directory handle that granted list access, before consulting
+/// cached names. A reused drive letter alone is never evidence of a matching root.
+pub fn current_root_identity(path: &Path) -> Option<FileIdentity> {
+    let dir = open_candidate_directory(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        crate::identity::capture_handle_identity(windows::Win32::Foundation::HANDLE(
+            dir._handle.as_raw_handle(),
+        ))
+        .ok()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            volume: dir.metadata.dev(),
+            file: dir.metadata.ino().into(),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        crate::identity::capture_identity(path).ok()
+    }
+}
+
 struct CandidateDirectory {
     metadata: std::fs::Metadata,
     #[cfg(windows)]

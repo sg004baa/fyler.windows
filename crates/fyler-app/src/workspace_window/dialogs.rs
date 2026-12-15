@@ -1,4 +1,5 @@
-use std::{fmt, path::PathBuf};
+use crate::picker::view::View as PickerView;
+use std::{fmt, path::PathBuf, time::Instant};
 
 use fyler_core::{
     ValidateError,
@@ -9,7 +10,7 @@ use fyler_core::{
     transfer::{DropEffect, ImportOp, TransferKind, TransferOp},
 };
 use fyler_gui::{
-    app::{FeedbackResultKind, GuiAction, GuiEvent, PickerAction, PickerHit},
+    app::{FeedbackResultKind, GuiAction, GuiEvent},
     confirm::ConfirmChoice,
 };
 use gpui::{AnyElement, Context, Keystroke, div, prelude::*, px, rgb};
@@ -58,15 +59,7 @@ enum Dialog {
         active: PaneId,
         can_save: bool,
     },
-    Picker {
-        pane_id: PaneId,
-        request_id: u64,
-        query: String,
-        selected: usize,
-        results: Vec<PickerHit>,
-        indexed_count: usize,
-        indexing: bool,
-    },
+    Picker(PickerView),
     Feedback {
         kind: FeedbackKind,
         body: String,
@@ -125,6 +118,20 @@ impl Dialogs {
 
     pub fn ask_close(&mut self, active: PaneId, can_save: bool) {
         self.dialog = Some(Dialog::CloseUnsaved { active, can_save });
+    }
+
+    pub fn open_picker(&mut self, pane: PaneId) -> (u64, GuiAction) {
+        let (view, action) = PickerView::open(pane);
+        let session = view.session;
+        self.dialog = Some(Dialog::Picker(view));
+        (session, action)
+    }
+
+    pub fn picker_tick(&mut self, session: u64) -> Option<(bool, Option<GuiAction>)> {
+        let Some(Dialog::Picker(view)) = &mut self.dialog else {
+            return None;
+        };
+        (view.session == session).then(|| view.tick(Instant::now()))
     }
 
     pub fn show_locations(&mut self, pane_id: PaneId, items: Vec<(String, String)>) {
@@ -394,43 +401,9 @@ impl Dialogs {
                     selected: 0,
                 });
             }
-            GuiEvent::ShowFilePicker { pane_id } => {
-                self.dialog = Some(Dialog::Picker {
-                    pane_id,
-                    request_id: 0,
-                    query: String::new(),
-                    selected: 0,
-                    results: vec![],
-                    indexed_count: 0,
-                    indexing: true,
-                })
-            }
-            GuiEvent::PickerResults {
-                pane_id,
-                request_id,
-                query,
-                results,
-                indexed_count,
-                indexing,
-            } => {
-                if let Some(Dialog::Picker {
-                    pane_id: current_pane,
-                    request_id: current_id,
-                    query: current_query,
-                    selected,
-                    results: current_results,
-                    indexed_count: count,
-                    indexing: is_indexing,
-                }) = &mut self.dialog
-                    && *current_pane == pane_id
-                    && (*current_id == 0 || request_id >= *current_id)
-                {
-                    *current_id = request_id;
-                    *current_query = query;
-                    *selected = (*selected).min(results.len().saturating_sub(1));
-                    *current_results = results;
-                    *count = indexed_count;
-                    *is_indexing = indexing;
+            event @ GuiEvent::PickerResults { .. } => {
+                if let Some(Dialog::Picker(view)) = &mut self.dialog {
+                    view.receive(event, Instant::now());
                 }
             }
             GuiEvent::ShowFeedback => {
@@ -491,8 +464,8 @@ impl Dialogs {
                     self.dialog = None;
                     return None;
                 }
-                Dialog::Picker { pane_id, .. } => {
-                    let action = GuiAction::PickerClosed { pane_id: *pane_id };
+                Dialog::Picker(view) => {
+                    let action = GuiAction::PickerClosed { pane_id: view.pane };
                     self.dialog = None;
                     return Some(action);
                 }
@@ -627,44 +600,13 @@ impl Dialogs {
                     None
                 }
             }
-            Dialog::Picker {
-                pane_id,
-                selected,
-                request_id,
-                query,
-                results,
-                ..
-            } => match key {
-                "up" => {
-                    *selected = selected.saturating_sub(1);
+            Dialog::Picker(view) => match key {
+                "up" | "down" => {
+                    view.step(key == "down");
                     None
                 }
-                "down" => {
-                    *selected = (*selected + 1).min(results.len().saturating_sub(1));
-                    None
-                }
-                "enter" => results.get(*selected).map(|hit| GuiAction::PickerSelect {
-                    pane_id: *pane_id,
-                    target: hit.target.clone(),
-                    action: if stroke.modifiers.control {
-                        PickerAction::Open
-                    } else {
-                        PickerAction::Jump
-                    },
-                }),
-                _ => {
-                    if !edit_text(query, stroke) {
-                        return None;
-                    }
-                    *request_id += 1;
-                    results.clear();
-                    *selected = 0;
-                    Some(GuiAction::PickerQuery {
-                        pane_id: *pane_id,
-                        request_id: *request_id,
-                        query: query.clone(),
-                    })
-                }
+                "enter" => view.choose(view.selected, stroke.modifiers.control, Instant::now()),
+                _ => edit_text(&mut view.query, stroke).then(|| view.edited()),
             },
             Dialog::Feedback {
                 kind,
@@ -755,339 +697,350 @@ impl Dialogs {
             .text_color(rgb(0xe8eff5))
             .border_1()
             .border_color(rgb(0x405365));
-        let element =
-            match dialog {
-                Dialog::RecycleBin(view) => panel.w(px(940.)).p_0().child(view.render()),
-                Dialog::Plan {
-                    title,
-                    approve_label,
-                    lines,
-                    warnings,
-                    overwrites,
-                    waiting,
-                } => {
-                    let mut view = panel.child(div().text_xl().mb_3().child(title.clone()));
-                    for line in lines {
-                        view = view.child(render_line(line));
-                    }
-                    for warning in warnings {
-                        view = view.child(render_line(&Line::warning(warning)));
-                    }
-                    if !overwrites.is_empty() {
-                        view =
-                            view.child(div().mt_3().text_color(rgb(0xffce62)).child(
-                                "Existing paths moved to the Recycle Bin before overwrite:",
-                            ));
-                        for path in overwrites {
-                            view = view.child(render_line(&Line::warning(path)));
-                        }
-                    }
-                    view.child(
-                        div()
-                            .mt_4()
-                            .flex()
-                            .gap_2()
-                            .child(action_button(
-                                approve_label,
-                                GuiAction::Confirm(ConfirmChoice::Approve),
-                                *waiting,
-                                cx,
-                            ))
-                            .child(action_button(
-                                "Cancel (n / Esc)",
-                                GuiAction::Confirm(ConfirmChoice::Cancel),
-                                *waiting,
-                                cx,
-                            )),
-                    )
+        let element = match dialog {
+            Dialog::RecycleBin(view) => panel.w(px(940.)).p_0().child(view.render()),
+            Dialog::Plan {
+                title,
+                approve_label,
+                lines,
+                warnings,
+                overwrites,
+                waiting,
+            } => {
+                let mut view = panel.child(div().text_xl().mb_3().child(title.clone()));
+                for line in lines {
+                    view = view.child(render_line(line));
                 }
-                Dialog::Progress {
-                    title,
-                    completed,
-                    total,
-                    current,
-                    cancel_requested,
-                    waiting,
-                } => {
-                    let queued = total
-                        .saturating_sub(*completed)
-                        .saturating_sub(usize::from(current.is_some()));
-                    let mut view = panel.child(div().text_xl().child(title.clone())).child(
+                for warning in warnings {
+                    view = view.child(render_line(&Line::warning(warning)));
+                }
+                if !overwrites.is_empty() {
+                    view = view.child(
                         div()
-                            .mt_2()
-                            .child(format!("{completed} / {total} · {queued} queued")),
+                            .mt_3()
+                            .text_color(rgb(0xffce62))
+                            .child("Existing paths moved to the Recycle Bin before overwrite:"),
                     );
-                    if let Some(current) = current {
-                        view = view.child(render_line(&Line::normal(current)));
+                    for path in overwrites {
+                        view = view.child(render_line(&Line::warning(path)));
                     }
-                    if *cancel_requested {
-                        view = view.child(div().mt_2().text_color(rgb(0xffce62)).child(
+                }
+                view.child(
+                    div()
+                        .mt_4()
+                        .flex()
+                        .gap_2()
+                        .child(action_button(
+                            approve_label,
+                            GuiAction::Confirm(ConfirmChoice::Approve),
+                            *waiting,
+                            cx,
+                        ))
+                        .child(action_button(
+                            "Cancel (n / Esc)",
+                            GuiAction::Confirm(ConfirmChoice::Cancel),
+                            *waiting,
+                            cx,
+                        )),
+                )
+            }
+            Dialog::Progress {
+                title,
+                completed,
+                total,
+                current,
+                cancel_requested,
+                waiting,
+            } => {
+                let queued = total
+                    .saturating_sub(*completed)
+                    .saturating_sub(usize::from(current.is_some()));
+                let mut view = panel.child(div().text_xl().child(title.clone())).child(
+                    div()
+                        .mt_2()
+                        .child(format!("{completed} / {total} · {queued} queued")),
+                );
+                if let Some(current) = current {
+                    view = view.child(render_line(&Line::normal(current)));
+                }
+                if *cancel_requested {
+                    view =
+                        view.child(div().mt_2().text_color(rgb(0xffce62)).child(
                             "Cancel requested; stopping after the current operation finishes.",
                         ));
-                    }
-                    view.child(action_button(
-                        "Cancel remaining (Esc)",
-                        GuiAction::Confirm(ConfirmChoice::Cancel),
-                        *cancel_requested || *waiting,
-                        cx,
-                    ))
                 }
-                Dialog::Loader {
-                    title,
-                    path,
-                    entries,
-                    cancel_requested,
-                    waiting,
-                } => panel
-                    .child(div().text_xl().child(title.clone()))
-                    .child(render_line(&Line::normal(path.display().to_string())))
-                    .child(div().child(format!("{entries} entries found")))
-                    .child(if *cancel_requested {
-                        div()
-                            .text_color(rgb(0xffce62))
-                            .child("Cancel requested; stopping the scan.")
-                    } else {
-                        div()
-                    })
-                    .child(action_button(
-                        "Cancel (Esc)",
-                        GuiAction::LoaderCancel,
-                        *cancel_requested || *waiting,
-                        cx,
-                    )),
-                Dialog::Report {
-                    title,
-                    lines,
-                    warning,
-                } => {
-                    let mut view = panel.child(div().text_xl().mb_3().child(title.clone()));
-                    if let Some(warning) = warning {
-                        view = view.child(div().text_color(rgb(0xffce62)).child(warning.clone()));
-                    }
-                    for line in lines {
-                        view = view.child(render_line(line));
-                    }
-                    view.child(local_close_button("Close (Enter / Esc)", cx))
+                view.child(action_button(
+                    "Cancel remaining (Esc)",
+                    GuiAction::Confirm(ConfirmChoice::Cancel),
+                    *cancel_requested || *waiting,
+                    cx,
+                ))
+            }
+            Dialog::Loader {
+                title,
+                path,
+                entries,
+                cancel_requested,
+                waiting,
+            } => panel
+                .child(div().text_xl().child(title.clone()))
+                .child(render_line(&Line::normal(path.display().to_string())))
+                .child(div().child(format!("{entries} entries found")))
+                .child(if *cancel_requested {
+                    div()
+                        .text_color(rgb(0xffce62))
+                        .child("Cancel requested; stopping the scan.")
+                } else {
+                    div()
+                })
+                .child(action_button(
+                    "Cancel (Esc)",
+                    GuiAction::LoaderCancel,
+                    *cancel_requested || *waiting,
+                    cx,
+                )),
+            Dialog::Report {
+                title,
+                lines,
+                warning,
+            } => {
+                let mut view = panel.child(div().text_xl().mb_3().child(title.clone()));
+                if let Some(warning) = warning {
+                    view = view.child(div().text_color(rgb(0xffce62)).child(warning.clone()));
                 }
-                Dialog::UndoRecovery { lines, waiting } => {
-                    let mut view = panel.child(div().text_xl().child("Undo recovery")).child(
-                        div()
-                            .mt_2()
-                            .text_color(rgb(0xffce62))
-                            .child("Review these records before allowing new saves."),
-                    );
-                    for line in lines {
-                        view = view.child(render_line(&Line::normal(line)));
-                    }
-                    view.child(
-                        div()
-                            .mt_2()
-                            .child("Archiving keeps the recovery records and backups."),
-                    )
-                    .child(action_button(
-                        "Archive and allow saves (y)",
-                        GuiAction::Confirm(ConfirmChoice::Approve),
-                        *waiting,
-                        cx,
-                    ))
-                    .child(action_button(
-                        "Keep and close (n / Esc)",
-                        GuiAction::Confirm(ConfirmChoice::Cancel),
-                        *waiting,
-                        cx,
-                    ))
+                for line in lines {
+                    view = view.child(render_line(line));
                 }
-                Dialog::CloseUnsaved { active, can_save } => panel
-                    .child(div().text_xl().child("Close with unsaved edits?"))
+                view.child(local_close_button("Close (Enter / Esc)", cx))
+            }
+            Dialog::UndoRecovery { lines, waiting } => {
+                let mut view = panel.child(div().text_xl().child("Undo recovery")).child(
+                    div()
+                        .mt_2()
+                        .text_color(rgb(0xffce62))
+                        .child("Review these records before allowing new saves."),
+                );
+                for line in lines {
+                    view = view.child(render_line(&Line::normal(line)));
+                }
+                view.child(
+                    div()
+                        .mt_2()
+                        .child("Archiving keeps the recovery records and backups."),
+                )
+                .child(action_button(
+                    "Archive and allow saves (y)",
+                    GuiAction::Confirm(ConfirmChoice::Approve),
+                    *waiting,
+                    cx,
+                ))
+                .child(action_button(
+                    "Keep and close (n / Esc)",
+                    GuiAction::Confirm(ConfirmChoice::Cancel),
+                    *waiting,
+                    cx,
+                ))
+            }
+            Dialog::CloseUnsaved { active, can_save } => panel
+                .child(div().text_xl().child("Close with unsaved edits?"))
+                .child(
+                    div()
+                        .mt_2()
+                        .child("Save changes, discard edits, or cancel closing."),
+                )
+                .child(action_button(
+                    "Save and close",
+                    GuiAction::Editor {
+                        pane_id: *active,
+                        event: fyler_core::EditorEvent::SaveAndCloseRequested,
+                    },
+                    !*can_save,
+                    cx,
+                ))
+                .child(action_button(
+                    "Discard edits and close",
+                    GuiAction::DiscardAndClose,
+                    false,
+                    cx,
+                ))
+                .child(local_close_button("Cancel (Esc)", cx)),
+            Dialog::Picker(picker) => {
+                let now = Instant::now();
+                let rows = picker.visible(now);
+                let mut view = panel
+                    .child(div().text_xl().child("Find file"))
+                    .child(div().mt_2().child(format!("Query: {}", picker.query)))
                     .child(
                         div()
-                            .mt_2()
-                            .child("Save changes, discard edits, or cancel closing."),
+                            .mt_1()
+                            .text_color(rgb(0xaab8c4))
+                            .child("Enter: reveal · Ctrl+Enter: open · path:src/ searches paths"),
+                    );
+                let label = match rows {
+                    None => "Checking access · results unavailable".to_owned(),
+                    Some(rows) if !rows.is_empty() && picker.selected >= rows.len() => {
+                        "Selection changed · use arrows to select again".to_owned()
+                    }
+                    Some(rows) => format!(
+                        "{} verified matches shown{}",
+                        rows.len(),
+                        if picker.indexing { " · indexing" } else { "" }
+                    ),
+                };
+                view = view.child(div().mt_2().text_color(rgb(0xaab8c4)).child(label));
+                for (index, hit) in rows
+                    .unwrap_or_default()
+                    .iter()
+                    .enumerate()
+                    .skip(
+                        picker
+                            .selected
+                            .min(rows.unwrap_or_default().len())
+                            .saturating_sub(7),
                     )
-                    .child(action_button(
-                        "Save and close",
-                        GuiAction::Editor {
-                            pane_id: *active,
-                            event: fyler_core::EditorEvent::SaveAndCloseRequested,
-                        },
-                        !*can_save,
-                        cx,
-                    ))
-                    .child(action_button(
-                        "Discard edits and close",
-                        GuiAction::DiscardAndClose,
-                        false,
-                        cx,
-                    ))
-                    .child(local_close_button("Cancel (Esc)", cx)),
-                Dialog::Picker {
-                    pane_id,
-                    query,
-                    selected,
-                    results,
-                    indexed_count,
-                    indexing,
-                    ..
-                } => {
-                    let mut view =
-                        panel
-                            .child(div().text_xl().child("Find file"))
-                            .child(div().mt_2().child(format!("Query: {query}")))
-                            .child(div().mt_1().text_color(rgb(0xaab8c4)).child(
-                                "Enter: reveal · Ctrl+Enter: open · path:src/ searches paths",
-                            ));
-                    for (index, hit) in results.iter().enumerate() {
-                        let action = GuiAction::PickerSelect {
-                            pane_id: *pane_id,
-                            target: hit.target.clone(),
-                            action: PickerAction::Jump,
-                        };
-                        view = view.child(
-                            div()
-                                .id(format!("picker-result-{index}"))
-                                .px_2()
-                                .py_1()
-                                .bg(rgb(if index == *selected {
-                                    0x30485b
-                                } else {
-                                    0x18242e
-                                }))
+                    .take(15)
+                {
+                    let expected = hit.target.clone();
+                    let session = picker.session;
+                    view = view.child(
+                            div().id(format!("picker-result-{index}")).px_2().py_1()
+                                .bg(rgb(if index == picker.selected { 0x30485b } else { 0x18242e }))
                                 .cursor_pointer()
                                 .hover(|style| style.bg(rgb(0x39586f)))
                                 .child(hit.display.clone())
                                 .on_click(cx.listener(move |window, _, _, cx| {
-                                    window.dialog_action(action.clone(), cx)
+                                    if let Some(Dialog::Picker(current)) = &window.dialogs.dialog
+                                        && current.session == session
+                                        && let Some(action @ GuiAction::PickerSelect {..}) = current.choose(index, false, Instant::now())
+                                        && matches!(&action,GuiAction::PickerSelect {target,..} if target == &expected)
+                                    { window.dialog_action(action, cx) }
                                 })),
                         );
-                    }
-                    view.child(div().mt_2().text_color(rgb(0xaab8c4)).child(format!(
-                        "{} indexed{}",
-                        indexed_count,
-                        if *indexing { " · indexing" } else { "" }
-                    )))
                 }
-                Dialog::Feedback {
-                    kind,
-                    body,
-                    result,
-                    submitting,
-                } => {
-                    let mut view = panel
-                        .child(div().text_xl().child("Send feedback"))
-                        .child(
-                            div()
-                                .mt_2()
-                                .child(format!("Type: {} (Tab to change)", kind.display_name())),
-                        )
-                        .child(
-                            div()
-                                .mt_2()
-                                .child(format!("{} / 4000 characters", body.chars().count())),
-                        );
-                    view = view.child(div().mt_2().child(body.clone()));
-                    if let Some((outcome, message)) = result {
-                        view = view.child(
-                            div()
-                                .mt_2()
-                                .text_color(rgb(if *outcome == FeedbackResultKind::Accepted {
-                                    0x75d49b
-                                } else {
-                                    0xffce62
-                                }))
-                                .child(message.clone()),
-                        );
-                    } else if *submitting {
-                        view = view.child(div().mt_2().child("Sending feedback…"));
-                    }
-                    view.child(action_button(
-                        "Send (Ctrl+Enter)",
-                        GuiAction::FeedbackSubmit {
-                            kind: *kind,
-                            body: body.clone(),
-                        },
-                        *submitting || result.is_some(),
-                        cx,
-                    ))
-                    .child(action_button(
-                        "Close (Esc)",
-                        GuiAction::FeedbackClosed,
-                        false,
-                        cx,
-                    ))
+                view
+            }
+            Dialog::Feedback {
+                kind,
+                body,
+                result,
+                submitting,
+            } => {
+                let mut view = panel
+                    .child(div().text_xl().child("Send feedback"))
+                    .child(
+                        div()
+                            .mt_2()
+                            .child(format!("Type: {} (Tab to change)", kind.display_name())),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .child(format!("{} / 4000 characters", body.chars().count())),
+                    );
+                view = view.child(div().mt_2().child(body.clone()));
+                if let Some((outcome, message)) = result {
+                    view = view.child(
+                        div()
+                            .mt_2()
+                            .text_color(rgb(if *outcome == FeedbackResultKind::Accepted {
+                                0x75d49b
+                            } else {
+                                0xffce62
+                            }))
+                            .child(message.clone()),
+                    );
+                } else if *submitting {
+                    view = view.child(div().mt_2().child("Sending feedback…"));
                 }
-                Dialog::Choices {
-                    pane_id,
-                    locations,
-                    items,
-                    query,
-                    selected,
-                } => {
-                    let needle = query.to_lowercase();
-                    let mut view = panel
-                        .child(div().text_xl().child(if *locations {
-                            "Bookmarks · drives · recent"
-                        } else {
-                            "Workspaces"
-                        }))
-                        .child(format!("Search: {query}"))
-                        .when(*locations, |view| {
-                            view.child("Enter opens in this pane · Esc returns to the editor")
-                        })
-                        .when(!*locations, |view| {
-                            view.child(
+                view.child(action_button(
+                    "Send (Ctrl+Enter)",
+                    GuiAction::FeedbackSubmit {
+                        kind: *kind,
+                        body: body.clone(),
+                    },
+                    *submitting || result.is_some(),
+                    cx,
+                ))
+                .child(action_button(
+                    "Close (Esc)",
+                    GuiAction::FeedbackClosed,
+                    false,
+                    cx,
+                ))
+            }
+            Dialog::Choices {
+                pane_id,
+                locations,
+                items,
+                query,
+                selected,
+            } => {
+                let needle = query.to_lowercase();
+                let mut view = panel
+                    .child(div().text_xl().child(if *locations {
+                        "Bookmarks · drives · recent"
+                    } else {
+                        "Workspaces"
+                    }))
+                    .child(format!("Search: {query}"))
+                    .when(*locations, |view| {
+                        view.child("Enter opens in this pane · Esc returns to the editor")
+                    })
+                    .when(!*locations, |view| {
+                        view.child(
                             "Enter replaces unpinned tabs · Shift adds · Ctrl opens another window",
                         )
                         .child("Save with :FylerWorkspace save NAME · Esc cancels")
-                        });
-                    for (i, (name, target)) in items
-                        .iter()
-                        .filter(|(n, _)| n.to_lowercase().contains(&needle))
-                        .enumerate()
-                        .skip(selected.saturating_sub(6))
-                        .take(12)
-                    {
-                        let label = format!("{} {}", if i == *selected { "›" } else { " " }, name);
-                        view = view.child(action_button(
-                            &label,
-                            choice_action(*pane_id, *locations, "open", target),
-                            false,
-                            cx,
-                        ));
-                    }
-                    view
+                    });
+                for (i, (name, target)) in items
+                    .iter()
+                    .filter(|(n, _)| n.to_lowercase().contains(&needle))
+                    .enumerate()
+                    .skip(selected.saturating_sub(6))
+                    .take(12)
+                {
+                    let label = format!("{} {}", if i == *selected { "›" } else { " " }, name);
+                    view = view.child(action_button(
+                        &label,
+                        choice_action(*pane_id, *locations, "open", target),
+                        false,
+                        cx,
+                    ));
                 }
-                Dialog::Help { entries, query } => {
-                    let needle = query.to_lowercase();
-                    let mut view = panel
-                        .child(div().text_xl().child("Keyboard shortcuts"))
-                        .child(format!("Search: {query} · type to filter · Esc close"));
-                    for entry in entries.iter().filter(|e| {
-                        e.command.to_lowercase().contains(&needle)
-                            || e.description.to_lowercase().contains(&needle)
-                    }) {
-                        view = view.child(
-                            div()
-                                .flex()
-                                .py_1()
-                                .child(
-                                    div()
-                                        .w(px(205.))
-                                        .text_color(rgb(0x77afdb))
-                                        .child(entry.command.clone()),
-                                )
-                                .child(entry.description.clone()),
-                        );
-                    }
-                    view.child(local_close_button("Close (Enter / Esc)", cx))
+                view
+            }
+            Dialog::Help { entries, query } => {
+                let needle = query.to_lowercase();
+                let mut view = panel
+                    .child(div().text_xl().child("Keyboard shortcuts"))
+                    .child(format!("Search: {query} · type to filter · Esc close"));
+                for entry in entries.iter().filter(|e| {
+                    e.command.to_lowercase().contains(&needle)
+                        || e.description.to_lowercase().contains(&needle)
+                }) {
+                    view = view.child(
+                        div()
+                            .flex()
+                            .py_1()
+                            .child(
+                                div()
+                                    .w(px(205.))
+                                    .text_color(rgb(0x77afdb))
+                                    .child(entry.command.clone()),
+                            )
+                            .child(entry.description.clone()),
+                    );
                 }
-                Dialog::Validation(errors) => {
-                    let mut view = panel.child(div().text_xl().child("Cannot apply changes"));
-                    for error in errors {
-                        view = view.child(render_line(&Line::error(error)));
-                    }
-                    view.child(local_close_button("Close (Enter / Esc)", cx))
+                view.child(local_close_button("Close (Enter / Esc)", cx))
+            }
+            Dialog::Validation(errors) => {
+                let mut view = panel.child(div().text_xl().child("Cannot apply changes"));
+                for error in errors {
+                    view = view.child(render_line(&Line::error(error)));
                 }
-            };
+                view.child(local_close_button("Close (Enter / Esc)", cx))
+            }
+        };
         Some(
             div()
                 .absolute()

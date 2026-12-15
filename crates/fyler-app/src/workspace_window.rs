@@ -251,6 +251,39 @@ impl WorkspaceWindow {
                     cx,
                 );
             }
+            GuiEvent::ShowFilePicker { pane_id } => {
+                let (session, initial) = self.dialogs.open_picker(pane_id);
+                self.send(initial);
+                cx.notify();
+                let weak = cx.entity().downgrade();
+                window
+                    .spawn(cx, async move |cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(200))
+                                .await;
+                            let active = cx.update(|_, cx| {
+                                weak.update(cx, |this, cx| {
+                                    let Some((expired, action)) = this.dialogs.picker_tick(session)
+                                    else {
+                                        return false;
+                                    };
+                                    if expired {
+                                        cx.notify();
+                                    }
+                                    if let Some(action) = action {
+                                        this.send(action);
+                                    }
+                                    true
+                                })
+                            });
+                            if !matches!(active, Ok(Ok(true))) {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+            }
             GuiEvent::ActivateWindow(_) => window.activate_window(),
             GuiEvent::PreviewSource { request, path, .. } => {
                 self.preview_source(request, path, window, cx)
