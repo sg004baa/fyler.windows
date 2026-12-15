@@ -22,6 +22,8 @@ mod fixture_window;
 mod ime;
 mod import_flow;
 mod launch;
+#[cfg(windows)]
+mod launch_broker;
 mod nvim_locate;
 #[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
 mod operation_host;
@@ -76,6 +78,11 @@ use crate::queue_stats::CountingSender;
 use crate::save_flow::{RevealResult, SaveController, SaveFlowResult, ToggleCollapseResult};
 
 enum AppEvent {
+    #[cfg(windows)]
+    ExternalLaunch {
+        request: Result<launch::Request, String>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    },
     Editor(PaneId, EditorEvent),
     Confirm(ConfirmChoice),
     PickerSelect {

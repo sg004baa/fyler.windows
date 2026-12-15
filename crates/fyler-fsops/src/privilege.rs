@@ -84,7 +84,7 @@ fn decide_elevation(
 }
 
 #[cfg(windows)]
-fn is_elevated() -> anyhow::Result<bool> {
+pub fn is_elevated() -> anyhow::Result<bool> {
     use anyhow::Context;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{

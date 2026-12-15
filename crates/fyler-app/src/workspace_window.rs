@@ -243,6 +243,7 @@ impl WorkspaceWindow {
                     cx,
                 );
             }
+            GuiEvent::ActivateWindow(_) => window.activate_window(),
             GuiEvent::PreviewSource { request, path, .. } => {
                 self.preview_source(request, path, window, cx)
             }

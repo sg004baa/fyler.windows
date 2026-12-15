@@ -304,6 +304,7 @@ impl Desktop {
                 return main.receive(event, window, cx);
             }
             GuiEvent::Editor { pane_id, .. }
+            | GuiEvent::ActivateWindow(pane_id)
             | GuiEvent::Workspaces { pane_id, .. }
             | GuiEvent::TabDetails { pane_id, .. }
             | GuiEvent::PreviewSource { pane_id, .. }

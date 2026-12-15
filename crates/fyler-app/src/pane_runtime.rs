@@ -1,5 +1,7 @@
 //! 複数paneのセッション所有とイベント配線。
 
+#[cfg(any(windows, test))]
+mod external;
 mod workspaces;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -767,6 +769,24 @@ fn capture_session(
 }
 
 pub(super) fn run() -> anyhow::Result<()> {
+    // 一回性イベントを落とさないためunboundedのまま保ち、滞留は計測する。
+    let app_event_gauge = Arc::new(QueueGauge::new());
+    let (app_event_inner_tx, app_event_rx) = mpsc::channel();
+    let app_event_tx = CountingSender::new(app_event_inner_tx, Arc::clone(&app_event_gauge));
+
+    // Election precedes Neovim, watcher and session initialization. Internal
+    // worker commands were handled by main before reaching this point.
+    // A user-confirmed elevated editor never serves ordinary launch clients.
+    #[cfg(windows)]
+    let _broker = if fyler_fsops::privilege::is_elevated()? {
+        None
+    } else {
+        match crate::launch_broker::start(app_event_tx.clone())? {
+            crate::launch_broker::Instance::Forwarded => return Ok(()),
+            crate::launch_broker::Instance::Owner(runtime) => Some(runtime),
+        }
+    };
+
     let launch = super::launch::Request::resolve(std::env::args_os().skip(1), MAX_PANES)?;
     let explicit = !launch.locations.is_empty();
     let fallback_root = normalize_root(&default_root()?)?;
@@ -835,10 +855,6 @@ pub(super) fn run() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
 
-    // 一回性イベントを落とさないためunboundedのまま保ち、滞留は計測する。
-    let app_event_gauge = Arc::new(QueueGauge::new());
-    let (app_event_inner_tx, app_event_rx) = mpsc::channel();
-    let app_event_tx = CountingSender::new(app_event_inner_tx, Arc::clone(&app_event_gauge));
     let retry_event_tx = app_event_tx.clone();
     thread::Builder::new()
         .name("fyler-offline-retry".to_owned())
@@ -1188,6 +1204,8 @@ pub(super) fn run() -> anyhow::Result<()> {
             let mut next_pane_id = next_pane_id;
             let mut closed_tabs=VecDeque::new();
             let mut pending_events = VecDeque::new();
+            #[cfg(windows)]
+            let mut deferred_launches=VecDeque::new();
             let mut git = GitRefresher::new(event_tx.clone());
             let mut catalogs = CatalogService::new(event_tx.clone());
             for (pane_id, pane) in &panes {
@@ -1369,6 +1387,10 @@ pub(super) fn run() -> anyhow::Result<()> {
                 if !preflight.pending && !import.is_awaiting() && !import.is_running() {
                     cut_clipboard = None;
                 }
+                #[cfg(windows)]
+                if !removal_busy && let Some(request)=deferred_launches.pop_front(){
+                    pending_events.push_back(request);
+                }
                 let event = match pending_events.pop_front() {
                     Some(event) => event,
                     None => match app_event_rx.recv() {
@@ -1380,6 +1402,19 @@ pub(super) fn run() -> anyhow::Result<()> {
                     },
                 };
                 match event {
+                    #[cfg(windows)]
+                    AppEvent::ExternalLaunch{request,permit}=>{
+                        if removal_busy {
+                            deferred_launches.push_back(AppEvent::ExternalLaunch{request,permit});
+                            continue;
+                        }
+                        let result=match request{
+                            Ok(request)=>external::open(request,&runtime,&nvim_exe,&bindings,scan_options,config_sort,&shared_ids,&event_tx,&gui_event_tx,&mut panes,&mut layout,&mut active,&mut last_active,&mut next_pane_id,&mut git,&mut catalogs),
+                            Err(error)=>send_gui_message(&gui_event_tx,active,MessageKind::Warn,error),
+                        };
+                        drop(permit);
+                        if result.is_err(){return;}
+                    }
                     AppEvent::StartupRecoveryReady(result) => match result {
                         Ok(records) => startup_recovery = Some(records),
                         Err(error) => {

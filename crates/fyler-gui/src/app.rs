@@ -238,6 +238,7 @@ struct AppOptions {
 #[derive(Clone)]
 pub enum GuiEvent {
     MoveGroup(Vec<PaneId>),
+    ActivateWindow(PaneId),
     TabDetails {
         pane_id: PaneId,
         tab: fyler_core::pane::TabDetails,
@@ -1010,7 +1011,8 @@ impl FylerApp {
                         pane.incomplete_dirs = dirs;
                     }
                 }
-                GuiEvent::MoveGroup(_)
+                GuiEvent::ActivateWindow(_)
+                | GuiEvent::MoveGroup(_)
                 | GuiEvent::TabDetails { .. }
                 | GuiEvent::Workspaces { .. } => {}
                 GuiEvent::PreviewSource { .. } => {}
