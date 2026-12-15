@@ -14,11 +14,7 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
-use fyler_core::{
-    EditorEvent, StartupWindow, WindowGeometry,
-    editor::{EditorMessage, MessageKind},
-    window::NativeFileDrop,
-};
+use fyler_core::{EditorEvent, StartupWindow, WindowGeometry, window::NativeFileDrop};
 use fyler_gui::app::{GuiAction, GuiEvent, GuiOptions};
 use gpui::{
     App, Application, Bounds, Context, KeyDownEvent, Point, Render, Window, WindowBounds,
@@ -51,7 +47,6 @@ pub struct WorkspaceWindow {
     close_after_discard: bool,
     close_after_save_pending: bool,
     recycle_query: u64,
-    recycle_loading: bool,
 }
 
 impl WorkspaceWindow {
@@ -61,6 +56,9 @@ impl WorkspaceWindow {
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.workspace.ime.interrupt();
+            } else if let Some(state) = this.dialogs.recycle_view() {
+                // Reconcile after focus loss even if Shell dropped a notice.
+                state.refresh.invalidate(std::time::Instant::now(), false);
             } else if this.paired
                 && !this.has_modal()
                 && let Some(pane_id) = this.workspace.active()
@@ -113,28 +111,30 @@ impl WorkspaceWindow {
             .detach();
     }
 
-    fn load_recycle_bin(
-        &mut self,
-        drive: Option<char>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.recycle_loading = true;
-        let query = self.recycle_query;
+    fn refresh_recycle_bin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.dialogs.recycle_view() else {
+            return;
+        };
+        let (invalidated, begin) = state.live_read(std::time::Instant::now());
+        if invalidated || begin {
+            cx.notify();
+        }
+        if !begin {
+            return;
+        }
+        let (drive, query, cancel) = (state.drive, state.query, state.cancelled.clone());
         let view = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
                 let result = cx
                     .background_executor()
-                    .spawn(async move { crate::shell_host::list_recycle_bin(drive) })
+                    .spawn(async move { crate::shell_host::list_recycle_bin(drive, &cancel) })
                     .await;
                 let _ = cx.update(|_, cx| {
                     view.update(cx, |this, cx| {
-                        this.recycle_loading = false;
-                        if this.dialogs.recycle_bin() == Some((drive, query)) {
-                            this.dialogs.load_recycle_bin_result(query, result);
-                            cx.notify();
-                        }
+                        // Never publish a completion into a closed/reopened view.
+                        this.dialogs.load_recycle_bin_result(query, result);
+                        cx.notify();
                     })
                 });
             })
@@ -344,25 +344,48 @@ impl WorkspaceWindow {
                     cx.notify();
                     return;
                 }
-                if self.recycle_loading {
-                    if let Some(pane_id) = self.workspace.active() {
-                        self.workspace.event(
-                            GuiEvent::Editor {
-                                pane_id,
-                                event: EditorEvent::Message(EditorMessage {
-                                    kind: MessageKind::Warn,
-                                    text: "Recycle Bin is still loading. Wait for the current query to finish.".into(),
-                                }),
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                } else {
-                    self.recycle_query += 1;
-                    self.dialogs.show_recycle_bin(drive, self.recycle_query);
-                    self.load_recycle_bin(drive, window, cx);
+                self.recycle_query = self.recycle_query.wrapping_add(1);
+                let query = self.recycle_query;
+                self.dialogs.show_recycle_bin(drive, query);
+                if let Some(state) = self.dialogs.recycle_view() {
+                    state.watch =
+                        window
+                            .window_handle()
+                            .ok()
+                            .and_then(|handle| match handle.as_raw() {
+                                RawWindowHandle::Win32(raw) => {
+                                    fyler_fsops::recycle::watch::Watch::attach(
+                                        raw.hwnd.get().cast_unsigned(),
+                                    )
+                                    .ok()
+                                }
+                                _ => None,
+                            });
+                    state.manual_refresh(std::time::Instant::now());
                 }
+                self.refresh_recycle_bin(window, cx);
+                let view = cx.entity().downgrade();
+                window
+                    .spawn(cx, async move |cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(250))
+                                .await;
+                            let alive = cx.update(|window, cx| {
+                                view.update(cx, |this, cx| {
+                                    if this.dialogs.recycle_bin() != Some((drive, query)) {
+                                        return false;
+                                    }
+                                    this.refresh_recycle_bin(window, cx);
+                                    true
+                                })
+                            });
+                            if !matches!(alive, Ok(Ok(true))) {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
                 cx.notify();
             }
             GuiEvent::NativeDropFinished { id, success } => {
@@ -579,13 +602,10 @@ impl Render for WorkspaceWindow {
                         }
                         recycle_bin::Key::Close => this.dialogs.close_recycle_bin(),
                         recycle_bin::Key::Refresh => {
-                            if !this.recycle_loading
-                                && let Some((drive, _)) = this.dialogs.recycle_bin()
-                            {
-                                this.recycle_query += 1;
-                                this.dialogs.refresh_recycle_bin(this.recycle_query);
-                                this.load_recycle_bin(drive, window, cx);
+                            if let Some(state) = this.dialogs.recycle_view() {
+                                state.manual_refresh(std::time::Instant::now());
                             }
+                            this.refresh_recycle_bin(window, cx);
                         }
                     }
                     cx.notify();
@@ -753,7 +773,6 @@ pub(super) fn run(
                     close_after_discard: false,
                     close_after_save_pending: false,
                     recycle_query: 0,
-                    recycle_loading: false,
                 }
             });
             let close = view.downgrade();

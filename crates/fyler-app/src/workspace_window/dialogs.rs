@@ -239,16 +239,13 @@ impl Dialogs {
         }
     }
 
-    pub fn refresh_recycle_bin(&mut self, query: u64) -> Option<Option<char>> {
-        match self.dialog.as_mut() {
-            Some(Dialog::RecycleBin(view)) => {
-                view.query = query;
-                view.state = super::recycle_bin::State::Loading;
-                Some(view.drive)
-            }
+    pub fn recycle_view(&mut self) -> Option<&mut super::recycle_bin::View> {
+        match &mut self.dialog {
+            Some(Dialog::RecycleBin(view)) => Some(view),
             _ => None,
         }
     }
+
     pub fn recycle_bin_key(&mut self, stroke: &Keystroke) -> Option<super::recycle_bin::Key> {
         match self.dialog.as_mut() {
             Some(Dialog::RecycleBin(view)) => Some(view.key(stroke)),

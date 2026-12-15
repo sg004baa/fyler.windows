@@ -76,15 +76,17 @@ pub(super) fn list_menu(paths: &[PathBuf], background: bool) -> anyhow::Result<M
 #[cfg(all(windows, target_env = "msvc"))]
 pub(super) fn list_recycle_bin(
     drive: Option<char>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<Vec<fyler_fsops::recycle::RecycleEntry>> {
     let args = [OsString::from("list-recycle-bin")]
         .into_iter()
         .chain(drive.map(|drive| OsString::from(drive.to_string())));
-    let bytes = query_shell(
+    let bytes = query_cancellable(
         args,
         "recycle-bin",
         16 * 1024 * 1024,
         Duration::from_secs(30),
+        Some(cancel),
     )?;
     Ok(serde_json::from_slice(&bytes)?)
 }

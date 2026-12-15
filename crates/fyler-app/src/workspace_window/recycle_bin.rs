@@ -1,12 +1,12 @@
-use crate::recycle_listing::{self, Sort};
+use crate::recycle_listing::{self, Refresh, Sort};
 use crate::save_host::recycle::{Action, Plan};
 use fyler_fsops::recycle::RecycleEntry;
 use gpui::{div, prelude::*, px, rgb};
-use std::collections::BTreeSet;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::{collections::BTreeSet, time::Instant};
 
 const MAX_VISIBLE_ROWS: usize = 24;
 
@@ -32,6 +32,9 @@ pub enum Key {
 pub struct View {
     pub drive: Option<char>,
     pub query: u64,
+    pub refresh: Refresh,
+    pub cancelled: Arc<AtomicBool>,
+    pub watch: Option<fyler_fsops::recycle::watch::Watch>,
     pub state: State,
     pub filter: String,
     pub selected: usize,
@@ -49,6 +52,9 @@ impl View {
         Self {
             drive,
             query,
+            refresh: Refresh::default(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            watch: None,
             state: State::Loading,
             filter: String::new(),
             selected: 0,
@@ -62,17 +68,71 @@ impl View {
         }
     }
 
+    fn read_notice(&mut self, now: Instant) -> bool {
+        if self.watch.as_ref().is_some_and(|watch| watch.take_change()) {
+            self.refresh.invalidate(now, false);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn live_read(&mut self, now: Instant) -> (bool, bool) {
+        let invalidated = self.read_notice(now);
+        (
+            invalidated,
+            self.refresh.begin(
+                now,
+                self.confirmation.is_some()
+                    || matches!(self.state, State::Running { .. } | State::Report(_))
+                    || self.editing,
+            ),
+        )
+    }
+
+    pub fn manual_refresh(&mut self, now: Instant) {
+        if matches!(self.state, State::Report(_)) {
+            self.state = State::Loading;
+        }
+        self.refresh.invalidate(now, true);
+    }
+
     pub fn load_result(&mut self, result: anyhow::Result<Vec<RecycleEntry>>) {
+        self.read_notice(Instant::now());
+        if !self.refresh.finish() {
+            return;
+        }
+        let old = if let State::Ready(rows) = &self.state {
+            Some(rows)
+        } else {
+            None
+        };
+        let matching = result.as_ref().ok().and_then(|new| {
+            old.map(|previous| {
+                recycle_listing::remap(
+                    previous,
+                    new,
+                    self.matches.get(self.selected).copied(),
+                    &self.marked,
+                )
+            })
+        });
         self.marked.clear();
-        self.confirmation = None;
         self.state = match result {
             Ok(entries) => State::Ready(entries),
             Err(error) => State::Failed(format!("Could not read Recycle Bin contents: {error:#}")),
         };
         self.recompute_matches();
+        if let Some((current, marked)) = matching {
+            self.marked = marked;
+            self.selected = current
+                .and_then(|row| self.matches.iter().position(|&i| i == row))
+                .unwrap_or(usize::MAX);
+        }
     }
 
     pub fn key(&mut self, stroke: &gpui::Keystroke) -> Key {
+        self.read_notice(Instant::now());
         let key = stroke.key.as_str();
         let ctrl = stroke.modifiers.control && stroke.modifiers.number_of_modifiers() == 1;
         if let State::Running { cancel, .. } = &self.state {
@@ -124,6 +184,12 @@ impl View {
             }
             return Key::Consume;
         }
+        // Once invalidated, a newly requested operation cannot start from
+        // an old listing. An already frozen confirmation is intentionally
+        // handled above and is revalidated by the Host, never enlarged.
+        if self.refresh.stale() && key != "r" {
+            return Key::Consume;
+        }
         if let State::Ready(entries) = &self.state {
             let current = self.matches.get(self.selected).copied();
             if key == "space" && !stroke.modifiers.modified() {
@@ -153,6 +219,9 @@ impl View {
                 } else {
                     self.marked.iter().copied().collect()
                 };
+                if action != Action::Empty && selected.is_empty() {
+                    return Key::Consume;
+                }
                 match Plan::freeze(action, entries, &selected) {
                     Ok(plan) => self.confirmation = Some(plan),
                     Err(e) => self.state = State::Failed(e.to_string()),
@@ -202,6 +271,10 @@ impl View {
     fn move_selection(&mut self, delta: isize) {
         if self.matches.is_empty() {
             self.selected = 0;
+            return;
+        }
+        if self.selected >= self.matches.len() {
+            self.selected = if delta < 0 { self.matches.len() - 1 } else { 0 };
             return;
         }
         self.selected = self
@@ -266,6 +339,11 @@ impl View {
                 .children(plan.review().map(|s| div().child(s)))
                 .into_any_element();
         }
+        if self.refresh.stale() && !matches!(self.state, State::Running { .. } | State::Report(_)) {
+            return panel
+                .child("Checking current Recycle Bin contents…")
+                .into_any_element();
+        }
         match &self.state {
             State::Running {
                 cancel,
@@ -291,6 +369,9 @@ impl View {
                 panel = panel.child(div().text_color(rgb(0xff8585)).child(error.clone()))
             }
             State::Ready(entries) => {
+                if self.watch.is_none() {
+                    panel = panel.child("Live notifications unavailable · r reloads the listing");
+                }
                 panel = panel.child(div().text_sm().child(format!(
                     "o sort: {:?}{} · s reverse · name: path: kind: deleted: size:",
                     self.sort,
@@ -312,6 +393,7 @@ impl View {
                 } else {
                     let start = self
                         .selected
+                        .min(self.matches.len() - 1)
                         .saturating_sub(MAX_VISIBLE_ROWS / 2)
                         .min(self.matches.len().saturating_sub(MAX_VISIBLE_ROWS));
                     let end = (start + MAX_VISIBLE_ROWS).min(self.matches.len());
@@ -381,4 +463,37 @@ impl View {
         }
         panel.into_any_element()
     }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_external_notice_does_not_enlarge_a_frozen_empty_dialog() {
+    let now = Instant::now();
+    let mut view = View::new(None, 1);
+    let row = |n: u16| -> RecycleEntry {
+        serde_json::from_value(serde_json::json!({
+        "name":format!("{n}.txt"),"original_parent":"C:\\fixture","size_bytes":n,"identity":[n],"kind":null,"deleted_at":null
+    })).unwrap()
+    };
+    view.manual_refresh(now);
+    assert!(view.live_read(now).1);
+    view.load_result(Ok(vec![row(1), row(2)]));
+    let empty = gpui::Keystroke::parse("ctrl-e").unwrap();
+    let approve = gpui::Keystroke::parse("ctrl-y").unwrap();
+    view.key(&empty);
+    assert!(view.confirmation.is_some());
+    view.refresh
+        .invalidate(now + std::time::Duration::from_secs(1), false);
+    assert!(!view.live_read(now + std::time::Duration::from_secs(2)).1);
+    let Key::Execute(plan, _) = view.key(&approve) else {
+        panic!("Frozen plan was lost");
+    };
+    assert_eq!(plan.review().count(), 2);
+    assert!(!view.live_read(now + std::time::Duration::from_secs(3)).1);
 }

@@ -8,6 +8,8 @@ use trash::TrashItem;
 
 #[cfg(windows)]
 pub mod purge;
+#[cfg(windows)]
+pub mod watch;
 
 /// One physical item in the Windows Recycle Bin.
 #[derive(Clone, Debug, Deserialize, Serialize)]

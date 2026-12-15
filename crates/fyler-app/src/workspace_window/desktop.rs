@@ -77,7 +77,6 @@ impl Desktop {
                     close_after_discard: false,
                     close_after_save_pending: false,
                     recycle_query: 0,
-                    recycle_loading: false,
                 }
             });
             let close = view.downgrade();

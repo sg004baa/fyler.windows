@@ -149,7 +149,7 @@ try {
     foreach ($filter in 'launch::','launch_broker::','config::','shell_icons::','session::','explorer_registration::',
         'dirty_checkpoint::','window_layout::','undo_journal::',
         'save_host::tests::full_journal_prevents_new_changes','save_host::tests::interrupted_move_evidence',
-        'picker::','save_flow::filter','save_flow::tests::filter','save_host::recycle','recycle_listing::','workspace_window::dialogs::','preview::') {
+        'picker::','save_flow::filter','save_flow::tests::filter','save_host::recycle','recycle_listing::','workspace_window::dialogs::','workspace_window::recycle_bin::','preview::') {
         Test-Cargo -Suite @('-p','fyler-app','--bin','fyler',$filter)
     }
     foreach ($filter in 'compress::','extract::','shell_icon::','gitstatus::','terminal::','preview::') {
