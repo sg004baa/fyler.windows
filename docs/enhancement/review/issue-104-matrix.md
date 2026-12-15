@@ -63,6 +63,11 @@
 # まず 100 件で 1 回。画面を開いたまま待ち、指示が出たら通常終了する。
 pwsh -NoProfile -File ./scripts/measure-104-windows.ps1 -DisposableVm
 
+# 今の実装で比較できる 2 窓。指示に従って Ctrl+T → :FylerMoveWindow。
+pwsh -NoProfile -File ./scripts/measure-104-windows.ps1 -DisposableVm -WindowCount 2 -Seconds 60
+# 最小化の条件。計測中に状態が変わると未完了として記録する。
+pwsh -NoProfile -File ./scripts/measure-104-windows.ps1 -DisposableVm -WindowCount 2 -WindowState Minimized
+
 # 十分な容量のある専用 VM でのみ。10 万件生成は計測外。初回 + 温起動 20 回。
 pwsh -NoProfile -File ./scripts/measure-104-windows.ps1 -DisposableVm -Count 100000 -Runs 21 -Seconds 60
 
@@ -71,7 +76,8 @@ $dir = Read-Host 'Evidence directory'
 ./scripts/measure-104-windows.ps1 -Analyze (Join-Path $dir trials.csv) | Format-Table -AutoSize
 ```
 
+- `windows.csv` に対象 PID の製品 HWND 数、表示・最小化の区別を同じ間隔で記録する。指定と一致しなければ計測を受け入れない。「表示」は非最小化で OS 表示フラグが立っていることで、遮蔽や実際の present を保証しない。窓の準備操作は計測区間の前に行う。
 - 生成ディレクトリで通常の `fyler.exe` を開き、親・子の CPU 時間、Working Set、Private Bytes、ハンドル数を約 1 秒ごとに `resources.csv` に記録する。短命の子を見逃すことがあり、ピークは観測値。失敗した試行をゼロで記録しない。プロセスの強制終了や試験データの自動削除はしない。
 - `ObservedHwndMs` はプロセス起動要求から最初にウィンドウハンドルを検知するまでの時間。操作可能・描画・present までの時間ではない。初回は OS キャッシュ不明。再起動を挟む冷起動や 60 秒アイドルを挟む 30 サイクルは別途記録する。
 - 操作と画面の同期記録から別途求めた `InputPresentMs` と `FirstInteractiveMs` は、対応する試行の CSV のコピーにだけ追記する。値は非負のミリ秒、小数点はピリオド。欠測は空欄にして理由を残す。条件・ハッシュ・件数ごとに原値、観測数、欠測数、中央値、nearest-rank p95、最大を確認する。
-- Q02 の停止遅延と Q03 の破損・制限容量下での保全は別途確認する。Q05 の GPU、5 窓条件、100 万 / 500 万件の永続索引、実機の入力から表示までの値を、このスクリプトでは取得しない。現在は 2 窓上限のため 5 窓試験は未達。集計の自己試験は `-SelfTest` のみ。
+- Q02 の停止遅延と Q03 の破損・制限容量下での保全は別途確認する。Q05 の GPU、5 窓条件、100 万 / 500 万件の永続索引、実機の入力から表示までの値を、このスクリプトでは取得しない。現在は 2 窓まで。5 窓を測るには、窓ごとのタブ集合・サブウィンドウの作成／終了・フォーカス・DPI・IME・OLE・承認画面の継続と、保存済み配置の互換性が必要。上限値だけを上げない。変更前後を Windows の 1、2、5 窓で比較し、子 Neovim、監視、索引、プレビューを含めた資源予算を実測後に決める。別プロセスを複数起動して共同アプリの証拠にしない。非表示専用モードはこの手順では測れない。集計の自己試験は `-SelfTest` のみ。

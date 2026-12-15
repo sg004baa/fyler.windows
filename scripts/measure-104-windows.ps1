@@ -4,6 +4,8 @@ param(
     [Parameter(ParameterSetName='Capture')][switch] $DisposableVm,
     [Parameter(ParameterSetName='Capture')][ValidateSet(100,100000)][int] $Count = 100,
     [Parameter(ParameterSetName='Capture')][ValidateRange(1,31)][int] $Runs = 1,
+    [Parameter(ParameterSetName='Capture')][ValidateSet(1,2)][int] $WindowCount = 1,
+    [Parameter(ParameterSetName='Capture')][ValidateSet('Shown','Minimized')][string] $WindowState = 'Shown',
     [Parameter(ParameterSetName='Capture')][ValidateRange(5,600)][int] $Seconds = 60,
     [Parameter(ParameterSetName='Analyze',Mandatory)][string] $Analyze,
     [Parameter(ParameterSetName='SelfTest',Mandatory)][switch] $SelfTest
@@ -32,6 +34,11 @@ function Measure-Trials([object[]] $Rows, [string] $Key) {
         maximum = if ($n) { $values[$n-1] }
     }
 }
+function Test-WindowCondition([object] $Sample, [int] $Count, [string] $State) {
+    if ($Sample.Total -ne $Count) { return $false }
+    if ($State -eq 'Minimized') { return $Sample.Minimized -eq $Count }
+    return $Sample.Shown -eq $Count
+}
 if ($SelfTest) {
     $samples = @(20..1 | ForEach-Object { [pscustomobject]@{Status='complete';value=$_} })
     $samples += [pscustomobject]@{Status='incomplete';value='1234'}
@@ -40,13 +47,23 @@ if ($SelfTest) {
     if ($r.observed -ne 20 -or $r.missing -ne 2 -or $r.median -ne 10.5 -or $r.p95 -ne 19 -or $r.maximum -ne 20) { throw 'Distribution error' }
     if ($null -ne (Measure-Trials @($samples[-1]) value).p95) { throw 'Missing observation was counted' }
     if ((Measure-Trials @($samples[0]) value).median -ne 20) { throw 'Single observation error' }
+    $two = [pscustomobject]@{Total=2;Shown=2;Minimized=0}
+    $mixed = [pscustomobject]@{Total=2;Shown=1;Minimized=1}
+    if (-not (Test-WindowCondition $two 2 Shown) -or (Test-WindowCondition $two 1 Shown) -or
+        (Test-WindowCondition $mixed 2 Shown) -or (Test-WindowCondition $mixed 2 Minimized)) {
+        throw 'Invalid window condition accepted'
+    }
+    $min = [pscustomobject]@{Total=2;Shown=0;Minimized=2}
+    if (-not (Test-WindowCondition $min 2 Minimized)) { throw 'Minimized pair was not accepted' }
     'Summary checks passed; no Windows performance measurement.'
     return
 }
 if ($Analyze) {
     $rows = @(Import-Csv -LiteralPath $Analyze)
     if (-not $rows.Count) { throw 'Missing trial records' }
-    foreach ($group in ($rows | Group-Object Condition,BuildSha256,Count)) {
+    $fields = @('Condition','BuildSha256','Count')
+    if ($rows[0].PSObject.Properties['ExpectedWindowCount']) { $fields += @('ExpectedWindowCount','WindowState') }
+    foreach ($group in ($rows | Group-Object -Property $fields)) {
         foreach ($metric in 'ObservedHwndMs','InputPresentMs','FirstInteractiveMs','SampledPeakPrivateBytes','SampledPeakHandles') {
             $value = Measure-Trials $group.Group $metric
             $value | Select-Object @{n='group';e={$group.Name}},*
@@ -64,6 +81,55 @@ if (Get-Process -Name fyler -ErrorAction SilentlyContinue) { throw 'An instance 
 foreach ($root in $env:APPDATA,$env:LOCALAPPDATA) {
     if (Test-Path -LiteralPath (Join-Path $root fyler)) { throw 'Not a clean account' }
 }
+# Query-only; do not create, focus, minimize, close or message any HWND.
+# Match this PID's unowned product windows, not IME/other owned popups.
+if (-not ('FylerTrialWindows' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class FylerTrialWindows {
+    public struct Snapshot {
+        public int Total, Shown, Minimized;
+    }
+    private delegate bool Visit(IntPtr hwnd, IntPtr arg);
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(Visit callback, IntPtr arg);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextW(IntPtr hwnd, StringBuilder buffer, int count);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsIconic(IntPtr hwnd);
+    public static Snapshot Read(uint pid) {
+        Snapshot result = new Snapshot();
+        if (!EnumWindows((hwnd, arg) => {
+            uint ownerPid;
+            GetWindowThreadProcessId(hwnd, out ownerPid);
+            // GW_OWNER=4. The scanning process must not inspect other PIDs' titles.
+            if (ownerPid != pid || GetWindow(hwnd, 4) != IntPtr.Zero) return true;
+            var title = new StringBuilder(128);
+            if (GetWindowTextW(hwnd, title, title.Capacity) <= 0) return true;
+            string label = title.ToString();
+            if (label != "fyler" && label != "fyler · Workspace 2") return true;
+            result.Total++;
+            if (IsIconic(hwnd)) result.Minimized++;
+            else if (IsWindowVisible(hwnd)) result.Shown++;
+            return true;
+        }, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        return result;
+    }
+}
+'@
+}
 $repo = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $repo 'target\x86_64-pc-windows-msvc\release\fyler.exe'
 $binary = (Get-FileHash -LiteralPath $exe).Hash
@@ -75,13 +141,14 @@ if ($LASTEXITCODE -or $diff) { throw 'Use a clean checkout and match the executa
 $dir = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP "fyler-104-perf-$([guid]::NewGuid())")).FullName
 $tree = (New-Item -ItemType Directory -Path (Join-Path $dir '日本語 folder')).FullName
 $raw = Join-Path $dir 'resources.csv'
+$windowLog = Join-Path $dir 'windows.csv'
 $trials = Join-Path $dir 'trials.csv'
 Write-Host "Evidence directory: $dir"
 @{
     GitHead=$commit; Lock=(Get-FileHash -LiteralPath (Join-Path $repo 'Cargo.lock')).Hash
     BuildSha256=$binary; NvimSha256=(Get-FileHash -LiteralPath $nvim).Hash
     Windows=[Environment]::OSVersion.Version.ToString(); CPU=$env:PROCESSOR_IDENTIFIER
-    Count=$Count; Runs=$Runs; Seconds=$Seconds; Pattern='資料-{0:D6}.txt'; FileBytes=0
+    Count=$Count; Runs=$Runs; Seconds=$Seconds; ExpectedWindowCount=$WindowCount; WindowState=$WindowState; Pattern='資料-{0:D6}.txt'; FileBytes=0
     Limits='ObservedHwndMs is polling time only. First run has unknown OS cache. No frame, input or GPU timing inferred.'
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dir manifest.json)
 for ($i=0; $i -lt $Count; $i++) {
@@ -139,24 +206,49 @@ try {
         $peak = $null
         $handles = $null
         $status = 'incomplete'
+        $windowReady = $null
+        $observed = $null
         if ($null -ne $hwnd) {
+            if ($WindowCount -eq 2) { Write-Host 'In fyler: Ctrl+T, then :FylerMoveWindow. Keep both windows open.' }
+            if ($WindowState -eq 'Minimized') { Write-Host 'Minimize each fyler window normally and wait for the sampler.' }
+            $setupUntil = $clock.Elapsed.TotalSeconds + 90
+            while (-not $app.HasExited -and $clock.Elapsed.TotalSeconds -lt $setupUntil) {
+                $observed = [FylerTrialWindows]::Read([uint32]$app.Id)
+                if (Test-WindowCondition $observed $WindowCount $WindowState) {
+                    $windowReady = $clock.ElapsedMilliseconds
+                    break
+                }
+                Start-Sleep -Milliseconds 200
+            }
+        }
+        if ($null -ne $windowReady) {
+            Write-Host "Sampling $WindowCount $WindowState window(s). Keep the window state unchanged for $Seconds seconds."
+            $blocked = $false
             $until = $clock.Elapsed.TotalSeconds + $Seconds
             while (-not $app.HasExited -and $clock.Elapsed.TotalSeconds -lt $until) {
+                $observed = [FylerTrialWindows]::Read([uint32]$app.Id)
+                [pscustomobject]@{
+                    trial=$run;elapsedMs=$clock.ElapsedMilliseconds;pid=$app.Id
+                    total=$observed.Total;shown=$observed.Shown;minimized=$observed.Minimized
+                } | Export-Csv -LiteralPath $windowLog -Append -NoTypeInformation
+                if (-not (Test-WindowCondition $observed $WindowCount $WindowState)) { $blocked = $true; break }
                 $sample = @(Get-Sample $app $run $clock.ElapsedMilliseconds)
-                if (-not $sample.Count) { break }
+                if (-not $sample.Count) { $blocked = $true; break }
                 $sample | Export-Csv -LiteralPath $raw -Append -NoTypeInformation
                 $peak = [math]::Max([long]$peak,[long]($sample | Measure-Object privateBytes -Sum).Sum)
                 $handles = [math]::Max([long]$handles,[long]($sample | Measure-Object handles -Sum).Sum)
                 Start-Sleep -Seconds 1
             }
-            if (-not $app.HasExited -and $null -ne $peak -and $clock.Elapsed.TotalSeconds -ge $until) {
-                Write-Host "Close trial $run normally within 90 seconds. Do not force quit."
+            if (-not $blocked -and -not $app.HasExited -and $null -ne $peak -and $clock.Elapsed.TotalSeconds -ge $until) {
+                Write-Host "Restore minimized windows if needed and close trial $run normally within 90 seconds. Closing one window may rejoin its tabs; close the remaining window after that. Do not force quit."
                 if ($app.WaitForExit(90000) -and $app.ExitCode -eq 0) { $status='complete' }
             }
         }
         [pscustomobject]@{
             Trial=$run; Condition=if ($run -eq 1) {'first-unknown-cache'} else {'warm'}
-            BuildSha256=$binary; Count=$Count; Status=$status; ObservedHwndMs=$hwnd
+            BuildSha256=$binary; Count=$Count; ExpectedWindowCount=$WindowCount; WindowState=$WindowState
+            ObservedWindowCount=if ($null -ne $observed) { $observed.Total }
+            WindowReadyMs=$windowReady; Status=$status; ObservedHwndMs=$hwnd
             InputPresentMs=$null; FirstInteractiveMs=$null; SampledPeakPrivateBytes=$peak; SampledPeakHandles=$handles
         } | Export-Csv -LiteralPath $trials -Append -NoTypeInformation
         if ($status -ne 'complete') { throw 'Incomplete trial. Leave the evidence intact; close any remaining test windows normally.' }
@@ -166,4 +258,4 @@ try {
         [Environment]::SetEnvironmentVariable($key,$previous[$key],'Process')
     }
 }
-Write-Host "Raw samples: $raw; trials: $trials. Use -Analyze with trials.csv."
+Write-Host "Raw samples: $raw; window samples: $windowLog; trials: $trials. Use -Analyze with trials.csv."
