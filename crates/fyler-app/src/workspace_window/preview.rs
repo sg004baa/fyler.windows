@@ -84,6 +84,61 @@ impl Content {
     }
 }
 
+/// Compact reuse of the same validated text and raster view for the bin.
+pub(super) struct Snapshot(Content);
+impl Snapshot {
+    pub fn from_doc(doc: Document) -> Option<Self> {
+        Content::from_doc(doc).map(Self)
+    }
+    pub fn draw(&self) -> AnyElement {
+        let image = |frame: &Arc<RenderImage>, width: u32, height: u32| {
+            let w = (width as f32).min(680.);
+            img(frame.clone())
+                .w(px(w))
+                .h(px(w * height as f32 / width as f32))
+                .into_any_element()
+        };
+        match &self.0 {
+            Content::Text { label, lines } => div()
+                .child(label.clone())
+                .children(
+                    lines
+                        .iter()
+                        .map(|line| div().font_family("Consolas").child(line.clone())),
+                )
+                .into_any_element(),
+            Content::Bitmap {
+                image: frame,
+                width,
+                height,
+            } => image(frame, *width, *height),
+            Content::Pdf { pages, strip } => div()
+                .child(format!("PDF page 1 of {pages}"))
+                .children(
+                    strip
+                        .iter()
+                        .take(1)
+                        .map(|page| image(&page.image, page.width, page.height)),
+                )
+                .into_any_element(),
+            Content::Unavailable => div().child("Preview unavailable").into_any_element(),
+        }
+    }
+    pub fn clear(self, window: &mut Window) {
+        match self.0 {
+            Content::Bitmap { image, .. } => {
+                let _ = window.drop_image(image);
+            }
+            Content::Pdf { strip, .. } => {
+                for page in strip {
+                    let _ = window.drop_image(page.image);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct View {
     pub side: bool,

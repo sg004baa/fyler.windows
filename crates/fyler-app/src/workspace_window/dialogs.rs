@@ -89,7 +89,7 @@ enum Dialog {
         query: String,
     },
     Validation(Vec<String>),
-    RecycleBin(super::recycle_bin::View),
+    RecycleBin(Box<super::recycle_bin::View>),
 }
 
 struct Line {
@@ -215,9 +215,9 @@ impl Dialogs {
         });
     }
     pub fn show_recycle_bin(&mut self, drive: Option<char>, query: u64) {
-        self.dialog = Some(Dialog::RecycleBin(super::recycle_bin::View::new(
+        self.dialog = Some(Dialog::RecycleBin(Box::new(super::recycle_bin::View::new(
             drive, query,
-        )));
+        ))));
     }
 
     pub fn recycle_bin(&self) -> Option<(Option<char>, u64)> {

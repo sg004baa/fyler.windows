@@ -72,3 +72,41 @@ fn exact_recycle_restore_preserves_duplicate_and_occupied_destination() {
             .any(|item| item.id == second.id)
     );
 }
+
+/// Uses only files generated under this fixture's unique temporary root.
+/// Invoke on a clean disposable Windows profile, never on the host desktop.
+#[test]
+fn read_only_preview_rebinds_exact_same_name_entries_without_restoring() -> anyhow::Result<()> {
+    use fyler_fsops::recycle::{list_recycle_bin, purge::preview_approved};
+    use std::os::windows::ffi::OsStrExt;
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("same.txt");
+    let fixture = RecycleFixture { temp };
+    std::fs::write(&path, b"first")?;
+    trash::delete(&path)?;
+    let first = fixture.find(&path, None);
+    std::fs::write(&path, b"second")?;
+    trash::delete(&path)?;
+    let second = fixture.find(&path, Some(&first));
+    let entries = list_recycle_bin(None)?;
+    let target = |entry: &TrashItem| {
+        entries
+            .iter()
+            .find(|row| {
+                row.original_parent == fixture.temp.path()
+                    && row.name == "same.txt"
+                    && entry.id.encode_wide().eq(row.shell_id().iter().copied())
+            })
+            .and_then(|row| row.target.as_ref())
+            .expect("exact generated target")
+    };
+    assert_eq!(preview_approved(target(&first), 0, 0)?.data, b"first");
+    assert_eq!(preview_approved(target(&second), 0, 0)?.data, b"second");
+    assert!(!path.exists());
+    assert_eq!(fixture.find(&path, Some(&first)).id, second.id);
+    trash::os_limited::restore_all([first.clone()])?;
+    assert!(preview_approved(target(&first), 0, 0).is_err());
+    assert_eq!(preview_approved(target(&second), 0, 0)?.data, b"second");
+    assert_eq!(std::fs::read(&path)?, b"first");
+    Ok(())
+}

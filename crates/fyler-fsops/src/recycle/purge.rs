@@ -37,6 +37,16 @@ pub fn purge_approved(target: &PurgeTarget) -> PurgeOutcome {
     }
 }
 
+/// Preview one exact extant Shell entry in the isolated decoder process.
+pub fn preview_approved(
+    target: &PurgeTarget,
+    page: u32,
+    rotation: u8,
+) -> anyhow::Result<crate::preview::Document> {
+    let _apartment = crate::openwith::ComApartment::initialize()?;
+    target.preview(page, rotation)
+}
+
 /// Unlike Undo's path-based lookup, restoration from the bin always binds
 /// the specific Shell row. Never fall back to another deletion of that name.
 pub fn restore_approved(target: &PurgeTarget) -> RestoreOutcome {

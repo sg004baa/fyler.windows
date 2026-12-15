@@ -152,6 +152,24 @@ impl PurgeTarget {
         Ok(Some(item))
     }
 
+    pub(super) fn preview(
+        &self,
+        page: u32,
+        rotation: u8,
+    ) -> anyhow::Result<crate::preview::Document> {
+        self.rebind()?
+            .context("Selected Recycle Bin entry is no longer present")?;
+        let doc = crate::preview::read_matching(
+            &self.physical_path,
+            page,
+            rotation,
+            Some(&self.identity),
+        )?;
+        self.rebind()?
+            .context("Selected Recycle Bin entry disappeared during preview")?;
+        Ok(doc)
+    }
+
     /// Validate the item passed to IFileOperation immediately before deletion.
     pub(super) fn verify_item(&self, item: &IShellItem) -> anyhow::Result<()> {
         anyhow::ensure!(

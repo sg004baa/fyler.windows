@@ -1,7 +1,9 @@
+use super::preview::Snapshot;
+use crate::preview::Freshness;
 use crate::recycle_listing::{self, Refresh, Sort};
 use crate::save_host::recycle::{Action, Plan};
-use fyler_fsops::recycle::RecycleEntry;
-use gpui::{div, prelude::*, px, rgb};
+use fyler_fsops::recycle::{RecycleEntry, purge::PurgeTarget};
+use gpui::{ScrollHandle, Window, div, prelude::*, px, rgb};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -27,6 +29,23 @@ pub enum Key {
     Refresh,
     Close,
     Execute(Plan, Arc<AtomicBool>),
+    Preview(String, Option<Box<PurgeTarget>>),
+    ClosePreview,
+}
+
+struct FilePreview {
+    serial: u64,
+    name: String,
+    cancelled: Arc<AtomicBool>,
+    content: Option<(Freshness, Snapshot)>,
+    failed: bool,
+    scroll: ScrollHandle,
+}
+
+impl Drop for FilePreview {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 pub struct View {
@@ -45,6 +64,8 @@ pub struct View {
     editing: bool,
     marked: BTreeSet<usize>,
     confirmation: Option<Plan>,
+    preview: Option<FilePreview>,
+    preview_serial: u64,
 }
 
 impl View {
@@ -65,6 +86,8 @@ impl View {
             editing: false,
             marked: BTreeSet::new(),
             confirmation: None,
+            preview: None,
+            preview_serial: 0,
         }
     }
 
@@ -131,10 +154,94 @@ impl View {
         }
     }
 
+    pub fn begin_preview(&mut self, name: String, available: bool) -> (u64, Arc<AtomicBool>) {
+        self.preview_serial = self.preview_serial.wrapping_add(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.preview = Some(FilePreview {
+            serial: self.preview_serial,
+            name,
+            cancelled: cancelled.clone(),
+            content: None,
+            failed: !available,
+            scroll: ScrollHandle::new(),
+        });
+        (self.preview_serial, cancelled)
+    }
+
+    pub fn preview_current(&self, serial: u64) -> bool {
+        !self.refresh.stale()
+            && self
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.serial == serial && !p.failed)
+    }
+
+    pub fn publish_preview(
+        &mut self,
+        proof: Freshness,
+        doc: Option<fyler_fsops::preview::Document>,
+        window: &mut Window,
+    ) -> bool {
+        self.read_notice(Instant::now());
+        if !self.preview_current(proof.serial) {
+            return false;
+        }
+        let data = doc
+            .filter(|_| proof.valid(Instant::now()))
+            .and_then(Snapshot::from_doc)
+            .filter(|_| proof.valid(Instant::now()));
+        let Some(p) = &mut self.preview else {
+            return false;
+        };
+        if let Some((_, old)) = p.content.take() {
+            old.clear(window);
+        }
+        p.failed = data.is_none();
+        p.content = data.map(|content| (proof, content));
+        !p.failed
+    }
+
+    pub fn close_preview(&mut self, window: &mut Window) {
+        if let Some(mut p) = self.preview.take()
+            && let Some((_, snapshot)) = p.content.take()
+        {
+            snapshot.clear(window);
+        }
+    }
+
+    pub fn update_preview(&mut self, window: &mut Window) -> bool {
+        if self.refresh.stale() && self.preview.is_some() {
+            self.close_preview(window);
+            true
+        } else if let Some(p) = &mut self.preview
+            && p.content
+                .as_ref()
+                .is_some_and(|(proof, _)| !proof.valid(Instant::now()))
+        {
+            if let Some((_, snapshot)) = p.content.take() {
+                snapshot.clear(window);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn key(&mut self, stroke: &gpui::Keystroke) -> Key {
         self.read_notice(Instant::now());
         let key = stroke.key.as_str();
         let ctrl = stroke.modifiers.control && stroke.modifiers.number_of_modifiers() == 1;
+        if let Some(preview) = &mut self.preview {
+            let mut offset = preview.scroll.offset();
+            match key {
+                "escape" | "q" | "p" => return Key::ClosePreview,
+                "j" | "down" => offset.y -= px(60.),
+                "k" | "up" => offset.y += px(60.),
+                _ => {}
+            }
+            preview.scroll.set_offset(offset);
+            return Key::Consume;
+        }
         if let State::Running { cancel, .. } = &self.state {
             if key == "escape" {
                 cancel.store(true, Ordering::Relaxed);
@@ -192,6 +299,12 @@ impl View {
         }
         if let State::Ready(entries) = &self.state {
             let current = self.matches.get(self.selected).copied();
+            if key == "p" && !stroke.modifiers.modified() {
+                if let Some(row) = current.and_then(|i| entries.get(i)) {
+                    return Key::Preview(row.name.clone(), row.target.clone().map(Box::new));
+                }
+                return Key::Consume;
+            }
             if key == "space" && !stroke.modifiers.modified() {
                 if let Some(i) = current
                     && !self.marked.insert(i)
@@ -332,6 +445,28 @@ impl View {
                         }
                     )),
             );
+        if let Some(view) = &self.preview
+            && !self.refresh.stale()
+        {
+            let content = match &view.content {
+                Some((proof, snapshot)) if proof.valid(Instant::now()) => snapshot.draw(),
+                _ if view.failed => div()
+                    .child("Preview unavailable · access, format, item changed or timed out")
+                    .into_any_element(),
+                _ => div().child("Checking file…").into_any_element(),
+            };
+            return panel
+                .child(div().child(format!("{} · preview · j/k scroll · Esc back", view.name)))
+                .child(
+                    div()
+                        .id("recycle-preview")
+                        .track_scroll(&view.scroll)
+                        .max_h(px(450.))
+                        .overflow_y_scroll()
+                        .child(content),
+                )
+                .into_any_element();
+        }
         if let Some(plan) = &self.confirmation {
             return panel
                 .child(div().text_color(rgb(0xffc273)).child(plan.confirmation()))
@@ -373,7 +508,7 @@ impl View {
                     panel = panel.child("Live notifications unavailable · r reloads the listing");
                 }
                 panel = panel.child(div().text_sm().child(format!(
-                    "o sort: {:?}{} · s reverse · name: path: kind: deleted: size:",
+                    "o sort: {:?}{} · s reverse · p preview · name: path: kind: deleted: size:",
                     self.sort,
                     if self.reverse { " (reversed)" } else { "" }
                 )));

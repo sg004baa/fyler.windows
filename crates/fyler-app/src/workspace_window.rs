@@ -56,6 +56,9 @@ impl WorkspaceWindow {
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.workspace.ime.interrupt();
+                if let Some(state) = this.dialogs.recycle_view() {
+                    state.close_preview(window);
+                }
             } else if let Some(state) = this.dialogs.recycle_view() {
                 // Reconcile after focus loss even if Shell dropped a notice.
                 state.refresh.invalidate(std::time::Instant::now(), false);
@@ -116,7 +119,7 @@ impl WorkspaceWindow {
             return;
         };
         let (invalidated, begin) = state.live_read(std::time::Instant::now());
-        if invalidated || begin {
+        if state.update_preview(window) || invalidated || begin {
             cx.notify();
         }
         if !begin {
@@ -137,6 +140,72 @@ impl WorkspaceWindow {
                         cx.notify();
                     })
                 });
+            })
+            .detach();
+    }
+
+    fn preview_recycle(
+        &mut self,
+        name: String,
+        target: Option<Box<fyler_fsops::recycle::purge::PurgeTarget>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use std::time::Instant;
+        let Some(state) = self.dialogs.recycle_view() else {
+            return;
+        };
+        let query = state.query;
+        let (serial, cancel) = state.begin_preview(name, target.is_some());
+        let Some(target) = target else {
+            return;
+        };
+        let target = Arc::from(target);
+        let view = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                loop {
+                    let target = Arc::clone(&target);
+                    let cancel = cancel.clone();
+                    let (proof, doc) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let proof = crate::preview::Freshness::new(serial, Instant::now());
+                            (
+                                proof,
+                                crate::shell_host::preview_recycle(&target, &cancel).ok(),
+                            )
+                        })
+                        .await;
+                    let result = cx.update(|window, cx| {
+                        view.update(cx, |this, cx| {
+                            let Some(state) =
+                                this.dialogs.recycle_view().filter(|v| v.query == query)
+                            else {
+                                return false;
+                            };
+                            let shown = state.publish_preview(proof, doc, window);
+                            cx.notify();
+                            shown
+                        })
+                    });
+                    if !matches!(result, Ok(Ok(true))) {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(proof.refresh_after(Instant::now()))
+                        .await;
+                    let still_current = cx.update(|_, cx| {
+                        view.update(cx, |this, _| {
+                            this.dialogs
+                                .recycle_view()
+                                .is_some_and(|v| v.query == query && v.preview_current(serial))
+                        })
+                    });
+                    if !matches!(still_current, Ok(Ok(true))) {
+                        break;
+                    }
+                }
             })
             .detach();
     }
@@ -601,6 +670,14 @@ impl Render for WorkspaceWindow {
                             this.run_recycle_job(plan, cancel, window, cx)
                         }
                         recycle_bin::Key::Close => this.dialogs.close_recycle_bin(),
+                        recycle_bin::Key::ClosePreview => {
+                            if let Some(state) = this.dialogs.recycle_view() {
+                                state.close_preview(window);
+                            }
+                        }
+                        recycle_bin::Key::Preview(name, target) => {
+                            this.preview_recycle(name, target, window, cx)
+                        }
                         recycle_bin::Key::Refresh => {
                             if let Some(state) = this.dialogs.recycle_view() {
                                 state.manual_refresh(std::time::Instant::now());

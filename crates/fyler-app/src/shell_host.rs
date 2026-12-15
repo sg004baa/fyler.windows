@@ -120,12 +120,36 @@ pub(super) fn preview(
     rotation: u8,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<fyler_fsops::preview::Document> {
+    decode_preview("preview", path.into_os_string(), page, rotation, cancel)
+}
+
+#[cfg(all(windows, target_env = "msvc"))]
+pub(super) fn preview_recycle(
+    target: &fyler_fsops::recycle::purge::PurgeTarget,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<fyler_fsops::preview::Document> {
+    let payload = serde_json::to_string(target)?;
+    ensure!(
+        payload.encode_utf16().count() <= 8192,
+        "Recycle Bin identity is too large to preview"
+    );
+    decode_preview("preview-recycle", payload.into(), 0, 0, cancel)
+}
+
+#[cfg(all(windows, target_env = "msvc"))]
+fn decode_preview(
+    kind: &'static str,
+    target: OsString,
+    page: u32,
+    rotation: u8,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<fyler_fsops::preview::Document> {
     use fyler_fsops::preview::{Document, MAX_RESPONSE};
     let args = [
-        OsString::from("preview"),
+        kind.into(),
         page.to_string().into(),
         rotation.to_string().into(),
-        path.into_os_string(),
+        target,
     ];
     let bytes = query_cancellable(
         args,
@@ -278,23 +302,40 @@ fn identities(paths: &[PathBuf]) -> anyhow::Result<Vec<FileIdentity>> {
     paths.iter().map(|path| capture_identity(path)).collect()
 }
 
+fn write_preview(doc: &fyler_fsops::preview::Document) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, &doc.header)?;
+    out.write_all(b"\n")?;
+    out.write_all(&doc.data)?;
+    Ok(())
+}
+
 pub(crate) fn run() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(2);
     let dialog = match args.next().as_deref().and_then(OsStr::to_str) {
         Some("open-with") => Dialog::OpenWith,
         Some("properties") => Dialog::Properties,
         Some("preview") => {
-            use std::io::Write;
             let page = required_text(args.next())?.parse()?;
             let rotation = required_text(args.next())?.parse()?;
             let path = PathBuf::from(args.next().context("Missing preview target")?);
             ensure!(args.next().is_none(), "Unexpected preview arguments");
-            let doc = fyler_fsops::preview::read(&path, page, rotation)?;
-            let mut out = std::io::stdout().lock();
-            serde_json::to_writer(&mut out, &doc.header)?;
-            out.write_all(b"\n")?;
-            out.write_all(&doc.data)?;
-            return Ok(());
+            return write_preview(&fyler_fsops::preview::read(&path, page, rotation)?);
+        }
+        #[cfg(windows)]
+        Some("preview-recycle") => {
+            let page = required_text(args.next())?.parse()?;
+            let rotation = required_text(args.next())?.parse()?;
+            let payload = required_text(args.next())?;
+            ensure!(
+                payload.encode_utf16().count() <= 8192 && args.next().is_none(),
+                "Unexpected Recycle Bin preview arguments"
+            );
+            let target = serde_json::from_str(&payload)?;
+            return write_preview(&fyler_fsops::recycle::purge::preview_approved(
+                &target, page, rotation,
+            )?);
         }
         Some("render-icon") => {
             use std::io::Write;
