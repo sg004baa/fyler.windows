@@ -237,6 +237,13 @@ struct AppOptions {
     statusline_right: Vec<StatusItem>,
 }
 
+#[derive(Clone)]
+pub struct PreviewAddress {
+    pub path: PathBuf,
+    pub root: PathBuf,
+    pub identity: fyler_core::undo::FileIdentity,
+}
+
 /// app層からGUIへ渡す描画指示。
 #[derive(Clone)]
 pub enum GuiEvent {
@@ -260,7 +267,7 @@ pub enum GuiEvent {
     PreviewSource {
         pane_id: PaneId,
         request: u64,
-        path: Option<PathBuf>,
+        source: Option<Box<PreviewAddress>>,
     },
     /// paneをGUIの描画状態へ追加する。layout反映より先に送る。
     AddPane {

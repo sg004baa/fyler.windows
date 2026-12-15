@@ -2,13 +2,12 @@
 use super::WorkspaceWindow;
 use crate::preview::{Freshness, Lease, Target};
 use fyler_fsops::preview::{Document, Header};
-use fyler_gui::app::GuiAction;
+use fyler_gui::app::{GuiAction, PreviewAddress};
 use gpui::{
     AnyElement, Context, Keystroke, RenderImage, ScrollHandle, Window, div, img, prelude::*, px,
     relative, rgb,
 };
 use std::{
-    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -511,7 +510,7 @@ impl WorkspaceWindow {
     pub(super) fn preview_source(
         &mut self,
         request: u64,
-        path: Option<PathBuf>,
+        source: Option<Box<PreviewAddress>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -519,7 +518,7 @@ impl WorkspaceWindow {
         if !view.lease.current(request) {
             return;
         }
-        let Some(path) = path else {
+        let Some(source) = source else {
             view.clear(window);
             view.content = Some(Content::Unavailable);
             cx.notify();
@@ -537,7 +536,7 @@ impl WorkspaceWindow {
                         let proof = Freshness::new(request, Instant::now());
                         (
                             proof,
-                            crate::shell_host::preview(path, page, rotation, &cancel).ok(),
+                            crate::shell_host::preview(*source, page, rotation, &cancel).ok(),
                         )
                     })
                     .await;

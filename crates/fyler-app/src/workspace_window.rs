@@ -405,9 +405,9 @@ impl WorkspaceWindow {
                     .detach();
             }
             GuiEvent::ActivateWindow(_) => window.activate_window(),
-            GuiEvent::PreviewSource { request, path, .. } => {
-                self.preview_source(request, path, window, cx)
-            }
+            GuiEvent::PreviewSource {
+                request, source, ..
+            } => self.preview_source(request, source, window, cx),
             GuiEvent::ShowRecycleBin { drive } => {
                 if self.has_modal() {
                     cx.notify();

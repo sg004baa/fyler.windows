@@ -3874,13 +3874,17 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                     }
                     AppEvent::ResolvePreview{pane_id,request,revision,line}=>{
-                        let path=panes.get(&pane_id).filter(|pane|pane_id==active&&!pane.crashed&&!pane.save_controller.is_offline()).and_then(|pane|{
+                        let source=panes.get(&pane_id).filter(|pane|pane_id==active&&!pane.crashed&&!pane.save_controller.is_offline()).and_then(|pane|{
                             let snapshot=pane.engine.snapshot();
                             if snapshot.dirty || snapshot.revision!=revision{return None}
                             let (path,EntryKind::File)=pane.save_controller.resolve_line(&snapshot.lines,line)? else{return None};
-                            Some(path.to_fs_path(&pane.root))
+                            Some(Box::new(fyler_gui::app::PreviewAddress{
+                                path:path.to_fs_path(&pane.root),
+                                root:pane.root.clone(),
+                                identity:pane.save_controller.bound_root_identity()?,
+                            }))
                         });
-                        if gui_event_tx.send(GuiEvent::PreviewSource{pane_id,request,path}).is_err(){return;}
+                        if gui_event_tx.send(GuiEvent::PreviewSource{pane_id,request,source}).is_err(){return;}
                     }
                     AppEvent::RequestPaneFocus(pane_id) => {
                         if pane_id != active && panes.contains_key(&pane_id) {

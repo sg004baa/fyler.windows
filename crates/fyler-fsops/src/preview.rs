@@ -187,6 +187,25 @@ pub fn read(path: &Path, page: u32, rotation: u8) -> Result<Document> {
     read_matching(path, page, rotation, None)
 }
 
+/// Preview only inside the exact directory opened by the owning pane.
+pub fn read_in_root(
+    root: &Path,
+    expected_root: &FileIdentity,
+    path: &Path,
+    page: u32,
+    rotation: u8,
+) -> Result<Document> {
+    ensure!(
+        path != root && path.starts_with(root),
+        "Preview is outside the approved folder"
+    );
+    let matches = || crate::catalog::current_root_identity(root).as_ref() == Some(expected_root);
+    ensure!(matches(), "Preview folder no longer matches the pane");
+    let doc = read(path, page, rotation)?;
+    ensure!(matches(), "Preview folder changed while reading");
+    Ok(doc)
+}
+
 // A caller with the captured identity of one selected object (e.g. a
 // Recycle Bin item) can refuse replacement before reading any of its bytes.
 pub fn read_matching(

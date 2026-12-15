@@ -115,12 +115,22 @@ pub(super) fn render_icon(
 
 #[cfg(all(windows, target_env = "msvc"))]
 pub(super) fn preview(
-    path: PathBuf,
+    source: fyler_gui::app::PreviewAddress,
     page: u32,
     rotation: u8,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<fyler_fsops::preview::Document> {
-    decode_preview("preview", path.into_os_string(), page, rotation, cancel)
+    decode_preview(
+        "preview-rooted",
+        source.path.into_os_string(),
+        page,
+        rotation,
+        cancel,
+        [
+            source.root.into_os_string(),
+            serde_json::to_string(&source.identity)?.into(),
+        ],
+    )
 }
 
 #[cfg(all(windows, target_env = "msvc"))]
@@ -133,7 +143,7 @@ pub(super) fn preview_recycle(
         payload.encode_utf16().count() <= 8192,
         "Recycle Bin identity is too large to preview"
     );
-    decode_preview("preview-recycle", payload.into(), 0, 0, cancel)
+    decode_preview("preview-recycle", payload.into(), 0, 0, cancel, [])
 }
 
 #[cfg(all(windows, target_env = "msvc"))]
@@ -143,6 +153,7 @@ fn decode_preview(
     page: u32,
     rotation: u8,
     cancel: &std::sync::atomic::AtomicBool,
+    extra: impl IntoIterator<Item = OsString>,
 ) -> anyhow::Result<fyler_fsops::preview::Document> {
     use fyler_fsops::preview::{Document, MAX_RESPONSE};
     let args = [
@@ -152,7 +163,7 @@ fn decode_preview(
         target,
     ];
     let bytes = query_cancellable(
-        args,
+        args.into_iter().chain(extra),
         "preview",
         MAX_RESPONSE,
         Duration::from_secs(4),
@@ -322,6 +333,17 @@ pub(crate) fn run() -> anyhow::Result<()> {
             let path = PathBuf::from(args.next().context("Missing preview target")?);
             ensure!(args.next().is_none(), "Unexpected preview arguments");
             return write_preview(&fyler_fsops::preview::read(&path, page, rotation)?);
+        }
+        Some("preview-rooted") => {
+            let page = required_text(args.next())?.parse()?;
+            let rotation = required_text(args.next())?.parse()?;
+            let path = PathBuf::from(args.next().context("Missing preview target")?);
+            let root = PathBuf::from(args.next().context("Missing preview root")?);
+            let identity = serde_json::from_str(&required_text(args.next())?)?;
+            ensure!(args.next().is_none(), "Unexpected preview binding");
+            return write_preview(&fyler_fsops::preview::read_in_root(
+                &root, &identity, &path, page, rotation,
+            )?);
         }
         #[cfg(windows)]
         Some("preview-recycle") => {

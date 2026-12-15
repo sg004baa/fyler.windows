@@ -41,6 +41,37 @@ fn preview_worker_routes_text_and_fails_closed_after_replacement() -> anyhow::Re
     Ok(())
 }
 
+#[test]
+fn real_preview_worker_rejects_replacement_of_the_opened_root() -> anyhow::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("root");
+    fs::create_dir(&root)?;
+    let path = root.join("example.txt");
+    fs::write(&path, "Original")?;
+    let expected = fyler_fsops::catalog::current_root_identity(&root).expect("opened root");
+    let encoded = serde_json::to_string(&expected)?;
+    let read = || {
+        Command::new(env!("CARGO_BIN_EXE_fyler"))
+            .args(["--internal-shell-dialog", "preview-rooted", "0", "0"])
+            .arg(&path)
+            .arg(&root)
+            .arg(&encoded)
+            .output()
+    };
+    let out = read()?;
+    assert!(out.status.success());
+    assert!(out.stdout.ends_with(b"Original"));
+    fs::rename(&root, fixture.path().join("old-root"))?;
+    fs::create_dir(&root)?;
+    fs::write(&path, "Unrelated")?;
+    let late = read()?;
+    assert!(!late.status.success());
+    assert!(late.stdout.is_empty());
+    // The new root remains readable, it just does not satisfy this lease.
+    assert!(preview(&path)?.stdout.ends_with(b"Unrelated"));
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn marked_download_is_not_previewed_even_when_decodable() -> anyhow::Result<()> {
