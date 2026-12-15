@@ -1279,6 +1279,11 @@ pub(super) fn run() -> anyhow::Result<()> {
                 .and_then(|dir| super::dirty_checkpoint::Store::open(dir.join("edit-checkpoints")));
             let mut checkpoint_ticks = HashMap::<PaneId, (PathBuf, u64)>::new();
             let mut save_before_close = VecDeque::new();
+            let mut window_close_requested=false;
+            let mut tab_token=0_u64;
+            let mut tab_review:Option<workspaces::Review>=None;
+            let mut saving_tabs:Option<workspaces::Review>=None;
+            let mut saved_tabs:Option<(workspaces::Review,std::time::Instant)>=None;
             let (icon_tx, icon_rx) = mpsc::sync_channel::<(_, Option<PathBuf>)>(64);
             let icon_events = gui_event_tx.clone();
             let _ = thread::Builder::new().name("fyler-shell-icons".into()).spawn(move || {
@@ -1419,6 +1424,15 @@ pub(super) fn run() -> anyhow::Result<()> {
                 if !removal_busy && let Some(request)=deferred_launches.pop_front(){
                     pending_events.push_back(request);
                 }
+                // The apply result precedes Nvim's asynchronous reconcile.
+                // Wait for the snapshots, not on the GUI or application thread.
+                let mut approval = None;
+                if saved_tabs.as_ref().is_some_and(|(review,timeout)| {
+                    std::time::Instant::now()>=*timeout || review.dirty().all(|id|panes.get(&id).is_none_or(|p|!p.engine.snapshot().dirty))
+                }) && let Some((review,_))=saved_tabs.take() {
+                    pending_events.push_front(review.command_event());
+                    approval=Some(workspaces::Approval::Saved(review));
+                }
                 let event = match pending_events.pop_front() {
                     Some(event) => event,
                     None => match app_event_rx.recv() {
@@ -1430,6 +1444,40 @@ pub(super) fn run() -> anyhow::Result<()> {
                     },
                 };
                 let event = match event {
+                    AppEvent::Editor(id,EditorEvent::ReviewedTabs{token,decision})=>{
+                        use fyler_core::editor::TabDecision;
+                        if token!=tab_token || tab_review.as_ref().is_none_or(|review|review.source!=id) {
+                            continue;
+                        }
+                        let Some(review)=tab_review.take() else {continue;};
+                        if decision==TabDecision::Cancel {continue;}
+                        if removal_busy || !save_before_close.is_empty() || saved_tabs.is_some()
+                            || !review.current(&panes,&layout,active) {
+                            let _ = send_gui_message(&gui_event_tx,id,MessageKind::Warn,"Tabs changed or are busy. All edits were kept.");
+                            continue;
+                        }
+                        if decision==TabDecision::Save {
+                            if save_host_recovery.is_some() || !pending_recovery.is_empty()
+                                || review.dirty().any(|pane| !review.unchanged(pane,&panes[&pane])) {
+                                let _ = send_gui_message(&gui_event_tx,id,MessageKind::Warn,"Reconnect edited folders and review recovery before saving.");
+                                continue;
+                            }
+                            window_close_requested=false;
+                            save_before_close.extend(review.dirty());
+                            saving_tabs=Some(review);
+                            AppEvent::ContinueSaveAndClose
+                        } else {
+                            let event=review.command_event();
+                            approval=Some(workspaces::Approval::Discard(review));
+                            event
+                        }
+                    }
+                    AppEvent::Editor(id,EditorEvent::PaneAction(PaneAction::TabClose))
+                        if id==active && layout.visible(id).leaves().len()<panes.len()
+                            && layout.visible(id).leaves().iter().any(|p|panes[p].engine.snapshot().dirty) =>
+                    {
+                        AppEvent::Editor(id,EditorEvent::Workspace{command:"tab close".into(),confirmed:false})
+                    }
                     AppEvent::Editor(id, EditorEvent::SelectedFiles { changedtick, action, lines }) => {
                         let Some(pane) = panes.get(&id) else { continue; };
                         let snap = pane.engine.snapshot();
@@ -1510,12 +1558,21 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                     }
                     AppEvent::Editor(pane_id,EditorEvent::Workspace{command,confirmed})=>{
-                        if removal_busy{
+                        if removal_busy || !save_before_close.is_empty() || saved_tabs.is_some(){
                             let _=send_gui_message(&gui_event_tx,pane_id,MessageKind::Warn,"Finish the current job or dialog before changing workspaces");
                             continue;
                         }
-                        if let Err(e)=workspaces::run(crate::config::config_dir,&command,confirmed,pane_id,&runtime,&nvim_exe,&bindings,config_sort,&shared_ids,&event_tx,&gui_event_tx,&mut panes,&mut layout,&mut active,&mut last_active,&mut next_pane_id,&mut git,&mut catalogs,&mut closed_tabs){
-                            let _=send_gui_message(&gui_event_tx,pane_id,MessageKind::Warn,format!("Workspace: {e:#}"));
+                        if let Err(e)=workspaces::run(crate::config::config_dir,&command,confirmed,pane_id,&runtime,&nvim_exe,&bindings,config_sort,&shared_ids,&event_tx,&gui_event_tx,&mut panes,&mut layout,&mut active,&mut last_active,&mut next_pane_id,&mut git,&mut catalogs,&mut closed_tabs,approval,checkpoint_store.as_ref().ok()){
+                            if let Some(review)=e.downcast_ref::<workspaces::Review>() {
+                                tab_token=tab_token.wrapping_add(1);
+                                if gui_event_tx.send(review.dialog(tab_token)).is_err() {return;}
+                                tab_review=Some(review.clone());
+                            } else {
+                                checkpoint_ticks.retain(|id,_|panes.get(id).is_some_and(|p|!p.engine.snapshot().dirty));
+                                let _=send_gui_message(&gui_event_tx,pane_id,MessageKind::Warn,format!("Workspace: {e:#}"));
+                            }
+                        } else {
+                            checkpoint_ticks.retain(|id,_|panes.contains_key(id));
                         }
                     }
                     AppEvent::Editor(pane_id, EditorEvent::PaneAction(action)) => {
@@ -2047,7 +2104,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                     }
                     AppEvent::Editor(pane_id, EditorEvent::SaveAndCloseRequested) => {
-                        if eject_running || !save_before_close.is_empty() || dialog_owner.is_some() || apply_owner.is_some()
+                        if eject_running || !save_before_close.is_empty() || saved_tabs.is_some() || dialog_owner.is_some() || apply_owner.is_some()
                             || loader_owner.is_some() || transfer.is_awaiting() || transfer.is_running()
                             || import.is_awaiting() || import.is_running() || extract.is_awaiting()
                             || extract.is_running() || drag_out.is_busy() {
@@ -2061,12 +2118,18 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 "Review recovery and reconnect any edited folders before saving and closing.");
                             continue;
                         }
+                        saving_tabs=None;
+                        window_close_requested=true;
                         save_before_close.extend(layout.leaves().into_iter().filter(|id| {
                             panes.get(id).is_some_and(|pane| pane.engine.snapshot().dirty)
                         }));
                         pending_events.push_back(AppEvent::ContinueSaveAndClose);
                     }
                     AppEvent::DiscardAndClose => {
+                        if !save_before_close.is_empty() || saved_tabs.is_some() {
+                            let _=send_gui_message(&gui_event_tx,active,MessageKind::Warn,"Finish saving before closing.");
+                            continue;
+                        }
                         if eject_running {
                             if send_gui_message(&gui_event_tx, active, MessageKind::Info,
                                 "Wait for Windows to finish safe removal before closing").is_err() {
@@ -2090,27 +2153,41 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 continue;
                             }
                         }
-                        save_before_close.clear();
+                        save_before_close.clear(); saving_tabs=None; window_close_requested=false;
                         if gui_event_tx.send(GuiEvent::CloseAfterDiscard).is_err() { return; }
                     }
                     AppEvent::ContinueSaveAndClose => {
                         let Some(&pane_id) = save_before_close.front() else {
-                            if gui_event_tx.send(GuiEvent::CloseAfterSave).is_err() { return; }
+                            if let Some(review)=saving_tabs.take() {
+                                saved_tabs=Some((review,std::time::Instant::now()+Duration::from_secs(2)));
+                            } else if std::mem::take(&mut window_close_requested)
+                                && gui_event_tx.send(GuiEvent::CloseAfterSave).is_err() { return; }
                             continue;
                         };
                         let Some(session) = panes.get_mut(&pane_id) else {
-                            save_before_close.clear();
+                            save_before_close.clear(); saving_tabs=None; window_close_requested=false;
                             continue;
                         };
-                        let snapshot = session.engine.snapshot();
-                        let result = session.save_controller.on_commit(snapshot.changedtick, &snapshot.lines);
+                        let result = if let Some(review)=saving_tabs.as_ref() {
+                            match review.save_plan(&runtime,pane_id,session) {
+                                Ok(result)=>result,
+                                Err(error)=>{
+                                    save_before_close.clear(); saving_tabs=None; window_close_requested=false;
+                                    let _=send_gui_message(&gui_event_tx,pane_id,MessageKind::Warn,format!("Remaining saves stopped: {error:#}"));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let snapshot=session.engine.snapshot();
+                            session.save_controller.on_commit(snapshot.changedtick,&snapshot.lines)
+                        };
                         match &result {
                             SaveFlowResult::ShowPlan { .. } => dialog_owner = Some(pane_id),
                             SaveFlowResult::NoChanges => {
                                 save_before_close.pop_front();
                                 pending_events.push_back(AppEvent::ContinueSaveAndClose);
                             }
-                            _ => save_before_close.clear(),
+                            _ => {save_before_close.clear();saving_tabs=None;window_close_requested=false;},
                         }
                         if send_save_result(&gui_event_tx, pane_id, result).is_err() { return; }
                     }
@@ -4351,7 +4428,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                         if choice == ConfirmChoice::Cancel
                             && save_before_close.front().is_some_and(|pane| dialog_owner == Some(*pane) || apply_owner == Some(*pane)) {
-                            save_before_close.clear();
+                            save_before_close.clear(); saving_tabs=None; window_close_requested=false;
                         }
                         if let Some((owner, target, lnk_path)) = pending_shortcut.take() {
                             if choice == ConfirmChoice::Approve {
@@ -5386,7 +5463,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 save_before_close.pop_front();
                                 pending_events.push_back(AppEvent::ContinueSaveAndClose);
                             } else {
-                                save_before_close.clear();
+                                save_before_close.clear(); saving_tabs=None; window_close_requested=false;
                             }
                         }
                         // applyはReconcileでbaselineが変わり得るため、カーソル行dir
@@ -6010,7 +6087,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 if outcome.invalidated_dialog && dialog_owner == Some(changed_id) {
                                     dialog_owner = None;
                                     if save_before_close.front() == Some(&changed_id) {
-                                        save_before_close.clear();
+                                        save_before_close.clear(); saving_tabs=None; window_close_requested=false;
                                     }
                                 }
                             }

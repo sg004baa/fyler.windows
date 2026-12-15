@@ -307,6 +307,7 @@ impl Desktop {
             GuiEvent::Editor { pane_id, .. }
             | GuiEvent::ActivateWindow(pane_id)
             | GuiEvent::Workspaces { pane_id, .. }
+            | GuiEvent::ReviewTabs { pane_id, .. }
             | GuiEvent::TabDetails { pane_id, .. }
             | GuiEvent::PreviewSource { pane_id, .. }
             | GuiEvent::TreeShellMenu { pane_id, .. }

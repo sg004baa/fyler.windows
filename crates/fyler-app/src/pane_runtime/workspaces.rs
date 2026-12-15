@@ -1,5 +1,5 @@
 //! Named layouts and closed tabs store navigation hints, not live edits.
-//! Stage every new engine first, then freeze and revalidate only the clean
+//! Stage every new engine first, then freeze and revalidate only the reviewed
 //! panes that will close. Failed staging leaves old editors and Undo intact.
 use super::*;
 use anyhow::{Result, bail, ensure};
@@ -60,6 +60,132 @@ pub(super) fn details(pane: &PaneSession, restore_preview: bool) -> GuiEvent {
     }
 }
 
+// A prompt is a capability for one exact layout transition. Detect file
+// edits, tab reorder, root navigation, renames and a concurrently changed
+// catalog before discarding anything. The bang form of a Neovim command
+// cannot create approval.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Review {
+    pub source: PaneId,
+    pub command: String,
+    layout: PaneLayout,
+    incoming: Option<SessionState>,
+    closing: BTreeMap<PaneId, (PathBuf, u64, bool)>,
+}
+impl std::fmt::Display for Review {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Review unsaved changes before closing these tabs")
+    }
+}
+impl std::error::Error for Review {}
+
+impl Review {
+    pub fn dirty(&self) -> impl Iterator<Item = PaneId> + '_ {
+        self.closing
+            .iter()
+            .filter_map(|(&id, (_, _, dirty))| dirty.then_some(id))
+    }
+    pub fn dialog(&self, token: u64) -> GuiEvent {
+        GuiEvent::ReviewTabs {
+            pane_id: self.source,
+            token,
+            operation: self.command.clone(),
+            modified: self
+                .dirty()
+                .map(|id| format!("Pane {id} · {}", self.closing[&id].0.display()))
+                .collect(),
+        }
+    }
+    pub fn current(
+        &self,
+        panes: &BTreeMap<PaneId, PaneSession>,
+        layout: &PaneLayout,
+        active: PaneId,
+    ) -> bool {
+        self.source == active
+            && self.layout == *layout
+            && self.closing.iter().all(|(id, (root, tick, dirty))| {
+                panes.get(id).is_some_and(|pane| {
+                    let snap = pane.engine.snapshot();
+                    !pane.crashed
+                        && pane.save_controller.is_idle()
+                        && root == &pane.root
+                        && snap.changedtick == *tick
+                        && snap.dirty == *dirty
+                })
+            })
+    }
+    pub fn unchanged(&self, id: PaneId, pane: &PaneSession) -> bool {
+        let snap = pane.engine.snapshot();
+        self.closing.get(&id).is_some_and(|(root, tick, dirty)| {
+            *dirty
+                && snap.dirty
+                && *tick == snap.changedtick
+                && *root == pane.root
+                && !pane.crashed
+                && pane.save_controller.is_idle()
+                && !pane.save_controller.is_offline()
+        })
+    }
+    pub fn save_plan(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        id: PaneId,
+        pane: &mut PaneSession,
+    ) -> Result<SaveFlowResult> {
+        let snap = pane.engine.snapshot();
+        ensure!(
+            self.unchanged(id, pane) && self.closing[&id].1 == snap.changedtick,
+            "Pane changed before save. Remaining saves stopped; tabs kept."
+        );
+        let mut guard = Frozen(vec![(pane.nvim.clone(), true)]);
+        ensure!(
+            runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    pane.nvim.lock_for_commit(snap.changedtick),
+                )
+                .await
+            })??,
+            "Pane changed while preparing save; tabs kept."
+        );
+        let result = pane
+            .save_controller
+            .on_commit(snap.changedtick, &snap.lines);
+        if matches!(result, SaveFlowResult::ShowPlan { .. }) || pane.save_controller.is_offline() {
+            // SaveController now owns the read-only lifetime.
+            guard.0.clear();
+        }
+        Ok(result)
+    }
+    pub fn command_event(&self) -> AppEvent {
+        AppEvent::Editor(
+            self.source,
+            EditorEvent::Workspace {
+                command: self.command.clone(),
+                confirmed: false,
+            },
+        )
+    }
+    fn after_saves(&self, next: &Review) -> bool {
+        self.source == next.source
+            && self.command == next.command
+            && self.incoming == next.incoming
+            && self.layout == next.layout
+            && self.closing.len() == next.closing.len()
+            && self.closing.iter().all(|(id, (root, _, _))| {
+                next.closing
+                    .get(id)
+                    .is_some_and(|(now, _, dirty)| root == now && !dirty)
+            })
+    }
+}
+
+pub(super) enum Approval {
+    Discard(Review),
+    Saved(Review),
+}
+
 struct Frozen(Vec<(Arc<NvimEngine>, bool)>);
 impl Drop for Frozen {
     fn drop(&mut self) {
@@ -73,12 +199,32 @@ pub(super) fn freeze_clean(
     panes: &BTreeMap<PaneId, PaneSession>,
     closing: &[PaneId],
 ) -> Result<()> {
+    freeze_reviewed(runtime, panes, closing, None, None)
+}
+fn freeze_reviewed(
+    runtime: &tokio::runtime::Runtime,
+    panes: &BTreeMap<PaneId, PaneSession>,
+    closing: &[PaneId],
+    discard: Option<&Review>,
+    store: Option<&crate::dirty_checkpoint::Store>,
+) -> Result<()> {
     let mut guard = Frozen(Vec::new());
     for id in closing {
         let pane = panes.get(id).context("Pane changed")?;
         let snap = pane.engine.snapshot();
+        if let Some(review) = discard {
+            ensure!(
+                review
+                    .closing
+                    .get(id)
+                    .is_some_and(|(path, tick, dirty)| path == &pane.root
+                        && *tick == snap.changedtick
+                        && *dirty == snap.dirty),
+                "Tab changed during staging; edits kept"
+            );
+        }
         ensure!(
-            !pane.crashed && !snap.dirty && pane.save_controller.is_idle(),
+            !pane.crashed && (!snap.dirty || discard.is_some()) && pane.save_controller.is_idle(),
             "Save or discard changes before closing this tab"
         );
         guard
@@ -92,6 +238,13 @@ pub(super) fn freeze_clean(
             .await
         })??;
         ensure!(unchanged, "The tab changed; no tabs were closed");
+    }
+    // Retire only this process's checkpoints, after every engine has passed
+    // the live changedtick gate. A failed retirement keeps the buffers open.
+    if let (Some(review), Some(store)) = (discard, store) {
+        for id in review.dirty() {
+            store.retire(id.get())?;
+        }
     }
     // Successful callers now remove every frozen pane from the runtime.
     guard.0.clear();
@@ -119,6 +272,8 @@ pub(super) fn run(
     git: &mut GitRefresher,
     catalogs: &mut CatalogService,
     closed: &mut VecDeque<SessionState>,
+    approval: Option<Approval>,
+    store: Option<&crate::dirty_checkpoint::Store>,
 ) -> Result<()> {
     ensure!(
         source == *active && panes.contains_key(&source),
@@ -135,6 +290,7 @@ pub(super) fn run(
         send_gui_message(gui, source, MessageKind::Info, s)
             .map_err(|_| anyhow::anyhow!("Window closed"))
     };
+    let mut close_one = false;
     let mut replace = false;
     let mut only = false;
     let mut right = false;
@@ -187,6 +343,11 @@ pub(super) fn run(
                     reopen = true;
                     Some(closed.back().context("No recently closed tab")?.clone())
                 }
+                "close" => {
+                    ensure!(tabs(layout, source).len() > 1, "Use :q for the last tab");
+                    close_one = true;
+                    None
+                }
                 "only" | "right" => {
                     right = op == "right";
                     only = true;
@@ -215,6 +376,9 @@ pub(super) fn run(
         }
     };
     let mut keep = tabs(layout, *active);
+    if close_one {
+        keep.retain(|tab| !tab.layout.contains(source));
+    }
     if replace {
         let mut before = true;
         keep.retain(|tab| {
@@ -241,13 +405,53 @@ pub(super) fn run(
         "Not enough free panes; close an unpinned tab first"
     );
     ensure!(
-        closing.iter().all(|id| !panes[id].engine.snapshot().dirty
-            && panes[id].save_controller.is_idle()
-            && !panes[id].crashed),
-        "Kept all tabs. Save or discard edits, or use ‘add’ instead"
+        closing
+            .iter()
+            .all(|id| panes[id].save_controller.is_idle() && !panes[id].crashed),
+        "Finish the current operation or recover the edited pane first"
     );
+    let review = Review {
+        source,
+        command: command.to_owned(),
+        layout: layout.clone(),
+        incoming: incoming.clone(),
+        closing: closing
+            .iter()
+            .map(|&id| {
+                let pane = &panes[&id];
+                let snap = pane.engine.snapshot();
+                (id, (pane.root.clone(), snap.changedtick, snap.dirty))
+            })
+            .collect(),
+    };
+    let discard = match &approval {
+        Some(Approval::Discard(original)) => {
+            ensure!(
+                original == &review,
+                "The tab or workspace changed. No edits were discarded."
+            );
+            Some(original)
+        }
+        Some(Approval::Saved(original)) => {
+            ensure!(
+                original.after_saves(&review),
+                "The tabs changed while saving; they were kept open."
+            );
+            None
+        }
+        None => {
+            if review.dirty().next().is_some() {
+                return Err(review.into());
+            }
+            None
+        }
+    };
     let mut ready = Vec::new();
-    let mut focus = source;
+    let mut focus = if close_one {
+        keep.first().context("No remaining tab")?.active
+    } else {
+        source
+    };
     let mut move_group = Vec::new();
     if let Some(state) = incoming {
         let mut ids = BTreeMap::new();
@@ -288,7 +492,7 @@ pub(super) fn run(
         .filter(|t| closing.contains(&t.active))
         .map(|t| snapshot(layout, t.active, panes))
         .collect();
-    freeze_clean(runtime, panes, &closing)?;
+    freeze_reviewed(runtime, panes, &closing, discard, store)?;
     for state in dismissed {
         if closed.len() == 10 {
             closed.pop_front();
@@ -405,6 +609,9 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
     let mut layout = PaneLayout::leaf(first);
     macro_rules! action {
         ($name:expr) => {
+            action!($name, None)
+        };
+        ($name:expr,$approval:expr) => {
             run(
                 || Ok(tmp.path().join("profile")),
                 $name,
@@ -425,6 +632,8 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
                 &mut git,
                 &mut catalogs,
                 &mut closed,
+                $approval,
+                None,
             )
         };
     }
@@ -468,12 +677,37 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
     wait(&changed, false)?;
     changed.send(EditorCommand::Text("X".into()))?;
     wait(&changed, true)?;
-    assert!(action!("open Layout").is_err());
+    let review = action!("open Layout").unwrap_err().downcast::<Review>()?;
+    assert_eq!(review.dirty().collect::<Vec<_>>(), [second]);
+    assert!(review.current(&panes, &layout, active));
+    assert!(!review.current(&panes, &layout, first));
+    assert!(matches!(
+        review.dialog(3),
+        GuiEvent::ReviewTabs { token: 3, .. }
+    ));
+    assert!(action!("open Layout", Some(Approval::Saved(review.clone()))).is_err());
+    let result = review.save_plan(&runtime, second, panes.get_mut(&second).unwrap())?;
+    assert!(matches!(result, SaveFlowResult::ShowPlan { .. }));
+    assert!(matches!(
+        panes
+            .get_mut(&second)
+            .unwrap()
+            .save_controller
+            .on_choice(ConfirmChoice::Cancel),
+        SaveFlowResult::Cancelled
+    ));
+    assert!(changed.snapshot().dirty);
+    assert_eq!(
+        std::fs::read_to_string(root.join("example.txt"))?,
+        "original"
+    );
     assert_eq!(active, second);
     assert!(changed.snapshot().dirty);
     changed.send(EditorCommand::Undo)?;
     wait(&changed, false)?;
-    action!("open Layout")?;
+    assert!(!review.current(&panes, &layout, active));
+    assert!(action!("open Layout", Some(Approval::Discard(review.clone()))).is_err());
+    action!("open Layout", Some(Approval::Saved(review)))?;
     assert_eq!(panes.len(), 2);
     assert!(!panes.contains_key(&second));
     assert!(Arc::ptr_eq(&pinned, &panes[&first].engine));
@@ -481,6 +715,15 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
     action!("tab reopen")?;
     assert_eq!(panes.len(), 3);
     assert_ne!(active, second);
+    let reopened = panes[&active].engine.clone();
+    wait(&reopened, false)?;
+    reopened.send(EditorCommand::Text("X".into()))?;
+    wait(&reopened, true)?;
+    let review = action!("tab close").unwrap_err().downcast::<Review>()?;
+    assert_eq!(review.dirty().collect::<Vec<_>>(), [active]);
+    action!("tab close", Some(Approval::Discard(review)))?;
+    assert_eq!(panes.len(), 2);
+    assert!(Arc::ptr_eq(&pinned, &panes[&first].engine));
     assert_eq!(
         std::fs::read_to_string(root.join("example.txt"))?,
         "original"

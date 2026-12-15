@@ -20,6 +20,13 @@ use fyler_gui::{
 use gpui::{AnyElement, Context, Keystroke, div, prelude::*, px, rgb};
 
 enum Dialog {
+    ReviewTabs {
+        pane_id: PaneId,
+        token: u64,
+        operation: String,
+        modified: Vec<String>,
+        discard: bool,
+    },
     Explorer(Explorer),
     Choices {
         pane_id: PaneId,
@@ -422,6 +429,20 @@ impl Dialogs {
                     errors.iter().map(validation_label).collect(),
                 ))
             }
+            GuiEvent::ReviewTabs {
+                pane_id,
+                token,
+                operation,
+                modified,
+            } => {
+                self.dialog = Some(Dialog::ReviewTabs {
+                    pane_id,
+                    token,
+                    operation,
+                    modified,
+                    discard: false,
+                });
+            }
             GuiEvent::Workspaces { pane_id, names } => {
                 self.dialog = Some(Dialog::Choices {
                     pane_id,
@@ -611,6 +632,36 @@ impl Dialogs {
                 }
                 None
             }
+            Dialog::ReviewTabs {
+                pane_id,
+                token,
+                discard,
+                ..
+            } => {
+                use fyler_core::editor::TabDecision;
+                let ctrl = stroke.modifiers.control && stroke.modifiers.number_of_modifiers() == 1;
+                let decision = match (key, ctrl, *discard) {
+                    ("escape", _, true) => {
+                        *discard = false;
+                        return None;
+                    }
+                    ("escape", _, false) => TabDecision::Cancel,
+                    ("s", true, false) => TabDecision::Save,
+                    ("d", true, false) => {
+                        *discard = true;
+                        return None;
+                    }
+                    ("y", true, true) => TabDecision::Discard,
+                    _ => return None,
+                };
+                Some(GuiAction::Editor {
+                    pane_id: *pane_id,
+                    event: fyler_core::EditorEvent::ReviewedTabs {
+                        token: *token,
+                        decision,
+                    },
+                })
+            }
             Dialog::Help { query, .. } => {
                 edit_text(query, stroke);
                 None
@@ -685,7 +736,8 @@ impl Dialogs {
             }
             GuiAction::Editor {
                 event:
-                    fyler_core::EditorEvent::SaveAndCloseRequested
+                    fyler_core::EditorEvent::ReviewedTabs { .. }
+                    | fyler_core::EditorEvent::SaveAndCloseRequested
                     | fyler_core::EditorEvent::ChangeDirectory { .. }
                     | fyler_core::EditorEvent::Workspace { .. },
                 ..
@@ -731,6 +783,14 @@ impl Dialogs {
             .border_1()
             .border_color(rgb(0x405365));
         let element = match dialog {
+            Dialog::ReviewTabs{operation,modified,discard,..}=>{
+                panel.child(div().text_xl().child("Unsaved changes"))
+                    .child(format!("Requested: {operation}"))
+                    .child(div().py_2().child("Only these edited panes are affected:"))
+                    .children(modified.iter().cloned().map(|path|div().py_1().child(path)))
+                    .child(div().py_2().text_color(rgb(if *discard{0xffac87}else{0x91cafa}))
+                    .child(if *discard {"Discard unsaved edits and their recovery copies in these panes? Ctrl+Y confirm · Esc back"}else{"Ctrl+S review saves · Ctrl+D discard… · Esc cancel"}))
+            }
             Dialog::Explorer(view) => {
                 let status = match &view.result {
                     None => "Checking registration…".to_owned(),

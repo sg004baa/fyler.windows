@@ -63,6 +63,7 @@ Windows の「インストールされているアプリ」からアンインス
 - `<leader>w` または `:FylerMoveWindow` でタブを別ウィンドウへ移します。2 窓の一方を閉じると、編集内容を保ったままタブを合流します。
 - `:FylerTab name 名前` で名前を付け、`:FylerTab pin` で固定を切り替えます。`duplicate` は場所の複製、`reopen` は閉じたタブの復元、`only` / `right` は他のタブ / 右側のタブの整理です。
 - `:FylerWorkspace save 名前` で現在の構成を保存。`:FylerWorkspace` で一覧を絞り込み、Enter で固定以外を置換、Shift+Enter で追加、Ctrl+Enter で別ウィンドウに開きます。未保存の編集は名前付きの構成には含みません。置換できないときは元の編集を残します。
+- 未保存の編集があるタブを閉じる、または構成を置き換えるときは対象を一覧します。`Ctrl+S` で対象だけを順番に保存確認、`Ctrl+D` の後に `Ctrl+Y` で表示された編集とその復旧コピーを破棄、`Esc` で中止します。途中で保存に失敗した場合は残りの処理を止め、タブを残します。
 - `:FylerWorkspace rename 旧名 -> 新名`、`copy 旧名 -> 新名`、`up 名前`、`down 名前` で整理。保存済みの構成を上書きする場合は `:FylerWorkspace! save 名前`、構成だけを削除する場合は `:FylerWorkspace! delete 名前` と明示します。
 
 既定は1タブ・1ペインです。`config.toml` で `restore_session = true` にすると前回の構成、`startup_workspace = "作業"` にすると保存済みの「作業」を開きます。優先順は起動時のパス指定、名前付きの構成、前回の構成です。
