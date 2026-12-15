@@ -329,6 +329,58 @@ mod tests {
         );
         Ok(())
     }
+    #[cfg(unix)]
+    #[test]
+    fn generated_parent_revoked_before_seal_requires_a_complete_rebuild() -> Result<()> {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new()?;
+        f.seed(12)?;
+        let root = f.root(0)?;
+        let stop = AtomicBool::new(false);
+        sealed(&f, root, &stop)?;
+        let before = current(&f, root)?;
+        let parent = root.path.join("sub");
+        struct Restore<'a>(&'a Path, Permissions);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                fs::set_permissions(self.0, self.1.clone())
+                    .expect("restore generated parent permissions");
+            }
+        }
+        let restore = Restore(&parent, fs::metadata(&parent)?.permissions());
+        fs::set_permissions(&parent, Permissions::from_mode(0o000))?;
+        if fs::read_dir(&parent).is_ok() {
+            eprintln!("Generated chmod test skipped: runner bypasses directory permissions");
+            return Ok(());
+        }
+        drop(restore);
+
+        let batch = ChangeBatch::begin(root);
+        let change = create(root, "sub/prepared.txt")?;
+        let restore = Restore(&parent, fs::metadata(&parent)?.permissions());
+        assert!(
+            f.apply_changes(batch, &[change], &stop, || {
+                fs::set_permissions(&parent, Permissions::from_mode(0o000))?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(current(&f, root)?, before);
+        assert!(sealed(&f, root, &stop).is_err());
+        assert!(f.read_subtree(root, "sub", &stop).is_err());
+        drop(restore);
+        assert!(f.read_subtree(root, "sub", &stop).is_err());
+        assert_eq!(sealed(&f, root, &stop)?, 15);
+        let search_scope = f.read_subtree(root, "sub", &stop)?;
+        assert_eq!(
+            result_paths(&search(search_scope, "exact:prepared.txt", false)?),
+            ["prepared.txt"]
+        );
+        Ok(())
+    }
+
     #[test]
     fn generated_interrupted_busy_and_replaced_sources_do_not_publish() -> Result<()> {
         let f = Fixture::new()?;

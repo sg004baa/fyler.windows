@@ -1084,12 +1084,46 @@ mod tests {
         full(&work, root)?;
         let index = work.read_subtree(root, "sub", &AtomicBool::new(false))?;
         tx.send(Ok(index.clone()))?;
-        let selected = ready.choose(local);
+        let selected = ready.choose(local.clone());
         assert!(Arc::ptr_eq(&selected, &index));
         assert_eq!(
             result_paths(&search(selected, needle, false)?),
             ["資料-000008.txt"]
         );
+
+        // Re-open through actual Neovim keys after an on-disk mutation.
+        // The no-wait provider must use the updated local view until the
+        // newly sealed SQLite coverage is delivered.
+        incremental::run_sample(&work, 12)?;
+        assert!(!index.active());
+        for c in ['g', '/'] {
+            engine.send(EditorCommand::Key(KeyInput {
+                key: Key::Char(c),
+                mods: Modifiers::default(),
+            }))?;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = editor.recv().await {
+                if matches!(event, EditorEvent::OpenFilePicker) {
+                    return Ok(());
+                }
+            }
+            bail!("Neovim events closed without a second g/")
+        })
+        .await??;
+        let next_local = memory_subtree(&path)?;
+        let local_first = ready.choose(next_local.clone());
+        assert!(Arc::ptr_eq(&local_first, &next_local));
+        let added = "exact:増分.txt";
+        assert_eq!(
+            result_paths(&search(local_first, added, false)?),
+            ["増分.txt"]
+        );
+        let next_index = work.read_subtree(root, "sub", &AtomicBool::new(false))?;
+        tx.send(Ok(next_index.clone()))?;
+        let warm = ready.choose(next_local);
+        assert!(Arc::ptr_eq(&warm, &next_index));
+        assert_eq!(result_paths(&search(warm, added, false)?), ["増分.txt"]);
         Ok(())
     }
 }
