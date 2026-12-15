@@ -249,6 +249,11 @@ struct LoaderOwner {
 enum RootChangeIntent {
     /// gd/^/:cd/bookmark/recent/drive等の通常のroot変更。
     Normal,
+    #[cfg(any(windows, test))]
+    External {
+        location: crate::launch::Location,
+        changedtick: u64,
+    },
     /// dirを指すsymlinkをEnter/gdで追従して入った(`Normal`と同じhistory記録だが、
     /// 到達先で`PaneSession::root_entered_via_link`を立てる)。
     FollowLink,
@@ -872,6 +877,8 @@ pub(super) fn run() -> anyhow::Result<()> {
         config.feedback_url.as_deref(),
         option_env!("FYLER_FEEDBACK_URL"),
     );
+    #[cfg(windows)]
+    let mut external_open = config.external_open;
     let mut terminal_kind = config.terminal;
     let mut scan_options = ScanOptions {
         show_hidden: config.show_hidden,
@@ -1446,7 +1453,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             continue;
                         }
                         let result=match request{
-                            Ok(request)=>external::open(request,&runtime,&nvim_exe,&bindings,scan_options,config_sort,&shared_ids,&event_tx,&gui_event_tx,&mut panes,&mut layout,&mut active,&mut last_active,&mut next_pane_id,&mut git,&mut catalogs),
+                            Ok(request)=>external::open(request,external_open,&mut loader_owner,&mut dialog_owner,&runtime,&nvim_exe,&bindings,scan_options,config_sort,&shared_ids,&event_tx,&gui_event_tx,&mut panes,&mut layout,&mut active,&mut last_active,&mut next_pane_id,&mut git,&mut catalogs),
                             Err(error)=>send_gui_message(&gui_event_tx,active,MessageKind::Warn,error),
                         };
                         drop(permit);
@@ -2005,6 +2012,8 @@ pub(super) fn run() -> anyhow::Result<()> {
                         scan_options = next_options;
                         config_sort = next_sort;
                         bindings = runtime_config.bindings.clone();
+                        #[cfg(windows)]
+                        { external_open = runtime_config.external_open; }
                         terminal_kind = runtime_config.terminal;
                         feedback_endpoint = resolve_endpoint(
                             runtime_config.feedback_url.as_deref(), option_env!("FYLER_FEEDBACK_URL"),
@@ -5092,6 +5101,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                             scan_options,
                                         } => {
                                             finish_session_root_change(
+                                                &runtime,
                                                 pane_id,
                                                 root,
                                                 cursor_target.as_deref(),
@@ -8188,6 +8198,7 @@ fn classify_loader_result<T, E>(result: Result<Option<T>, E>) -> LoaderResult<T,
 
 #[allow(clippy::too_many_arguments)]
 fn finish_session_root_change(
+    _runtime: &tokio::runtime::Runtime,
     pane_id: PaneId,
     new_root: PathBuf,
     cursor_target: Option<&OsStr>,
@@ -8211,6 +8222,31 @@ fn finish_session_root_change(
             return Ok(());
         }
     };
+    #[cfg(any(windows, test))]
+    let selection = if let RootChangeIntent::External {
+        location,
+        changedtick,
+    } = &intent
+    {
+        match external::lock_current(_runtime, session, *changedtick) {
+            Ok(lock) => Some((location.clone(), lock)),
+            Err(error) => {
+                return send_gui_message(
+                    gui_event_tx,
+                    pane_id,
+                    MessageKind::Warn,
+                    format!("Could not switch to {}: {error:#}", new_root.display()),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(any(windows, test))]
+    let intent = match intent {
+        RootChangeIntent::External { .. } => RootChangeIntent::Normal,
+        other => other,
+    };
     // rootが実際に切り替わる直前の地点をhistory用に捕捉する。以降の
     // change_root_preserving_allocatorでsession.root/save_controllerが
     // 新rootのものへ差し替わるため、必ずこれより前に取ること。
@@ -8231,6 +8267,10 @@ fn finish_session_root_change(
     // (sort_explicitのpaneでは現状値と同一なので実質no-op)。
     session.save_controller.set_scan_options(scan_options);
     match intent {
+        #[cfg(any(windows, test))]
+        RootChangeIntent::External { .. } => {
+            unreachable!("external launches use normal navigation history")
+        }
         RootChangeIntent::Normal => {
             session.save_controller.collapse_all_dirs();
             session.history.record_normal(from);
@@ -8284,6 +8324,19 @@ fn finish_session_root_change(
             MessageKind::Error,
             format!("Failed to display new directory: {error:#}"),
         )?;
+    }
+    #[cfg(any(windows, test))]
+    if let Some((location, _lock)) = selection {
+        let mut warnings = Vec::new();
+        external::select(session, &location, &mut warnings);
+        if !warnings.is_empty() {
+            send_gui_message(
+                gui_event_tx,
+                pane_id,
+                MessageKind::Warn,
+                warnings.join(" · "),
+            )?;
+        }
     }
     catalogs.change_root(pane_id, session.root.clone());
     if let Err(error) = super::config::record_recent_root(&session.root) {

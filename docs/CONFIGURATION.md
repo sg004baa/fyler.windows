@@ -105,6 +105,7 @@ projects = 'D:\projects'
 | `sort_reverse` | boolean | `false` | Reverse the selected sort key |
 | `restore_session` | boolean | `false` | Restore pane layout, roots, cursor hints, folds, and per-pane display settings |
 | `startup_workspace` | string | unset | Name saved with `:FylerWorkspace save NAME`, preferred to session restore |
+| `external_open` | string | `"tab"` | Forwarded paths: `"tab"`, `"pane"` (one clean unpinned pane) or `"window"` (second window) |
 | `terminal` | string | `"auto"` | `"auto"`, `"windows_terminal"`, `"powershell"`, or `"cmd"` |
 | `confirm_detail` | string | `"full"` | `"full"` or `"summary"` |
 | `font` | string | unset | Absolute path to a text font that overrides the built-in default; icons are unaffected |

@@ -22,6 +22,14 @@ const CONFIG_FILE: &str = "config.toml";
 const RECENT_FILE: &str = "recent.toml";
 const MAX_RECENT_ROOTS: usize = 10;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalOpen {
+    #[default]
+    Tab,
+    Pane,
+    Window,
+}
+
 /// ユーザー設定。無指定または不正な項目には安全な既定値を使う。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -36,6 +44,7 @@ pub struct Config {
     /// 正常終了した前回セッションのpane配置と表示状態を復元するか。
     pub restore_session: bool,
     pub startup_workspace: Option<String>,
+    pub external_open: ExternalOpen,
     /// 外部terminal emulatorの起動方法。
     pub terminal: TerminalKind,
     /// 匿名フィードバック送信endpoint。空文字列は明示的無効化を表す。
@@ -63,6 +72,7 @@ impl Default for Config {
             sort_reverse: false,
             restore_session: false,
             startup_workspace: None,
+            external_open: ExternalOpen::Tab,
             terminal: TerminalKind::Auto,
             feedback_url: None,
             confirm_detail: ConfirmDetail::Full,
@@ -161,6 +171,14 @@ pub fn load() -> (Config, Vec<String>) {
         match value.as_bool() {
             Some(restore_session) => config.restore_session = restore_session,
             None => warnings.push("restore_session must be true or false".to_owned()),
+        }
+    }
+    if let Some(value) = table.get("external_open") {
+        match value.as_str() {
+            Some("pane") => config.external_open = ExternalOpen::Pane,
+            Some("window") => config.external_open = ExternalOpen::Window,
+            Some("tab") => config.external_open = ExternalOpen::Tab,
+            _ => warnings.push("external_open must be tab, pane or window".to_owned()),
         }
     }
     if let Some(value) = table.get("startup_workspace") {
@@ -308,6 +326,7 @@ pub fn load() -> (Config, Vec<String>) {
                 | "sort_reverse"
                 | "restore_session"
                 | "startup_workspace"
+                | "external_open"
                 | "terminal"
                 | "feedback_url"
                 | "confirm_detail"
@@ -665,6 +684,17 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("sort_reverse"))
         );
+        for (value, expected) in [
+            ("pane", ExternalOpen::Pane),
+            ("window", ExternalOpen::Window),
+            ("tab", ExternalOpen::Tab),
+            ("invalid", ExternalOpen::Tab),
+        ] {
+            fs::write(&path, format!("external_open = '{value}'")).unwrap();
+            let (config, warnings) = load();
+            assert_eq!(config.external_open, expected);
+            assert_eq!(warnings.is_empty(), value != "invalid");
+        }
         assert!(!Config::default().restore_session);
         fs::write(&path, "restore_session = true\nstartup_workspace = '作業'").unwrap();
         let (config, warnings) = load();
