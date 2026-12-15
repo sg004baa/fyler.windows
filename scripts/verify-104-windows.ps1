@@ -1,0 +1,136 @@
+#Requires -Version 7.4
+[CmdletBinding()]
+param(
+    [switch] $DisposableVm,
+    [switch] $WithShell,
+    [switch] $WithInstaller,
+    [switch] $StartDesktop
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if (-not $IsWindows -or -not $DisposableVm) {
+    throw 'Use a clean, disposable Windows VM and specify -DisposableVm. Do not use a personal profile.'
+}
+$who = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if ($who.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Use a non-elevated test account.'
+}
+$roaming = Join-Path $env:APPDATA fyler
+$local = Join-Path $env:LOCALAPPDATA fyler
+$app = Join-Path $env:LOCALAPPDATA 'Programs\fyler'
+foreach ($path in @($roaming,$local,$app,
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{93358674-85C3-456A-81DC-DB8BB2EE9A09}_is1',
+    'HKCU:\Software\Classes\Directory\shell\fyler.open.93358674',
+    'HKCU:\Software\Classes\Directory\Background\shell\fyler.open.93358674',
+    'HKCU:\Software\Classes\Drive\shell\fyler.open.93358674')) {
+    if (Test-Path -LiteralPath $path) { throw "This profile is not clean: $path" }
+}
+if (Get-Process -Name fyler -ErrorAction SilentlyContinue) { throw 'An existing desktop is running.' }
+
+$repo = Split-Path -Parent $PSScriptRoot
+$dir = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP "fyler-104-$([guid]::NewGuid())")).FullName
+$log = Join-Path $dir 'verification.txt'
+$target = 'x86_64-pc-windows-msvc'
+$exe = Join-Path $repo "target\$target\release\fyler.exe"
+$previous = @{}
+foreach ($key in 'FYLER_CONFIG_DIR','FYLER_NVIM_EXE','XDG_CONFIG_HOME','XDG_STATE_HOME','CARGO_TARGET_DIR') {
+    $previous[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+}
+
+function Note([string] $Message) {
+    $Message | Tee-Object -FilePath $log -Append | Write-Host
+}
+function Test-Cargo([string[]] $Suite, [switch] $Ignored) {
+    $options = @('test','--locked','--release','--target',$target) + $Suite + @('--','--test-threads=1')
+    if ($Ignored) { $options += '--ignored' }
+    Note "cargo $options"
+    $passed = $false
+    & cargo @options 2>&1 | ForEach-Object {
+        $line = "$_"
+        if ($line -match '^test result: ok\. [1-9][0-9]* passed; 0 failed;') { $passed = $true }
+        $line
+    } | Tee-Object -FilePath $log -Append | Out-Host
+    if ($LASTEXITCODE -ne 0 -or -not $passed) { throw "Failed or empty test suite: $Suite" }
+}
+function Test-Installer {
+    $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+    $stage = (New-Item -ItemType Directory -Path (Join-Path $dir stage)).FullName
+    Copy-Item -LiteralPath $exe,LICENSE-MIT,LICENSE-APACHE,README.md -Destination $stage
+    & $iscc "/O$dir" '/DAppVersion=0.0.0' "/DStageDir=$stage" 'installer\fyler.iss'
+    if ($LASTEXITCODE -ne 0) { throw 'Installer compile failed' }
+    $setup = Join-Path $dir 'fyler-v0.0.0-windows-x64-setup.exe'
+    $files = @{}
+    foreach ($file in @("$roaming\config.toml","$roaming\recent.toml",
+            "$roaming\session.toml","$roaming\session.recovered.toml","$roaming\workspaces.toml",
+            "$local\undo\resolved\backup.bin","$local\undo\pending\save-items.jsonl",
+            "$local\edit-checkpoints\pending\1.json")) {
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $file)) | Out-Null
+        $handle = [IO.File]::Open($file, [IO.FileMode]::CreateNew)
+        try { $handle.Write([guid]::NewGuid().ToByteArray(),0,16) } finally { $handle.Dispose() }
+        $files[$file] = (Get-FileHash -LiteralPath $file).Hash
+    }
+    foreach ($program in @($setup,$setup,"$app\unins000.exe")) {
+        $opts = @('/VERYSILENT','/NORESTART','/SUPPRESSMSGBOXES')
+        if ($program -eq $setup) { $opts += '/TASKS=!contextmenu' }
+        $run = Start-Process -FilePath $program -ArgumentList $opts -Wait -PassThru
+        if ($run.ExitCode -ne 0) { throw "Installer failed: $program" }
+        foreach ($file in $files.Keys) {
+            if ((Get-FileHash -LiteralPath $file).Hash -ne $files[$file]) { throw "Changed: $file" }
+        }
+        Note "$program : $($files.Count) fixture hashes preserved"
+    }
+    for ($i = 0; $i -lt 30 -and (Test-Path -LiteralPath $app); $i++) { Start-Sleep 1 }
+    if (Test-Path -LiteralPath $app) { throw 'Uninstall did not finish.' }
+    Note 'D-08 silent install/reinstall/uninstall passed. No Explorer registration or interactive uninstall tested.'
+}
+
+Push-Location $repo
+try {
+    Note "Evidence directory: $dir"
+    $env:FYLER_CONFIG_DIR = Join-Path $dir 'settings'
+    $env:XDG_CONFIG_HOME = Join-Path $dir 'config'
+    $env:XDG_STATE_HOME = Join-Path $dir 'state'
+    $env:CARGO_TARGET_DIR = Join-Path $repo 'target'
+    if (-not $env:FYLER_NVIM_EXE) { $env:FYLER_NVIM_EXE = (Get-Command nvim.exe -CommandType Application).Source }
+    $env:FYLER_NVIM_EXE = (Resolve-Path -LiteralPath $env:FYLER_NVIM_EXE).Path
+    $commit = & git rev-parse HEAD
+    if ($LASTEXITCODE -ne 0) { throw 'Missing source revision' }
+    $diff = & git status --porcelain
+    if ($LASTEXITCODE -ne 0 -or $diff) { throw 'Start from a clean checkout of the revision under test.' }
+    Note "HEAD $commit / Windows $([Environment]::OSVersion.Version) / $(rustc -V)"
+    $version = & $env:FYLER_NVIM_EXE --version
+    if ($LASTEXITCODE -ne 0) { throw 'Neovim unavailable' }
+    Note $version[0]
+    & cargo build --locked --release --target $target -p fyler-app
+    if ($LASTEXITCODE -ne 0) { throw 'MSVC release build failed' }
+    Note "fyler.exe SHA256 $((Get-FileHash -LiteralPath $exe).Hash)"
+    foreach ($filter in 'launch::','launch_broker::','session::','explorer_registration::',
+        'picker::','save_host::recycle','preview::') {
+        Test-Cargo -Suite @('-p','fyler-app','--bin','fyler',$filter)
+    }
+    Test-Cargo -Suite @('-p','fyler-app','--test','preview_process')
+    Test-Cargo -Suite @('-p','fyler-engine-nvim','--test','headless_rpc') -Ignored
+    Test-Cargo -Suite @('-p','fyler-app','--bin','fyler','pane_runtime::') -Ignored
+    if ($WithShell) {
+        # Generated fixtures only. These tests use the real Recycle Bin of this VM.
+        Test-Cargo -Suite @('-p','fyler-fsops','--test','recycle_purge_shell')
+        Test-Cargo -Suite @('-p','fyler-app','--test','save_host_process')
+    } else { Note 'SKIPPED: Recycle Bin and Host process fixtures' }
+    if ($WithInstaller) { Test-Installer } else { Note 'SKIPPED: D-08 installer' }
+    Note 'Automated checks finished. Real keyboard, IME, Explorer and display acceptance are NOT implied.'
+    if ($StartDesktop) {
+        $tree = (New-Item -ItemType Directory -Path (Join-Path $dir '日本語 folder')).FullName
+        foreach ($file in 'a.txt','b.txt','c.txt','.hidden.txt') {
+            [IO.File]::WriteAllText((Join-Path $tree $file), "Generated fixture: $file")
+        }
+        $process = Start-Process -FilePath $exe -WorkingDirectory $tree -PassThru -ArgumentList @(
+            ('"{0}\a.txt"' -f $tree), ('"{0}\c.txt"' -f $tree))
+        Note "MANUAL: PID $($process.Id) / $tree / verify a+c only. Close the test desktop normally."
+    }
+} finally {
+    foreach ($key in $previous.Keys) {
+        [Environment]::SetEnvironmentVariable($key,$previous[$key],'Process')
+    }
+    Pop-Location
+}
