@@ -1,5 +1,11 @@
+use crate::save_host::recycle::{Action, Plan};
 use fyler_fsops::recycle::RecycleEntry;
 use gpui::{div, prelude::*, px, rgb};
+use std::collections::BTreeSet;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 const MAX_VISIBLE_ROWS: usize = 24;
 
@@ -7,12 +13,19 @@ pub enum State {
     Loading,
     Ready(Vec<RecycleEntry>),
     Failed(String),
+    Running {
+        cancel: Arc<AtomicBool>,
+        completed: usize,
+        total: usize,
+    },
+    Report(Vec<String>),
 }
 
 pub enum Key {
     Consume,
     Refresh,
     Close,
+    Execute(Plan, Arc<AtomicBool>),
 }
 
 pub struct View {
@@ -23,6 +36,8 @@ pub struct View {
     pub selected: usize,
     matches: Vec<usize>,
     editing: bool,
+    marked: BTreeSet<usize>,
+    confirmation: Option<Plan>,
 }
 
 impl View {
@@ -35,10 +50,14 @@ impl View {
             selected: 0,
             matches: Vec::new(),
             editing: false,
+            marked: BTreeSet::new(),
+            confirmation: None,
         }
     }
 
     pub fn load_result(&mut self, result: anyhow::Result<Vec<RecycleEntry>>) {
+        self.marked.clear();
+        self.confirmation = None;
         self.state = match result {
             Ok(entries) => State::Ready(entries),
             Err(error) => State::Failed(format!("Could not read Recycle Bin contents: {error:#}")),
@@ -48,6 +67,28 @@ impl View {
 
     pub fn key(&mut self, stroke: &gpui::Keystroke) -> Key {
         let key = stroke.key.as_str();
+        let ctrl = stroke.modifiers.control && stroke.modifiers.number_of_modifiers() == 1;
+        if let State::Running { cancel, .. } = &self.state {
+            if key == "escape" {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            return Key::Consume;
+        }
+        if let Some(plan) = self.confirmation.take() {
+            if ctrl && key == "y" {
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.state = State::Running {
+                    cancel: cancel.clone(),
+                    completed: 0,
+                    total: plan.review().count(),
+                };
+                return Key::Execute(plan, cancel);
+            }
+            if key != "escape" && key != "n" {
+                self.confirmation = Some(plan);
+            }
+            return Key::Consume;
+        }
         if key == "escape" {
             if self.editing {
                 self.editing = false;
@@ -74,8 +115,49 @@ impl View {
             }
             return Key::Consume;
         }
+        if let State::Ready(entries) = &self.state {
+            let current = self.matches.get(self.selected).copied();
+            if key == "space" && !stroke.modifiers.modified() {
+                if let Some(i) = current
+                    && !self.marked.insert(i)
+                {
+                    self.marked.remove(&i);
+                }
+                return Key::Consume;
+            }
+            if ctrl {
+                let action = match key {
+                    "d" => Action::Delete,
+                    "e" => Action::Empty,
+                    "r" => Action::Restore,
+                    "a" => {
+                        self.marked = self.matches.iter().copied().collect();
+                        return Key::Consume;
+                    }
+                    _ => return Key::Consume,
+                };
+                let selected: Vec<_> = if self.marked.is_empty() {
+                    current.into_iter().collect()
+                } else {
+                    self.marked.iter().copied().collect()
+                };
+                match Plan::freeze(action, entries, &selected) {
+                    Ok(plan) => self.confirmation = Some(plan),
+                    Err(e) => self.state = State::Failed(e.to_string()),
+                }
+                return Key::Consume;
+            }
+            if key == "s" {
+                self.matches.reverse();
+                self.selected = 0;
+                return Key::Consume;
+            }
+        } else if key != "r" {
+            return Key::Consume;
+        }
         match key {
             "/" => {
+                self.marked.clear();
                 self.editing = true;
                 self.filter.clear();
                 self.recompute_matches();
@@ -117,7 +199,18 @@ impl View {
                             .original_parent
                             .to_string_lossy()
                             .to_lowercase()
-                            .contains(&filter))
+                            .contains(&filter)
+                        || entry
+                            .kind
+                            .as_deref()
+                            .is_some_and(|kind| kind.to_lowercase().contains(&filter))
+                        || entry
+                            .deleted_at
+                            .as_deref()
+                            .is_some_and(|date| date.to_lowercase().contains(&filter))
+                        || entry
+                            .size_bytes
+                            .is_some_and(|n| n.to_string().contains(&filter)))
                     .then_some(index)
                 }));
         }
@@ -161,12 +254,42 @@ impl View {
                         }
                     )),
             );
+        if let Some(plan) = &self.confirmation {
+            return panel
+                .child(div().text_color(rgb(0xffc273)).child(plan.confirmation()))
+                .child("Ctrl+Y approve this exact list · Esc cancel")
+                .children(plan.review().map(|s| div().child(s)))
+                .into_any_element();
+        }
         match &self.state {
+            State::Running {
+                cancel,
+                completed,
+                total,
+            } => {
+                panel = panel.child(format!(
+                    "{completed} / {total} completed · {}",
+                    if cancel.load(Ordering::Relaxed) {
+                        "Stopping after current item…"
+                    } else {
+                        "Esc stop after current item"
+                    }
+                ));
+            }
+            State::Report(lines) => {
+                panel = panel
+                    .child("r refresh · Esc close")
+                    .children(lines.iter().map(|line| div().child(line.clone())));
+            }
             State::Loading => panel = panel.child("Loading Recycle Bin contents…"),
             State::Failed(error) => {
                 panel = panel.child(div().text_color(rgb(0xff8585)).child(error.clone()))
             }
             State::Ready(entries) => {
+                panel=panel.child(div().text_sm().mb_2().child(format!(
+                    "Space mark ({}) · Ctrl+A mark visible · s reverse · Ctrl+R restore · Ctrl+D delete · Ctrl+E empty",
+                    self.marked.len()
+                )));
                 if entries.is_empty() {
                     panel = panel.child("The Recycle Bin is empty.");
                 } else if self.matches.is_empty() {
@@ -193,12 +316,13 @@ impl View {
                         let text =
                             div()
                                 .flex()
-                                .child(
-                                    div()
-                                        .w(px(190.))
-                                        .overflow_hidden()
-                                        .child(entry.name.clone()),
-                                )
+                                .child(div().w(px(190.)).overflow_hidden().child(
+                                    if self.marked.contains(&self.matches[match_index]) {
+                                        format!("✓ {}", entry.name)
+                                    } else {
+                                        entry.name.clone()
+                                    },
+                                ))
                                 .child(
                                     div()
                                         .w(px(270.))

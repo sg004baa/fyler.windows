@@ -140,7 +140,7 @@ impl PreparedZipOutput {
             (None, None) => {}
         }
         let mut stage = create_for_publish(&self.parent, staging).map_err(PublishError::Staging)?;
-        if let Err(error) = super::write_zip(plan, &mut stage, |event| progress(event)) {
+        if let Err(error) = super::write_zip(plan, &mut stage, &mut progress) {
             return Err(clean_owned_stage(&stage, error));
         }
         let (id, fingerprint) = match identity(&stage)

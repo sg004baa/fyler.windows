@@ -4482,7 +4482,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             match extract.on_choice(choice) {
                                 ExtractFlowResult::StartApply { pane, plan, cancel } => {
                                     archive_owner = None;
-                                    match plan {
+                                    match *plan {
                                         ArchivePlan::Extract(plan) => {
                                             if let Some(session) = panes.get(&pane) {
                                                 let _ = session.engine.send(EditorCommand::SetModifiable(false));

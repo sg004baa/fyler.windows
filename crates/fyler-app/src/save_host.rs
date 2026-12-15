@@ -26,6 +26,8 @@ const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 mod approval;
 pub(crate) mod extract;
+#[cfg(any(windows, test))]
+pub(crate) mod recycle;
 pub(crate) use approval::Approval;
 #[cfg(windows)]
 pub(crate) mod compress;
@@ -64,6 +66,8 @@ enum Reply<O = FsOperation> {
     },
     #[cfg(windows)]
     Compressed(UndoTransaction),
+    #[cfg(windows)]
+    RecycleFinished(recycle::Report),
 }
 
 pub(crate) enum Outcome {

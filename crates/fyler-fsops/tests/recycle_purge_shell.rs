@@ -194,3 +194,38 @@ fn approved_purge_removes_nonempty_directory_shell_row() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn restoring_a_captured_row_rejects_collision_and_never_picks_the_newest_name() -> anyhow::Result<()>
+{
+    use fyler_fsops::recycle::purge::{RestoreOutcome, restore_approved};
+    let _com = ComApartment::initialize()?;
+    let fixture = Fixture {
+        parent: tempfile::tempdir()?,
+        name: "fyler-選択-restore.txt",
+    };
+    let first = fixture.recycle(b"approved")?;
+    let entry = fyler_fsops::recycle::list_recycle_bin(None)?
+        .into_iter()
+        .find(|row| row.original_parent == fixture.parent.path() && row.name == fixture.name)
+        .expect("unique generated item");
+    let target = entry
+        .target
+        .as_ref()
+        .expect("identity captured by the listing");
+    fixture.recycle(b"newer")?;
+    fs::write(fixture.path(), b"occupied")?;
+    assert!(matches!(
+        restore_approved(target),
+        RestoreOutcome::Rejected(_)
+    ));
+    assert_eq!(fs::read(fixture.path())?, b"occupied");
+    assert_eq!(fixture_items(fixture.parent.path(), fixture.name)?.len(), 2);
+    fs::rename(fixture.path(), fixture.parent.path().join("unchanged.txt"))?;
+    assert_eq!(restore_approved(target), RestoreOutcome::Restored);
+    assert_eq!(capture_identity(&fixture.path())?, first);
+    assert_eq!(fs::read(fixture.path())?, b"approved");
+    assert_eq!(fixture_items(fixture.parent.path(), fixture.name)?.len(), 1);
+    assert_eq!(restore_approved(target), RestoreOutcome::Missing);
+    Ok(())
+}

@@ -14,12 +14,15 @@ use crate::drives::VolumeLocation;
 use crate::recycle::RecycleEntry;
 
 /// Immutable identity captured for one user-approved Recycle Bin item.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PurgeTarget {
     shell_id: Vec<u16>,
     identity: FileIdentity,
     physical_path: PathBuf,
-    volume: VolumeLocation,
+    volume: PathBuf,
+    original: PathBuf,
+    restore_parent: Option<FileIdentity>,
 }
 
 impl PurgeTarget {
@@ -50,15 +53,14 @@ impl PurgeTarget {
                 "Recycle Bin row no longer matches the selected entry"
             );
             let item = shell_item(&id)?;
-            let physical_path = file_path(&item)?;
-            let identity = crate::identity::capture_identity(&physical_path)?;
-            let volume = VolumeLocation::capture(&physical_path)?;
-            found[index] = Some(Self {
-                shell_id: id,
-                identity,
-                physical_path,
-                volume,
-            });
+            let target = Self::capture(&item, entry)?;
+            if let Some(snapshot) = &entry.target {
+                anyhow::ensure!(
+                    snapshot.identity == target.identity && snapshot.volume == target.volume,
+                    "Recycle Bin item changed since enumeration"
+                );
+            }
+            found[index] = Some(target);
         }
 
         found
@@ -72,6 +74,60 @@ impl PurgeTarget {
             .collect()
     }
 
+    pub(in crate::recycle) fn capture(
+        item: &IShellItem,
+        entry: &RecycleEntry,
+    ) -> anyhow::Result<Self> {
+        let physical_path = file_path(item)?;
+        let identity = crate::identity::capture_identity(&physical_path)?;
+        let volume = VolumeLocation::capture(&physical_path)?.volume_device();
+        let original = entry.original_parent.join(&entry.name);
+        let restore_parent = crate::identity::capture_move_parent(&entry.original_parent).ok();
+        Ok(Self {
+            shell_id: entry.identity.clone(),
+            identity,
+            physical_path,
+            volume,
+            original,
+            restore_parent,
+        })
+    }
+
+    pub fn matches(&self, entry: &RecycleEntry) -> bool {
+        self.shell_id == entry.identity
+            && !self.shell_id.is_empty()
+            && !self.shell_id.contains(&0)
+            && self.original == entry.original_parent.join(&entry.name)
+            && self.physical_path.is_absolute()
+            && !self
+                .physical_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+    }
+
+    pub(super) fn restore_destination(&self) -> anyhow::Result<&Path> {
+        let parent = self.original.parent().context("Missing original parent")?;
+        let expected = self
+            .restore_parent
+            .as_ref()
+            .context("Cannot verify the original directory")?;
+        ensure_same_volume(&self.volume, parent)?;
+        anyhow::ensure!(
+            &crate::identity::capture_move_parent(parent)? == expected,
+            "Original directory changed"
+        );
+        match std::fs::symlink_metadata(crate::long_path::to_fs(&self.original)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(&self.original),
+            Err(e) => Err(e.into()),
+            Ok(_) => bail!("Original location occupied; no overwrite allowed"),
+        }
+    }
+
+    pub(super) fn confirm_restored(&self) -> anyhow::Result<()> {
+        self.confirm_removed()?;
+        self.verify_root_path(&self.original)
+    }
+
     /// Rebind only the captured Shell parsing ID; never resolve by path/name.
     pub(super) fn rebind(&self) -> anyhow::Result<Option<IShellItem>> {
         ensure_same_volume(
@@ -81,12 +137,16 @@ impl PurgeTarget {
                 .context("Missing parent for Shell item path")?,
         )?;
         let rows = trash::os_limited::list().context("Failed to list the Recycle Bin")?;
-        if !rows
+        let Some(row) = rows
             .into_iter()
-            .any(|row| row.id.encode_wide().eq(self.shell_id.iter().copied()))
-        {
+            .find(|row| row.id.encode_wide().eq(self.shell_id.iter().copied()))
+        else {
             return Ok(None);
         };
+        anyhow::ensure!(
+            row.original_path() == self.original,
+            "Original Shell path changed"
+        );
         let item = shell_item(&self.shell_id)?;
         self.verify_item(&item)?;
         Ok(Some(item))
@@ -223,10 +283,10 @@ fn display_name(
     }
 }
 
-fn ensure_same_volume(captured: &VolumeLocation, path: &Path) -> anyhow::Result<()> {
+fn ensure_same_volume(captured: &Path, path: &Path) -> anyhow::Result<()> {
     let current = VolumeLocation::capture(path)?;
     anyhow::ensure!(
-        current.volume_device() == captured.volume_device(),
+        current.volume_device() == captured,
         "Shell item moved to a different volume"
     );
     Ok(())

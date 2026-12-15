@@ -32,6 +32,7 @@ enum Request {
     Extract,
     Status { id: String, offset: usize },
     Compress,
+    Recycle,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -155,6 +156,7 @@ async fn serve() -> anyhow::Result<()> {
                         Request::Save => super::serve(BufReader::new(reader), &mut writer, true),
                         Request::Transfer => media_copy::serve(BufReader::new(reader), &mut writer, true),
                         Request::Extract => super::extract::serve(BufReader::new(reader), &mut writer, true),
+                        Request::Recycle => super::recycle::serve(BufReader::new(reader), &mut writer),
                         Request::Compress => super::compress::serve(BufReader::new(reader), &mut writer, true),
                         Request::Status { .. } => unreachable!(),
                     }).await?
@@ -210,6 +212,7 @@ pub(super) fn exchange<O: DeserializeOwned>(
         media_copy::ARGUMENT => Request::Transfer,
         super::extract::ARGUMENT => Request::Extract,
         super::compress::ARGUMENT => Request::Compress,
+        super::recycle::ARGUMENT => Request::Recycle,
         _ => anyhow::bail!("Invalid Operation Host operation"),
     };
     ensure!(

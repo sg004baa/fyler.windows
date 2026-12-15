@@ -158,6 +158,13 @@ impl Dialogs {
         }
     }
 
+    pub fn recycle_state(&mut self, query: u64) -> Option<&mut super::recycle_bin::State> {
+        match self.dialog.as_mut() {
+            Some(Dialog::RecycleBin(view)) if view.query == query => Some(&mut view.state),
+            _ => None,
+        }
+    }
+
     pub fn close_recycle_bin(&mut self) {
         self.dialog = None;
     }

@@ -18,6 +18,17 @@ pub struct RecycleEntry {
     pub size_bytes: Option<u64>,
     pub kind: Option<String>,
     pub(crate) identity: Vec<u16>,
+    /// Identity is captured in the bounded Shell process, never by the UI.
+    /// A row that cannot be bound remains readable but cannot be changed.
+    #[cfg(windows)]
+    #[serde(default)]
+    pub target: Option<purge::PurgeTarget>,
+}
+
+impl RecycleEntry {
+    pub fn shell_id(&self) -> &[u16] {
+        &self.identity
+    }
 }
 
 /// Read the Recycle Bin without enumerating the contents of deleted folders.
@@ -97,26 +108,25 @@ pub fn list_recycle_bin(drive: Option<char>) -> anyhow::Result<Vec<RecycleEntry>
                     (display, ticks)
                 })
                 .unwrap_or((None, 0));
-            entries.push((
-                ticks,
-                RecycleEntry {
-                    name,
-                    original_parent: parent,
-                    deleted_at,
-                    size_bytes: shell.GetUInt64(&PKEY_Size).ok(),
-                    kind: shell.GetString(&PKEY_ItemTypeText).ok().map(|value| {
-                        let mut len = 0;
-                        while *value.0.add(len) != 0 {
-                            len += 1;
-                        }
-                        let result =
-                            String::from_utf16_lossy(std::slice::from_raw_parts(value.0, len));
-                        windows::Win32::System::Com::CoTaskMemFree(Some(value.0.cast()));
-                        result
-                    }),
-                    identity,
-                },
-            ));
+            let mut entry = RecycleEntry {
+                name,
+                original_parent: parent,
+                deleted_at,
+                size_bytes: shell.GetUInt64(&PKEY_Size).ok(),
+                kind: shell.GetString(&PKEY_ItemTypeText).ok().map(|value| {
+                    let mut len = 0;
+                    while *value.0.add(len) != 0 {
+                        len += 1;
+                    }
+                    let result = String::from_utf16_lossy(std::slice::from_raw_parts(value.0, len));
+                    windows::Win32::System::Com::CoTaskMemFree(Some(value.0.cast()));
+                    result
+                }),
+                identity,
+                target: None,
+            };
+            entry.target = purge::PurgeTarget::capture(item, &entry).ok();
+            entries.push((ticks, entry));
         }
     }
     entries.sort_by_key(|(ticks, _)| std::cmp::Reverse(*ticks));

@@ -67,6 +67,10 @@ pub(super) fn recovery_descriptions(entries: &[JournalEntry]) -> Vec<String> {
             let descriptions = descriptions.into_iter().chain(
                 crate::save_host::media_copy::recovery_descriptions(&entry.dir),
             );
+            #[cfg(any(windows, test))]
+            let descriptions = descriptions
+                .into_iter()
+                .chain(crate::save_host::recycle::recovery_descriptions(&entry.dir));
             std::iter::once(header).chain(descriptions)
         })
         .collect()

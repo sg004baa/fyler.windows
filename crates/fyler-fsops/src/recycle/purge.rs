@@ -36,3 +36,39 @@ pub fn purge_approved(target: &PurgeTarget) -> PurgeOutcome {
         Err(error) => PurgeOutcome::Unknown(error.to_string()),
     }
 }
+
+/// Unlike Undo's path-based lookup, restoration from the bin always binds
+/// the specific Shell row. Never fall back to another deletion of that name.
+pub fn restore_approved(target: &PurgeTarget) -> RestoreOutcome {
+    let _apartment = match crate::openwith::ComApartment::initialize() {
+        Ok(apartment) => apartment,
+        Err(error) => return RestoreOutcome::Rejected(error.to_string()),
+    };
+    let item = match target.rebind() {
+        Ok(Some(item)) => item,
+        Ok(None) => return RestoreOutcome::Missing,
+        Err(error) => return RestoreOutcome::Rejected(error.to_string()),
+    };
+    let prepared = match native::prepare_restore(&item, target) {
+        Ok(operation) => operation,
+        Err(error) => return RestoreOutcome::Rejected(error.to_string()),
+    };
+    if let Err(error) = target
+        .verify_item(&item)
+        .and_then(|()| target.restore_destination())
+    {
+        return RestoreOutcome::Rejected(error.to_string());
+    }
+    match native::perform_restore(prepared).and_then(|()| target.confirm_restored()) {
+        Ok(()) => RestoreOutcome::Restored,
+        Err(error) => RestoreOutcome::Unknown(error.to_string()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    Restored,
+    Missing,
+    Rejected(String),
+    Unknown(String),
+}

@@ -96,7 +96,7 @@ enum ExtractState {
     Preparing(ExtractPreflightOwner),
     Awaiting {
         pane: PaneId,
-        plan: ArchivePlan,
+        plan: Box<ArchivePlan>,
     },
     Running {
         pane: PaneId,
@@ -115,7 +115,7 @@ pub(super) enum ArchiveRun {
 pub(super) enum ExtractFlowResult {
     StartApply {
         pane: PaneId,
-        plan: ArchivePlan,
+        plan: Box<ArchivePlan>,
         cancel: Arc<AtomicBool>,
     },
     Cancelled,
@@ -163,7 +163,10 @@ impl ExtractController {
 
     pub fn begin(&mut self, pane: PaneId, plan: ArchivePlan) {
         debug_assert!(matches!(self.state, ExtractState::Idle));
-        self.state = ExtractState::Awaiting { pane, plan };
+        self.state = ExtractState::Awaiting {
+            pane,
+            plan: Box::new(plan),
+        };
     }
 
     pub fn on_choice(&mut self, choice: ConfirmChoice) -> ExtractFlowResult {

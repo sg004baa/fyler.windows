@@ -242,3 +242,55 @@ pub(super) fn delete(item: &IShellItem, target: &PurgeTarget) -> anyhow::Result<
     );
     Ok(())
 }
+
+pub(super) fn prepare_restore(
+    item: &IShellItem,
+    target: &PurgeTarget,
+) -> anyhow::Result<IFileOperation> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{
+        FOF_NOERRORUI, FOF_SILENT, FOFX_EARLYFAILURE, SHCreateItemFromParsingName,
+    };
+    use windows::core::PCWSTR;
+
+    let dest = target.restore_destination()?;
+    let parent: Vec<_> = dest
+        .parent()
+        .context("Missing original parent")?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let name: Vec<_> = dest
+        .file_name()
+        .context("Missing original name")?
+        .encode_wide()
+        .chain([0])
+        .collect();
+    // Do not use FOF_NO_UI: it includes FOF_NOCONFIRMATION, which would
+    // implicitly approve an overwrite if another app races the preflight.
+    unsafe {
+        let folder: IShellItem = SHCreateItemFromParsingName(PCWSTR(parent.as_ptr()), None)?;
+        let operation: IFileOperation =
+            CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+        operation.SetOperationFlags(FOF_SILENT | FOF_NOERRORUI | FOFX_EARLYFAILURE)?;
+        operation.MoveItem(
+            item,
+            &folder,
+            PCWSTR(name.as_ptr()),
+            None::<&IFileOperationProgressSink>,
+        )?;
+        Ok(operation)
+    }
+}
+
+pub(super) fn perform_restore(operation: IFileOperation) -> anyhow::Result<()> {
+    unsafe {
+        operation.PerformOperations()?;
+        anyhow::ensure!(
+            !operation.GetAnyOperationsAborted()?.as_bool(),
+            "Shell aborted the restoration"
+        );
+    }
+    Ok(())
+}

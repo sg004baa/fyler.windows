@@ -47,6 +47,17 @@ pub enum JournalState {
     Undone,
 }
 
+// A forked child may temporarily share the open file description before
+// exec. Closing only our descriptor can then leave flock held even after
+// this operation has stopped, spuriously blocking recovery or Undo.
+pub(crate) struct SaveHostLock(fs::File);
+
+impl Drop for SaveHostLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl UndoJournal {
     #[cfg(test)]
     pub(crate) fn at_dir(dir: PathBuf) -> Self {
@@ -128,7 +139,7 @@ impl UndoJournal {
         write_manifest(&transaction_dir, table)
     }
 
-    pub(crate) fn lock_save_host(&self) -> anyhow::Result<fs::File> {
+    pub(crate) fn lock_save_host(&self) -> anyhow::Result<SaveHostLock> {
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -138,7 +149,7 @@ impl UndoJournal {
             .context("Open save Host lock")?;
         lock.try_lock()
             .context("Another process owns the save Host lock")?;
-        Ok(lock)
+        Ok(SaveHostLock(lock))
     }
 
     pub(crate) fn request_safe_removal<T>(
@@ -156,7 +167,7 @@ impl UndoJournal {
     }
 
     /// Hold the same lock as the save Host until undo has stopped and recorded its result.
-    pub(crate) fn begin_undo(&self, transaction: &UndoTransaction) -> anyhow::Result<fs::File> {
+    pub(crate) fn begin_undo(&self, transaction: &UndoTransaction) -> anyhow::Result<SaveHostLock> {
         let lock = self.lock_save_host()?;
         anyhow::ensure!(
             !self.has_pending_recovery()?,
@@ -1195,6 +1206,18 @@ mod tests {
             ],
             backup_dir: Some(dir.to_path_buf()),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopped_host_releases_lock_even_while_a_child_holds_an_inherited_descriptor() {
+        let undo = tempdir().unwrap();
+        let journal = UndoJournal::at_dir(undo.path().to_owned());
+        let host = journal.lock_save_host().unwrap();
+        let _inherited = host.0.try_clone().unwrap();
+        assert!(journal.lock_save_host().is_err());
+        drop(host);
+        let _next = journal.lock_save_host().unwrap();
     }
 
     #[test]

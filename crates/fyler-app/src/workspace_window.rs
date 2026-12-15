@@ -78,6 +78,54 @@ impl WorkspaceWindow {
             .detach();
     }
 
+    fn run_recycle_job(
+        &mut self,
+        plan: crate::save_host::recycle::Plan,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use recycle_bin::State;
+        let query = self.recycle_query;
+        let view = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let (tx, rx) = async_channel::bounded(1);
+                let job = cx.background_executor().spawn(async move {
+                    crate::save_host::recycle::execute(&plan, &cancel, |completed, total| {
+                        let _ = tx.try_send((completed, total));
+                    })
+                });
+                while let Ok((done, count)) = rx.recv().await {
+                    let _ = cx.update(|_, cx| {
+                        view.update(cx, |this, cx| {
+                            if let Some(State::Running {
+                                completed, total, ..
+                            }) = this.dialogs.recycle_state(query)
+                            {
+                                *completed = done;
+                                *total = count;
+                                cx.notify();
+                            }
+                        })
+                    });
+                }
+                let result = job.await;
+                let _ = cx.update(|_, cx| {
+                    view.update(cx, |this, cx| {
+                        if let Some(state) = this.dialogs.recycle_state(query) {
+                            *state = match result {
+                                Ok(lines) => State::Report(lines),
+                                Err(error) => State::Failed(format!("{error:#}")),
+                            };
+                            cx.notify();
+                        }
+                    })
+                });
+            })
+            .detach();
+    }
+
     fn has_modal(&self) -> bool {
         self.dialogs.is_open()
     }
@@ -310,6 +358,9 @@ impl Render for WorkspaceWindow {
                 if let Some(key) = this.dialogs.recycle_bin_key(&event.keystroke) {
                     match key {
                         recycle_bin::Key::Consume => {}
+                        recycle_bin::Key::Execute(plan, cancel) => {
+                            this.run_recycle_job(plan, cancel, window, cx)
+                        }
                         recycle_bin::Key::Close => this.dialogs.close_recycle_bin(),
                         recycle_bin::Key::Refresh => {
                             if !this.recycle_loading {
