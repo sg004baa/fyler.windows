@@ -907,7 +907,8 @@ pub(super) fn run() -> anyhow::Result<()> {
             ));
         }
         let restored_hint = restored.filter(|pane| pane.root == candidate);
-        let pane_options = restored.map_or(scan_options, |pane| pane.scan_options);
+        let mut pane_options = restored.map_or(scan_options, |pane| pane.scan_options);
+        pane_options.show_hidden |= location.is_some_and(|l| l.reveal_hidden);
         // 復元値がconfig既定と異なる場合のみ明示指定扱い(復元値が勝つ)。config既定と
         // 同じなら`:sort`されていないので、Downloadsの自動既定を適用する。
         let sort_explicit = restored
@@ -953,10 +954,8 @@ pub(super) fn run() -> anyhow::Result<()> {
         match created {
             Ok(pane) => {
                 if let Some(location) = location
-                    && let Some(cmd) = location.selection(
-                        |name| pane.save_controller.find_top_level_line(name),
-                        &mut startup_warnings,
-                    )
+                    && let Some(cmd) =
+                        location.select_visible(&pane.save_controller, &mut startup_warnings)
                     && let Err(e) = pane.engine.send(cmd)
                 {
                     startup_warnings.push(format!("Cannot select requested files: {e:#}"));
@@ -1400,6 +1399,26 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                         Err(_) => return,
                     },
+                };
+                let event = match event {
+                    AppEvent::Editor(id, EditorEvent::SelectedFiles { changedtick, action, lines }) => {
+                        let Some(pane) = panes.get(&id) else { continue; };
+                        let snap = pane.engine.snapshot();
+                        if id != active || snap.dirty || snap.changedtick != changedtick
+                            || lines.iter().any(|&n| n >= snap.lines.len()) {
+                            let _ = send_gui_message(&gui_event_tx, id, MessageKind::Warn,
+                                "Selection changed; no files transferred");
+                            continue;
+                        }
+                        AppEvent::Editor(id, match action {
+                            EditorAction::ClipboardCopy => EditorEvent::ClipboardCopyRequested { lines },
+                            EditorAction::ClipboardCut => EditorEvent::ClipboardCutRequested { lines },
+                            EditorAction::TransferMove => EditorEvent::TransferRequested { kind: TransferKind::Move, lines },
+                            EditorAction::TransferCopy => EditorEvent::TransferRequested { kind: TransferKind::Copy, lines },
+                            _ => continue,
+                        })
+                    }
+                    other => other,
                 };
                 match event {
                     #[cfg(windows)]

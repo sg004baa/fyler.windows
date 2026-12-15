@@ -2878,3 +2878,65 @@ async fn named_workspaces_require_explicit_bang_and_preserve_unicode_names() -> 
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn exact_launch_selection_does_not_capture_the_in_between_file() -> anyhow::Result<()> {
+    use fyler_core::keymap::EditorAction;
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "nvim".into());
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![
+        EditorLine::new("/001 a.txt"),
+        EditorLine::new("/002 excluded"),
+        EditorLine::new("/003 作業.txt"),
+    ])?;
+    wait_for_lines(&engine, |lines| lines.len() == 3).await?;
+    let tick = engine.snapshot().changedtick;
+    let select = || {
+        engine.send(EditorCommand::SelectFiles(vec![
+            (2, "作業.txt".into()),
+            (0, "a.txt".into()),
+        ]))
+    };
+    select()?;
+    wait_for_cursor(&engine, |row, _| row == 2).await?;
+    engine.send(key_command(Key::Char('g')))?;
+    engine.send(key_command(Key::Char('c')))?;
+    wait_for_event(&mut events, |event| matches!(event, EditorEvent::SelectedFiles { action: EditorAction::TransferCopy, lines, changedtick } if lines == &[0, 2] && *changedtick == tick)).await.context("sparse transfer")?;
+    let copy = || {
+        engine.send(EditorCommand::Key(KeyInput {
+            key: Key::Char('c'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        }))
+    };
+    copy()?;
+    wait_for_event(&mut events, |event| matches!(event, EditorEvent::SelectedFiles { action: EditorAction::ClipboardCopy, lines, .. } if lines == &[0, 2])).await.context("sparse clipboard")?;
+    engine.send(key_command(Key::Esc))?;
+    copy()?;
+    wait_for_event(
+        &mut events,
+        |event| matches!(event, EditorEvent::ClipboardCopyRequested{lines} if lines == &[2]),
+    )
+    .await
+    .context("escape cleared sparse selection")?;
+    select()?;
+    engine.send(key_command(Key::Up))?;
+    wait_for_cursor(&engine, |row, _| row == 1).await?;
+    copy()?;
+    wait_for_event(
+        &mut events,
+        |event| matches!(event, EditorEvent::ClipboardCopyRequested{lines} if lines == &[1]),
+    )
+    .await
+    .context("movement cleared sparse selection")?;
+    assert!(!engine.snapshot().dirty);
+    assert_eq!(engine.snapshot().changedtick, tick);
+    Ok(())
+}

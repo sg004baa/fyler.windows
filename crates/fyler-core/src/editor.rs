@@ -82,6 +82,9 @@ pub enum EditorCommand {
     RequestCommit,
     Undo,
     Redo,
+    /// Exact, nonadjacent top-level files from an external launch, in request order.
+    /// Neovim must check the expected names and not widen this into a Visual range.
+    SelectFiles(Vec<(usize, String)>),
     /// Shift+click等でlinewise Visual選択を行う。`anchor`はclick前のカーソル行、
     /// `head`はclick対象行(共に0始まり)。行数を超える指定は最終行へクランプする。
     /// 前方(anchor < head)・後方(anchor > head)どちらの選択方向にも対応する。
@@ -582,6 +585,12 @@ pub enum EditorEvent {
     },
     /// ユーザーがpaneの分割・focus移動・closeを要求した。
     PaneAction(PaneAction),
+    /// File-specific selection, not a Vim range. Reject after any buffer revision.
+    SelectedFiles {
+        changedtick: u64,
+        action: crate::keymap::EditorAction,
+        lines: Vec<usize>,
+    },
     /// ユーザーが指定行のエントリを別paneへ移動またはコピーするよう要求した。
     /// `lines`は要求時点の0始まり行番号で、visual選択では範囲内の全行を含む。
     TransferRequested {

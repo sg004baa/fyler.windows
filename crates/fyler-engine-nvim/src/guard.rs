@@ -337,7 +337,61 @@ for lhs, delta in pairs({ [">"] = 1, ["<"] = -1 }) do
   end, { buffer = buffer, silent = true })
 end
 
+-- A Visual range cannot represent a sparse Shell selection. Keep the
+-- selected names out of editable text, and never carry them across edits.
+local ns = vim.api.nvim_create_namespace("fyler.exact_files")
+vim.api.nvim_buf_clear_namespace(buffer, ns, 0, -1)
+local selected
+local function clear_files()
+  if not selected then return end
+  selected = nil
+  vim.api.nvim_buf_clear_namespace(buffer, ns, 0, -1)
+end
+_G.__fyler_clear_files = clear_files
+-- Never make a synchronous RPC before sending Esc: Neovim can be blocked
+-- waiting for precisely that key (for example, after a native f command).
+vim.on_key(function(key)
+  if selected and key == string.char(27) then clear_files() end
+end, ns)
+_G.__fyler_select_files = function(wanted)
+  clear_files()
+  if vim.fn.mode() ~= "n" or vim.bo[buffer].modified or #wanted < 2 then return false end
+  local rows = {}
+  local column
+  for _, item in ipairs(wanted) do
+    local row, name = item[1], item[2]
+    local line = vim.api.nvim_buf_get_lines(buffer, row, row + 1, false)[1]
+    if not line or line:match("^/%d+ (.*)$") ~= name then return false end
+    column = column or name_start_col(line)
+    table.insert(rows, row)
+  end
+  vim.api.nvim_win_set_cursor(0, {rows[1] + 1, column})
+  for _, row in ipairs(rows) do
+    vim.api.nvim_buf_set_extmark(buffer, ns, row, 0, {line_hl_group="Visual", priority=200})
+  end
+  selected = { rows=rows, tick=vim.api.nvim_buf_get_changedtick(buffer) }
+  return true
+end
+local function valid_files()
+  return selected and vim.fn.mode() == "n"
+    and vim.api.nvim_buf_get_changedtick(buffer) == selected.tick
+    and vim.api.nvim_win_get_cursor(0)[1] == selected.rows[1] + 1
+end
+vim.api.nvim_create_autocmd({"CursorMoved","ModeChanged","TextChanged","TextChangedI"}, {
+  group = group, buffer = buffer,
+  callback = function() if selected and not valid_files() then clear_files() end end,
+})
+local function send_files(action)
+  if not selected then return false end
+  if valid_files() then
+    vim.rpcnotify(channel, "fyler_selected_files", action, selected.tick, selected.rows)
+  else
+    clear_files()
+  end
+  return true
+end
 local function request_transfer(kind, visual)
+  if not visual and send_files("transfer_" .. kind) then return end
   local cursor = vim.api.nvim_win_get_cursor(0)[1] - 1
   local first, last = cursor, cursor
   if visual then
@@ -354,6 +408,7 @@ local function request_clipboard(kind, visual)
     vim.rpcnotify(channel, "fyler_clipboard_paste", cursor)
     return
   end
+  if not visual and send_files("clipboard_" .. kind) then return end
   local first, last = cursor, cursor
   if visual then
     local anchor = vim.fn.line("v") - 1

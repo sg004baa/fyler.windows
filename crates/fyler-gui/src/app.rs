@@ -936,7 +936,7 @@ impl FylerApp {
                         })
                     }
                     EditorEvent::PaneAction(_) => {}
-                    EditorEvent::TransferRequested { .. } => {}
+                    EditorEvent::SelectedFiles { .. } | EditorEvent::TransferRequested { .. } => {}
                     EditorEvent::ClipboardCopyRequested { .. } => {}
                     EditorEvent::ClipboardCutRequested { .. } => {}
                     EditorEvent::ClipboardPasteRequested { .. }

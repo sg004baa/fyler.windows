@@ -1291,7 +1291,7 @@ fn extension_sort_key(name: &str) -> &str {
     }
 }
 
-pub(crate) fn is_hidden(file_name: &OsStr, metadata: &Metadata) -> bool {
+pub fn is_hidden(file_name: &OsStr, metadata: &Metadata) -> bool {
     if file_name.as_encoded_bytes().first() == Some(&b'.') {
         return true;
     }

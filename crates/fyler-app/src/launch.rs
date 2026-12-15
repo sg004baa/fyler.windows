@@ -11,6 +11,7 @@ use std::{
 pub(crate) struct Location {
     pub root: PathBuf,
     pub files: Vec<OsString>,
+    pub reveal_hidden: bool,
 }
 
 pub(crate) struct Request {
@@ -25,9 +26,10 @@ impl Request {
     ) -> anyhow::Result<Self> {
         let mut locations = Vec::<Location>::new();
         let mut warnings = Vec::new();
-        for arg in paths {
+        for (i, arg) in paths.into_iter().enumerate() {
+            ensure!(i < 256, "Too many paths (maximum 256)");
             let path = Path::new(&arg);
-            let (root, file) = match resolve(path) {
+            let (root, file, hidden) = match resolve(path) {
                 Ok(pair) => pair,
                 Err(e) => {
                     warnings.push(format!("Cannot open {}: {e:#}", path.display()));
@@ -48,9 +50,11 @@ impl Request {
                 locations.push(Location {
                     root,
                     files: Vec::new(),
+                    reveal_hidden: false,
                 });
                 locations.last_mut().expect("just inserted")
             };
+            location.reveal_hidden |= hidden;
             if let Some(file) = file
                 && !location.files.contains(&file)
             {
@@ -83,30 +87,63 @@ impl Request {
     }
 }
 
-fn resolve(path: &Path) -> anyhow::Result<(PathBuf, Option<OsString>)> {
+fn resolve(path: &Path) -> anyhow::Result<(PathBuf, Option<OsString>, bool)> {
     ensure!(!path.as_os_str().is_empty(), "Empty path");
     let path = std::path::absolute(path)?;
     let metadata = std::fs::metadata(&path)?;
     if metadata.is_dir() {
-        return Ok((path, None));
+        return Ok((path, None, false));
     }
     ensure!(metadata.is_file(), "Not a regular file or folder");
+    let name = path.file_name().context("Missing name")?;
     Ok((
         path.parent().context("Missing parent")?.into(),
-        Some(path.file_name().context("Missing name")?.into()),
+        Some(name.into()),
+        fyler_fsops::scan::is_hidden(name, &metadata),
     ))
 }
 
 impl Location {
-    pub fn selection(
+    pub fn select_visible(
+        &self,
+        source: &crate::save_flow::SaveController,
+        warnings: &mut Vec<String>,
+    ) -> Option<EditorCommand> {
+        if self.files.is_empty() {
+            return None;
+        }
+        // Build the displayed rows once, not once per command-line argument.
+        let rows = source.visible_lines();
+        let by_name: std::collections::HashMap<_, _> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row, line)| {
+                let fyler_core::grammar::PrefixParse::WithId { rest, .. } =
+                    fyler_core::grammar::split_id_prefix(&line.text)
+                else {
+                    return None;
+                };
+                let (depth, raw) = fyler_core::grammar::split_indent(rest);
+                let (name, is_dir) = fyler_core::grammar::split_dir_suffix(raw);
+                (depth == 0 && !is_dir).then_some((std::ffi::OsStr::new(name), row))
+            })
+            .collect();
+        self.selection(|name| by_name.get(name).copied(), warnings)
+    }
+
+    fn selection(
         &self,
         mut find: impl FnMut(&std::ffi::OsStr) -> Option<usize>,
         warnings: &mut Vec<String>,
     ) -> Option<EditorCommand> {
+        let mut wanted = Vec::new();
         let mut lines = Vec::new();
         for file in &self.files {
-            if let Some(line) = find(file) {
+            if let Some(name) = file.to_str()
+                && let Some(line) = find(file)
+            {
                 lines.push(line);
+                wanted.push((line, name.to_owned()));
             } else {
                 warnings.push(format!("Not visible: {}", self.root.join(file).display()));
             }
@@ -123,13 +160,7 @@ impl Location {
                 head: *lines.last()?,
             });
         }
-        // The editor represents a single visual range. Selecting through
-        // intervening rows would silently add unrelated files to the request.
-        warnings.push(format!(
-            "Nonadjacent files in {}: focused the first without selecting intervening rows",
-            self.root.display()
-        ));
-        Some(EditorCommand::SetCursorLine(first))
+        Some(EditorCommand::SelectFiles(wanted))
     }
 }
 
@@ -170,6 +201,7 @@ mod tests {
         let loc = Location {
             root: PathBuf::from("test"),
             files: vec!["B".into(), "A".into()],
+            reveal_hidden: false,
         };
         let mut warnings = Vec::new();
         assert!(matches!(
@@ -179,7 +211,12 @@ mod tests {
         assert!(warnings.is_empty());
         assert!(matches!(
             loc.selection(|n| Some(if n == "B" { 3 } else { 1 }), &mut warnings),
-            Some(EditorCommand::SetCursorLine(3))
+            Some(EditorCommand::SelectFiles(rows)) if rows == [(3,"B".into()),(1,"A".into())]
+        ));
+        assert!(warnings.is_empty());
+        assert!(matches!(
+            loc.selection(|n| (n == "A").then_some(1), &mut warnings),
+            Some(EditorCommand::SetCursorLine(1))
         ));
         assert_eq!(warnings.len(), 1);
     }

@@ -784,6 +784,11 @@ impl NvimEngine {
                                     ),
                                 }
                             }
+                            "fyler_selected_files" => {
+                                if let Some(event) = selected_files_event(&notification.args) {
+                                    let _ = event_tx.send(event);
+                                }
+                            }
                             "fyler_transfer" => {
                                 let kind = notification.args.first()
                                     .and_then(Value::as_str)
@@ -987,6 +992,17 @@ async fn handle_command(
     channel_id: i64,
     command: EngineCommand,
 ) -> anyhow::Result<()> {
+    if matches!(
+        &command,
+        EngineCommand::Editor(EditorCommand::SetCursorLine(_) | EditorCommand::SelectLines { .. })
+    ) {
+        nvim.exec_lua(
+            "if _G.__fyler_clear_files then _G.__fyler_clear_files() end",
+            vec![],
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("Clear file selection: {e}"))?;
+    }
     match command {
         EngineCommand::Editor(EditorCommand::ResizeGrid { columns, rows }) => {
             anyhow::ensure!(
@@ -1080,6 +1096,17 @@ async fn handle_command(
             nvim.input("<C-r>")
                 .await
                 .map_err(|error| anyhow::anyhow!("Redo RPC failed: {error}"))?;
+        }
+        EngineCommand::Editor(EditorCommand::SelectFiles(rows)) => {
+            let rows = rows
+                .into_iter()
+                .map(|(row, name)| Value::Array(vec![Value::from(row as u64), Value::from(name)]))
+                .collect();
+            nvim.exec_lua(
+                r#"if not _G.__fyler_select_files(...) then
+                     vim.api.nvim_echo({{"Selection changed; files not selected", "WarningMsg"}}, true, {})
+                   end"#, vec![Value::Array(rows)])
+                .await.map_err(|e| anyhow::anyhow!("Select requested files: {e}"))?;
         }
         EngineCommand::Editor(EditorCommand::SelectLines { anchor, head }) => {
             select_lines(nvim, buffer, anchor, head).await?;
@@ -2042,6 +2069,33 @@ fn map_string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
         (map_key.as_str() == Some(key))
             .then(|| map_value.as_str())
             .flatten()
+    })
+}
+
+fn selected_files_event(args: &[Value]) -> Option<EditorEvent> {
+    use fyler_core::keymap::EditorAction;
+    let action = match args.first()?.as_str()? {
+        "transfer_move" => EditorAction::TransferMove,
+        "transfer_copy" => EditorAction::TransferCopy,
+        "clipboard_copy" => EditorAction::ClipboardCopy,
+        "clipboard_cut" => EditorAction::ClipboardCut,
+        _ => return None,
+    };
+    let changedtick = value_as_u64(args.get(1)?)?;
+    let rows = args.get(2)?.as_array()?;
+    if !(2..=256).contains(&rows.len()) {
+        return None;
+    }
+    let mut lines = rows
+        .iter()
+        .map(|v| usize::try_from(value_as_u64(v)?).ok())
+        .collect::<Option<Vec<_>>>()?;
+    lines.sort_unstable();
+    lines.dedup();
+    (lines.len() == rows.len()).then_some(EditorEvent::SelectedFiles {
+        changedtick,
+        action,
+        lines,
     })
 }
 

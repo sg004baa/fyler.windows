@@ -36,9 +36,12 @@ pub(super) fn open(
     let mut requested = None;
     let mut after = *active;
     for location in request.locations {
-        let existing = std::iter::once(*active)
-            .chain(layout.leaves())
-            .find(|id| panes.get(id).is_some_and(|p| reusable(p, &location.root)));
+        let existing = std::iter::once(*active).chain(layout.leaves()).find(|id| {
+            panes.get(id).is_some_and(|p| {
+                reusable(p, &location.root)
+                    && (!location.reveal_hidden || p.save_controller.scan_options().show_hidden)
+            })
+        });
         let id = if let Some(id) = existing {
             id
         } else {
@@ -63,7 +66,10 @@ pub(super) fn open(
                 location.root.clone(),
                 nvim_exe,
                 bindings,
-                scan_options,
+                ScanOptions {
+                    show_hidden: scan_options.show_hidden || location.reveal_hidden,
+                    ..scan_options
+                },
                 config_sort,
                 false,
                 shared_ids.clone(),
@@ -94,10 +100,9 @@ pub(super) fn open(
         };
         requested.get_or_insert(id);
         let pane = &panes[&id];
-        if let Some(selection) = location.selection(
-            |name| pane.save_controller.find_top_level_line(name),
-            &mut request.warnings,
-        ) && let Err(error) = pane.engine.send(selection)
+        if let Some(selection) =
+            location.select_visible(&pane.save_controller, &mut request.warnings)
+            && let Err(error) = pane.engine.send(selection)
         {
             request
                 .warnings
@@ -137,6 +142,8 @@ fn forwarding_reuses_clean_location_but_does_not_disturb_live_edits() -> anyhow:
     let root = tmp.path().to_path_buf();
     let item = root.join("first.txt");
     std::fs::write(&item, "original")?;
+    let hidden = root.join(".requested");
+    std::fs::write(&hidden, "hidden")?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -228,6 +235,17 @@ fn forwarding_reuses_clean_location_but_does_not_disturb_live_edits() -> anyhow:
     assert!(Arc::ptr_eq(&engine, &panes[&first].engine));
     assert_eq!(engine.snapshot().changedtick, tick);
     assert!(engine.snapshot().dirty);
+    let clean = active;
+    forward!([hidden.into_os_string()]);
+    assert_ne!(active, clean);
+    assert!(!panes[&clean].save_controller.scan_options().show_hidden);
+    assert!(panes[&active].save_controller.scan_options().show_hidden);
+    assert!(
+        panes[&active]
+            .save_controller
+            .find_top_level_line(OsStr::new(".requested"))
+            .is_some()
+    );
     assert_eq!(std::fs::read_to_string(&item)?, "original");
     Ok(())
 }
