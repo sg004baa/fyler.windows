@@ -2,7 +2,7 @@ use crate::explorer_registration::{
     Action as ExplorerAction,
     settings::{Key as ExplorerKey, View as Explorer},
 };
-use crate::picker::view::View as PickerView;
+use crate::picker::view::{History as PickerHistory, View as PickerView};
 use std::{fmt, path::PathBuf, time::Instant};
 
 use fyler_core::{
@@ -125,11 +125,15 @@ impl Line {
 
 pub struct Dialogs {
     dialog: Option<Dialog>,
+    picker_history: std::collections::BTreeMap<PaneId, PickerHistory>,
 }
 
 impl Dialogs {
     pub fn new() -> Self {
-        Self { dialog: None }
+        Self {
+            dialog: None,
+            picker_history: Default::default(),
+        }
     }
     pub fn is_open(&self) -> bool {
         self.dialog.is_some()
@@ -140,7 +144,8 @@ impl Dialogs {
     }
 
     pub fn open_picker(&mut self, pane: PaneId, prefix: &str) -> (u64, GuiAction) {
-        let (view, action) = PickerView::open(pane, prefix);
+        let (mut view, action) = PickerView::open(pane, prefix);
+        view.set_history(self.picker_history.get(&pane).cloned().unwrap_or_default());
         let session = view.session;
         self.dialog = Some(Dialog::Picker(view));
         (session, action)
@@ -267,6 +272,10 @@ impl Dialogs {
 
     pub fn event(&mut self, event: GuiEvent) -> Option<GuiEvent> {
         match event {
+            GuiEvent::RemovePane(id) => {
+                self.picker_history.remove(&id);
+                return Some(GuiEvent::RemovePane(id));
+            }
             GuiEvent::ShowPlan {
                 plan,
                 warnings,
@@ -731,6 +740,11 @@ impl Dialogs {
                 }
             }
             Dialog::Picker(view) => match key {
+                "p" | "n"
+                    if stroke.modifiers.control && stroke.modifiers.number_of_modifiers() == 1 =>
+                {
+                    view.recall(key == "p")
+                }
                 "up" | "down" => {
                     view.step(key == "down");
                     None
@@ -773,6 +787,15 @@ impl Dialogs {
     }
 
     pub fn on_action(&mut self, action: &GuiAction) {
+        if let GuiAction::PickerSelect { pane_id, .. } = action
+            && let Some(Dialog::Picker(view)) = &self.dialog
+            && view.pane == *pane_id
+        {
+            self.picker_history
+                .entry(*pane_id)
+                .or_default()
+                .record(&view.query);
+        }
         match action {
             GuiAction::DiscardAndClose
             | GuiAction::ZipKeepBoth(_)
@@ -1059,7 +1082,7 @@ impl Dialogs {
                         div()
                             .mt_1()
                             .text_color(rgb(0xaab8c4))
-                            .child("Enter: reveal · Ctrl+Enter: open · path:src/ · workspace: open roots"),
+                            .child("Enter: reveal · Ctrl+Enter: open · Ctrl+P/N: recent queries · workspace: open roots"),
                     );
                 let label = match rows {
                     None if composing => "Composing · confirm text before selecting a result".to_owned(),

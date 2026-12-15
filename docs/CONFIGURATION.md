@@ -431,6 +431,10 @@ In the GPUI location picker, type to narrow locations and use `<C-j>` / `<C-k>` 
 the arrow keys to move. `<CR>` changes the active root and `<Esc>` dismisses the picker.
 In the file picker, `workspace:` expands the search to other open, clean and available
 roots. Use `path:` to include relative paths. Uncommitted IME text is not a query.
+After selecting a result, use Ctrl+P / Ctrl+N in that pane's picker to recall
+older/newer queries. The current draft comes back after the newest entry.
+Only query text is kept for the life of that pane in the window (up to 20
+entries); results are searched again, never restored from history or saved to disk.
 
 The top-level setting `picker_scope = "root"` searches recursively below the
 active root. Alternatives are `"direct"` and `"workspace"`: these prefill

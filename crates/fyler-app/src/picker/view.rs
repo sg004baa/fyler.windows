@@ -4,6 +4,21 @@ use super::*;
 use fyler_gui::app::{GuiAction, PickerAction};
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+/// Kept only in the owning window, with neither result rows nor disk I/O.
+const RECENT: usize = 20;
+#[derive(Clone, Default)]
+pub(crate) struct History(Vec<String>);
+impl History {
+    pub fn record(&mut self, query: &str) {
+        if query.trim().is_empty() || query.len() > 2048 {
+            return;
+        }
+        self.0.retain(|old| old != query);
+        self.0.insert(0, query.to_owned());
+        self.0.truncate(RECENT);
+    }
+}
+
 pub(crate) struct View {
     pub pane: PaneId,
     pub session: u64,
@@ -15,6 +30,8 @@ pub(crate) struct View {
     pub indexing: bool,
     until: Option<Instant>,
     refresh: Option<Instant>,
+    history: History,
+    recall: Option<(usize, String)>,
 }
 impl View {
     pub fn open(pane: PaneId, prefix: &str) -> (Self, GuiAction) {
@@ -29,6 +46,8 @@ impl View {
             indexing: true,
             until: None,
             refresh: None,
+            history: History::default(),
+            recall: None,
         };
         let action = view.request();
         (view, action)
@@ -43,6 +62,35 @@ impl View {
         }
     }
     pub fn edited(&mut self) -> GuiAction {
+        self.recall = None;
+        self.query_replaced()
+    }
+    pub fn set_history(&mut self, previous: History) {
+        self.history = previous;
+    }
+    pub fn recall(&mut self, older: bool) -> Option<GuiAction> {
+        if older {
+            let next = self.recall.as_ref().map_or(0, |(i, _)| i + 1);
+            let query = self.history.0.get(next)?.clone();
+            let draft = self
+                .recall
+                .take()
+                .map_or_else(|| self.query.clone(), |(_, draft)| draft);
+            self.recall = Some((next, draft));
+            self.query = query;
+        } else {
+            let (index, draft) = self.recall.take()?;
+            if index == 0 {
+                self.query = draft;
+            } else {
+                let next = index - 1;
+                self.query = self.history.0[next].clone();
+                self.recall = Some((next, draft));
+            }
+        }
+        Some(self.query_replaced())
+    }
+    fn query_replaced(&mut self) -> GuiAction {
         self.selected = 0;
         self.query_error = None;
         self.hits.clear();
@@ -188,6 +236,36 @@ mod tests {
         let _ = view.edited();
         assert_eq!(view.query_error, None);
     }
+    #[test]
+    fn recalling_history_restores_draft_and_never_reuses_previous_result_rows() {
+        let mut history = History::default();
+        for i in 0..30 {
+            history.record(&format!("query {i}"))
+        }
+        history.record("query 27");
+        assert_eq!(history.0.len(), 20);
+        assert_eq!(history.0[0], "query 27");
+        let (mut view, start) = View::open(PaneId::new(1), "workspace: ");
+        view.set_history(history);
+        let now = Instant::now();
+        view.receive(response(&start, "stale shown", now), now);
+        assert_eq!(view.visible(now).unwrap().len(), 1);
+        let recalled = view.recall(true).unwrap();
+        assert_eq!(view.query, "query 27");
+        assert!(view.choose(0, false, now).is_none());
+        view.receive(response(&start, "stale delayed", now), now);
+        assert!(view.visible(now).is_none());
+        view.recall(true).unwrap();
+        assert_eq!(view.query, "query 29");
+        view.recall(false).unwrap();
+        assert_eq!(view.query, "query 27");
+        view.recall(false).unwrap();
+        assert_eq!(view.query, "workspace: ");
+        assert!(view.recall(false).is_none());
+        view.receive(response(&recalled, "wrong query", now), now);
+        assert!(view.visible(now).is_none());
+    }
+
     #[test]
     fn first_request_uses_the_visible_scope_and_can_be_cleared() {
         let (mut view, first) = View::open(PaneId::new(1), "in:. ");
