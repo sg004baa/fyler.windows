@@ -236,7 +236,7 @@ vim.bo[buffer].cindent = false
 vim.bo[buffer].indentexpr = ""
 
 local group = vim.api.nvim_create_augroup("fyler_guards", { clear = true })
-for _, name in ipairs({ "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerRecover", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerFilter", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract", "FylerCompress", "FylerRecycleBin", "FylerPreview", "FylerMoveWindow", "FylerWorkspace", "FylerTab" }) do
+for _, name in ipairs({ "FylerExplorer", "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerRecover", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerFilter", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract", "FylerCompress", "FylerRecycleBin", "FylerPreview", "FylerMoveWindow", "FylerWorkspace", "FylerTab" }) do
   pcall(vim.api.nvim_buf_del_user_command, buffer, name)
 end
 
@@ -640,6 +640,9 @@ vim.api.nvim_buf_create_user_command(buffer, "FylerTab", function(opts)
 end, { nargs = "*" })
 vim.api.nvim_buf_create_user_command(buffer, "FylerMoveWindow", function()
   vim.rpcnotify(channel, "fyler_move_tab_window")
+end, {})
+vim.api.nvim_buf_create_user_command(buffer, "FylerExplorer", function()
+  vim.rpcnotify(channel, "fyler_explorer_status")
 end, {})
 vim.api.nvim_buf_create_user_command(buffer, "FylerPreview", function(opts)
   vim.rpcnotify(channel, "fyler_preview", opts.bang and "popup" or "side")

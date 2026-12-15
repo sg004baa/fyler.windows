@@ -578,6 +578,8 @@ pub enum EditorEvent {
     ToggleDockFocus,
     /// ユーザーがヘルプ表示を要求した。
     ShowHelp,
+    /// Open read-only Explorer status. No Neovim input can enable registration.
+    ExplorerSettings,
     /// Toggle side preview or open the popup. A context menu may target a
     /// specific verified row instead of the current cursor.
     Preview {

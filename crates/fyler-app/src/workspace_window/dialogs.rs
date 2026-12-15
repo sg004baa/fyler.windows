@@ -1,3 +1,7 @@
+use crate::explorer_registration::{
+    Action as ExplorerAction,
+    settings::{Key as ExplorerKey, View as Explorer},
+};
 use crate::picker::view::View as PickerView;
 use std::{fmt, path::PathBuf, time::Instant};
 
@@ -16,6 +20,7 @@ use fyler_gui::{
 use gpui::{AnyElement, Context, Keystroke, div, prelude::*, px, rgb};
 
 enum Dialog {
+    Explorer(Explorer),
     Choices {
         pane_id: PaneId,
         locations: bool,
@@ -142,6 +147,31 @@ impl Dialogs {
             query: String::new(),
             selected: 0,
         });
+    }
+
+    pub fn show_explorer(&mut self) {
+        self.dialog = Some(Dialog::Explorer(Explorer::default()));
+    }
+
+    pub fn explorer_key(&mut self, stroke: &Keystroke) -> Option<ExplorerKey> {
+        if let Some(Dialog::Explorer(view)) = self.dialog.as_mut() {
+            let action = view.key(
+                &stroke.key,
+                stroke.modifiers.control && stroke.modifiers.number_of_modifiers() == 1,
+            );
+            if action == ExplorerKey::Close {
+                self.dialog = None;
+            }
+            Some(action)
+        } else {
+            None
+        }
+    }
+
+    pub fn explorer_result(&mut self, result: anyhow::Result<&'static str>) {
+        if let Some(Dialog::Explorer(view)) = self.dialog.as_mut() {
+            view.result = Some(result.map_err(|e| format!("{e:#}")));
+        }
     }
 
     pub fn show_help(&mut self, entries: Vec<fyler_core::keymap::HelpEntry>) {
@@ -585,7 +615,10 @@ impl Dialogs {
                 edit_text(query, stroke);
                 None
             }
-            Dialog::Report { .. } | Dialog::Validation(_) | Dialog::RecycleBin(_) => None,
+            Dialog::Report { .. }
+            | Dialog::Validation(_)
+            | Dialog::RecycleBin(_)
+            | Dialog::Explorer(_) => None,
             Dialog::UndoRecovery { waiting, .. } => {
                 if *waiting {
                     return None;
@@ -698,6 +731,34 @@ impl Dialogs {
             .border_1()
             .border_color(rgb(0x405365));
         let element = match dialog {
+            Dialog::Explorer(view) => {
+                let status = match &view.result {
+                    None => "Checking registration…".to_owned(),
+                    Some(Ok(state)) => format!("Status: {state}"),
+                    Some(Err(error)) => format!("Error: {error}"),
+                };
+                let hint = match (view.pending, &view.result) {
+                    (Some(ExplorerAction::Register), _) => {
+                        "Add “Open in fyler” to this user's directory, background and drive menus? Ctrl+Y confirm · Esc cancel"
+                    }
+                    (Some(ExplorerAction::Restore), _) => {
+                        "Restore previous values where fyler still owns them? Other applications’ changes are kept. Ctrl+Y confirm · Esc cancel"
+                    }
+                    (_, None) => "Please wait…",
+                    (_, Some(Ok("Disabled"))) => "Ctrl+E enable · F5 check · Esc close",
+                    (_, Some(Ok("Recovery pending"))) => {
+                        "Ctrl+E retry · Ctrl+R restore · F5 check · Esc close"
+                    }
+                    (_, Some(Ok(_))) => "Ctrl+R restore · F5 check · Esc close",
+                    (_, Some(Err(_))) => "F5 check · Esc close",
+                };
+                panel
+                    .child(div().text_xl().child("Explorer · current user"))
+                    .child(div().py_2().child(status))
+                    .child("Context menu only. Default folder handler and Win+E are unchanged.")
+                    .child(div().py_2().text_color(rgb(0x77afdb)).child(hint))
+                    .child("Emergency recovery without the GUI: fyler.exe --restore-explorer")
+            }
             Dialog::RecycleBin(view) => panel.w(px(940.)).p_0().child(view.render()),
             Dialog::Plan {
                 title,

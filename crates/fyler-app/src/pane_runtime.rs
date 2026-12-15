@@ -608,6 +608,10 @@ fn help_entries(bindings: &[KeyBinding]) -> Vec<HelpEntry> {
     entries.extend(keys_entries);
     entries.extend([
         HelpEntry {
+            command: ":FylerExplorer".into(),
+            description: "Inspect Explorer integration and recovery options".into(),
+        },
+        HelpEntry {
             command: ":w".to_owned(),
             description: "Save changes".to_owned(),
         },

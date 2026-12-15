@@ -22,6 +22,7 @@ const SCOPES: [(&str, &str); 3] = [
     ),
     (r"Software\Classes\Drive\shell\fyler.open.93358674", "%1"),
 ];
+const ACTIVE: &str = "Active (Explorer context-menu verb)";
 const VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -263,19 +264,34 @@ impl Store {
             installed = false;
         }
         Ok(if installed {
-            "Active (Explorer context-menu verb)"
+            ACTIVE
         } else {
             "Recovery pending"
         })
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Inspect,
+    Register,
+    Restore,
+}
+
 pub(crate) fn command(argument: &str) -> Option<i32> {
-    if !matches!(argument, REGISTER | RESTORE | STATUS) {
-        return None;
-    }
-    Some(match run(argument) {
-        Ok(()) => 0,
+    let action = match argument {
+        STATUS => Action::Inspect,
+        REGISTER => Action::Register,
+        RESTORE => Action::Restore,
+        _ => return None,
+    };
+    Some(match run(action) {
+        Ok(status) => {
+            if action == Action::Inspect {
+                println!("{status}");
+            }
+            0
+        }
         Err(error) => {
             eprintln!("{error:#}");
             1
@@ -284,30 +300,33 @@ pub(crate) fn command(argument: &str) -> Option<i32> {
 }
 
 #[cfg(windows)]
-fn run(argument: &str) -> anyhow::Result<()> {
+pub(crate) fn run(action: Action) -> anyhow::Result<&'static str> {
     let directory = fyler_fsops::known_folders::local_app_data()
         .context("Local AppData is unavailable")?
         .join("fyler")
         .join("explorer-integration");
     // A fresh installation can run recovery without creating a state directory.
-    if argument != REGISTER && !directory.try_exists()? {
-        if argument == STATUS {
-            println!("Disabled");
-        }
-        return Ok(());
+    if action != Action::Register && !directory.try_exists()? {
+        return Ok("Disabled");
     }
     let store = Store::open(&directory)?;
     let mut registry = ExplorerRegistry;
-    if argument == STATUS {
-        println!("{}", store.status(&registry)?);
-        return Ok(());
-    }
-    let result = if argument == REGISTER {
-        store.enable(&mut registry, registration(&std::env::current_exe()?)?)
-    } else {
-        store.restore(&mut registry)
+    let result = match action {
+        Action::Inspect => {
+            let observed = store.status(&registry)?;
+            if observed == ACTIVE
+                && let Some(record) = store.load()?
+                && record.applied != registration(&std::env::current_exe()?)?
+            {
+                return Ok("Active for another executable");
+            }
+            return Ok(observed);
+        }
+        Action::Register => store.enable(&mut registry, registration(&std::env::current_exe()?)?),
+        Action::Restore => store.restore(&mut registry),
     };
     fyler_fsops::explorer_registry::notify_shell();
+    let result = result.and_then(|_| store.status(&registry));
     if let Err(error) = &result {
         let _ = fs::write(directory.join("last-error.txt"), format!("{error:#}\n"));
     }
@@ -315,8 +334,61 @@ fn run(argument: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn run(_argument: &str) -> anyhow::Result<()> {
+fn run(_action: Action) -> anyhow::Result<&'static str> {
     anyhow::bail!("Explorer registration requires Windows")
+}
+
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+pub(crate) mod settings {
+    use super::Action;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Key {
+        Consume,
+        Close,
+        Run(Action),
+    }
+
+    #[derive(Default)]
+    pub struct View {
+        pub result: Option<Result<&'static str, String>>,
+        pub pending: Option<Action>,
+    }
+
+    impl View {
+        pub fn key(&mut self, key: &str, control_only: bool) -> Key {
+            let Some(result) = &self.result else {
+                return Key::Consume;
+            };
+            if key == "escape" {
+                return if self.pending.take().is_none() {
+                    Key::Close
+                } else {
+                    Key::Consume
+                };
+            }
+            if let Some(action) = self.pending {
+                if control_only && key == "y" {
+                    self.pending = None;
+                    self.result = None;
+                    return Key::Run(action);
+                }
+                return Key::Consume;
+            }
+            if key == "f5" {
+                self.result = None;
+                return Key::Run(Action::Inspect);
+            }
+            if control_only {
+                self.pending = match (key, result) {
+                    ("e", Ok("Disabled" | "Recovery pending")) => Some(Action::Register),
+                    ("r", Ok(status)) if *status != "Disabled" => Some(Action::Restore),
+                    _ => None,
+                };
+            }
+            Key::Consume
+        }
+    }
 }
 
 #[cfg(test)]
@@ -346,6 +418,31 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn inspecting_or_closing_settings_never_mutates_registration() {
+        use settings::{Key, View};
+        let mut view = View::default();
+        assert_eq!(view.key("e", true), Key::Consume);
+        view.result = Some(Ok("Disabled"));
+        assert_eq!(view.key("y", true), Key::Consume);
+        assert_eq!(view.key("e", true), Key::Consume);
+        assert_eq!(view.key("escape", false), Key::Consume);
+        assert_eq!(view.key("escape", false), Key::Close);
+        assert_eq!(view.key("e", true), Key::Consume);
+        assert_eq!(view.key("y", false), Key::Consume);
+        assert_eq!(view.key("y", true), Key::Run(Action::Register));
+        assert_eq!(view.key("y", true), Key::Consume);
+        view.result = Some(Ok("Conflict"));
+        assert_eq!(view.key("e", true), Key::Consume);
+        assert_eq!(view.key("y", true), Key::Consume);
+        assert_eq!(view.key("r", true), Key::Consume);
+        assert_eq!(view.key("y", true), Key::Run(Action::Restore));
+        view.result = Some(Err("status failed".into()));
+        assert_eq!(view.key("e", true), Key::Consume);
+        assert_eq!(view.key("y", true), Key::Consume);
+        assert_eq!(view.key("f5", false), Key::Run(Action::Inspect));
     }
 
     #[cfg(not(windows))]

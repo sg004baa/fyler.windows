@@ -933,7 +933,7 @@ impl FylerApp {
                     EditorEvent::JumpBookmark { .. } => {}
                     EditorEvent::OpenFilePicker | EditorEvent::OpenRecycleBin { .. } => {}
                     EditorEvent::FeedbackRequested => {}
-                    EditorEvent::Preview { .. } => {}
+                    EditorEvent::Preview { .. } | EditorEvent::ExplorerSettings => {}
                     EditorEvent::ShowHelp => {
                         self.dialog = Some(DialogState::Help {
                             query: String::new(),

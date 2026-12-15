@@ -682,6 +682,9 @@ impl NvimEngine {
                                     let _=event_tx.send(EditorEvent::Preview{popup:kind=="popup",line:None});
                                 }
                             }
+                            "fyler_explorer_status" => {
+                                let _ = event_tx.send(EditorEvent::ExplorerSettings);
+                            }
                             "fyler_help" => {
                                 let _ = event_tx.send(EditorEvent::ShowHelp);
                             }

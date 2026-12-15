@@ -35,6 +35,8 @@ Windows の「インストールされているアプリ」からアンインス
 
 ### Explorer 連携
 
+通常権限の GPUI で `:FylerExplorer` を実行すると、現在のユーザーの登録状態を確認できます。開くだけでは変更しません。`Ctrl+E` で登録、`Ctrl+R` で元に戻す操作を選び、内容を確認して `Ctrl+Y` で実行します。`Esc` でキャンセル、`F5` で状態を再確認します。Windows の既定のフォルダーハンドラーや Win+E を変更する機能ではありません。
+
 インストーラーの「Open in fyler」タスク、または `fyler.exe --register-explorer` で、現在のユーザーのフォルダー、フォルダー背景、ドライブのコンテキストメニューに「Open in fyler」を追加します。Windows 11 では「その他のオプションを表示」の中に出ることがあります。この登録の対象はパスを持つ項目で、既定の起動先と Win+E は従来の設定を使います。
 
 `fyler.exe --restore-explorer` は登録前の値を復元し、登録後に他のアプリが変更した値を保持します。復元できない場合は `%LOCALAPPDATA%\fyler\explorer-integration` に復元記録とエラーを保持します。`fyler.exe --explorer-status` は状態を標準出力に返します。

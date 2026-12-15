@@ -2812,6 +2812,11 @@ async fn preview_key_and_popup_command_only_request_read_only_views() -> anyhow:
         )
     })
     .await?;
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_mode(&engine, Mode::Cmdline).await?;
+    engine.send(EditorCommand::Text("FylerExplorer".into()))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |e| matches!(e, EditorEvent::ExplorerSettings)).await?;
     assert!(!engine.snapshot().dirty);
     Ok(())
 }

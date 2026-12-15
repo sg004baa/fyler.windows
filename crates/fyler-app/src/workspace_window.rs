@@ -82,6 +82,35 @@ impl WorkspaceWindow {
     fn send(&self, action: GuiAction) {
         let _ = self.action_tx.send(action);
     }
+    fn explorer(
+        &mut self,
+        action: crate::explorer_registration::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        anyhow::ensure!(
+                            !fyler_fsops::privilege::is_elevated()?,
+                            "Open a normal non-elevated fyler window to manage Explorer integration"
+                        );
+                        crate::explorer_registration::run(action)
+                    })
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    view.update(cx, |this, cx| {
+                        this.dialogs.explorer_result(result);
+                        cx.notify();
+                    })
+                });
+            })
+            .detach();
+    }
+
     fn load_recycle_bin(
         &mut self,
         drive: Option<char>,
@@ -207,6 +236,14 @@ impl WorkspaceWindow {
                 {
                     self.dialogs
                         .show_locations(*pane_id, self.workspace.locations());
+                    cx.notify();
+                    return;
+                }
+                EditorEvent::ExplorerSettings
+                    if !self.has_modal() && self.workspace.active() == Some(*pane_id) =>
+                {
+                    self.dialogs.show_explorer();
+                    self.explorer(crate::explorer_registration::Action::Inspect, window, cx);
                     cx.notify();
                     return;
                 }
@@ -496,6 +533,14 @@ impl Render for WorkspaceWindow {
             .size_full()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if !this.has_modal() {
+                    return;
+                }
+                if let Some(key) = this.dialogs.explorer_key(&event.keystroke) {
+                    if let crate::explorer_registration::settings::Key::Run(action) = key {
+                        this.explorer(action, window, cx);
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
                     return;
                 }
                 if let Some(key) = this.dialogs.recycle_bin_key(&event.keystroke) {
