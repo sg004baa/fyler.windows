@@ -187,6 +187,8 @@ enum AppEvent {
     ImportProgress(ApplyProgress<ImportOp>),
     ImportFinished(CommitReport<ImportOp>),
     ArchivePrepared(anyhow::Result<extract_flow::ArchivePlan>),
+    #[cfg(windows)]
+    ZipKeepBoth(PaneId),
     ExtractProgress(ApplyProgress<ExtractOp>),
     #[cfg(windows)]
     CompressProgress(ApplyProgress<String>),
@@ -1278,6 +1280,7 @@ fn handle_create_shortcut(
     });
     let lnk_path = parent.join(&lnk_name);
     gui_event_tx.send(GuiEvent::ShowActionConfirm {
+        zip_keep_both: None,
         title: "Create shortcut".to_owned(),
         approve_label: "Create (y)".to_owned(),
         lines: vec![format!(

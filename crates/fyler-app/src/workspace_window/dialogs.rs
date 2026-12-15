@@ -44,6 +44,7 @@ enum Dialog {
     Plan {
         title: String,
         approve_label: String,
+        zip_keep_both: Option<PaneId>,
         lines: Vec<Line>,
         warnings: Vec<String>,
         overwrites: Vec<String>,
@@ -283,6 +284,7 @@ impl Dialogs {
                     warnings,
                     overwrites: overwrites.into_iter().map(|p| p.to_string()).collect(),
                     waiting: false,
+                    zip_keep_both: None,
                 });
             }
             GuiEvent::ShowUndoPlan { lines } => {
@@ -293,15 +295,24 @@ impl Dialogs {
                 ))
             }
             GuiEvent::ShowActionConfirm {
+                zip_keep_both,
                 title,
                 approve_label,
                 lines,
             } => {
-                self.dialog = Some(plan_dialog(
+                let mut dialog = plan_dialog(
                     title,
                     approve_label,
                     lines.into_iter().map(Line::normal).collect(),
-                ))
+                );
+                if let Dialog::Plan {
+                    zip_keep_both: slot,
+                    ..
+                } = &mut dialog
+                {
+                    *slot = zip_keep_both;
+                }
+                self.dialog = Some(dialog);
             }
             GuiEvent::ShowTransferPlan {
                 plan,
@@ -327,6 +338,7 @@ impl Dialogs {
                         .map(|p| p.display().to_string())
                         .collect(),
                     waiting: false,
+                    zip_keep_both: None,
                 });
             }
             GuiEvent::ShowImportPlan {
@@ -353,6 +365,7 @@ impl Dialogs {
                         .map(|p| p.display().to_string())
                         .collect(),
                     waiting: false,
+                    zip_keep_both: None,
                 });
             }
             GuiEvent::ShowDragCleanupConfirm { paths } => {
@@ -570,7 +583,14 @@ impl Dialogs {
             }
         }
         match self.dialog.as_mut()? {
-            Dialog::Plan { waiting, .. } => {
+            Dialog::Plan {
+                waiting,
+                zip_keep_both,
+                ..
+            } => {
+                if !*waiting && key == "a" {
+                    return zip_keep_both.map(GuiAction::ZipKeepBoth);
+                }
                 if *waiting {
                     return None;
                 }
@@ -755,6 +775,7 @@ impl Dialogs {
     pub fn on_action(&mut self, action: &GuiAction) {
         match action {
             GuiAction::DiscardAndClose
+            | GuiAction::ZipKeepBoth(_)
             | GuiAction::PickerClosed { .. }
             | GuiAction::PickerSelect { .. }
             | GuiAction::FeedbackClosed => {
@@ -855,6 +876,7 @@ impl Dialogs {
             Dialog::Plan {
                 title,
                 approve_label,
+                zip_keep_both,
                 lines,
                 warnings,
                 overwrites,
@@ -889,6 +911,7 @@ impl Dialogs {
                             *waiting,
                             cx,
                         ))
+                        .when_some(*zip_keep_both,|row,pane|row.child(action_button("Keep both… (a)",GuiAction::ZipKeepBoth(pane),*waiting,cx)))
                         .child(action_button(
                             "Cancel (n / Esc)",
                             GuiAction::Confirm(ConfirmChoice::Cancel),
@@ -1241,6 +1264,7 @@ fn plan_dialog(
     Dialog::Plan {
         title: title.into(),
         approve_label: approve_label.into(),
+        zip_keep_both: None,
         lines,
         warnings: vec![],
         overwrites: vec![],
@@ -1497,6 +1521,30 @@ fn local_close_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zip_keep_both_shortcut_does_not_approve_the_original_or_the_replacement() {
+        let mut dialogs = Dialogs::new();
+        let pane = PaneId::new(1);
+        dialogs.event(GuiEvent::ShowActionConfirm {
+            zip_keep_both: Some(pane),
+            title: "Create ZIP".into(),
+            approve_label: "Overwrite".into(),
+            lines: vec![],
+        });
+        let a = Keystroke::parse("a").unwrap();
+        let action = dialogs.key(&a).unwrap();
+        assert!(matches!(action,GuiAction::ZipKeepBoth(p) if p==pane));
+        dialogs.on_action(&action);
+        assert!(!dialogs.is_open());
+        dialogs.event(GuiEvent::ShowActionConfirm {
+            zip_keep_both: None,
+            title: "Create ZIP".into(),
+            approve_label: "Create".into(),
+            lines: vec![],
+        });
+        assert!(dialogs.key(&a).is_none());
+    }
+
     #[test]
     fn recycle_location_is_not_a_path_or_a_reserved_bookmark_label() {
         let mut dialogs = Dialogs::new();

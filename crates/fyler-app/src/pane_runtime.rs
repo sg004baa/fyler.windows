@@ -1115,6 +1115,16 @@ pub(super) fn run() -> anyhow::Result<()> {
         .spawn(move || {
             while let Ok(action) = action_rx.recv() {
                 let event = match action {
+                    GuiAction::ZipKeepBoth(_pane) => {
+                        #[cfg(windows)]
+                        {
+                            AppEvent::ZipKeepBoth(_pane)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            continue;
+                        }
+                    }
                     GuiAction::Confirm(choice) => AppEvent::Confirm(choice),
                     GuiAction::DiscardAndClose => AppEvent::DiscardAndClose,
                     GuiAction::Editor { pane_id, event } => AppEvent::Editor(pane_id, event),
@@ -2322,6 +2332,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             Ok(plan) => {
                                 let lines = plan.affected.iter().map(|id| plan.roots[id].display().to_string()).collect();
                                 if gui_event_tx.send(GuiEvent::ShowActionConfirm {
+                                    zip_keep_both:None,
                                     title: "Safely remove device".to_owned(),
                                     approve_label: "Remove device".to_owned(),
                                     lines,
@@ -5668,6 +5679,23 @@ pub(super) fn run() -> anyhow::Result<()> {
                             return;
                         }
                     }
+                    #[cfg(windows)]
+                    AppEvent::ZipKeepBoth(pane)=>{
+                        let Some(owner)=archive_owner.as_ref().filter(|owner|owner.pane==pane).cloned() else{continue;};
+                        let Some(plan)=extract.rechoose_zip(pane) else{continue;};
+                        archive_owner=None;
+                        if gui_event_tx.send(GuiEvent::CloseDialog).is_err(){return;}
+                        let events=event_tx.clone();
+                        match thread::Builder::new().name("fyler-zip-alternate-name".into()).spawn(move||{
+                            let result=plan.keep_both().map(ArchivePlan::Compress);
+                            let _=events.send(AppEvent::ArchivePrepared(result));
+                        }){
+                            Ok(_)=>extract.begin_preflight(owner),
+                            Err(error)=>{
+                                let _=send_gui_message(&gui_event_tx,pane,MessageKind::Error,format!("Could not choose another ZIP name: {error}"));
+                            }
+                        }
+                    }
                     AppEvent::ArchivePrepared(result) => {
                         let Some(owner) = extract.take_preflight() else { continue; };
                         archive_owner = Some(owner.clone());
@@ -5718,8 +5746,16 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 plan.confirm_lines(),
                             ),
                         };
+                        #[cfg(windows)]
+                        let zip_keep_both=match &plan{
+                            ArchivePlan::Compress(plan) if plan.overwrites()=>Some(pane_id),
+                            _=>None
+                        };
+                        #[cfg(not(windows))]
+                        let zip_keep_both=None;
                         extract.begin(pane_id, plan);
                         if gui_event_tx.send(GuiEvent::ShowActionConfirm {
+                            zip_keep_both,
                             title: title.to_owned(),
                             approve_label: approve_label.to_owned(),
                             lines: dialog_lines,

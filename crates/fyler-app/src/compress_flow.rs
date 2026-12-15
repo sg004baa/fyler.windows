@@ -66,6 +66,34 @@ impl PreparedCompression {
         self.previous.is_some()
     }
 
+    /// Reuse the frozen source plan for a different vacant destination.
+    /// This is only preflight. The user must approve the new path explicitly.
+    pub(super) fn keep_both(mut self) -> anyhow::Result<Self> {
+        ensure!(
+            self.overwrites(),
+            "ZIP target does not require another name"
+        );
+        let name = self
+            .target
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("Invalid ZIP name")?;
+        for n in 2..=100 {
+            let candidate = self.target.with_file_name(format!("{name} ({n}).zip"));
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("Check an alternate ZIP filename"),
+            }
+            let guards = prepare_output(&self.plan, &candidate, &self.parent, None)?;
+            drop(guards);
+            self.target = candidate;
+            self.previous = None;
+            return Ok(self);
+        }
+        anyhow::bail!("No available alternative ZIP name; choose a new name in :FylerCompress")
+    }
+
     pub(super) fn apply(
         self,
         cancel: &AtomicBool,
@@ -146,6 +174,10 @@ pub(super) fn prepare(
     };
     let output = match destination {
         Some(destination) => {
+            ensure!(
+                !destination.ends_with(['/', '\\']) && !destination.ends_with([' ', '.']),
+                "ZIP destination must end with a filename"
+            );
             let supplied = PathBuf::from(&destination);
             ensure!(
                 supplied
@@ -218,6 +250,29 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternate_zip_does_not_touch_the_original_existing_or_next_occupied_name() {
+        let (_tmp, root) = fixture();
+        let requested = root.join("one.zip");
+        let occupied = root.join("one (2).zip");
+        std::fs::write(&requested, b"original").unwrap();
+        std::fs::write(&occupied, b"occupied").unwrap();
+        let original = prepare(
+            &root,
+            vec![(TreePath::parse("one.txt"), EntryKind::File)],
+            None,
+        )
+        .unwrap();
+        assert!(original.overwrites());
+        let plan = original.keep_both().unwrap();
+        assert_eq!(plan.target(), root.join("one (3).zip"));
+        assert!(!plan.overwrites());
+        assert!(!plan.target().exists());
+        assert_eq!(std::fs::read(&requested).unwrap(), b"original");
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"occupied");
+        assert!(plan.keep_both().is_err());
+    }
 
     fn fixture() -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();

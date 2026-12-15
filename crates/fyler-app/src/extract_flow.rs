@@ -169,6 +169,30 @@ impl ExtractController {
         };
     }
 
+    #[cfg(windows)]
+    pub fn rechoose_zip(
+        &mut self,
+        pane: PaneId,
+    ) -> Option<crate::compress_flow::PreparedCompression> {
+        let state = std::mem::replace(&mut self.state, ExtractState::Idle);
+        match state {
+            ExtractState::Awaiting { pane: owner, plan }
+                if owner == pane
+                    && matches!(plan.as_ref(),ArchivePlan::Compress(plan) if plan.overwrites()) =>
+            {
+                if let ArchivePlan::Compress(plan) = *plan {
+                    Some(plan)
+                } else {
+                    unreachable!()
+                }
+            }
+            state => {
+                self.state = state;
+                None
+            }
+        }
+    }
+
     pub fn on_choice(&mut self, choice: ConfirmChoice) -> ExtractFlowResult {
         if self.is_preparing() {
             return ExtractFlowResult::Ignored;
@@ -230,6 +254,42 @@ mod tests {
     use fyler_core::report::OpResult;
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn choosing_an_alternate_name_is_never_approval() {
+        use fyler_core::{path::TreePath, tree::EntryKind};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("source.txt"), b"input").unwrap();
+        std::fs::write(dir.path().join("source.zip"), b"original").unwrap();
+        let prepared = crate::compress_flow::prepare(
+            dir.path(),
+            vec![(TreePath::parse("source.txt"), EntryKind::File)],
+            None,
+        )
+        .unwrap();
+        let [pane, other] = [1, 2].map(PaneId::new);
+        let mut controller = ExtractController::new();
+        controller.begin(pane, ArchivePlan::Compress(prepared));
+        assert!(controller.rechoose_zip(other).is_none());
+        let alternate = controller.rechoose_zip(pane).unwrap().keep_both().unwrap();
+        assert!(matches!(
+            controller.on_choice(ConfirmChoice::Approve),
+            ExtractFlowResult::Ignored
+        ));
+        assert!(!alternate.target().exists());
+        controller.begin(pane, ArchivePlan::Compress(alternate));
+        assert!(controller.rechoose_zip(pane).is_none());
+        assert!(matches!(
+            controller.on_choice(ConfirmChoice::Approve),
+            ExtractFlowResult::StartApply { .. }
+        ));
+        assert_eq!(
+            std::fs::read(dir.path().join("source.zip")).unwrap(),
+            b"original"
+        );
+        assert!(!dir.path().join("source (2).zip").exists());
+    }
 
     fn plan() -> ArchivePlan {
         ArchivePlan::Extract(ExtractPlan {

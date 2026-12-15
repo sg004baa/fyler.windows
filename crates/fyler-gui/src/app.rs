@@ -109,6 +109,7 @@ pub enum TreeContextItem {
 /// GUIからapp層へ返すユーザー操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuiAction {
+    ZipKeepBoth(PaneId),
     Confirm(ConfirmChoice),
     DiscardAndClose,
     Editor {
@@ -420,6 +421,8 @@ pub enum GuiEvent {
     /// 汎用の承認確認ダイアログを表示する(shortcut作成・zip展開の確認)。
     /// 行はapp層で整形済み。承認は`GuiAction::Confirm(Approve)`で返る。
     ShowActionConfirm {
+        /// Offer a new, independently reviewed name. This is not approval.
+        zip_keep_both: Option<PaneId>,
         /// ダイアログ見出し(英語)。
         title: String,
         /// 承認ボタンのラベル(英語、"(y)"付き)。
@@ -1178,6 +1181,7 @@ impl FylerApp {
                     self.dialog = Some(DialogState::UndoPlan { lines });
                 }
                 GuiEvent::ShowActionConfirm {
+                    zip_keep_both: _,
                     title,
                     approve_label,
                     lines,
