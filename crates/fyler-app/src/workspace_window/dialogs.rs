@@ -66,6 +66,10 @@ enum Dialog {
         result: Option<(FeedbackResultKind, String)>,
         submitting: bool,
     },
+    Help {
+        entries: Vec<fyler_core::keymap::HelpEntry>,
+        query: String,
+    },
     Validation(Vec<String>),
     RecycleBin(super::recycle_bin::View),
 }
@@ -116,6 +120,12 @@ impl Dialogs {
         self.dialog = Some(Dialog::CloseUnsaved { active, can_save });
     }
 
+    pub fn show_help(&mut self, entries: Vec<fyler_core::keymap::HelpEntry>) {
+        self.dialog = Some(Dialog::Help {
+            entries,
+            query: String::new(),
+        });
+    }
     pub fn show_recycle_bin(&mut self, drive: Option<char>, query: u64) {
         self.dialog = Some(Dialog::RecycleBin(super::recycle_bin::View::new(
             drive, query,
@@ -447,7 +457,10 @@ impl Dialogs {
         let character = stroke.key_char.as_deref().unwrap_or(key);
         if key == "escape" {
             match self.dialog.as_ref()? {
-                Dialog::CloseUnsaved { .. } | Dialog::Report { .. } | Dialog::Validation(_) => {
+                Dialog::CloseUnsaved { .. }
+                | Dialog::Help { .. }
+                | Dialog::Report { .. }
+                | Dialog::Validation(_) => {
                     self.dialog = None;
                     return None;
                 }
@@ -465,7 +478,7 @@ impl Dialogs {
         }
         if key == "enter" {
             match self.dialog.as_ref()? {
-                Dialog::Report { .. } | Dialog::Validation(_) => {
+                Dialog::Help { .. } | Dialog::Report { .. } | Dialog::Validation(_) => {
                     self.dialog = None;
                     return None;
                 }
@@ -530,6 +543,10 @@ impl Dialogs {
                 } else {
                     None
                 }
+            }
+            Dialog::Help { query, .. } => {
+                edit_text(query, stroke);
+                None
             }
             Dialog::Report { .. } | Dialog::Validation(_) | Dialog::RecycleBin(_) => None,
             Dialog::UndoRecovery { waiting, .. } => {
@@ -930,6 +947,30 @@ impl Dialogs {
                         false,
                         cx,
                     ))
+                }
+                Dialog::Help { entries, query } => {
+                    let needle = query.to_lowercase();
+                    let mut view = panel
+                        .child(div().text_xl().child("Keyboard shortcuts"))
+                        .child(format!("Search: {query} · type to filter · Esc close"));
+                    for entry in entries.iter().filter(|e| {
+                        e.command.to_lowercase().contains(&needle)
+                            || e.description.to_lowercase().contains(&needle)
+                    }) {
+                        view = view.child(
+                            div()
+                                .flex()
+                                .py_1()
+                                .child(
+                                    div()
+                                        .w(px(205.))
+                                        .text_color(rgb(0x77afdb))
+                                        .child(entry.command.clone()),
+                                )
+                                .child(entry.description.clone()),
+                        );
+                    }
+                    view.child(local_close_button("Close (Enter / Esc)", cx))
                 }
                 Dialog::Validation(errors) => {
                     let mut view = panel.child(div().text_xl().child("Cannot apply changes"));

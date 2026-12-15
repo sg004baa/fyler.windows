@@ -226,6 +226,10 @@ impl Workspace {
         self.shell_ui.close();
     }
 
+    pub(super) fn help_entries(&self) -> Vec<fyler_core::keymap::HelpEntry> {
+        self.options.help_entries.clone()
+    }
+
     pub(super) fn active(&self) -> Option<PaneId> {
         self.active
     }
@@ -239,25 +243,30 @@ impl Workspace {
         &self,
         point: Point<Pixels>,
     ) -> Option<(PaneId, Option<usize>, Arc<EditorSnapshot>)> {
-        self.panes.keys().find_map(|id| {
-            let painted = *self.bounds.borrow().get(id)?;
-            let bounds = painted.bounds;
-            if point.x < bounds.left()
-                || point.x >= bounds.right()
-                || point.y < bounds.top()
-                || point.y >= bounds.bottom()
-            {
-                return None;
-            }
-            let pane = self.panes.get(id)?;
-            let snapshot = pane.engine.snapshot();
-            if snapshot.revision != painted.revision {
-                return None;
-            }
-            let row = ((point.y - bounds.top()) / px(ROW_HEIGHT)) as usize;
-            let line = (row < painted.row_count).then(|| painted.first_line + row);
-            Some((*id, line, snapshot))
-        })
+        let active = self.active?;
+        let visible = self.layout.as_ref()?.visible(active);
+        self.panes
+            .keys()
+            .filter(|id| visible.contains(**id))
+            .find_map(|id| {
+                let painted = *self.bounds.borrow().get(id)?;
+                let bounds = painted.bounds;
+                if point.x < bounds.left()
+                    || point.x >= bounds.right()
+                    || point.y < bounds.top()
+                    || point.y >= bounds.bottom()
+                {
+                    return None;
+                }
+                let pane = self.panes.get(id)?;
+                let snapshot = pane.engine.snapshot();
+                if snapshot.revision != painted.revision {
+                    return None;
+                }
+                let row = ((point.y - bounds.top()) / px(ROW_HEIGHT)) as usize;
+                let line = (row < painted.row_count).then(|| painted.first_line + row);
+                Some((*id, line, snapshot))
+            })
     }
 
     fn drag_source_current(&self, drag: &RowDrag) -> bool {
@@ -360,6 +369,62 @@ impl Workspace {
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> AnyElement {
         match layout {
+            PaneLayout::Tabs(tabs) => {
+                let mut bar = div()
+                    .id("workspace-tabs")
+                    .flex()
+                    .overflow_x_scroll()
+                    .bg(rgb(0x101a23));
+                for tab in tabs {
+                    let selected = self.active.is_some_and(|id| tab.layout.contains(id));
+                    let pane_id = tab.active;
+                    let Some(pane) = self.panes.get(&pane_id) else {
+                        continue;
+                    };
+                    let dirty = tab.layout.leaves().iter().any(|id| {
+                        self.panes
+                            .get(id)
+                            .is_some_and(|p| p.engine.snapshot().dirty)
+                    });
+                    let root = pane
+                        .root
+                        .file_name()
+                        .unwrap_or(pane.root.as_os_str())
+                        .to_string_lossy();
+                    bar = bar.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .cursor_pointer()
+                            .bg(rgb(if selected { 0x30485b } else { 0x1b2b38 }))
+                            .child(format!("{}{}", root, if dirty { " •" } else { "" }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if !this.has_modal() {
+                                        this.send(GuiAction::RequestPaneFocus { pane_id });
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    );
+                }
+                let current = self
+                    .active
+                    .and_then(|active| tabs.iter().find(|t| t.layout.contains(active)));
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(bar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .children(current.map(|tab| self.render_layout(&tab.layout, cx))),
+                    )
+                    .into_any_element()
+            }
             PaneLayout::Leaf(id) => self.render_pane(*id, cx),
             PaneLayout::Split {
                 direction,
@@ -667,6 +732,7 @@ fn editor_key(stroke: &gpui::Keystroke) -> Option<EditorCommand> {
         "escape" => Key::Esc,
         "backspace" => Key::Backspace,
         "tab" => Key::Tab,
+        "space" => Key::Char(' '),
         "delete" => Key::Delete,
         "left" => Key::Left,
         "right" => Key::Right,

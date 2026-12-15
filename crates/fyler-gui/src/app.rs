@@ -2538,6 +2538,26 @@ fn draw_layout_in_rect(
     drag_collect: &mut DragCollect,
 ) -> (Option<ImeGeometry>, Option<TreeClickEvent>) {
     match layout {
+        PaneLayout::Tabs(tabs) => {
+            let Some(tab) = tabs.iter().find(|t| t.layout.contains(active)) else {
+                return (None, None);
+            };
+            draw_layout_in_rect(
+                ui,
+                rect,
+                &tab.layout,
+                active,
+                panes,
+                snapshots,
+                statusline_left,
+                statusline_right,
+                drag_active,
+                native_drop_position,
+                internal_drag_active,
+                drop_target_line,
+                drag_collect,
+            )
+        }
         PaneLayout::Leaf(id) => {
             let Some(pane) = panes.get_mut(id) else {
                 return (None, None);

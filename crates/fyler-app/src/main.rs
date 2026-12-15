@@ -19,6 +19,7 @@ mod feedback;
 #[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
 mod fixture_window;
 mod import_flow;
+mod launch;
 mod nvim_locate;
 #[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
 mod operation_host;

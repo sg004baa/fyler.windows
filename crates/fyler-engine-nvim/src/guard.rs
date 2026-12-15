@@ -57,6 +57,13 @@ fn binding_payload(action: EditorAction) -> BindingPayload {
         PaneFocusNext => ("pane", Some("focus_next"), &["n"]),
         PaneFocusPrevious => ("pane", Some("focus_previous"), &["n"]),
         PaneClose => ("pane", Some("close"), &["n"]),
+        TabNew => ("pane", Some("tab_new"), &["n"]),
+        TabNext => ("pane", Some("tab_next"), &["n"]),
+        TabPrevious => ("pane", Some("tab_previous"), &["n"]),
+        TabMoveLeft => ("pane", Some("tab_move_left"), &["n"]),
+        TabMoveRight => ("pane", Some("tab_move_right"), &["n"]),
+        TabClose => ("pane", Some("tab_close"), &["n"]),
+
         HistoryBack => ("history", Some("back"), &["n"]),
         HistoryForward => ("history", Some("forward"), &["n"]),
         Refresh => ("refresh", None, &["n"]),
@@ -746,6 +753,12 @@ mod tests {
                 &["n"][..],
             ),
             (PaneClose, "pane", Some("close"), &["n"][..]),
+            (TabNew, "pane", Some("tab_new"), &["n"][..]),
+            (TabNext, "pane", Some("tab_next"), &["n"][..]),
+            (TabPrevious, "pane", Some("tab_previous"), &["n"][..]),
+            (TabMoveLeft, "pane", Some("tab_move_left"), &["n"][..]),
+            (TabMoveRight, "pane", Some("tab_move_right"), &["n"][..]),
+            (TabClose, "pane", Some("tab_close"), &["n"][..]),
             (HistoryBack, "history", Some("back"), &["n"][..]),
             (HistoryForward, "history", Some("forward"), &["n"][..]),
             (Refresh, "refresh", None, &["n"][..]),
@@ -766,7 +779,7 @@ mod tests {
     fn defaults_split_into_normal_maps_and_ctrl_w_trie() {
         let bindings = fyler_core::keymap::default_bindings(fyler_core::keymap::default_leader());
         let (normal, _keys, trie) = binding_values(&bindings);
-        assert_eq!(normal.as_array().unwrap().len(), 26);
+        assert_eq!(normal.as_array().unwrap().len(), 32);
         let trie = trie.as_map().unwrap();
         assert_eq!(trie.len(), 12);
         assert!(trie.iter().any(|(key, _)| key.as_str() == Some("<C-w>")));

@@ -2690,3 +2690,44 @@ async fn headless_grid_reports_scrolled_visible_line_range() -> anyhow::Result<(
     .context("headless grid did not report the scrolled viewport")?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn tab_requests_are_pane_actions_not_neovim_buffer_changes() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![EditorLine::new("/001 first.txt")])?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .first()
+            .is_some_and(|line| line.text.as_ref() == "/001 first.txt")
+    })
+    .await?;
+    engine.send(EditorCommand::Key(KeyInput {
+        key: Key::Char('t'),
+        mods: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    }))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::PaneAction(PaneAction::TabNew))
+    })
+    .await?;
+    for (c, action) in [('t', PaneAction::TabNext), ('T', PaneAction::TabPrevious)] {
+        engine.send(key_command(Key::Char('g')))?;
+        engine.send(key_command(Key::Char(c)))?;
+        wait_for_event(
+            &mut events,
+            |event| matches!(event,EditorEvent::PaneAction(actual) if *actual==action),
+        )
+        .await?;
+    }
+    assert!(!engine.snapshot().dirty);
+    assert_eq!(engine.snapshot().lines[0].text.as_ref(), "/001 first.txt");
+    Ok(())
+}

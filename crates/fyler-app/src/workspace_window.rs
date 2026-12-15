@@ -139,6 +139,11 @@ impl WorkspaceWindow {
     fn receive(&mut self, event: GuiEvent, window: &mut Window, cx: &mut Context<Self>) {
         if let GuiEvent::Editor { event, .. } = &event {
             match event {
+                EditorEvent::ShowHelp if !self.has_modal() => {
+                    self.dialogs.show_help(self.workspace.help_entries());
+                    cx.notify();
+                    return;
+                }
                 EditorEvent::WindowCloseRequested => {
                     self.request_close(window, cx);
                     return;

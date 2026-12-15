@@ -2046,6 +2046,13 @@ fn parse_pane_action(action: &str) -> Option<PaneAction> {
         "focus_next" => Some(PaneAction::FocusNext),
         "focus_previous" => Some(PaneAction::FocusPrevious),
         "close" => Some(PaneAction::Close),
+        "tab_new" => Some(PaneAction::TabNew),
+        "tab_next" => Some(PaneAction::TabNext),
+        "tab_previous" => Some(PaneAction::TabPrevious),
+        "tab_move_left" => Some(PaneAction::TabMoveLeft),
+        "tab_move_right" => Some(PaneAction::TabMoveRight),
+        "tab_close" => Some(PaneAction::TabClose),
+
         _ => None,
     }
 }
@@ -2481,6 +2488,12 @@ mod tests {
             ("focus_next", PaneAction::FocusNext),
             ("focus_previous", PaneAction::FocusPrevious),
             ("close", PaneAction::Close),
+            ("tab_new", PaneAction::TabNew),
+            ("tab_next", PaneAction::TabNext),
+            ("tab_previous", PaneAction::TabPrevious),
+            ("tab_move_left", PaneAction::TabMoveLeft),
+            ("tab_move_right", PaneAction::TabMoveRight),
+            ("tab_close", PaneAction::TabClose),
         ] {
             assert_eq!(parse_pane_action(raw), Some(expected));
         }

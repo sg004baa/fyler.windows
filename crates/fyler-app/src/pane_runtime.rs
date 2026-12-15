@@ -761,10 +761,11 @@ fn capture_session(
 }
 
 pub(super) fn run() -> anyhow::Result<()> {
-    let explicit_root = std::env::args_os().nth(1).map(PathBuf::from);
+    let launch = super::launch::Request::resolve(std::env::args_os().skip(1), MAX_PANES)?;
+    let explicit = !launch.locations.is_empty();
     let fallback_root = normalize_root(&default_root()?)?;
     let (config, config_warnings) = super::config::load();
-    let mut startup_warnings = Vec::new();
+    let mut startup_warnings = launch.warnings.clone();
     let loaded_session = match session::load() {
         Ok(session) => {
             startup_warnings.extend(session.warning);
@@ -781,19 +782,13 @@ pub(super) fn run() -> anyhow::Result<()> {
     // して常に読み込む(明示root起動や`restore_session=false`でも位置は復元する)。
     // pane layout/rootの復元だけ従来どおりゲートする。
     let initial_window = resolve_initial_window(loaded_session.as_ref());
-    let restored_session =
-        if should_restore_session(explicit_root.is_some(), config.restore_session) {
-            loaded_session
-        } else {
-            None
-        };
+    let restored_session = if should_restore_session(explicit, config.restore_session) {
+        loaded_session
+    } else {
+        None
+    };
     let window_geometry = Arc::new(Mutex::new(initial_window));
     let startup_window = resolve_startup_window(initial_window);
-    let root = explicit_root
-        .as_deref()
-        .map(normalize_root)
-        .transpose()?
-        .unwrap_or_else(|| fallback_root.clone());
     let mut feedback_endpoint = resolve_endpoint(
         config.feedback_url.as_deref(),
         option_env!("FYLER_FEEDBACK_URL"),
@@ -863,15 +858,26 @@ pub(super) fn run() -> anyhow::Result<()> {
         Some(restored) => (restored.layout.clone(), restored.active),
         None => {
             let id = PaneId::new(1);
-            (PaneLayout::leaf(id), id)
+            (launch.layout().unwrap_or_else(|| PaneLayout::leaf(id)), id)
         }
     };
     for id in requested_layout.leaves() {
         let restored = restored_session
             .as_ref()
             .and_then(|session| session.panes.get(&id));
-        let requested_root = restored.map_or(root.as_path(), |pane| pane.root.as_path());
-        let candidate = existing_root_or_ancestor(requested_root, &fallback_root);
+        let location = id
+            .get()
+            .checked_sub(1)
+            .and_then(|index| launch.locations.get(index as usize));
+        let requested_root = location
+            .map(|l| l.root.as_path())
+            .or_else(|| restored.map(|pane| pane.root.as_path()))
+            .unwrap_or(&fallback_root);
+        let candidate = if explicit {
+            requested_root.to_path_buf()
+        } else {
+            existing_root_or_ancestor(requested_root, &fallback_root)
+        };
         if candidate != requested_root {
             startup_warnings.push(format!(
                 "Pane {id} root is unavailable; using {}",
@@ -899,7 +905,7 @@ pub(super) fn run() -> anyhow::Result<()> {
             restored_hint,
         )
         .or_else(|error| {
-            if candidate == fallback_root {
+            if explicit || candidate == fallback_root {
                 return Err(error);
             }
             startup_warnings.push(format!(
@@ -924,7 +930,19 @@ pub(super) fn run() -> anyhow::Result<()> {
         });
         match created {
             Ok(pane) => {
+                if let Some(location) = location
+                    && let Some(cmd) = location.selection(
+                        |name| pane.save_controller.find_top_level_line(name),
+                        &mut startup_warnings,
+                    )
+                    && let Err(e) = pane.engine.send(cmd)
+                {
+                    startup_warnings.push(format!("Cannot select requested files: {e:#}"));
+                }
                 startup_panes.insert(id, pane);
+            }
+            Err(error) if explicit => {
+                startup_warnings.push(format!("Cannot open {}: {error:#}", candidate.display()))
             }
             Err(error) if restored_session.is_some() => startup_warnings.push(format!(
                 "Pane {id} could not be restored and was removed: {error:#}"
@@ -933,6 +951,7 @@ pub(super) fn run() -> anyhow::Result<()> {
         }
     }
     if startup_panes.is_empty() {
+        anyhow::ensure!(!explicit, "{}", startup_warnings.join("\n"));
         let id = PaneId::new(1);
         startup_panes.insert(
             id,
@@ -1400,7 +1419,6 @@ pub(super) fn run() -> anyhow::Result<()> {
                             &mut next_pane_id,
                             &mut git,
                             &mut catalogs,
-                            journal.as_ref(),
                             dialog_owner,
                             apply_owner.is_some()
                                 || transfer.is_awaiting()
@@ -1509,6 +1527,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                             kind,
                             &lines,
                             last_active,
+                            layout.visible(pane_id),
                             &panes,
                             preflight.pending || apply_owner.is_some()
                                 || dialog_owner.is_some()
@@ -3548,8 +3567,10 @@ pub(super) fn run() -> anyhow::Result<()> {
                     }
                     AppEvent::RequestPaneFocus(pane_id) => {
                         if pane_id != active && panes.contains_key(&pane_id) {
-                            last_active = active;
+                            let visible=layout.visible(pane_id);
+                            last_active=if visible.contains(active) {active} else {visible.sibling_leaf(pane_id).unwrap_or(pane_id)};
                             active = pane_id;
+                            layout.remember(active);
                             if gui_event_tx
                                 .send(GuiEvent::LayoutChanged {
                                     layout: layout.clone(),
@@ -3571,8 +3592,10 @@ pub(super) fn run() -> anyhow::Result<()> {
                             if !panes.contains_key(&pane_id) {
                                 continue;
                             }
-                            last_active = active;
+                            let visible=layout.visible(pane_id);
+                            last_active=if visible.contains(active) {active} else {visible.sibling_leaf(pane_id).unwrap_or(pane_id)};
                             active = pane_id;
+                            layout.remember(active);
                             if gui_event_tx
                                 .send(GuiEvent::LayoutChanged {
                                     layout: layout.clone(),
@@ -6151,7 +6174,8 @@ pub(super) fn run() -> anyhow::Result<()> {
                         for session in panes.values_mut() {
                             cancel_dir_size_job(&mut session.dir_size_job);
                         }
-                        let result = if save_session {
+                        // A one-off Shell or command-line selection must not replace a saved workspace.
+                        let result = if save_session && !explicit {
                             session::save(&capture_session(&panes, layout, active, window))
                         } else {
                             Ok(())
@@ -6239,7 +6263,6 @@ fn handle_pane_action(
     next_pane_id: &mut u64,
     git: &mut GitRefresher,
     catalogs: &mut CatalogService,
-    journal: Option<&undo_journal::UndoJournal>,
     dialog_owner: Option<PaneId>,
     workspace_applying: bool,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
@@ -6247,7 +6270,32 @@ fn handle_pane_action(
         return Ok(());
     }
     match action {
-        PaneAction::SplitHorizontal | PaneAction::SplitVertical => {
+        PaneAction::TabNext
+        | PaneAction::TabPrevious
+        | PaneAction::TabMoveLeft
+        | PaneAction::TabMoveRight => {
+            if let Some(id) = layout.change_tab(
+                source,
+                matches!(action, PaneAction::TabNext | PaneAction::TabMoveRight),
+                matches!(action, PaneAction::TabMoveLeft | PaneAction::TabMoveRight),
+            ) {
+                *active = id;
+                *last_active = layout.visible(id).sibling_leaf(id).unwrap_or(id);
+                gui_event_tx.send(GuiEvent::LayoutChanged {
+                    layout: layout.clone(),
+                    active: id,
+                })?;
+            }
+        }
+        PaneAction::TabNew | PaneAction::SplitHorizontal | PaneAction::SplitVertical => {
+            if action != PaneAction::TabNew && layout.visible(source).leaves().len() >= 2 {
+                return send_gui_message(
+                    gui_event_tx,
+                    source,
+                    MessageKind::Info,
+                    "A tab supports two panes. Use Ctrl+T for another tab.",
+                );
+            }
             if workspace_applying {
                 return send_gui_message(
                     gui_event_tx,
@@ -6297,7 +6345,12 @@ fn handle_pane_action(
             } else {
                 SplitDirection::Vertical
             };
-            let Some(new_layout) = layout.split(source, direction, new_id) else {
+            let next = if action == PaneAction::TabNew {
+                layout.with_tab(source, new_id)
+            } else {
+                layout.split(source, direction, new_id)
+            };
+            let Some(new_layout) = next else {
                 return Ok(());
             };
             *next_pane_id += 1;
@@ -6317,55 +6370,78 @@ fn handle_pane_action(
             panes.insert(new_id, new_session);
             catalogs.register_pane(new_id, panes[&new_id].root.clone());
             *layout = new_layout;
-            *last_active = *active;
+            *last_active = if action == PaneAction::TabNew {
+                new_id
+            } else {
+                *active
+            };
             *active = new_id;
             gui_event_tx.send(GuiEvent::LayoutChanged {
                 layout: layout.clone(),
                 active: *active,
             })?;
         }
-        PaneAction::Close => {
-            let Some(session) = panes.get(&source) else {
-                return Ok(());
+        PaneAction::Close | PaneAction::TabClose => {
+            let closing = if action == PaneAction::TabClose {
+                layout.visible(source).leaves()
+            } else {
+                vec![source]
             };
-            let reason = close_rejection(
-                session.engine.snapshot().dirty,
-                session.save_controller.is_idle(),
-                workspace_applying,
-                panes.len() == 1,
-                session.crashed,
-            );
-            if let Some(reason) = reason {
-                return send_gui_message(gui_event_tx, source, MessageKind::Info, reason);
-            }
-            if dialog_owner == Some(source) {
+            if workspace_applying || dialog_owner.is_some() {
                 return send_gui_message(
                     gui_event_tx,
                     source,
                     MessageKind::Info,
-                    "Close the confirmation dialog before closing the pane",
+                    "Finish the current job or dialog before closing",
                 );
             }
-            let Some(target) = layout.sibling_leaf(source) else {
-                return Ok(());
-            };
-            let Some(new_layout) = layout.close(source) else {
-                return Ok(());
-            };
-            if let Some(session) = panes.get_mut(&source) {
-                discard_undo_slot(session, journal);
-                cancel_dir_size_job(&mut session.dir_size_job);
+            if action == PaneAction::TabClose && closing.len() == panes.len() {
+                return gui_event_tx.send(GuiEvent::Editor {
+                    pane_id: source,
+                    event: EditorEvent::WindowCloseRequested,
+                });
             }
-            panes.remove(&source);
-            catalogs.remove_pane(source);
-            git.remove(source);
-            *layout = new_layout;
-            *last_active = target;
-            *active = target;
-            gui_event_tx.send(GuiEvent::RemovePane(source))?;
+            // Check the entire tab before taking down even one of its engines.
+            let mut next = layout.clone();
+            let mut focus = source;
+            for &id in &closing {
+                let Some(session) = panes.get(&id) else {
+                    return Ok(());
+                };
+                if let Some(reason) = close_rejection(
+                    session.engine.snapshot().dirty,
+                    session.save_controller.is_idle(),
+                    workspace_applying,
+                    panes.len() == 1,
+                    session.crashed,
+                ) {
+                    return send_gui_message(gui_event_tx, source, MessageKind::Info, reason);
+                }
+                let Some(target) = next.sibling_leaf(id) else {
+                    return Ok(());
+                };
+                let Some(after) = next.close(id) else {
+                    return Ok(());
+                };
+                focus = target;
+                next = after;
+            }
+            for id in closing {
+                if let Some(mut session) = panes.remove(&id) {
+                    // Pane ownership ends here, not durable Undo ownership.
+                    cancel_dir_size_job(&mut session.dir_size_job);
+                }
+                catalogs.remove_pane(id);
+                git.remove(id);
+                gui_event_tx.send(GuiEvent::RemovePane(id))?;
+            }
+            *layout = next;
+            layout.remember(focus);
+            *active = focus;
+            *last_active = layout.visible(focus).sibling_leaf(focus).unwrap_or(focus);
             gui_event_tx.send(GuiEvent::LayoutChanged {
                 layout: layout.clone(),
-                active: *active,
+                active: focus,
             })?;
         }
         action => {
@@ -6381,6 +6457,7 @@ fn handle_pane_action(
             if let Some(target) = target {
                 *last_active = *active;
                 *active = target;
+                layout.remember(target);
                 gui_event_tx.send(GuiEvent::LayoutChanged {
                     layout: layout.clone(),
                     active: *active,
@@ -6492,12 +6569,13 @@ fn handle_transfer_request(
     kind: TransferKind,
     selected_lines: &[usize],
     last_active: PaneId,
+    visible: &PaneLayout,
     panes: &BTreeMap<PaneId, PaneSession>,
     globally_busy: bool,
     preflight: &mut TransferPreflight,
     gui_event_tx: &CountingSender<GuiEvent>,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
-    let Some(target) = resolve_target(source, last_active, panes.keys().copied()) else {
+    let Some(target) = resolve_target(source, last_active, visible.leaves()) else {
         return send_gui_message(
             gui_event_tx,
             source,
@@ -7229,7 +7307,7 @@ fn handle_tree_drag_drop(
 }
 
 fn cycle_focus(layout: &PaneLayout, active: PaneId, forward: bool) -> Option<PaneId> {
-    let leaves = layout.leaves();
+    let leaves = layout.visible(active).leaves();
     if leaves.len() < 2 {
         return None;
     }

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, bail};
 use fyler_core::WindowGeometry;
 use fyler_core::options::{SortKey, SortOrder};
-use fyler_core::pane::{PaneId, PaneLayout, SplitDirection};
+use fyler_core::pane::{PaneId, PaneLayout, SplitDirection, Tab};
 use fyler_core::path::TreePath;
 use fyler_fsops::scan::ScanOptions;
 
@@ -151,7 +151,24 @@ fn encode(state: &SessionState) -> anyhow::Result<toml::Table> {
     let mut table = toml::Table::new();
     table.insert("version".to_owned(), toml::Value::Integer(SESSION_VERSION));
     table.insert("active".to_owned(), pane_id_value(state.active)?);
-    table.insert("layout".to_owned(), encode_layout(&state.layout)?);
+    // Preserve the v1 layout for readers without tabs. The optional tab
+    // array contains only layout and focus, never buffer contents.
+    table.insert(
+        "layout".to_owned(),
+        encode_layout(state.layout.visible(state.active))?,
+    );
+    if let PaneLayout::Tabs(tabs) = &state.layout {
+        let values = tabs
+            .iter()
+            .map(|tab| -> anyhow::Result<_> {
+                let mut record = toml::Table::new();
+                record.insert("layout".into(), encode_layout(&tab.layout)?);
+                record.insert("active".into(), pane_id_value(tab.active)?);
+                Ok(toml::Value::Table(record))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        table.insert("tabs".into(), toml::Value::Array(values));
+    }
     if let Some(window) = state.window {
         table.insert("window".to_owned(), encode_window(window));
     }
@@ -213,7 +230,27 @@ fn parse(source: &str) -> anyhow::Result<SessionState> {
         bail!("Unsupported session schema version: {version}");
     }
     let mut layout = parse_layout(required(&table, "layout")?)?;
-    layout = limit_layout(&layout, MAX_SESSION_PANES).context("layout contains no panes")?;
+    if let Some(values) = table.get("tabs") {
+        let tabs = values
+            .as_array()
+            .context("tabs must be an array")?
+            .iter()
+            .map(|value| -> anyhow::Result<_> {
+                let record = value.as_table().context("invalid tab record")?;
+                let layout = parse_layout(required(record, "layout")?)?;
+                let active = parse_pane_id(required(record, "active")?)?;
+                Ok(Tab { layout, active })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let grouped = PaneLayout::from_tabs(tabs).context("invalid tab focus or duplicate pane")?;
+        let active = parse_pane_id(required(&table, "active")?)?;
+        if grouped.visible(active) != &layout {
+            bail!("active tab and fallback layout disagree");
+        }
+        layout = grouped;
+    } else {
+        layout = limit_layout(&layout, MAX_SESSION_PANES).context("layout contains no panes")?;
+    }
     let retained = layout.leaves().into_iter().collect::<BTreeSet<_>>();
 
     let pane_values = required(&table, "panes")?
@@ -371,6 +408,19 @@ pub fn retain_available_layout(
     available: &BTreeSet<PaneId>,
 ) -> Option<PaneLayout> {
     match layout {
+        PaneLayout::Tabs(tabs) => PaneLayout::from_tabs(
+            tabs.iter()
+                .filter_map(|tab| {
+                    let layout = retain_available_layout(&tab.layout, available)?;
+                    let active = if layout.contains(tab.active) {
+                        tab.active
+                    } else {
+                        *layout.leaves().first()?
+                    };
+                    Some(Tab { layout, active })
+                })
+                .collect(),
+        ),
         PaneLayout::Leaf(id) => available.contains(id).then_some(PaneLayout::Leaf(*id)),
         PaneLayout::Split {
             direction,
@@ -407,6 +457,7 @@ fn limit_layout(layout: &PaneLayout, max: usize) -> Option<PaneLayout> {
 fn encode_layout(layout: &PaneLayout) -> anyhow::Result<toml::Value> {
     let mut table = toml::Table::new();
     match layout {
+        PaneLayout::Tabs(_) => bail!("Tabs cannot be nested in a split"),
         PaneLayout::Leaf(id) => {
             table.insert("kind".to_owned(), toml::Value::String("leaf".to_owned()));
             table.insert("pane".to_owned(), pane_id_value(*id)?);
@@ -600,6 +651,34 @@ mod tests {
                 reverse: true,
             },
         }
+    }
+
+    #[test]
+    fn tabs_roundtrip_keep_legacy_layout_and_restore_surviving_splits() {
+        let [a, b, c] = [1, 2, 3].map(PaneId::new);
+        let layout = PaneLayout::leaf(a)
+            .split(a, SplitDirection::Vertical, b)
+            .unwrap()
+            .with_tab(b, c)
+            .unwrap();
+        let state = SessionState {
+            active: c,
+            layout,
+            panes: BTreeMap::from([
+                (a, pane(absolute_root("alpha").to_str().unwrap())),
+                (b, pane(absolute_root("beta").to_str().unwrap())),
+                (c, pane(absolute_root("gamma").to_str().unwrap())),
+            ]),
+            window: None,
+        };
+        let mut encoded = encode(&state).unwrap();
+        assert_eq!(parse(&encoded.to_string()).unwrap(), state);
+        let partial = retain_available_layout(&state.layout, &BTreeSet::from([a, c])).unwrap();
+        assert_eq!(partial.sibling_leaf(c), Some(a));
+        encoded.remove("tabs");
+        let old = parse(&encoded.to_string()).unwrap();
+        assert_eq!(old.layout, PaneLayout::leaf(c));
+        assert_eq!(old.panes.len(), 1);
     }
 
     #[test]
