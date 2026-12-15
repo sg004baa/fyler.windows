@@ -821,8 +821,12 @@ impl SaveController {
 
     /// Update scan options and immediately reconcile the current root.
     pub fn reload_scan_options(&mut self, scan_options: ScanOptions) -> anyhow::Result<()> {
-        self.scan_options = scan_options;
+        let previous = std::mem::replace(&mut self.scan_options, scan_options);
         self.reconcile_from_fs_preserving_state(None, None)
+            .inspect_err(|_| {
+                // A failed reload must remain retryable with the same file.
+                self.scan_options = previous;
+            })
     }
 
     /// 現在のソート条件を返す。

@@ -100,8 +100,12 @@ pub fn load() -> (Config, Vec<String>) {
             return (Config::default(), warnings);
         }
     };
-    let path = config_file_path(&directory);
-    let source = match fs::read_to_string(&path) {
+    load_file(&config_file_path(&directory))
+}
+
+pub(crate) fn load_file(path: &Path) -> (Config, Vec<String>) {
+    let mut warnings = Vec::new();
+    let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return (Config::default(), warnings);

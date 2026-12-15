@@ -116,11 +116,12 @@ function Get-Sample([Diagnostics.Process] $Root,[int] $Trial,[long] $Elapsed) {
     }
 }
 $previous = @{}
-foreach ($key in 'FYLER_CONFIG_DIR','FYLER_NVIM_EXE','XDG_CONFIG_HOME','XDG_STATE_HOME') {
+foreach ($key in 'FYLER_CONFIG_DIR','FYLER_NVIM_EXE','FYLER_UNDO_DIR','XDG_CONFIG_HOME','XDG_STATE_HOME') {
     $previous[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
 }
 try {
     $env:FYLER_CONFIG_DIR = Join-Path $dir settings
+    $env:FYLER_UNDO_DIR = Join-Path $dir undo
     $env:XDG_CONFIG_HOME = Join-Path $dir config
     $env:XDG_STATE_HOME = Join-Path $dir state
     $env:FYLER_NVIM_EXE = $nvim

@@ -21,6 +21,8 @@ pwsh -NoProfile -File ./scripts/verify-104-windows.ps1 -DisposableVm
 # 一時フォルダーの実際のパスを指定。新しい PowerShell で実行する。
 $dir = Read-Host 'Evidence directory'
 $env:FYLER_CONFIG_DIR = Join-Path $dir settings
+$env:FYLER_UNDO_DIR = Join-Path $dir undo
+# PATH 外の nvim.exe を使った場合は同じ FYLER_NVIM_EXE も設定する
 $env:XDG_CONFIG_HOME = Join-Path $dir config
 $env:XDG_STATE_HOME = Join-Path $dir state
 $exe = Resolve-Path target/x86_64-pc-windows-msvc/release/fyler.exe

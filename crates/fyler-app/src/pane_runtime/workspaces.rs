@@ -399,7 +399,21 @@ fn resize(layout: &mut PaneLayout, source: PaneId, value: &str) -> Result<()> {
     Ok(())
 }
 
-struct Frozen(Vec<(Arc<NvimEngine>, bool)>);
+pub(super) struct Frozen(Vec<(Arc<NvimEngine>, bool)>);
+impl Frozen {
+    // A disappearing root can make this pane read-only while the reload
+    // guard is held. Its normal release must not undo that transition.
+    pub fn keep_offline(&mut self, pane: &PaneSession) {
+        if pane.save_controller.is_offline()
+            && let Some((_, editable)) = self
+                .0
+                .iter_mut()
+                .find(|(engine, _)| Arc::ptr_eq(engine, &pane.nvim))
+        {
+            *editable = false;
+        }
+    }
+}
 impl Drop for Frozen {
     fn drop(&mut self) {
         for (engine, modifiable) in self.0.drain(..) {
@@ -414,13 +428,22 @@ pub(super) fn freeze_clean(
 ) -> Result<()> {
     freeze_reviewed(runtime, panes, closing, None, None)
 }
-fn freeze_reviewed(
+/// Reload can replace a buffer, just like a workspace swap. Keep these
+/// gates live until all replacement commands have been queued. Never
+/// acquire them for key or visual settings alone.
+pub(super) fn lock_for_reload(
+    runtime: &tokio::runtime::Runtime,
+    panes: &BTreeMap<PaneId, PaneSession>,
+    changed: &[PaneId],
+) -> Result<Frozen> {
+    lock_reviewed(runtime, panes, changed, None)
+}
+fn lock_reviewed(
     runtime: &tokio::runtime::Runtime,
     panes: &BTreeMap<PaneId, PaneSession>,
     closing: &[PaneId],
     discard: Option<&Review>,
-    store: Option<&crate::dirty_checkpoint::Store>,
-) -> Result<()> {
+) -> Result<Frozen> {
     let mut guard = Frozen(Vec::new());
     for id in closing {
         let pane = panes.get(id).context("Pane changed")?;
@@ -438,7 +461,7 @@ fn freeze_reviewed(
         }
         ensure!(
             !pane.crashed && (!snap.dirty || discard.is_some()) && pane.save_controller.is_idle(),
-            "Save or discard changes before closing this tab"
+            "Save or discard changes before replacing the current buffer"
         );
         guard
             .0
@@ -450,8 +473,19 @@ fn freeze_reviewed(
             )
             .await
         })??;
-        ensure!(unchanged, "The tab changed; no tabs were closed");
+        ensure!(unchanged, "Tab changed during review; edits kept");
     }
+
+    Ok(guard)
+}
+fn freeze_reviewed(
+    runtime: &tokio::runtime::Runtime,
+    panes: &BTreeMap<PaneId, PaneSession>,
+    closing: &[PaneId],
+    discard: Option<&Review>,
+    store: Option<&crate::dirty_checkpoint::Store>,
+) -> Result<()> {
+    let mut guard = lock_reviewed(runtime, panes, closing, discard)?;
     // Retire only this process's checkpoints, after every engine has passed
     // the live changedtick gate. A failed retirement keeps the buffers open.
     if let (Some(review), Some(store)) = (discard, store) {
@@ -1079,6 +1113,12 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
         SaveFlowResult::Cancelled
     ));
     assert!(changed.snapshot().dirty);
+    assert!(lock_for_reload(&runtime, &panes, &[first, second]).is_err());
+    // The failed second gate must release the first editor too.
+    pinned.send(EditorCommand::Text("X".into()))?;
+    wait(&pinned, true)?;
+    pinned.send(EditorCommand::Undo)?;
+    wait(&pinned, false)?;
     assert_eq!(
         std::fs::read_to_string(root.join("example.txt"))?,
         "original"
@@ -1196,6 +1236,14 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
     assert!(panes[&source].engine.snapshot().dirty && panes[&split].engine.snapshot().dirty);
     assert!(Arc::ptr_eq(&pinned, &panes[&first].engine));
     assert!(matches!(layout.visible(active), PaneLayout::Split { .. }));
+    let mut guard = lock_for_reload(&runtime, &panes, &[first])?;
+    assert!(guard.0[0].1);
+    let pane = panes.get_mut(&first).unwrap();
+    let _ = pane
+        .save_controller
+        .enter_offline("fixture disconnected".into());
+    guard.keep_offline(pane);
+    assert!(!guard.0[0].1);
     Ok(())
 }
 

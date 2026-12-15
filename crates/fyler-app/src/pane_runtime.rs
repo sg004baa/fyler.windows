@@ -2065,7 +2065,8 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                     }
                     AppEvent::Editor(pane_id, EditorEvent::ReloadConfigRequested) => {
-                        let busy = feedback_open || apply_owner.is_some()
+                        let busy = !save_before_close.is_empty() || saved_tabs.is_some()
+                            || feedback_open || apply_owner.is_some()
                             || transfer.is_awaiting() || transfer.is_running()
                             || import.is_awaiting() || import.is_running()
                             || extract.is_awaiting() || extract.is_running()
@@ -2085,16 +2086,28 @@ pub(super) fn run() -> anyhow::Result<()> {
                         };
                         let next_sort = (loaded.sort_key, loaded.sort_reverse);
                         let downloads = fyler_fsops::known_folders::downloads_dir();
+                        let changes=panes.values().filter_map(|session|{
+                            let options = resolve_scan_options(
+                                session.sort_explicit, next_options, &session.root,downloads,next_sort,
+                            );
+                            (session.save_controller.scan_options()!=options).then_some((session.id,options))
+                        }).collect::<BTreeMap<_,_>>();
+                        let changed=changes.keys().copied().collect::<Vec<_>>();
+                        let mut gates=match workspaces::lock_for_reload(&runtime,&panes,&changed) {
+                            Ok(guard)=>guard,
+                            Err(error)=>{
+                                let _=send_gui_message(&gui_event_tx,pane_id,MessageKind::Warn,format!("Reload cancelled: {error:#}"));
+                                continue;
+                            }
+                        };
                         let mut scan_errors = Vec::new();
                         for session in panes.values_mut() {
-                            let options = resolve_scan_options(
-                                session.sort_explicit, next_options, &session.root,
-                                downloads, next_sort,
-                            );
+                            session.config_sort = next_sort;
+                            let Some(&options)=changes.get(&session.id) else {continue;};
                             if let Err(error) = session.save_controller.reload_scan_options(options) {
+                                gates.keep_offline(session);
                                 scan_errors.push(format!("Pane {}: {error:#}", session.id));
                             }
-                            session.config_sort = next_sort;
                             if send_view_state(
                                 &gui_event_tx,
                                 session.id,
@@ -8891,6 +8904,69 @@ mod tests {
         fn snapshot(&self) -> Arc<fyler_core::editor::EditorSnapshot> {
             Arc::new(fyler_core::editor::EditorSnapshot::empty())
         }
+    }
+
+    // AT-20. The same persisted file must drive Help and the live mapping,
+    // both after replacement and in a new editor with no inherited keymaps.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires compatible Neovim; uses a generated configuration"]
+    async fn config_reload_and_restart_keep_help_and_neovim_in_sync() -> anyhow::Result<()> {
+        use fyler_core::editor::{Key, KeyInput, Modifiers};
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("config.toml");
+        let exe = std::env::var_os("FYLER_NVIM_EXE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "nvim".into());
+        let text = r#"leader = ","
+[keymap.normal]
+"g/" = "none"
+"<leader>f" = "file_picker"
+"#;
+        for restart in [false, true] {
+            let (initial, warnings) = crate::config::load_file(&file);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let mut config = NvimConfig::new(exe.clone(), root.path().into());
+            config.bindings = initial.bindings.clone();
+            let (engine, mut events) = NvimEngine::start(config).await?;
+            let loaded = if restart {
+                initial
+            } else {
+                std::fs::write(&file, text)?;
+                let (loaded, warnings) = crate::config::load_file(&file);
+                assert!(warnings.is_empty(), "{warnings:?}");
+                engine.send(EditorCommand::ConfigureBindings(loaded.bindings.clone()))?;
+                loaded
+            };
+            let help = help_entries(&loaded.bindings);
+            assert!(
+                help.iter()
+                    .any(|h| h.description == EditorAction::FilePicker.description()
+                        && h.command == ",f"),
+                "{help:?}"
+            );
+            let key = |c| {
+                engine.send(EditorCommand::Key(KeyInput {
+                    key: Key::Char(c),
+                    mods: Modifiers::default(),
+                }))
+            };
+            key(',')?;
+            key('f')?;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !matches!(events.recv().await.unwrap(), EditorEvent::OpenFilePicker) {}
+            })
+            .await?;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), async {
+                    while !matches!(events.recv().await.unwrap(), EditorEvent::OpenFilePicker) {}
+                })
+                .await
+                .is_err(),
+                "Duplicate activation after the configured chord"
+            );
+            assert_eq!(std::fs::read_to_string(&file)?, text);
+        }
+        Ok(())
     }
 
     #[test]
