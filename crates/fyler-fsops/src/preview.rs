@@ -25,11 +25,47 @@ fn pdf_edge(page: u32, focus: u32, pages: u32) -> u32 {
 }
 pub const MAX_RESPONSE: usize = (EDGE * EDGE * 4) as usize + 512 * 1024;
 
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
+pub enum Syntax {
+    #[default]
+    Plain,
+    Code,
+    Script,
+    Data,
+    Config,
+    Sql,
+}
+impl Syntax {
+    fn for_path(path: &Path, ext: &str) -> Self {
+        match ext {
+            "rs" | "c" | "cpp" | "h" | "hpp" | "cs" | "js" | "ts" | "jsx" | "tsx" | "go"
+            | "java" | "css" => Self::Code,
+            "sh" | "ps1" | "py" | "rb" | "lua" | "vim" | "bat" => Self::Script,
+            "json" => Self::Data,
+            "ini" | "toml" | "yaml" | "yml" | "conf" | "env" | "gitignore" | "gitattributes"
+            | "properties" => Self::Config,
+            "sql" => Self::Sql,
+            _ if path
+                .file_name()
+                .and_then(|p| p.to_str())
+                .is_some_and(|name| {
+                    name.eq_ignore_ascii_case("dockerfile") || name.eq_ignore_ascii_case("makefile")
+                }) =>
+            {
+                Self::Script
+            }
+            _ => Self::Plain,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub enum Header {
     Text {
         encoding: String,
         partial: bool,
+        #[serde(default)]
+        syntax: Syntax,
     },
     Bitmap {
         width: u32,
@@ -308,7 +344,11 @@ pub fn read_matching(
             raster(&bytes, rotation)?
         }
     } else {
-        text(&bytes, partial)?
+        let mut doc = text(&bytes, partial)?;
+        if let Header::Text { syntax, .. } = &mut doc.header {
+            *syntax = Syntax::for_path(path, &ext);
+        }
+        doc
     };
     doc.validate()?;
     // Re-open after decoding: an ACL revocation during rendering must hide
@@ -348,7 +388,8 @@ fn text(bytes: &[u8], partial: bool) -> Result<Document> {
             String::from_utf16(&units)?,
         )
     } else {
-        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        let bom = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]);
+        let bytes = bom.unwrap_or(bytes);
         match std::str::from_utf8(bytes) {
             Ok(s) => ("UTF-8", s.to_owned()),
             Err(e) if partial && e.error_len().is_none() => (
@@ -356,17 +397,29 @@ fn text(bytes: &[u8], partial: bool) -> Result<Document> {
                 std::str::from_utf8(&bytes[..e.valid_up_to()])?.to_owned(),
             ),
             #[cfg(windows)]
-            Err(_) => {
-                use windows::Win32::Globalization::{MB_ERR_INVALID_CHARS, MultiByteToWideChar};
+            Err(_) if bom.is_none() => {
+                use windows::Win32::Globalization::{
+                    IsDBCSLeadByteEx, MB_ERR_INVALID_CHARS, MultiByteToWideChar,
+                };
                 let mut out = vec![0u16; bytes.len()];
                 // SAFETY: both slices are bounded by TEXT; the binding derives their lengths.
-                let n = unsafe {
+                let mut n = unsafe {
                     MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, bytes, Some(&mut out))
                 };
+                if n == 0
+                    && partial
+                    && let Some((&lead, complete)) = bytes.split_last()
+                    && unsafe { IsDBCSLeadByteEx(932, lead) }.is_ok()
+                {
+                    // Only a trailing incomplete lead byte may be omitted.
+                    // Conversion of the remaining prefix must still be strict.
+                    n = unsafe {
+                        MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, complete, Some(&mut out))
+                    };
+                }
                 ensure!(n > 0);
                 ("CP932", String::from_utf16(&out[..n as usize])?)
             }
-            #[cfg(not(windows))]
             Err(e) => return Err(e.into()),
         }
     };
@@ -379,6 +432,7 @@ fn text(bytes: &[u8], partial: bool) -> Result<Document> {
         header: Header::Text {
             encoding: encoding.into(),
             partial,
+            syntax: Syntax::Plain,
         },
         data: body.into_bytes(),
     })
@@ -621,6 +675,21 @@ mod tests {
         assert!(matches!(doc.header, Header::Text { partial: true, .. }));
         fs::write(&path, b"a\0b")?;
         assert!(read(&path, 0, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_utf8_bom_should_not_reinterpret_invalid_payload_as_cp932() {
+        assert!(text(&[0xef, 0xbb, 0xbf, 0x93, 0xfa], false).is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn cp932_partial_preview_accepts_only_the_trailing_split_lead_byte() -> Result<()> {
+        let bytes = [0x93, 0xfa, 0x96, 0x7b, 0x82]; // 日本 + split lead byte
+        let doc = text(&bytes, true)?;
+        assert_eq!(std::str::from_utf8(&doc.data)?, "日本");
+        assert!(matches!(doc.header,Header::Text{partial:true,encoding,..} if encoding=="CP932"));
+        assert!(text(&bytes, false).is_err());
         Ok(())
     }
 

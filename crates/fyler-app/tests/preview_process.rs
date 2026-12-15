@@ -72,6 +72,30 @@ fn real_preview_worker_rejects_replacement_of_the_opened_root() -> anyhow::Resul
     Ok(())
 }
 
+#[test]
+fn preview_protocol_only_labels_supported_source_syntax() -> anyhow::Result<()> {
+    use fyler_fsops::preview::{Header, Syntax};
+    let root = tempfile::tempdir()?;
+    for (name, syntax) in [
+        ("probe.rs", Syntax::Code),
+        ("probe.txt", Syntax::Plain),
+        ("Dockerfile", Syntax::Script),
+    ] {
+        let file = root.path().join(name);
+        fs::write(&file, "# comment 日本語")?;
+        let output = preview(&file)?;
+        assert!(output.status.success());
+        let (head, text) = std::str::from_utf8(&output.stdout)?
+            .split_once('\n')
+            .unwrap();
+        assert_eq!(text, "# comment 日本語");
+        assert!(
+            matches!(serde_json::from_str::<Header>(head)?,Header::Text{syntax:actual,..} if actual==syntax)
+        );
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn marked_download_is_not_previewed_even_when_decodable() -> anyhow::Result<()> {

@@ -1,6 +1,7 @@
 //! A lease ties a read-only request to the active pane and baseline.
 //! Every change, including A -> B -> A, invalidates prior responses.
 use fyler_core::PaneId;
+pub(super) mod syntax;
 use std::{
     path::PathBuf,
     sync::{

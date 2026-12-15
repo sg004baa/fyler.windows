@@ -1,11 +1,12 @@
 //! Shared read-only popup and panel; one worker request and at most three page textures.
 use super::WorkspaceWindow;
+use crate::preview::syntax::Style;
 use crate::preview::{Freshness, Lease, Target};
 use fyler_fsops::preview::{Document, Header};
 use fyler_gui::app::{GuiAction, PreviewAddress};
 use gpui::{
-    AnyElement, Context, Keystroke, RenderImage, ScrollHandle, Window, div, img, prelude::*, px,
-    relative, rgb,
+    AnyElement, Context, HighlightStyle, Keystroke, RenderImage, ScrollHandle, StyledText, Window,
+    div, img, prelude::*, px, relative, rgb,
 };
 use std::{
     sync::Arc,
@@ -18,6 +19,34 @@ struct Page {
     width: u32,
     height: u32,
 }
+struct TextLine {
+    text: String,
+    colors: Vec<(std::ops::Range<usize>, Style)>,
+}
+impl TextLine {
+    fn draw(&self, index: usize) -> AnyElement {
+        let prefix = format!("{:>3}  ", index + 1);
+        let offset = prefix.len();
+        let colors = self.colors.iter().map(|(range, style)| {
+            let color = match style {
+                Style::Comment => 0x89bd92,
+                Style::Keyword => 0x99cffe,
+                Style::String => 0xeac48c,
+                Style::Number => 0xc9a9fa,
+            };
+            (
+                range.start + offset..range.end + offset,
+                HighlightStyle {
+                    color: Some(rgb(color).into()),
+                    ..Default::default()
+                },
+            )
+        });
+        div()
+            .child(StyledText::new(prefix + &self.text).with_highlights(colors))
+            .into_any_element()
+    }
+}
 enum Content {
     Pdf {
         pages: u32,
@@ -25,7 +54,7 @@ enum Content {
     },
     Text {
         label: String,
-        lines: Vec<String>,
+        lines: Vec<TextLine>,
     },
     Bitmap {
         image: Arc<RenderImage>,
@@ -55,12 +84,22 @@ impl Content {
                 }
                 Some(Self::Pdf { pages, strip })
             }
-            Header::Text { encoding, partial } => {
+            Header::Text {
+                encoding,
+                partial,
+                syntax,
+            } => {
                 let body = String::from_utf8(doc.data).ok()?;
                 let lines: Vec<_> = body
                     .lines()
                     .take(400)
-                    .map(|line| line.chars().take(500).collect::<String>())
+                    .map(|line| {
+                        let text = line.chars().take(500).collect::<String>();
+                        TextLine {
+                            colors: crate::preview::syntax::highlights(&text, syntax),
+                            text,
+                        }
+                    })
                     .collect();
                 let truncated = partial
                     || body.lines().count() > lines.len()
@@ -100,11 +139,8 @@ impl Snapshot {
         match &self.0 {
             Content::Text { label, lines } => div()
                 .child(label.clone())
-                .children(
-                    lines
-                        .iter()
-                        .map(|line| div().font_family("Consolas").child(line.clone())),
-                )
+                .font_family("Consolas")
+                .children(lines.iter().enumerate().map(|(i, line)| line.draw(i)))
                 .into_any_element(),
             Content::Bitmap {
                 image: frame,
@@ -346,36 +382,7 @@ impl View {
                 body = body
                     .font_family("Consolas")
                     .text_size(px(14. + f32::from(self.zoom)))
-                    .children(lines.iter().enumerate().map(|(i, line)| {
-                        let s = line.trim_start();
-                        let color = if s.starts_with(['#', ';']) || s.starts_with("//") {
-                            0x89bd92
-                        } else if [
-                            "pub ",
-                            "fn ",
-                            "let ",
-                            "class ",
-                            "def ",
-                            "import ",
-                            "use ",
-                            "const ",
-                            "return ",
-                            "function ",
-                            "async ",
-                        ]
-                        .iter()
-                        .any(|p| s.starts_with(p))
-                        {
-                            0x99cffe
-                        } else if s.starts_with(['"', '[']) {
-                            0xeac48c
-                        } else {
-                            0xe5edf3
-                        };
-                        div()
-                            .text_color(rgb(color))
-                            .child(format!("{:>3}  {}", i + 1, line))
-                    }));
+                    .children(lines.iter().enumerate().map(|(i, line)| line.draw(i)));
             }
             Some(Content::Unavailable) => {
                 body = body.child("Unavailable · access, format, safety or timeout")
