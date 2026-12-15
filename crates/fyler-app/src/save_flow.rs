@@ -24,6 +24,7 @@ use fyler_core::validate::ValidateError;
 use fyler_fsops::scan::ScanOptions;
 use fyler_gui::confirm::ConfirmChoice;
 
+mod filter;
 mod retry;
 
 /// 保存フローから配線層へ返す結果。
@@ -378,6 +379,27 @@ impl SaveController {
         &self,
         lines: Arc<[EditorLine]>,
     ) -> super::dirty_checkpoint::Snapshot {
+        if let Some(scope) = &self.context.projection {
+            // A recovery always opens an unfiltered folder. Materialize all omitted
+            // sibling IDs in that checkpoint so no missing row can turn into a delete.
+            let all = self
+                .baseline
+                .entries()
+                .iter()
+                .filter(|e| e.path.depth() == 1);
+            let mut restored = lines.to_vec();
+            restored.extend(
+                all.clone()
+                    .filter(|e| !scope.contains(e.id))
+                    .map(|e| entry_to_line(e, &e.path)),
+            );
+            return super::dirty_checkpoint::Snapshot {
+                root: self.root.clone(),
+                rows: all.map(|e| (e.id, e.path.clone(), e.kind)).collect(),
+                expanded: vec![],
+                lines: restored.into(),
+            };
+        }
         super::dirty_checkpoint::Snapshot {
             root: self.root.clone(),
             rows: checkpoint_rows(&self.baseline, &self.context),
@@ -430,6 +452,7 @@ impl SaveController {
         };
         let expanded: HashSet<_> = recovery.checkpoint.expanded.iter().collect();
         let context = EditContext {
+            projection: None,
             collapsed_dirs: baseline
                 .entries()
                 .iter()
@@ -1045,6 +1068,10 @@ impl SaveController {
 
     /// 非同期loaderが返した同一rootのbaselineを、現在の折りたたみ状態を保って受領する。
     pub fn replace_baseline_after_load(&mut self, baseline: BaselineTree) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.filtered(),
+            "Clear :Filter before loading another level"
+        );
         if !self.is_idle() {
             anyhow::bail!("Cannot install a loaded directory while saving");
         }
@@ -1266,6 +1293,13 @@ impl SaveController {
             Err(errors) => return self.validation_failed(errors),
         };
 
+        if self.filtered()
+            && let Some(row) = desired.entries.iter().find(|row| row.path.depth() != 1)
+        {
+            return self.validation_failed(vec![ValidateError::OutsideEditableProjection {
+                path: row.path.clone(),
+            }]);
+        }
         let plan = match retry::build_plan(
             &self.root,
             &self.baseline,
@@ -1277,6 +1311,15 @@ impl SaveController {
             Err(errors) => return self.validation_failed(errors),
         };
         let conflicts = fyler_fsops::preflight::scan_plan_conflicts(&self.root, &plan);
+        if self.filtered() && !conflicts.overwritable.is_empty() {
+            return self.validation_failed(
+                conflicts
+                    .overwritable
+                    .into_iter()
+                    .map(|path| ValidateError::DuplicateName { path })
+                    .collect(),
+            );
+        }
         if !conflicts.blocked.is_empty() {
             return self.validation_failed(
                 conflicts
@@ -1676,6 +1719,12 @@ impl SaveController {
 
     fn install_rescan(&mut self, baseline: BaselineTree, reconnected: bool) -> SaveFlowResult {
         let snapshot = self.engine.snapshot();
+        if self.filtered() && snapshot.dirty {
+            return SaveFlowResult::ExternalChangeNotified(
+                "Folder changed. Filtered edits retained; review the changes before refreshing."
+                    .into(),
+            );
+        }
         let (selected_id, snapshot_line) = self.snapshot_selection(&snapshot);
         if selected_id.is_some()
             || self
@@ -2331,6 +2380,9 @@ fn carry_collapsed_dirs(
     new_baseline: &BaselineTree,
 ) -> EditContext {
     let mut context = context.clone();
+    // Filter membership is tied to its original baseline. A new, clean
+    // scan or post-apply reconciliation restores the complete listing.
+    context.projection = None;
     context.collapsed_dirs.retain(|id| {
         new_baseline
             .get(*id)
@@ -2393,6 +2445,9 @@ fn visible_entry_by_path<'a>(
 }
 
 fn entry_is_visible(baseline: &BaselineTree, context: &EditContext, entry: &BaselineEntry) -> bool {
+    if let Some(scope) = &context.projection {
+        return scope.contains(entry.id);
+    }
     let components = entry.path.components();
     for depth in 1..components.len() {
         let ancestor = TreePath::from_components(components[..depth].iter().cloned());
@@ -2445,6 +2500,13 @@ fn visible_entries<'a>(
     baseline: &'a BaselineTree,
     context: &EditContext,
 ) -> Vec<&'a BaselineEntry> {
+    if let Some(scope) = &context.projection {
+        return baseline
+            .entries()
+            .iter()
+            .filter(|e| scope.contains(e.id))
+            .collect();
+    }
     let mut visible = Vec::new();
     let mut skip_prefix: Option<&TreePath> = None;
 
@@ -3446,6 +3508,93 @@ mod tests {
 
         assert_eq!(result, SaveFlowResult::NoChanges);
         assert!(matches!(controller.state(), SaveState::Idle));
+    }
+
+    #[test]
+    fn filtered_rename_and_recovery_never_implicitly_delete_a_nonmatch() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("作業.TXT"), b"source")?;
+        fs::write(root.join("keep.bin"), b"control")?;
+        fs::create_dir(root.join("folder"))?;
+        fs::write(root.join("folder/other.txt"), b"nested")?;
+        let (mut ctrl, engine) = scanned_controller(root, ScanOptions::default());
+        let before = ctrl.visible_lines();
+        assert!(ctrl.install_filter("ext:txt", |_| Ok(false)).is_err());
+        assert_eq!(ctrl.visible_lines(), before);
+        assert_eq!(
+            ctrl.install_filter("作業 ext:txt,md size:>=6B", |_| Ok(true))?,
+            1
+        );
+        let original = ctrl.visible_lines();
+        assert!(original[0].text.ends_with("作業.TXT"));
+        let renamed = EditorLine::new(original[0].text.replace("作業.TXT", "renamed.txt"));
+        engine.set_dirty(true);
+        assert!(
+            ctrl.install_filter("", |_| panic!("must reject dirty first"))
+                .is_err()
+        );
+        let checkpoint = ctrl.checkpoint_snapshot(vec![renamed.clone()].into());
+        assert_eq!(checkpoint.rows.len(), 3);
+        assert!(checkpoint.expanded.is_empty());
+        assert!(
+            checkpoint
+                .lines
+                .iter()
+                .any(|l| l.text.ends_with("keep.bin"))
+        );
+        assert!(checkpoint.lines.iter().any(|l| l.text.ends_with("folder/")));
+        let (mut restored, _) = scanned_controller(root, ScanOptions::default());
+        restored.collapse_all_dirs();
+        assert!(matches!(restored.on_commit(1,&checkpoint.lines),
+            SaveFlowResult::ShowPlan {plan,..} if matches!(&plan.ops[..],[FsOperation::Move {from,to,..}] if from.to_string()=="作業.TXT" && to.to_string()=="renamed.txt")));
+        assert!(matches!(ctrl.on_commit(1,&[renamed]),
+            SaveFlowResult::ShowPlan {plan,..} if matches!(&plan.ops[..],[FsOperation::Move{..}])));
+        assert_eq!(fs::read(root.join("作業.TXT"))?, b"source");
+        assert!(!root.join("renamed.txt").exists());
+        let SaveFlowResult::StartApply {
+            plan, overwrites, ..
+        } = ctrl.on_choice(ConfirmChoice::Approve)
+        else {
+            panic!("approval missing")
+        };
+        let report = fyler_fsops::apply::apply_plan_with_overwrites(root, &plan, &overwrites);
+        assert!(
+            matches!(ctrl.on_apply_finished(report),SaveFlowResult::ShowReport(r) if r.all_succeeded())
+        );
+        assert_eq!(fs::read(root.join("renamed.txt"))?, b"source");
+        assert_eq!(fs::read(root.join("keep.bin"))?, b"control");
+        assert_eq!(fs::read(root.join("folder/other.txt"))?, b"nested");
+        assert!(!ctrl.filtered());
+        Ok(())
+    }
+
+    #[test]
+    fn filter_reserves_hidden_names_and_protects_directories() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("visible.txt"), b"source")?;
+        fs::write(root.join("keep.bin"), b"control")?;
+        fs::create_dir(root.join("protected"))?;
+        let (mut ctrl, _) = scanned_controller(root, ScanOptions::default());
+        assert_eq!(ctrl.install_filter("ext:txt", |_| Ok(true))?, 1);
+        let shown = ctrl.visible_lines();
+        let overwrite = EditorLine::new(shown[0].text.replace("visible.txt", "KEEP.BIN"));
+        assert!(matches!(
+            ctrl.on_commit(1, &[overwrite]),
+            SaveFlowResult::ShowValidationErrors(_)
+        ));
+        assert_eq!(ctrl.install_filter("kind:dir", |_| Ok(true))?, 1);
+        assert!(matches!(
+            ctrl.on_commit(2, &[]),
+            SaveFlowResult::ShowValidationErrors(_)
+        ));
+        assert_eq!(ctrl.install_filter("ext:none", |_| Ok(true))?, 0);
+        assert!(matches!(ctrl.on_commit(3, &[]), SaveFlowResult::NoChanges));
+        assert_eq!(ctrl.install_filter("", |_| Ok(true))?, 3);
+        assert!(root.join("protected").exists());
+        assert_eq!(fs::read(root.join("keep.bin"))?, b"control");
+        Ok(())
     }
 
     #[test]
@@ -6308,6 +6457,7 @@ mod tests {
     fn visible_entries_matches_legacy_filter_for_nested_collapsed_dirs() {
         let (controller, _) = hierarchy_controller("C:/test-root");
         let context = EditContext {
+            projection: None,
             collapsed_dirs: [EntryId(1), EntryId(2)].into(),
         };
 
@@ -6321,6 +6471,7 @@ mod tests {
     fn visible_entries_matches_legacy_filter_after_parent_is_expanded() {
         let (controller, _) = hierarchy_controller("C:/test-root");
         let context = EditContext {
+            projection: None,
             collapsed_dirs: [EntryId(2)].into(),
         };
 
@@ -6355,6 +6506,7 @@ mod tests {
             });
         }
         let context = EditContext {
+            projection: None,
             collapsed_dirs: [EntryId(3)].into(),
         };
 

@@ -263,9 +263,24 @@ pub struct DesiredEntry {
     pub line: usize,
 }
 
+/// Immutable IDs exposed in a single filtered baseline. Directories and
+/// reparse points may be shown for navigation but cannot be mutated implicitly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Projection {
+    pub editable: HashSet<EntryId>,
+    pub protected: HashSet<EntryId>,
+}
+
+impl Projection {
+    pub fn contains(&self, id: EntryId) -> bool {
+        self.editable.contains(&id) || self.protected.contains(&id)
+    }
+}
+
 /// バッファ以外に由来する編集セッションの文脈。validate / diff に渡す。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EditContext {
+    pub projection: Option<Arc<Projection>>,
     /// collapsed(折りたたみ)状態のディレクトリID。
     ///
     /// collapsedなディレクトリの子孫はバッファに存在しないため、DesiredTreeに

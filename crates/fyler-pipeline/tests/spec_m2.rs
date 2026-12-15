@@ -48,6 +48,7 @@ fn no_collapse() -> EditContext {
 
 fn collapsed(ids: &[u64]) -> EditContext {
     EditContext {
+        projection: None,
         collapsed_dirs: ids.iter().copied().map(EntryId).collect::<HashSet<_>>(),
     }
 }

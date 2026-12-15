@@ -2940,3 +2940,31 @@ async fn exact_launch_selection_does_not_capture_the_in_between_file() -> anyhow
     assert_eq!(engine.snapshot().changedtick, tick);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn filter_command_passes_conditions_without_mutating_the_buffer() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "nvim".into());
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![EditorLine::new("/001 日本語.txt")])?;
+    wait_for(&engine, |line| line.contains("日本語")).await?;
+    for (cmd, expected) in [
+        ("Filter ext:txt,rs size:>1KB", "ext:txt,rs size:>1KB"),
+        ("FylerFilter", ""),
+    ] {
+        engine.send(key_command(Key::Char(':')))?;
+        engine.send(EditorCommand::Text(cmd.into()))?;
+        engine.send(key_command(Key::Enter))?;
+        wait_for_event(
+            &mut events,
+            |e| matches!(e,EditorEvent::Filter(q) if q==expected),
+        )
+        .await?;
+    }
+    assert!(!engine.snapshot().dirty);
+    Ok(())
+}

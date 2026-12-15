@@ -236,7 +236,7 @@ vim.bo[buffer].cindent = false
 vim.bo[buffer].indentexpr = ""
 
 local group = vim.api.nvim_create_augroup("fyler_guards", { clear = true })
-for _, name in ipairs({ "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerRecover", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract", "FylerCompress", "FylerRecycleBin", "FylerPreview", "FylerMoveWindow", "FylerWorkspace", "FylerTab" }) do
+for _, name in ipairs({ "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerRecover", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerFilter", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract", "FylerCompress", "FylerRecycleBin", "FylerPreview", "FylerMoveWindow", "FylerWorkspace", "FylerTab" }) do
   pcall(vim.api.nvim_buf_del_user_command, buffer, name)
 end
 
@@ -589,6 +589,9 @@ vim.api.nvim_buf_create_user_command(buffer, "FylerMin", function()
   vim.rpcnotify(channel, "fyler_minimize")
 end, {})
 
+vim.api.nvim_buf_create_user_command(buffer, "FylerFilter", function(opts)
+  vim.rpcnotify(channel, "fyler_filter", opts.args)
+end, { nargs = "*" })
 local sort_keys = { "name", "date", "size", "ext" }
 vim.api.nvim_buf_create_user_command(buffer, "FylerSort", function(opts)
   local arg = opts.args
@@ -647,7 +650,7 @@ end, { nargs = "?" })
 
 
 vim.o.wildcharm = 26
-local command_aliases = { workspace = "FylerWorkspace", preview = "FylerPreview", b = "FylerBookmark", cd = "FylerCd", feedback = "FylerFeedback", RecycleBin = "FylerRecycleBin", recyclebin = "FylerRecycleBin", sort = "FylerSort", terminal = "FylerTerminal", back = "FylerBack", forward = "FylerForward", config = "FylerConfig", refresh = "FylerRefresh", reload = "FylerReload", q = "FylerQuit", max = "FylerMax", min = "FylerMin", admin = "FylerAdmin", shortcut = "FylerShortcut", extract = "FylerExtract", compress = "FylerCompress" }
+local command_aliases = { Filter = "FylerFilter", workspace = "FylerWorkspace", preview = "FylerPreview", b = "FylerBookmark", cd = "FylerCd", feedback = "FylerFeedback", RecycleBin = "FylerRecycleBin", recyclebin = "FylerRecycleBin", sort = "FylerSort", terminal = "FylerTerminal", back = "FylerBack", forward = "FylerForward", config = "FylerConfig", refresh = "FylerRefresh", reload = "FylerReload", q = "FylerQuit", max = "FylerMax", min = "FylerMin", admin = "FylerAdmin", shortcut = "FylerShortcut", extract = "FylerExtract", compress = "FylerCompress" }
 -- nvim_paste経由ではcnoreabbrevが展開されないため、実行/補完直前に先頭語を正式コマンドへ書き換える。
 local function rewrite_command_alias()
   if vim.fn.getcmdtype() ~= ":" then return end

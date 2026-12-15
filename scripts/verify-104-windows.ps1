@@ -106,7 +106,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'MSVC release build failed' }
     Note "fyler.exe SHA256 $((Get-FileHash -LiteralPath $exe).Hash)"
     foreach ($filter in 'launch::','launch_broker::','session::','explorer_registration::',
-        'picker::','save_host::recycle','preview::') {
+        'picker::','save_flow::filter','save_flow::tests::filter','save_host::recycle','preview::') {
         Test-Cargo -Suite @('-p','fyler-app','--bin','fyler',$filter)
     }
     Test-Cargo -Suite @('-p','fyler-app','--test','preview_process')

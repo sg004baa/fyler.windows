@@ -8,6 +8,7 @@ fn reusable(pane: &PaneSession, root: &Path) -> bool {
     let snapshot = pane.engine.snapshot();
     !pane.crashed
         && !pane.save_controller.is_offline()
+        && !pane.save_controller.filtered()
         && pane.root == root
         && pane.save_controller.is_idle()
         && !snapshot.dirty
@@ -246,6 +247,27 @@ fn forwarding_reuses_clean_location_but_does_not_disturb_live_edits() -> anyhow:
             .find_top_level_line(OsStr::new(".requested"))
             .is_some()
     );
+    let pane = panes.get_mut(&active).unwrap();
+    for _ in 0..200 {
+        if pane.engine.snapshot().lines.len() == 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(pane.engine.snapshot().lines.len(), 2);
+    let nvim = pane.nvim.clone();
+    let lock = |tick| runtime.block_on(nvim.lock_for_commit(tick));
+    assert_eq!(pane.save_controller.install_filter("ext:txt", lock)?, 1);
+    for _ in 0..200 {
+        if pane.engine.snapshot().lines.len() == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(pane.engine.snapshot().lines.len(), 1);
+    assert!(pane.engine.snapshot().lines[0].text.ends_with("first.txt"));
+    assert!(!pane.engine.snapshot().dirty);
+    assert_eq!(pane.save_controller.install_filter("", lock)?, 2);
     assert_eq!(std::fs::read_to_string(&item)?, "original");
     Ok(())
 }

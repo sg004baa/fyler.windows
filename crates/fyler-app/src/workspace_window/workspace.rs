@@ -50,6 +50,7 @@ struct Pane {
     can_go_back: bool,
     can_go_forward: bool,
     offline: bool,
+    filtered: bool,
     unreadable: usize,
     branch: Option<String>,
     badges: HashMap<EntryId, GitBadge>,
@@ -148,6 +149,7 @@ impl Workspace {
                         can_go_back: false,
                         can_go_forward: false,
                         offline: false,
+                        filtered: false,
                         unreadable: 0,
                         branch: None,
                         badges: HashMap::new(),
@@ -249,10 +251,12 @@ impl Workspace {
             }
             GuiEvent::PaneHealth {
                 pane_id,
+                filtered,
                 offline,
                 unreadable,
             } => {
                 if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    pane.filtered = filtered;
                     pane.offline = offline;
                     pane.unreadable = unreadable;
                 }
@@ -864,7 +868,8 @@ impl Workspace {
                 }
             }))
             .child(div().px_2().py_1().bg(rgb(0x1b2b38)).child(format!(
-                    "{}{}{}",
+                    "{}{}{}{}",
+                    if pane.filtered {"[Filter] "} else {""},
                     root,
                     pane.branch
                         .as_ref()

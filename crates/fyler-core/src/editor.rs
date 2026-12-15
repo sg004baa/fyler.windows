@@ -522,6 +522,7 @@ pub enum EditorEvent {
     },
     /// ユーザーが隠しファイル表示の切り替えを要求した。
     ToggleHidden,
+    Filter(String),
     /// Open the configuration file.
     OpenConfigRequested,
     /// Reload configuration from disk.

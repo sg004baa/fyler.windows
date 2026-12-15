@@ -287,6 +287,7 @@ pub enum GuiEvent {
     /// paneのroot到達性と部分scan状態をmodelineへ反映する。
     PaneHealth {
         pane_id: PaneId,
+        filtered: bool,
         offline: bool,
         unreadable: usize,
     },
@@ -924,7 +925,7 @@ impl FylerApp {
                     EditorEvent::DirSizeRequested { .. } => {}
                     EditorEvent::ChangeDirectory { .. } => {}
                     EditorEvent::ChangeSort { .. } => {}
-                    EditorEvent::ToggleHidden => {}
+                    EditorEvent::ToggleHidden | EditorEvent::Filter(_) => {}
                     EditorEvent::ToggleDockFocus => self.navigation_dock.toggle_focus(),
                     EditorEvent::Fold { .. } => {}
                     EditorEvent::JumpBookmark { .. } => {}
@@ -1020,6 +1021,7 @@ impl FylerApp {
                 GuiEvent::PreviewSource { .. } => {}
                 GuiEvent::PaneHealth {
                     pane_id,
+                    filtered: _,
                     offline,
                     unreadable,
                 } => {
@@ -5273,6 +5275,7 @@ mod tests {
         .unwrap();
         tx.send(GuiEvent::PaneHealth {
             pane_id: second,
+            filtered: false,
             offline: true,
             unreadable: 2,
         })

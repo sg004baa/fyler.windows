@@ -3529,6 +3529,24 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     FoldResult::NoOp | FoldResult::Busy => {}
                                 }
                             }
+                            EditorEvent::Filter(query) => {
+                                if pane_id != active || removal_busy || session.crashed { continue; }
+                                let result = session.save_controller.install_filter(&query, |tick| {
+                                    runtime.block_on(async {
+                                        tokio::time::timeout(Duration::from_secs(2),session.nvim.lock_for_commit(tick)).await?
+                                    })
+                                });
+                                let (kind,text) = match result {
+                                    Ok(count) => {
+                                        if send_view_state(&gui_event_tx, pane_id, &mut session.save_controller, &session.computed_dir_sizes).is_err() {return;}
+                                        (MessageKind::Info, if query.is_empty() { "Filter cleared".to_owned() } else {
+                                            format!("Filter: {count} rows · :Filter clears · directories read-only")
+                                        })
+                                    }
+                                    Err(e) => (MessageKind::Warn,format!("Filter: {e:#}")),
+                                };
+                                if send_gui_message(&gui_event_tx,pane_id,kind,text).is_err() {return;}
+                            }
                             EditorEvent::ChangeSort { query } => {
                                 let Some(query) = query else {
                                     let (key, reverse) =

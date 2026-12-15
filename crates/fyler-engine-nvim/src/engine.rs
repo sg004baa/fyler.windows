@@ -864,6 +864,11 @@ impl NvimEngine {
                                     .map(str::to_owned);
                                 let _ = event_tx.send(EditorEvent::ChangeDirectory { query });
                             }
+                            "fyler_filter" => {
+                                if let Some(query) = notification.args.first().and_then(Value::as_str) {
+                                    let _ = event_tx.send(EditorEvent::Filter(query.trim().to_owned()));
+                                }
+                            }
                             "fyler_sort" => {
                                 let query = notification
                                     .args

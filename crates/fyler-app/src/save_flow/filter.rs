@@ -1,0 +1,201 @@
+//! A non-persistent top-level projection over the current pane. This path does
+//! not read the global catalog or probe the filesystem on the input thread.
+use super::*;
+use anyhow::{Result, bail, ensure};
+use fyler_core::tree::Projection;
+use std::time::SystemTime;
+
+#[derive(Default)]
+struct Query {
+    terms: Vec<String>,
+    extensions: HashSet<String>,
+    kinds: HashSet<EntryKind>,
+    sizes: Vec<Comparison>,
+    ages: Vec<Comparison>,
+    cloud: HashSet<bool>,
+}
+
+struct Comparison {
+    op: &'static str,
+    amount: u64,
+}
+impl Comparison {
+    fn parse(value: &str, age: bool) -> Result<Self> {
+        let (op, value) = [">=", "<=", "<", ">", "="]
+            .into_iter()
+            .find_map(|op| value.strip_prefix(op).map(|rest| (op, rest)))
+            .unwrap_or(("=", value));
+        let n = value.bytes().take_while(u8::is_ascii_digit).count();
+        let number = value[..n].parse::<u64>().context("Expected an integer")?;
+        let unit = match (age, &value[n..]) {
+            (false, "" | "b") | (true, "s") => 1,
+            (false, "kb" | "kib") => 1024,
+            (false, "mb" | "mib") => 1024 * 1024,
+            (false, "gb" | "gib") => 1024 * 1024 * 1024,
+            (true, "m") => 60,
+            (true, "h") => 3600,
+            (true, "d") => 86400,
+            _ => bail!("Invalid unit: use B/KB/MB/GB or age in s/m/h/d"),
+        };
+        Ok(Self {
+            op,
+            amount: number.checked_mul(unit).context("Number too large")?,
+        })
+    }
+    fn matches(&self, n: u64) -> bool {
+        match self.op {
+            ">=" => n >= self.amount,
+            "<=" => n <= self.amount,
+            ">" => n > self.amount,
+            "<" => n < self.amount,
+            _ => n == self.amount,
+        }
+    }
+}
+
+impl Query {
+    fn parse(raw: &str) -> Result<Self> {
+        ensure!(raw.len() <= 2048, "Query too long");
+        let mut q = Self::default();
+        for word in raw.split_whitespace() {
+            let word = word.to_lowercase();
+            let Some((field, values)) = word.split_once(':') else {
+                q.terms.push(word);
+                continue;
+            };
+            for value in values.split(',') {
+                ensure!(!value.is_empty(), "Missing value for {field}");
+                match field {
+                    "ext" => {
+                        let ext = value.trim_start_matches('.');
+                        ensure!(!ext.is_empty(), "Missing extension");
+                        q.extensions.insert(ext.into());
+                    }
+                    "kind" | "type" => {
+                        q.kinds.insert(match value {
+                            "dir" | "folder" => EntryKind::Dir,
+                            "file" => EntryKind::File,
+                            "link" => EntryKind::Symlink,
+                            _ => bail!("Use kind:file,dir,link"),
+                        });
+                    }
+                    "cloud" => {
+                        q.cloud
+                            .insert(value.parse().context("Use cloud:true or cloud:false")?);
+                    }
+                    "size" => q.sizes.push(Comparison::parse(value, false)?),
+                    "age" => q.ages.push(Comparison::parse(value, true)?),
+                    _ => bail!("Unknown filter {field}"),
+                }
+            }
+        }
+        Ok(q)
+    }
+
+    fn project(&self, baseline: &BaselineTree, now: SystemTime) -> Projection {
+        let mut scope = Projection::default();
+        for entry in baseline.entries().iter().filter(|e| e.path.depth() == 1) {
+            let name = entry.path.name().unwrap_or_default().to_lowercase();
+            let meta = baseline.meta(entry.id);
+            if !self.terms.iter().all(|q| name.contains(q))
+                || !self.kinds.is_empty() && !self.kinds.contains(&entry.kind)
+                || !self.extensions.is_empty()
+                    && !(entry.kind == EntryKind::File
+                        && name.rsplit_once('.').is_some_and(|(stem, ext)| {
+                            !stem.is_empty() && self.extensions.contains(ext)
+                        }))
+                || !self.cloud.is_empty()
+                    && !meta.is_some_and(|m| self.cloud.contains(&m.is_placeholder))
+                || !self.sizes.is_empty()
+                    && !(entry.kind == EntryKind::File
+                        && meta
+                            .and_then(|m| m.size)
+                            .is_some_and(|n| self.sizes.iter().any(|s| s.matches(n))))
+                || !self.ages.is_empty()
+                    && !meta
+                        .and_then(|m| m.modified)
+                        .and_then(|t| now.duration_since(t).ok())
+                        .is_some_and(|d| self.ages.iter().any(|a| a.matches(d.as_secs())))
+            {
+                continue;
+            }
+            if entry.kind == EntryKind::File {
+                scope.editable.insert(entry.id);
+            } else {
+                scope.protected.insert(entry.id);
+            }
+        }
+        scope
+    }
+}
+impl SaveController {
+    pub fn filtered(&self) -> bool {
+        self.context.projection.is_some()
+    }
+
+    pub fn install_filter(
+        &mut self,
+        raw: &str,
+        lock: impl FnOnce(u64) -> Result<bool>,
+    ) -> Result<usize> {
+        let snapshot = self.engine.snapshot();
+        ensure!(
+            self.is_idle()
+                && !self.is_offline()
+                && !snapshot.dirty
+                && !self.transfer_rescan_pending,
+            "Save or undo pending edits and wait for the current operation"
+        );
+        let mut next = self.context.clone();
+        next.projection = if raw.trim().is_empty() {
+            None
+        } else {
+            Some(Arc::new(
+                Query::parse(raw)?.project(&self.baseline, SystemTime::now()),
+            ))
+        };
+        let lines = baseline_to_lines(&self.baseline, &next);
+        let count = lines.len();
+        // Even a queued key not reflected in the snapshot must prevent replacement.
+        let result = (|| {
+            ensure!(
+                lock(snapshot.changedtick)?,
+                "The editor changed; kept the current view"
+            );
+            self.engine.send(EditorCommand::SetLines {
+                lines,
+                cursor_line: Some(0),
+            })?;
+            self.context = next;
+            self.pending_cursor = None;
+            Ok(count)
+        })();
+        // Also queued after a timeout in case the lock arrives late.
+        let _ = self.engine.send(EditorCommand::SetModifiable(true));
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_filters_never_fall_back_to_all_rows() {
+        for raw in [
+            "size:1TB",
+            "size:",
+            "age:35",
+            "ext:.",
+            "ext:txt,",
+            "type:other",
+            "hidden:true",
+            "size:18446744073709551615GB",
+            "unknown:x",
+        ] {
+            assert!(Query::parse(raw).is_err(), "{raw}");
+        }
+        assert!(Comparison::parse(">=2kb", false).unwrap().matches(2048));
+        assert!(!Comparison::parse("<2d", true).unwrap().matches(172800));
+    }
+}

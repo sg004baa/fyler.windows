@@ -1528,6 +1528,7 @@ fn send_view_state(
     })?;
     gui_event_tx.send(GuiEvent::PaneHealth {
         pane_id,
+        filtered: save_controller.filtered(),
         offline: save_controller.is_offline(),
         unreadable: save_controller.unreadable_count(),
     })?;

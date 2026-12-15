@@ -18,6 +18,16 @@ pub fn plan_visible_edit(
     ancestors: &HashSet<EntryId>,
 ) -> Result<OperationPlan, Vec<ValidateError>> {
     let desired = parse::to_desired_tree(&parse::parse(lines))?;
+    plan_visible_desired(baseline, &desired, context, editable, ancestors)
+}
+
+pub(crate) fn plan_visible_desired(
+    baseline: &BaselineTree,
+    desired: &fyler_core::tree::DesiredTree,
+    context: &EditContext,
+    editable: &HashSet<EntryId>,
+    ancestors: &HashSet<EntryId>,
+) -> Result<OperationPlan, Vec<ValidateError>> {
     let mut errors = Vec::new();
     let mut ancestor_counts = HashMap::new();
     let mut hidden_paths = HashSet::new();
@@ -67,11 +77,11 @@ pub fn plan_visible_edit(
             });
         }
     }
-    errors.extend(validate::validate(baseline, &desired, context));
+    errors.extend(validate::validate(baseline, desired, context));
     if !errors.is_empty() {
         return Err(errors);
     }
-    let plan = diff::build_plan_with_scope(baseline, &desired, context, Some(editable))?;
+    let plan = diff::build_plan_with_scope(baseline, desired, context, Some(editable))?;
     for operation in &plan.ops {
         let source = match operation {
             FsOperation::Delete { path, .. } => path,

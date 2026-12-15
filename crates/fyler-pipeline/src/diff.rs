@@ -64,6 +64,15 @@ pub fn build_plan(
     desired: &DesiredTree,
     ctx: &EditContext,
 ) -> Result<OperationPlan, Vec<ValidateError>> {
+    if let Some(scope) = &ctx.projection {
+        return crate::projection::plan_visible_desired(
+            baseline,
+            desired,
+            ctx,
+            &scope.editable,
+            &scope.protected,
+        );
+    }
     build_plan_with_scope(baseline, desired, ctx, None)
 }
 
@@ -478,6 +487,7 @@ mod tests {
             });
         }
         let ctx = EditContext {
+            projection: None,
             collapsed_dirs: HashSet::from([EntryId(1)]),
         };
 
