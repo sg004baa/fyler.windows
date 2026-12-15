@@ -131,7 +131,7 @@ impl View {
         let mut title = if self.focused {
             "Preview · Esc back"
         } else {
-            "Preview · click to focus"
+            "Preview · click or :FylerPreview focus"
         }
         .to_owned();
         let mut body = div()

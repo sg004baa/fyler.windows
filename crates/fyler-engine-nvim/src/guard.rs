@@ -51,6 +51,7 @@ fn binding_payload(action: EditorAction) -> BindingPayload {
         Help => ("help", None, &["n"]),
         Preview => ("preview", Some("side"), &["n"]),
         PreviewPopup => ("preview", Some("popup"), &["n"]),
+        PreviewFocus => ("preview", Some("focus"), &["n"]),
         PaneSplitHorizontal => ("pane", Some("split_horizontal"), &["n"]),
         PaneSplitVertical => ("pane", Some("split_vertical"), &["n"]),
         PaneFocusLeft => ("pane", Some("focus_left"), &["n"]),
@@ -645,8 +646,14 @@ vim.api.nvim_buf_create_user_command(buffer, "FylerExplorer", function()
   vim.rpcnotify(channel, "fyler_explorer_status")
 end, {})
 vim.api.nvim_buf_create_user_command(buffer, "FylerPreview", function(opts)
-  vim.rpcnotify(channel, "fyler_preview", opts.bang and "popup" or "side")
-end, { bang = true })
+  if opts.args == "focus" and not opts.bang then
+    vim.rpcnotify(channel, "fyler_preview", "focus")
+  elseif opts.args == "" then
+    vim.rpcnotify(channel, "fyler_preview", opts.bang and "popup" or "side")
+  else
+    error("Use :FylerPreview, :FylerPreview focus, or :FylerPreview!")
+  end
+end, { bang = true, nargs = "?" })
 vim.api.nvim_buf_create_user_command(buffer, "FylerRecycleBin", function(opts)
   vim.rpcnotify(channel, "fyler_recycle_bin", opts.args)
 end, { nargs = "?" })
@@ -812,6 +819,7 @@ mod tests {
             (Help, "help", None, &["n"][..]),
             (Preview, "preview", Some("side"), &["n"][..]),
             (PreviewPopup, "preview", Some("popup"), &["n"][..]),
+            (PreviewFocus, "preview", Some("focus"), &["n"][..]),
             (
                 PaneSplitHorizontal,
                 "pane",
@@ -862,7 +870,7 @@ mod tests {
     fn defaults_split_into_normal_maps_and_ctrl_w_trie() {
         let bindings = fyler_core::keymap::default_bindings(fyler_core::keymap::default_leader());
         let (normal, _keys, trie) = binding_values(&bindings);
-        assert_eq!(normal.as_array().unwrap().len(), 35);
+        assert_eq!(normal.as_array().unwrap().len(), 36);
         let trie = trie.as_map().unwrap();
         assert_eq!(trie.len(), 12);
         assert!(trie.iter().any(|(key, _)| key.as_str() == Some("<C-w>")));

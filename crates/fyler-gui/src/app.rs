@@ -941,7 +941,9 @@ impl FylerApp {
                     EditorEvent::JumpBookmark { .. } => {}
                     EditorEvent::OpenFilePicker | EditorEvent::OpenRecycleBin { .. } => {}
                     EditorEvent::FeedbackRequested => {}
-                    EditorEvent::Preview { .. } | EditorEvent::ExplorerSettings => {}
+                    EditorEvent::Preview { .. }
+                    | EditorEvent::FocusPreview
+                    | EditorEvent::ExplorerSettings => {}
                     EditorEvent::ShowHelp => {
                         self.dialog = Some(DialogState::Help {
                             query: String::new(),

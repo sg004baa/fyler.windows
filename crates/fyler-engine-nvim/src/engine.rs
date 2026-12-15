@@ -678,8 +678,10 @@ impl NvimEngine {
                                 let _ = event_tx.send(EditorEvent::ToggleDockFocus);
                             }
                             "fyler_preview" => {
-                                if let Some(kind @ ("side"|"popup"))=notification.args.first().and_then(Value::as_str){
-                                    let _=event_tx.send(EditorEvent::Preview{popup:kind=="popup",line:None});
+                                match notification.args.first().and_then(Value::as_str){
+                                    Some("focus")=>{let _=event_tx.send(EditorEvent::FocusPreview);}
+                                    Some(kind @ ("side"|"popup"))=>{let _=event_tx.send(EditorEvent::Preview{popup:kind=="popup",line:None});}
+                                    _=>{}
                                 }
                             }
                             "fyler_explorer_status" => {

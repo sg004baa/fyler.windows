@@ -1,5 +1,5 @@
 //! The uncommitted IME string is not part of a Neovim buffer. It belongs
-//! to the pane that began composing, even while Windows changes focus.
+//! to the original pane or transient picker session, even across focus changes.
 use fyler_core::{PaneId, editor::Mode};
 use std::ops::Range;
 
@@ -7,9 +7,20 @@ pub(crate) fn accepts(mode: &Mode) -> bool {
     matches!(mode, Mode::Insert | Mode::Replace | Mode::Cmdline)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Target {
+    Pane(PaneId),
+    Picker(u64),
+}
+impl From<PaneId> for Target {
+    fn from(pane: PaneId) -> Self {
+        Self::Pane(pane)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Composition {
-    owner: Option<PaneId>,
+    owner: Option<Target>,
     pub marked: String,
     pub selection: Range<usize>,
     interrupted: bool,
@@ -19,8 +30,8 @@ impl Composition {
     pub fn composing(&self) -> bool {
         self.owner.is_some()
     }
-    pub fn owns(&self, id: PaneId) -> bool {
-        self.owner == Some(id)
+    pub fn owns(&self, id: impl Into<Target>) -> bool {
+        self.owner == Some(id.into())
     }
 
     pub fn interrupt(&mut self) {
@@ -32,7 +43,8 @@ impl Composition {
         self.selection = 0..0;
     }
 
-    pub fn update(&mut self, pane: PaneId, text: &str, selected: Option<Range<usize>>) {
+    pub fn update(&mut self, pane: impl Into<Target>, text: &str, selected: Option<Range<usize>>) {
+        let pane = pane.into();
         if text.is_empty() {
             *self = Self::default();
             return;
@@ -51,13 +63,13 @@ impl Composition {
         self.selection = cursor.start.min(end)..cursor.end.max(cursor.start).min(end);
     }
 
-    pub fn commit(&mut self, pane: PaneId, text: &str) -> bool {
+    pub fn commit(&mut self, pane: impl Into<Target>, text: &str) -> bool {
         let previous = std::mem::take(self);
         if text.is_empty() || text.chars().any(char::is_control) || previous.interrupted {
             return false;
         }
         if let Some(id) = previous.owner {
-            return pane == id;
+            return pane.into() == id;
         }
         true
     }
@@ -81,6 +93,19 @@ mod tests {
         state.update(b, "かな", None);
         assert!(state.commit(b, "仮名"));
         assert!(state.marked.is_empty());
+    }
+
+    #[test]
+    fn search_preedit_is_not_a_pane_or_a_new_picker_on_the_same_pane() {
+        let mut state = Composition::default();
+        state.update(Target::Picker(1), "資料", Some(2..2));
+        assert!(!state.owns(PaneId::new(1)));
+        assert!(!state.commit(Target::Picker(2), "資料"));
+        state.update(Target::Picker(3), "資料", None);
+        assert!(!state.commit(PaneId::new(3), "資料"));
+        state.update(Target::Picker(4), "作業🌸", None);
+        assert_eq!(state.selection, 4..4);
+        assert!(state.commit(Target::Picker(4), "作業🌸"));
     }
 
     #[test]

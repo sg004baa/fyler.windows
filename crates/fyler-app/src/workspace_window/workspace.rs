@@ -88,6 +88,10 @@ impl Workspace {
         copy
     }
 
+    pub(super) fn input_focus(&self) -> Option<gpui::FocusHandle> {
+        self.panes.get(&self.active?).map(|pane| pane.focus.clone())
+    }
+
     pub(super) fn text_owner(&self, window: &Window) -> Option<PaneId> {
         let id = self.active?;
         let pane = self.panes.get(&id)?;

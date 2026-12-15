@@ -393,8 +393,18 @@ Rules and limitations:
 | `clipboard_copy` | Copy selected entries to the Windows clipboard | `<C-c>` |
 | `clipboard_cut` | Cut selected entries to the Windows clipboard | `<C-x>` |
 | `clipboard_paste` | Paste files from the Windows clipboard | `<C-v>` |
-| `toggle_dock_focus` | Focus the navigation dock or return to the editor | `<leader>e` |
+| `toggle_dock_focus` | Open the GPUI location picker | `<leader>e` |
 | `help` | Show help | `?` |
+| `preview` | Toggle the side panel without moving focus | `<A-p>` |
+| `preview_popup` | Open a focused popup | `<leader>p` |
+| `preview_focus` | Open and focus the side panel | `<leader>P` |
+| `move_tab_window` | Move the current tab to the other window | `<leader>w` |
+| `tab_new` | New tab at the current directory | `<C-t>` |
+| `tab_next` | Select the next tab | `gt` |
+| `tab_previous` | Select the previous tab | `gT` |
+| `tab_move_left` | Move the tab left | `<leader>H` |
+| `tab_move_right` | Move the tab right | `<leader>L` |
+| `tab_close` | Close the current tab | `<leader>q` |
 | `pane_split_horizontal` | Split the pane horizontally | `<C-w>s`, `<C-w>S` |
 | `pane_split_vertical` | Split the pane vertically | `<C-w>v` |
 | `pane_focus_left` | Focus the pane to the left | `<C-w>h` |
@@ -417,9 +427,12 @@ key-to-key binding (rule 3 above) as its own entry, described as "Feed keys: ...
 
 Operations retain the cursor position of the affected pane.
 
-While the navigation dock has focus, use `j`/`k` or the arrow keys to move and `<CR>` to change
-the active pane's root. `<Esc>` returns keyboard input to the editor without closing the dock.
-Invoke `toggle_dock_focus` again to hide the dock.
+In the GPUI location picker, type to narrow locations and use `<C-j>` / `<C-k>` or
+the arrow keys to move. `<CR>` changes the active root and `<Esc>` dismisses the picker.
+In the file picker, `workspace:` expands the search to other open, clean and available
+roots. Use `path:` to include relative paths. Uncommitted IME text is not a query.
+The side preview keeps the editor active until you click the panel or issue
+`:FylerPreview focus`. Use `<Esc>` to return to the list.
 
 ### Navigation history and manual refresh
 

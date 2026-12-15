@@ -139,6 +139,23 @@ impl Dialogs {
         (session, action)
     }
 
+    pub fn picker_session(&self) -> Option<(PaneId, u64)> {
+        let Dialog::Picker(view) = self.dialog.as_ref()? else {
+            return None;
+        };
+        Some((view.pane, view.session))
+    }
+    pub fn commit_picker(&mut self, session: u64, text: &str) -> Option<GuiAction> {
+        let Dialog::Picker(view) = self.dialog.as_mut()? else {
+            return None;
+        };
+        if view.session != session {
+            return None;
+        }
+        view.query.push_str(text);
+        Some(view.edited())
+    }
+
     pub fn picker_tick(&mut self, session: u64) -> Option<(bool, Option<GuiAction>)> {
         let Some(Dialog::Picker(view)) = &mut self.dialog else {
             return None;
@@ -608,6 +625,10 @@ impl Dialogs {
                     .filter(|(n, _)| n.to_lowercase().contains(&needle));
                 match key {
                     "up" => *selected = selected.saturating_sub(1),
+                    "k" if stroke.modifiers.control => *selected = selected.saturating_sub(1),
+                    "j" if stroke.modifiers.control => {
+                        *selected = (*selected + 1).min(hits.count().saturating_sub(1))
+                    }
                     "down" => *selected = (*selected + 1).min(hits.count().saturating_sub(1)),
                     "enter" => {
                         let verb = if stroke.modifiers.control {
@@ -768,7 +789,12 @@ impl Dialogs {
         }
     }
 
-    pub fn render(&self, cx: &mut Context<super::WorkspaceWindow>) -> Option<AnyElement> {
+    pub fn render(
+        &self,
+        focus: Option<gpui::FocusHandle>,
+        ime: &crate::ime::Composition,
+        cx: &mut Context<super::WorkspaceWindow>,
+    ) -> Option<AnyElement> {
         let dialog = self.dialog.as_ref()?;
         let panel = div()
             .id("workspace-dialog")
@@ -987,10 +1013,19 @@ impl Dialogs {
                 .child(local_close_button("Cancel (Esc)", cx)),
             Dialog::Picker(picker) => {
                 let now = Instant::now();
-                let rows = picker.visible(now);
+                let composing=ime.owns(crate::ime::Target::Picker(picker.session));
+                let rows = if composing {None}else{picker.visible(now)};
+                let caret=focus.map(|focus|{
+                    let input=cx.entity();
+                    div().relative().flex_none().min_w(px(2.)).h(px(22.))
+                    .when(composing,|mark|mark.bg(rgb(0xb8dfff)).text_color(rgb(0x000000)).child(ime.marked.clone()))
+                    .child(gpui::canvas(|_,_,_|(),move|bounds,(),window,cx|{
+                        window.handle_input(&focus,gpui::ElementInputHandler::new(bounds,input),cx);
+                    }).absolute().left_0().top_0().w(px(2.)).h(px(22.)))
+                });
                 let mut view = panel
                     .child(div().text_xl().child("Find file"))
-                    .child(div().mt_2().child(format!("Query: {}", picker.query)))
+                    .child(div().mt_2().flex().items_center().child(div().min_w_0().truncate().child(format!("Query: {}", picker.query))).children(caret))
                     .child(
                         div()
                             .mt_1()
@@ -998,6 +1033,7 @@ impl Dialogs {
                             .child("Enter: reveal · Ctrl+Enter: open · path:src/ · workspace: open roots"),
                     );
                 let label = match rows {
+                    None if composing => "Composing · confirm text before selecting a result".to_owned(),
                     None => "Checking access · results unavailable".to_owned(),
                     Some(rows) if !rows.is_empty() && picker.selected >= rows.len() => {
                         "Selection changed · use arrows to select again".to_owned()
@@ -1031,6 +1067,7 @@ impl Dialogs {
                                 .child(hit.display.clone())
                                 .on_click(cx.listener(move |window, _, _, cx| {
                                     if let Some(Dialog::Picker(current)) = &window.dialogs.dialog
+                                        && !window.workspace.ime.composing()
                                         && current.session == session
                                         && let Some(action @ GuiAction::PickerSelect {..}) = current.choose(index, false, Instant::now())
                                         && matches!(&action,GuiAction::PickerSelect {target,..} if target == &expected)

@@ -5,10 +5,28 @@ use std::ops::Range;
 use gpui::{Bounds, Context, EntityInputHandler, Pixels, UTF16Selection, Window};
 
 use super::WorkspaceWindow;
+use crate::ime::Target;
+
+impl WorkspaceWindow {
+    pub(super) fn input_target(&self, window: &Window) -> Option<Target> {
+        if !window.is_window_active() {
+            return None;
+        }
+        if let Some((pane, session)) = self.dialogs.picker_session() {
+            return (Some(pane) == self.workspace.active()
+                && self.workspace.input_focus()?.is_focused(window))
+            .then_some(Target::Picker(session));
+        }
+        if self.has_modal() || self.preview.focused {
+            return None;
+        }
+        self.workspace.text_owner(window).map(Target::Pane)
+    }
+}
 
 impl EntityInputHandler for WorkspaceWindow {
     fn accepts_text_input(&self, window: &mut Window, _: &mut Context<Self>) -> bool {
-        !self.has_modal() && !self.preview.focused && self.workspace.text_owner(window).is_some()
+        self.input_target(window).is_some()
     }
     fn text_for_range(
         &mut self,
@@ -51,14 +69,20 @@ impl EntityInputHandler for WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_modal()
-            || self.preview.focused
-            || range.is_some_and(|r| r.end > self.workspace.ime.marked.encode_utf16().count())
+        if let Some(target) = self.input_target(window)
+            && range.is_none_or(|r| {
+                r.start <= r.end && r.end <= self.workspace.ime.marked.encode_utf16().count()
+            })
         {
-            self.workspace.ime.interrupt();
-        } else if let Some(pane) = self.workspace.text_owner(window) {
-            if self.workspace.ime.commit(pane, text) {
-                self.workspace.commit_ime(pane, text);
+            if self.workspace.ime.commit(target, text) {
+                match target {
+                    Target::Pane(pane) => self.workspace.commit_ime(pane, text),
+                    Target::Picker(session) => {
+                        if let Some(action) = self.dialogs.commit_picker(session, text) {
+                            self.dialog_action(action, cx);
+                        }
+                    }
+                }
             }
         } else {
             self.workspace.ime.interrupt();
@@ -73,11 +97,8 @@ impl EntityInputHandler for WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_modal()
-            && !self.preview.focused
-            && let Some(pane) = self.workspace.text_owner(window)
-        {
-            self.workspace.ime.update(pane, text, selected);
+        if let Some(target) = self.input_target(window) {
+            self.workspace.ime.update(target, text, selected);
         } else {
             self.workspace.ime.interrupt();
         }

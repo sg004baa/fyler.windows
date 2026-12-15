@@ -592,6 +592,8 @@ pub enum EditorEvent {
         token: u64,
         decision: TabDecision,
     },
+    /// Open or focus the side panel without changing the editor cursor.
+    FocusPreview,
     /// Toggle side preview or open the popup. A context menu may target a
     /// specific verified row instead of the current cursor.
     Preview {

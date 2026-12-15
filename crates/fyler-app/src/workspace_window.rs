@@ -214,6 +214,15 @@ impl WorkspaceWindow {
     fn receive(&mut self, event: GuiEvent, window: &mut Window, cx: &mut Context<Self>) {
         if let GuiEvent::Editor { event, pane_id } = &event {
             match event {
+                EditorEvent::FocusPreview
+                    if !self.has_modal() && self.workspace.active() == Some(*pane_id) =>
+                {
+                    self.preview.side = true;
+                    self.preview.focused = true;
+                    self.remember_preview();
+                    cx.notify();
+                    return;
+                }
                 EditorEvent::Preview { popup, line }
                     if !self.has_modal() && self.workspace.active() == Some(*pane_id) =>
                 {
@@ -524,17 +533,28 @@ impl WorkspaceWindow {
 
 impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.has_modal() || self.preview.focused || self.workspace.text_owner(window).is_none() {
+        if self.workspace.ime.composing()
+            && !self
+                .input_target(window)
+                .is_some_and(|owner| self.workspace.ime.owns(owner))
+        {
             self.workspace.ime.interrupt();
         }
         self.record_geometry(window);
         let preview = self.draw_preview(window, cx);
         let workspace = self.workspace.render(window, cx);
-        let dialog = self.dialogs.render(cx);
+        let dialog = self
+            .dialogs
+            .render(self.workspace.input_focus(), &self.workspace.ime, cx);
         div()
             .size_full()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if !this.has_modal() {
+                    return;
+                }
+                if this.workspace.ime.composing() && this.dialogs.picker_session().is_some() {
+                    // An IME acceptance key is never consent to reveal a result.
+                    cx.stop_propagation();
                     return;
                 }
                 if let Some(key) = this.dialogs.explorer_key(&event.keystroke) {
