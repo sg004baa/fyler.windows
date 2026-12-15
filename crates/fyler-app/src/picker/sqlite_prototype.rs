@@ -456,7 +456,7 @@ pub(crate) fn run_generated() -> Result<()> {
     let candidate = workspace.read_subtree(root, "sub", &zero)?;
     let (tx, rx) = mpsc::channel();
     tx.send(Ok(candidate.clone()))?;
-    let chosen = choose_local_source(memory, &rx);
+    let chosen = ReadySource::new(rx).choose(memory.clone());
     ensure!(
         Arc::ptr_eq(&candidate, &chosen),
         "Generated warm coverage expired"
@@ -499,6 +499,7 @@ pub(crate) fn run_generated() -> Result<()> {
         result_paths(&global).len(),
         global_at.elapsed()
     );
+    measure_reuse(&workspace, root, memory, &zero)?;
     Ok(())
 }
 
@@ -515,20 +516,123 @@ fn result_paths(event: &GuiEvent) -> Vec<&str> {
         vec![]
     }
 }
-fn choose_local_source(
-    local: Arc<SearchCatalog>,
-    ready: &mpsc::Receiver<Result<Arc<SearchCatalog>>>,
-) -> Arc<SearchCatalog> {
-    // No stat, SQLite call, channel wait or lock on the picker dispatch path.
-    if let Ok(Ok(indexed)) = ready.try_recv()
-        && indexed.prototype.is_some()
-        && indexed.active()
-        && indexed.root.as_ref() == local.root.as_ref()
-        && indexed.source.get() == local.source.get()
-    {
-        return indexed;
+/// Generated-only simulation of a warmed request provider. Retain the
+/// immutable exact coverage for subsequent keystrokes without touching the
+/// database; replacing/expiring it returns to the current local view.
+struct ReadySource {
+    pending: mpsc::Receiver<Result<Arc<SearchCatalog>>>,
+    warm: Option<Arc<SearchCatalog>>,
+}
+impl ReadySource {
+    fn new(pending: mpsc::Receiver<Result<Arc<SearchCatalog>>>) -> Self {
+        Self {
+            pending,
+            warm: None,
+        }
     }
-    local
+    fn choose(&mut self, local: Arc<SearchCatalog>) -> Arc<SearchCatalog> {
+        // Never stat or wait for SQLite on the picker dispatch path.
+        if let Ok(reply) = self.pending.try_recv() {
+            self.warm = reply.ok();
+        }
+        if let Some(warm) = &self.warm
+            && warm.prototype.is_some()
+            && warm.active()
+            && warm.root.as_ref() == local.root.as_ref()
+            && warm.source.get() == local.source.get()
+        {
+            return warm.clone();
+        }
+        self.warm = None;
+        local
+    }
+}
+
+struct QueryTrial {
+    worker: PickerSearchWorker,
+    rx: mpsc::Receiver<GuiEvent>,
+    request: u64,
+}
+impl QueryTrial {
+    fn new() -> Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let worker = PickerSearchWorker::new(CountingSender::new(
+            tx,
+            Arc::new(crate::queue_stats::QueueGauge::new()),
+        ))?;
+        Ok(Self {
+            worker,
+            rx,
+            request: 0,
+        })
+    }
+    fn measured(&mut self, source: Arc<SearchCatalog>, query: &str) -> Result<GuiEvent> {
+        self.request += 1;
+        self.worker
+            .request_scope(PaneId::new(1), self.request, query, vec![(source, false)]);
+        let until = Instant::now() + Duration::from_secs(4);
+        loop {
+            let event = self
+                .rx
+                .recv_timeout(until.saturating_duration_since(Instant::now()))?;
+            if matches!(event,GuiEvent::PickerResults{request_id,..} if request_id==self.request) {
+                ensure!(
+                    matches!(
+                        event,
+                        GuiEvent::PickerResults {
+                            query_error: None,
+                            fresh_until: Some(_),
+                            ..
+                        }
+                    ),
+                    "Generated search result became unavailable"
+                );
+                return Ok(event);
+            }
+        }
+    }
+}
+
+fn measure_reuse(
+    workspace: &Fixture,
+    root: &FixtureRoot,
+    local: Arc<SearchCatalog>,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let query = ["資料 008", "資料 0080", "資料 00803"];
+    let mut memory = QueryTrial::new()?;
+    let at = Instant::now();
+    let expected = query
+        .iter()
+        .map(|q| memory.measured(local.clone(), q))
+        .collect::<Result<Vec<_>>>()?;
+    let memory_elapsed = at.elapsed();
+
+    let at = Instant::now();
+    let indexed = workspace.read_subtree(root, "sub", cancel)?;
+    let hydrated = at.elapsed();
+    let (tx, rx) = mpsc::channel();
+    tx.send(Ok(indexed.clone()))?;
+    let mut ready = ReadySource::new(rx);
+    let mut worker = QueryTrial::new()?;
+    let at = Instant::now();
+    let mut warm = 0;
+    for (needle, expected) in query.iter().zip(expected) {
+        let source = ready.choose(local.clone());
+        warm += usize::from(Arc::ptr_eq(&source, &indexed));
+        let tested = worker.measured(source, needle)?;
+        ensure!(
+            result_paths(&tested) == result_paths(&expected),
+            "Warm search differs from local result"
+        );
+    }
+    println!(
+        "3 successive queries: memory {:?}; hydrate once {:?}; subsequent same Picker worker queries {:?} (warm coverage used {warm}/3)",
+        memory_elapsed,
+        hydrated,
+        at.elapsed()
+    );
+    Ok(())
 }
 
 fn search_scopes(sources: Vec<Arc<SearchCatalog>>, query: &str) -> Result<GuiEvent> {
@@ -587,7 +691,8 @@ mod tests {
         let local_path = root.path.join("sub");
         let local = memory_subtree(&local_path)?;
         let (tx, rx) = mpsc::channel();
-        let first = choose_local_source(local.clone(), &rx);
+        let mut ready = ReadySource::new(rx);
+        let first = ready.choose(local.clone());
         assert!(Arc::ptr_eq(&first, &local)); // provider not ready at all
         let query = "exact:資料-000008.txt";
         assert_eq!(
@@ -596,26 +701,21 @@ mod tests {
         );
         let cancel = AtomicBool::new(false);
         tx.send(work.read_subtree(root, "sub", &cancel))?;
-        assert!(Arc::ptr_eq(
-            &choose_local_source(local.clone(), &rx),
-            &local
-        ));
+        assert!(Arc::ptr_eq(&ready.choose(local.clone()), &local));
         full(&work, root)?;
         let lock = work.writable()?;
         lock.execute_batch("BEGIN EXCLUSIVE")?;
         let busy = work.read_subtree(root, "sub", &cancel);
         assert!(busy.is_err());
         tx.send(busy)?;
-        assert!(Arc::ptr_eq(
-            &choose_local_source(local.clone(), &rx),
-            &local
-        ));
+        assert!(Arc::ptr_eq(&ready.choose(local.clone()), &local));
         lock.execute_batch("ROLLBACK")?;
 
         let warm = work.read_subtree(root, "sub", &cancel)?;
         tx.send(Ok(warm.clone()))?;
-        let chosen = choose_local_source(local.clone(), &rx);
+        let chosen = ready.choose(local.clone());
         assert!(Arc::ptr_eq(&chosen, &warm));
+        assert!(Arc::ptr_eq(&ready.choose(local.clone()), &warm));
         assert_eq!(
             result_paths(&search(chosen, query, false)?),
             ["資料-000008.txt"]
@@ -630,18 +730,59 @@ mod tests {
             .unwrap()
             .until = Instant::now();
         tx.send(Ok(expired))?;
-        assert!(Arc::ptr_eq(
-            &choose_local_source(local.clone(), &rx),
-            &local
-        ));
+        assert!(Arc::ptr_eq(&ready.choose(local.clone()), &local));
         work.writable()?
             .execute("UPDATE roots SET complete=0 WHERE slot=1", [])?;
         tx.send(work.read_subtree(root, "sub", &cancel))?;
-        assert!(Arc::ptr_eq(
-            &choose_local_source(local.clone(), &rx),
-            &local
-        ));
+        assert!(Arc::ptr_eq(&ready.choose(local.clone()), &local));
         Ok(())
+    }
+
+    #[test]
+    fn delayed_index_does_not_serialize_the_local_worker_and_a_new_epoch_drops_cached_rows()
+    -> Result<()> {
+        let f = fixture()?;
+        let root = f.root(0)?;
+        full(&f, root)?;
+        let local = memory_subtree(&root.path.join("sub"))?;
+        thread::scope(|scope| -> Result<()> {
+            let (gate, hold) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
+            let work = &f;
+            scope.spawn(move || {
+                let result = hold
+                    .recv_timeout(Duration::from_secs(3))
+                    .context("Generated test release missing")
+                    .and_then(|()| work.read_subtree(root, "sub", &AtomicBool::new(false)));
+                let _ = tx.send(result);
+            });
+            let mut ready = ReadySource::new(rx);
+            let still_local = ready.choose(local.clone());
+            assert!(Arc::ptr_eq(&still_local, &local));
+            assert_eq!(
+                result_paths(&search(still_local, "exact:資料-000008.txt", false)?),
+                ["資料-000008.txt"]
+            );
+            gate.send(())?;
+            // Wait on the fixture join, not on the simulated picker dispatch.
+            let until = Instant::now() + Duration::from_secs(3);
+            let indexed = loop {
+                let selected = ready.choose(local.clone());
+                if !Arc::ptr_eq(&selected, &local) {
+                    break selected;
+                }
+                ensure!(
+                    Instant::now() < until,
+                    "Generated query provider never became ready"
+                );
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert!(Arc::ptr_eq(&ready.choose(local.clone()), &indexed));
+            root.changed();
+            assert!(!indexed.active());
+            assert!(Arc::ptr_eq(&ready.choose(local.clone()), &local));
+            Ok(())
+        })
     }
 
     #[test]
@@ -806,7 +947,8 @@ mod tests {
         .await??;
         let local = memory_subtree(&path)?;
         let (tx, rx) = mpsc::channel();
-        let selected = choose_local_source(local.clone(), &rx);
+        let mut ready = ReadySource::new(rx);
+        let selected = ready.choose(local.clone());
         assert!(Arc::ptr_eq(&selected, &local));
         let needle = "exact:資料-000008.txt";
         assert_eq!(
@@ -816,7 +958,7 @@ mod tests {
         full(&work, root)?;
         let index = work.read_subtree(root, "sub", &AtomicBool::new(false))?;
         tx.send(Ok(index.clone()))?;
-        let selected = choose_local_source(local, &rx);
+        let selected = ready.choose(local);
         assert!(Arc::ptr_eq(&selected, &index));
         assert_eq!(
             result_paths(&search(selected, needle, false)?),
