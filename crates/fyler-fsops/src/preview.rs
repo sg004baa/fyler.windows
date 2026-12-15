@@ -172,10 +172,26 @@ pub fn read(path: &Path, page: u32, rotation: u8) -> Result<Document> {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let media = matches!(
+    let system_image = matches!(
         ext.as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "pdf"
+        "avif"
+            | "heif"
+            | "heic"
+            | "dng"
+            | "nef"
+            | "arw"
+            | "cr2"
+            | "cr3"
+            | "orf"
+            | "raf"
+            | "rw2"
+            | "raw"
     );
+    let media = system_image
+        || matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "pdf"
+        );
     ensure!(
         media
             || matches!(
@@ -232,6 +248,8 @@ pub fn read(path: &Path, page: u32, rotation: u8) -> Result<Document> {
         if ext == "pdf" {
             ensure!(bytes.starts_with(b"%PDF-"));
             pdf(&bytes, page)?
+        } else if system_image {
+            native_image(&bytes, rotation)?
         } else {
             raster(&bytes, rotation)?
         }
@@ -316,13 +334,20 @@ fn raster(bytes: &[u8], rotation: u8) -> Result<Document> {
     limits.max_image_width = Some(16384);
     limits.max_image_height = Some(16384);
     limits.max_alloc = Some(96 * 1024 * 1024);
-    reader.limits(limits);
-    let img = reader.decode()?;
-    let img = if img.width().max(img.height()) > EDGE {
+    use image::ImageDecoder;
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder()?;
+    // Retain ImageReader::decode's pre-allocation check when reading EXIF.
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let orientation = decoder.orientation()?;
+    let img = image::DynamicImage::from_decoder(decoder)?;
+    let mut img = if img.width().max(img.height()) > EDGE {
         img.thumbnail(EDGE, EDGE)
     } else {
         img
     };
+    img.apply_orientation(orientation);
     let img = match rotation % 4 {
         1 => img.rotate90(),
         2 => img.rotate180(),
@@ -350,13 +375,20 @@ fn pdf(_: &[u8], _: u32) -> Result<Document> {
     anyhow::bail!("requires Windows.Data.Pdf")
 }
 
+#[cfg(not(windows))]
+fn native_image(_: &[u8], _: u8) -> Result<Document> {
+    anyhow::bail!("requires an installed Windows image codec")
+}
+
+/// Use only already-checked bytes. Keep the apartment until all native
+/// objects have been dropped, including on an error from an optional codec.
 #[cfg(windows)]
-fn pdf(bytes: &[u8], index: u32) -> Result<Document> {
+fn with_stream(
+    bytes: &[u8],
+    decode: impl FnOnce(&windows::Storage::Streams::InMemoryRandomAccessStream) -> Result<Document>,
+) -> Result<Document> {
     use windows::{
-        Data::Pdf::{PdfDocument, PdfPageRenderOptions},
-        Storage::Streams::{
-            Buffer, DataReader, DataWriter, InMemoryRandomAccessStream, InputStreamOptions,
-        },
+        Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
         Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     };
     struct Apartment;
@@ -373,7 +405,80 @@ fn pdf(bytes: &[u8], index: u32) -> Result<Document> {
     writer.WriteBytes(bytes)?;
     ensure!(input.WriteAsync(&writer.DetachBuffer()?)?.join()? as usize == bytes.len());
     input.Seek(0)?;
-    let doc = PdfDocument::LoadFromStreamAsync(&input)?.join()?;
+    decode(&input)
+}
+
+#[cfg(any(test, windows))]
+fn scaled_axes(width: u32, height: u32) -> Result<(u32, u32)> {
+    ensure!((1..=16384).contains(&width) && (1..=16384).contains(&height));
+    let edge = width.max(height).max(EDGE);
+    Ok(((width * EDGE / edge).max(1), (height * EDGE / edge).max(1)))
+}
+
+#[cfg(windows)]
+fn native_image(bytes: &[u8], rotation: u8) -> Result<Document> {
+    use windows::{
+        Graphics::Imaging::{
+            BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, BitmapRotation, BitmapTransform,
+            ColorManagementMode, ExifOrientationMode,
+        },
+        Storage::Streams::{Buffer, DataReader},
+    };
+    with_stream(bytes, |input| {
+        // Frame zero only. No codec installation or fallback to an external app.
+        let decoder = BitmapDecoder::CreateAsync(input)?.join()?;
+        let (w, h) = scaled_axes(decoder.PixelWidth()?, decoder.PixelHeight()?)?;
+        let transform = BitmapTransform::new()?;
+        transform.SetScaledWidth(w)?;
+        transform.SetScaledHeight(h)?;
+        transform.SetRotation(match rotation % 4 {
+            1 => BitmapRotation::Clockwise90Degrees,
+            2 => BitmapRotation::Clockwise180Degrees,
+            3 => BitmapRotation::Clockwise270Degrees,
+            _ => BitmapRotation::None,
+        })?;
+        let bitmap = decoder
+            .GetSoftwareBitmapTransformedAsync(
+                BitmapPixelFormat::Bgra8,
+                BitmapAlphaMode::Straight,
+                &transform,
+                ExifOrientationMode::RespectExifOrientation,
+                ColorManagementMode::DoNotColorManage,
+            )?
+            .join()?;
+        // EXIF and user rotation may swap the axes. Trust neither the requested
+        // size nor source metadata to describe the actual output allocation.
+        let width = u32::try_from(bitmap.PixelWidth()?)?;
+        let height = u32::try_from(bitmap.PixelHeight()?)?;
+        ensure!((1..=EDGE).contains(&width) && (1..=EDGE).contains(&height));
+        let size = width * height * 4;
+        let buffer = Buffer::Create(size)?;
+        bitmap.CopyToBuffer(&buffer)?;
+        ensure!(buffer.Length()? == size);
+        let mut data = vec![0; size as usize];
+        DataReader::FromBuffer(&buffer)?.ReadBytes(&mut data)?;
+        Ok(Document {
+            header: Header::Bitmap { width, height },
+            data,
+        })
+    })
+}
+
+#[cfg(windows)]
+fn pdf(bytes: &[u8], index: u32) -> Result<Document> {
+    with_stream(bytes, |input| render_pages(input, index))
+}
+
+#[cfg(windows)]
+fn render_pages(
+    input: &windows::Storage::Streams::InMemoryRandomAccessStream,
+    index: u32,
+) -> Result<Document> {
+    use windows::{
+        Data::Pdf::{PdfDocument, PdfPageRenderOptions},
+        Storage::Streams::{Buffer, DataReader, InMemoryRandomAccessStream, InputStreamOptions},
+    };
+    let doc = PdfDocument::LoadFromStreamAsync(input)?.join()?;
     let pages = doc.PageCount()?;
     ensure!(!doc.IsPasswordProtected()? && index < pages);
     let mut sizes = Vec::with_capacity(3);
@@ -492,6 +597,65 @@ mod tests {
             data: vec![],
         };
         assert!(bad.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_image_dimensions_never_upscale_or_wrap() -> Result<()> {
+        assert_eq!(scaled_axes(32, 16)?, (32, 16));
+        assert_eq!(scaled_axes(4000, 6000)?, (853, EDGE));
+        assert_eq!(scaled_axes(16384, 1)?, (EDGE, 1));
+        assert!(scaled_axes(0, 1).is_err());
+        assert!(scaled_axes(4, u32::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn jpeg_exif_is_applied_before_user_rotation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("orientation.jpg");
+        image::RgbImage::new(8, 4).save(&path)?;
+        let mut bytes = fs::read(&path)?;
+        // APP1 with one little-endian TIFF orientation tag (6 = clockwise).
+        bytes.splice(2..2,b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".iter().copied());
+        fs::write(&path, &bytes)?;
+        assert_eq!(
+            read(&path, 0, 0)?.header,
+            Header::Bitmap {
+                width: 4,
+                height: 8
+            }
+        );
+        assert_eq!(
+            read(&path, 0, 1)?.header,
+            Header::Bitmap {
+                width: 8,
+                height: 4
+            }
+        );
+        assert_eq!(fs::read(&path)?, bytes);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installed_codec_uses_bounded_stream_and_rotates_first_frame() -> Result<()> {
+        // Exercise the Windows decoder with a system PNG codec; HEIF/RAW
+        // availability must be recorded separately per test machine.
+        let mut bytes = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2560, 1280, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png)?;
+        let doc = native_image(bytes.get_ref(), 1)?;
+        doc.validate()?;
+        assert_eq!(
+            doc.header,
+            Header::Bitmap {
+                width: 640,
+                height: 1280
+            }
+        );
+        assert_eq!(&doc.data[..4], &[3, 2, 1, 255]);
+        assert!(native_image(b"not an image", 0).is_err());
         Ok(())
     }
 

@@ -151,7 +151,7 @@ try {
         'picker::','save_flow::filter','save_flow::tests::filter','save_host::recycle','preview::') {
         Test-Cargo -Suite @('-p','fyler-app','--bin','fyler',$filter)
     }
-    foreach ($filter in 'compress::','extract::','shell_icon::','gitstatus::','terminal::') {
+    foreach ($filter in 'compress::','extract::','shell_icon::','gitstatus::','terminal::','preview::') {
         Test-Cargo -Suite @('-p','fyler-fsops','--lib',$filter)
     }
     Test-Cargo -Suite @('-p','fyler-app','--test','preview_process')

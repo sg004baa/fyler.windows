@@ -6,7 +6,7 @@
 
 ## 1. 破棄できる VM だけで自動試験を行う
 
-Windows 11 x64、一般ユーザーの新規プロファイル、変更のない checkout、MSVC の Rust stable と Visual Studio C++ / Windows SDK、PowerShell 7.4 以上、Neovim 0.12 系を用意する。Neovim は PATH または `FYLER_NVIM_EXE` に設定。GUI ビルドでは固定した GPUI のシェーダーを生成できること。インストール試験には Inno Setup 6 を使う。普段の PC や共有プロファイルでは実行しない。
+Windows 11 x64、一般ユーザーの新規プロファイル、変更のない checkout、MSVC の Rust stable と Visual Studio C++ / Windows SDK、PowerShell 7.4 以上、Git、Neovim 0.12 系を用意する。Neovim は PATH または `FYLER_NVIM_EXE` に設定。GUI ビルドでは固定した GPUI のシェーダーを生成できること。インストール試験には Inno Setup 6 を使う。普段の PC や共有プロファイルでは実行しない。
 
 ```powershell
 pwsh -NoProfile -File ./scripts/verify-104-windows.ps1 -DisposableVm
@@ -55,8 +55,8 @@ $exe = Resolve-Path target/x86_64-pc-windows-msvc/release/fyler.exe
 
 - 合計 4 ペイン、1 タブにつき最大 2 ペイン、同時表示 2 窓。Dirty なタブは対象確認後、順に保存または明示破棄を選べる。保存の途中で中止・失敗したときは、既に保存した分を巻き戻さず、タブ構成を残す。名前付き構成は編集や実操作の Undo のバックアップではない。
 - パスだけの転送は受付と表示完了が異なる。応答を失った後の自動再送はしない。現時点の Explorer 登録は任意のコンテキストメニューであり、既定のフォルダーハンドラー、COM、Win+E の独立登録やフォールバックを検証した証拠ではない。
+- V02: JPEG の EXIF 向き補正と手動回転の順、元データのハッシュ不変を照合する。Windows 用の自動試験は生成 PNG で OS デコーダーの縮小・回転を通す。追加形式（HEIC/HEIF・AVIF・RAW）は実際のコーデック有無と生成 fixture ごとに別途確認。追加インストールは行わない。未対応・16 MiB 超・危険な媒体やアクセス時には外部アプリを起動せず、プレビューを拒否すること。
 - PDF は表示位置のページと前後の最大 3 ページだけを描画する。縦横の異なるページ間でスクロール、数字 + Enter の移動、ページ境界での拡大、別ファイル切替を確認。表示・操作の品質、クラウド、アクセス権変更、標準 Shell 画面の動作、実機キー、性能受入は目視・実測の記録が必要。
-
 
 ### AT-18 の生成リポジトリ（`-StartDesktop`）
 
