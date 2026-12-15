@@ -5,21 +5,24 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use tempfile::TempDir;
 
+mod incremental;
+
 pub(crate) const ARGUMENT: &str = "--internal-generated-search-index";
 const MAX_FILES: usize = 100_000;
 const PROOF: Duration = Duration::from_secs(3);
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 const SCHEMA: &str = "
 CREATE TABLE roots (
   slot INTEGER PRIMARY KEY, identity BLOB NOT NULL, epoch INTEGER NOT NULL,
-  complete INTEGER NOT NULL CHECK(complete IN (0,1))
+  complete INTEGER NOT NULL CHECK(complete IN (0,1)),
+  nrows INTEGER NOT NULL CHECK(nrows >= 0)
 ) STRICT;
 CREATE TABLE entries (
   slot INTEGER NOT NULL, rel TEXT NOT NULL COLLATE BINARY, kind INTEGER NOT NULL,
   hidden INTEGER NOT NULL CHECK(hidden IN (0,1)), identity BLOB NOT NULL,
   PRIMARY KEY(slot,rel)
 ) WITHOUT ROWID, STRICT;
-PRAGMA user_version=1;";
+PRAGMA user_version=2;";
 
 /// Only the synthetic fixture manager can mint a proof. The hydrated
 /// shortlist expires independently of the remaining UI display lease.
@@ -32,6 +35,7 @@ pub(super) struct Coverage {
 impl Coverage {
     pub(super) fn valid(&self) -> bool {
         Instant::now() < self.until
+            && self.registered_root.settled()
             && self.registered_root.epoch.load(Ordering::Acquire) == self.snapshot
     }
     /// Call on the search/selection verification path, not on picker dispatch.
@@ -52,6 +56,7 @@ struct FixtureRoot {
     path: PathBuf,
     identity: FileIdentity,
     epoch: Arc<AtomicU64>,
+    mutations_inflight: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct Fixture {
@@ -75,6 +80,7 @@ impl Fixture {
                 path,
                 identity,
                 epoch: Arc::new(AtomicU64::new(1)),
+                mutations_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             });
         }
         let db = state.path().join("prototype.sqlite");
@@ -123,7 +129,7 @@ impl Fixture {
         mut before_seal: impl FnMut() -> Result<()>,
     ) -> Result<usize> {
         ensure!(
-            self.owns(root) && root.readable(),
+            self.owns(root) && root.settled() && root.readable(),
             "Generated root was replaced or is unavailable"
         );
         ensure!(!cancel.load(Ordering::Acquire), "Superseded indexing");
@@ -135,7 +141,7 @@ impl Fixture {
         // cannot be served against a different fixture epoch or root ID.
         transaction.execute("DELETE FROM roots WHERE slot=?", [root.slot])?;
         transaction.execute(
-            "INSERT INTO roots VALUES(?,?,?,0)",
+            "INSERT INTO roots VALUES(?,?,?,0,0)",
             params![
                 root.slot,
                 identity_bytes(&root.identity),
@@ -198,11 +204,15 @@ impl Fixture {
         before_seal()?;
         ensure!(
             !cancel.load(Ordering::Acquire)
+                && root.settled()
                 && snapshot == root.epoch.load(Ordering::Acquire)
                 && root.readable(),
             "Generated source changed before sealing"
         );
-        transaction.execute("UPDATE roots SET complete=1 WHERE slot=?", [root.slot])?;
+        transaction.execute(
+            "UPDATE roots SET complete=1,nrows=? WHERE slot=?",
+            params![i64::try_from(count)?, root.slot],
+        )?;
         transaction.commit()?;
         Ok(count)
     }
@@ -226,7 +236,7 @@ impl Fixture {
         let until = started + PROOF;
         let still = || !cancel.load(Ordering::Acquire) && Instant::now() < until;
         ensure!(
-            still() && root.readable(),
+            still() && root.settled() && root.readable(),
             "Generated root is inaccessible or superseded"
         );
         ensure!(
@@ -340,6 +350,7 @@ impl Fixture {
         connection.execute_batch("COMMIT")?;
         ensure!(
             still()
+                && root.settled()
                 && root.readable()
                 && readable()
                 && snapshot == root.epoch.load(Ordering::Acquire),
@@ -359,8 +370,11 @@ impl FixtureRoot {
     fn readable(&self) -> bool {
         fyler_fsops::catalog::current_root_identity(&self.path).as_ref() == Some(&self.identity)
     }
-    fn changed(&self) {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
+    fn settled(&self) -> bool {
+        self.mutations_inflight.load(Ordering::Acquire) == 0
+    }
+    fn changed(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::AcqRel)
     }
 }
 
@@ -505,6 +519,7 @@ pub(crate) fn run_generated() -> Result<()> {
         global_at.elapsed()
     );
     measure_reuse(&workspace, root, memory, &zero)?;
+    incremental::run_sample(&workspace, count)?;
     Ok(())
 }
 
