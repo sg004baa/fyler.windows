@@ -24,14 +24,19 @@ PRAGMA user_version=1;";
 /// Only the synthetic fixture manager can mint a proof. The hydrated
 /// shortlist expires independently of the remaining UI display lease.
 pub(super) struct Coverage {
-    epoch: Arc<AtomicU64>,
+    registered_root: FixtureRoot,
     snapshot: u64,
     until: Instant,
     identities: HashMap<Box<str>, FileIdentity>,
 }
 impl Coverage {
     pub(super) fn valid(&self) -> bool {
-        Instant::now() < self.until && self.epoch.load(Ordering::Acquire) == self.snapshot
+        Instant::now() < self.until
+            && self.registered_root.epoch.load(Ordering::Acquire) == self.snapshot
+    }
+    /// Call on the search/selection verification path, not on picker dispatch.
+    pub(super) fn registered_root_readable(&self, scope: &Path) -> bool {
+        scope == self.registered_root.path || self.registered_root.readable()
     }
     pub(super) fn expires(&self) -> Instant {
         self.until
@@ -341,7 +346,7 @@ impl Fixture {
             "Generated coverage changed during read"
         );
         descriptor.prototype = Some(Coverage {
-            epoch: root.epoch.clone(),
+            registered_root: root.clone(),
             snapshot,
             until,
             identities,
@@ -911,6 +916,110 @@ mod tests {
         assert!(work.read_subtree(a, "", &stop).is_err());
         assert_eq!(
             result_paths(&search(work.read_subtree(b, "sub", &stop)?, query, false)?),
+            ["資料-000008.txt"]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_scope_revoked_after_hydration_yields_no_name_count_or_selection() -> Result<()> {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = fixture()?;
+        let root = f.root(0)?;
+        let cancel = AtomicBool::new(false);
+        full(&f, root)?;
+        let indexed = f.read_subtree(root, "sub", &cancel)?;
+        let path = root.path.join("sub");
+        let local = memory_subtree(&path)?;
+        let needle = "exact:資料-000008.txt";
+        let GuiEvent::PickerResults { results, .. } = search(indexed.clone(), needle, false)?
+        else {
+            bail!("Generated index did not return picker results");
+        };
+        assert_eq!(results.len(), 1);
+        let approved = &results[0].target;
+        assert!(indexed.readable());
+
+        struct Restore<'a>(&'a Path, Permissions);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                fs::set_permissions(self.0, self.1.clone())
+                    .expect("restore generated directory permissions");
+            }
+        }
+        let restore = Restore(&path, fs::metadata(&path)?.permissions());
+        fs::set_permissions(&path, Permissions::from_mode(0o000))?;
+        // Some privileged test runners ignore chmod. The normal unprivileged
+        // runner must exercise an actual denial, not a synthetic generation bump.
+        if fs::read_dir(&path).is_ok() {
+            eprintln!("Generated chmod test skipped: runner bypasses directory permissions");
+            return Ok(());
+        }
+        assert!(
+            indexed.active(),
+            "the permission loss must not rely on epoch expiry"
+        );
+        assert!(f.read_subtree(root, "sub", &cancel).is_err());
+        for source in [indexed.clone(), local.clone()] {
+            let event = search(source, needle, false)?;
+            assert!(matches!(
+                event,
+                GuiEvent::PickerResults {
+                    results,
+                    indexed_count: 0,
+                    fresh_until: None,
+                    indexing: true,
+                    ..
+                } if results.is_empty()
+            ));
+        }
+        assert!(
+            indexed
+                .check_selection(
+                    &approved.root,
+                    "資料-000008.txt",
+                    approved.kind,
+                    false,
+                    needle
+                )
+                .is_none()
+        );
+        drop(restore);
+
+        // The registered parent can deny enumeration while an independently
+        // known child remains locally accessible. Don't reuse a parent index
+        // in that case; the real local scope keeps its own authority.
+        let restore = Restore(&root.path, fs::metadata(&root.path)?.permissions());
+        fs::set_permissions(&root.path, Permissions::from_mode(0o100))?;
+        assert!(!root.readable());
+        assert!(local.readable());
+        assert!(indexed.active());
+        assert!(f.read_subtree(root, "sub", &cancel).is_err());
+        assert!(matches!(
+            search(indexed, needle, false)?,
+            GuiEvent::PickerResults {
+                results,
+                indexed_count: 0,
+                fresh_until: None,
+                indexing: true,
+                ..
+            } if results.is_empty()
+        ));
+        assert_eq!(
+            result_paths(&search(local, needle, false)?),
+            ["資料-000008.txt"]
+        );
+        drop(restore);
+
+        assert_eq!(
+            result_paths(&search(
+                f.read_subtree(root, "sub", &cancel)?,
+                needle,
+                false
+            )?),
             ["資料-000008.txt"]
         );
         Ok(())

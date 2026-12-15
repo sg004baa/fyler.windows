@@ -155,6 +155,14 @@ impl SearchCatalog {
         if !self.active() {
             return false;
         }
+        #[cfg(feature = "sqlite-index-prototype")]
+        if self
+            .prototype
+            .as_ref()
+            .is_some_and(|coverage| !coverage.registered_root_readable(&self.root))
+        {
+            return false;
+        }
         let Some(actual) = fyler_fsops::catalog::current_root_identity(&self.root) else {
             return false;
         };
