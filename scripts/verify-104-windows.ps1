@@ -148,11 +148,21 @@ try {
     Note "fyler.exe SHA256 $((Get-FileHash -LiteralPath $exe).Hash)"
     foreach ($filter in 'launch::','launch_broker::','config::','shell_icons::','session::','explorer_registration::',
         'dirty_checkpoint::','window_layout::','undo_journal::',
+        'save_host::tests::full_journal_prevents_new_changes','save_host::tests::interrupted_move_evidence',
         'picker::','save_flow::filter','save_flow::tests::filter','save_host::recycle','recycle_listing::','workspace_window::dialogs::','preview::') {
         Test-Cargo -Suite @('-p','fyler-app','--bin','fyler',$filter)
     }
     foreach ($filter in 'compress::','extract::','shell_icon::','gitstatus::','terminal::','preview::') {
         Test-Cargo -Suite @('-p','fyler-fsops','--lib',$filter)
+    }
+    # Fault injection is compiled into the test harness only. Restrict it to
+    # this generated extraction test, never to normal launch or other suites.
+    $injection = [Environment]::GetEnvironmentVariable('FYLER_TEST_FULL_SAVE_JOURNAL','Process')
+    try {
+        $env:FYLER_TEST_FULL_SAVE_JOURNAL = 'result'
+        Test-Cargo -Suite @('-p','fyler-app','--bin','fyler','extraction_preserves_recovery_after_item_result_write_failure') -Ignored
+    } finally {
+        [Environment]::SetEnvironmentVariable('FYLER_TEST_FULL_SAVE_JOURNAL',$injection,'Process')
     }
     Test-Cargo -Suite @('-p','fyler-app','--test','preview_process')
     Test-Cargo -Suite @('-p','fyler-engine-nvim','--test','headless_rpc') -Ignored
