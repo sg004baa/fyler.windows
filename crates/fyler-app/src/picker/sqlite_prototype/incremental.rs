@@ -202,7 +202,7 @@ fn create(root: &FixtureRoot, path: &str) -> Result<Change> {
         .open(root.path.join(path))?;
     Ok(Change::Add(path.into(), file_id(root, path)?))
 }
-pub(super) fn run_sample(f: &Fixture, files: usize) -> Result<()> {
+pub(super) fn run_sample(f: &Fixture, files: usize) -> Result<Duration> {
     let root = f.root(0)?;
     let batch = ChangeBatch::begin(root);
     let old = "sub/資料-000000.txt";
@@ -233,7 +233,7 @@ pub(super) fn run_sample(f: &Fixture, files: usize) -> Result<()> {
         "Generated change batch: {} operations, {count} rows, {elapsed:?} excluding hydrate/query",
         changes.len()
     );
-    Ok(())
+    Ok(elapsed)
 }
 
 #[cfg(test)]

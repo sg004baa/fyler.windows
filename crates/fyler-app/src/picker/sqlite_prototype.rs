@@ -454,6 +454,10 @@ pub(crate) fn run_generated() -> Result<()> {
         args.next().is_none(),
         "Use {ARGUMENT} [files per generated root] [query]"
     );
+    generated_trial(count, &query)
+}
+
+fn generated_trial(count: usize, query: &str) -> Result<()> {
     let workspace = Fixture::new()?;
     workspace.seed(count)?;
     let zero = AtomicBool::new(false);
@@ -470,7 +474,7 @@ pub(crate) fn run_generated() -> Result<()> {
     let memory = memory_subtree(&local_path)?;
     let scan = at.elapsed();
     let at = Instant::now();
-    let local = search(memory.clone(), &query, false)?;
+    let local = search(memory.clone(), query, false)?;
     let memory_elapsed = at.elapsed();
     let at = Instant::now();
     let candidate = workspace.read_subtree(root, "sub", &zero)?;
@@ -481,7 +485,7 @@ pub(crate) fn run_generated() -> Result<()> {
         Arc::ptr_eq(&candidate, &chosen),
         "Generated warm coverage expired"
     );
-    let matched = search(chosen, &query, false)?;
+    let matched = search(chosen, query, false)?;
     let indexed = at.elapsed();
     ensure!(
         matches!(
@@ -513,15 +517,31 @@ pub(crate) fn run_generated() -> Result<()> {
         .map(|root| workspace.read_subtree(root, "", &zero))
         .collect::<Result<Vec<_>>>()?;
     let global = search_scopes(generated, &format!("workspace: {query}"))?;
+    let global_elapsed = global_at.elapsed();
     println!(
         "Local verified rows={}; both generated roots verified rows={}; combined generated {:?}; no PC-wide scan or profile changes",
         result_paths(&matched).len(),
         result_paths(&global).len(),
-        global_at.elapsed()
+        global_elapsed
     );
-    measure_reuse(&workspace, root, memory, &zero)?;
-    incremental::run_sample(&workspace, count)?;
+    let replay = measure_reuse(&workspace, root, memory, &zero)?;
+    let delta = incremental::run_sample(&workspace, count)?;
     handoff::run_sample(&workspace, count)?;
+
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    println!(
+        "FYLER_SQLITE_TRIAL_V1 {}",
+        serde_json::json!({
+            "schema": 1, "root_count": scopes.len(), "files_per_root": count,
+            "db_bytes": bytes, "build_ms": ms(build),
+            "local_walk_ms": ms(scan), "local_search_ms": ms(memory_elapsed),
+            "hydrate_and_search_ms": ms(indexed), "scoped_pair_ms": ms(global_elapsed),
+            "local_replay_ms": ms(replay.local), "replay_hydrate_ms": ms(replay.hydrate),
+            "ready_replay_ms": ms(replay.ready), "ready_reuse_count": replay.reused,
+            "delta_commit_ms": ms(delta), "local_verified_rows": result_paths(&local).len(),
+            "scoped_pair_verified_rows": result_paths(&global).len(),
+        })
+    );
     Ok(())
 }
 
@@ -615,12 +635,19 @@ impl QueryTrial {
     }
 }
 
+struct ReplayMeasurement {
+    local: Duration,
+    hydrate: Duration,
+    ready: Duration,
+    reused: usize,
+}
+
 fn measure_reuse(
     workspace: &Fixture,
     root: &FixtureRoot,
     local: Arc<SearchCatalog>,
     cancel: &AtomicBool,
-) -> Result<()> {
+) -> Result<ReplayMeasurement> {
     let query = ["資料 008", "資料 0080", "資料 00803"];
     let mut memory = QueryTrial::new()?;
     let at = Instant::now();
@@ -648,13 +675,17 @@ fn measure_reuse(
             "Warm search differs from local result"
         );
     }
+    let ready_elapsed = at.elapsed();
     println!(
         "3 successive queries: memory {:?}; hydrate once {:?}; subsequent same Picker worker queries {:?} (warm coverage used {warm}/3)",
-        memory_elapsed,
-        hydrated,
-        at.elapsed()
+        memory_elapsed, hydrated, ready_elapsed
     );
-    Ok(())
+    Ok(ReplayMeasurement {
+        local: memory_elapsed,
+        hydrate: hydrated,
+        ready: ready_elapsed,
+        reused: warm,
+    })
 }
 
 fn search_scopes(sources: Vec<Arc<SearchCatalog>>, query: &str) -> Result<GuiEvent> {
@@ -1040,6 +1071,19 @@ mod tests {
             ["資料-000008.txt"]
         );
         Ok(())
+    }
+
+    // A console test binary is required because Windows fyler.exe is a GUI
+    // application: its console output is not a portable measurement interface.
+    #[test]
+    #[ignore = "dedicated bounded generated performance run"]
+    fn generated_release_trial_report() -> Result<()> {
+        let count = std::env::var("FYLER_GENERATED_SQLITE_TRIAL_COUNT")?.parse::<usize>()?;
+        ensure!(
+            matches!(count, 1_000 | 10_000 | 100_000),
+            "Unknown generated trial size"
+        );
+        generated_trial(count, "資料 008")
     }
 
     #[tokio::test]

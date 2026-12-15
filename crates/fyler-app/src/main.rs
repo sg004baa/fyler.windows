@@ -1,4 +1,8 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+// The opted-in measurement libtest runner needs redirected console output.
+#![cfg_attr(
+    all(windows, not(all(test, feature = "sqlite-index-prototype"))),
+    windows_subsystem = "windows"
+)]
 
 //! fyler — エントリポイント。各レイヤーの配線だけを行う(ロジックを書かない)。
 //!

@@ -63,3 +63,15 @@ cargo test --locked -p fyler-app --features sqlite-index-prototype --bin fyler a
 Preview は同じファイル ID を読取ハンドルで確認し、読み込んだ後に発行元・入力・実体を再確認する。別スコープ、入力変更、通知欠落で失効した Preview、ファイルの置換は公開しない。実際の GUI ナビゲーションの直前にも同じ照合が必要であり、既存 GUI はまだこの試作を利用しない。
 
 生成ファイル 10 万件×2 の Linux debug 単発試験では、選択した 1 ルートに対する 3 変更の確定に約 1.1 ms（候補読込と検索を除く）。同一試験の 2 ルート初回構築は 1.64 s。差分適用時に全件を読み直していないことの参考値のみで、Windows の入出力性能や実際の応答時間を示す測定ではない。
+
+## 使い捨て Windows で MSVC release を反復計測
+
+Visual C++ と Windows SDK、リポジトリ指定の Rust/MSVC ツールチェーン、PowerShell 7.4 以上を用意した、空の使い捨て Windows VM を使用する。管理者権限なしのテストアカウントで、クリーンなチェックアウトから実行する。テスト用 TEMP は固定 NTFS 上の通常のディレクトリを使う。
+
+```powershell
+pwsh -NoProfile -File scripts/measure-104-sqlite-windows.ps1 -DisposableVm
+```
+
+MSVC release の試作用テスト実行ファイルだけを使い、既存の隔離されたディレクトリ列挙 ACL テストも別に実行する。測定は 2 つの新規ルートに各 1,000 / 10,000 / 100,000 件を生成し、既定で各 3 回。コミットとテストバイナリの SHA-256、各試行の詳細・失敗有無・集計を出力先の `metadata.json`、`trials.csv`、`summary.csv`、ログに保存する。ビルド、ACL テスト、測定には別々の時間上限がある。失敗・期限切れは「計測なし」で、0 ms として集計しない。p95 が必要な場合は `-Iterations 20` を指定し、20 件観測できた条件だけ最近傍順位で計算する。
+
+数値は本物の表示・入力の遅延や製品の起動時間ではない。実ファイルの索引、Windows 通知の検証、登録やインストール、GUI 操作は行わない。 `-SelfTest` は Linux でも記録形式・集計を確認できるが、Windows での実行や ACL 結果の代わりにはならない。
