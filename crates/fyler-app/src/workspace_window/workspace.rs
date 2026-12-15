@@ -22,7 +22,7 @@ use gpui::{
 };
 
 const ROW_HEIGHT: f32 = 20.;
-const CELL_WIDTH: f32 = 9.;
+use crate::grid_font::{Fonts, GridFont};
 
 struct RowDrag {
     pane: PaneId,
@@ -64,6 +64,8 @@ pub(super) struct Workspace {
     layout: Option<PaneLayout>,
     active: Option<PaneId>,
     options: GuiOptions,
+    fonts: Rc<RefCell<Fonts>>,
+    font: GridFont,
     bounds: Rc<RefCell<BTreeMap<PaneId, PaintedPane>>>,
     shell_ui: shell_ui::ShellUi,
     drag: Option<RowDrag>,
@@ -71,7 +73,8 @@ pub(super) struct Workspace {
 
 impl Workspace {
     pub(super) fn mirror(&self, cx: &mut Context<super::WorkspaceWindow>) -> Self {
-        let mut copy = Self::new(self.options.clone(), cx);
+        let mut copy =
+            Self::with_fonts(self.options.clone(), self.fonts.clone(), self.font.clone());
         for (&id, pane) in &self.panes {
             copy.panes.insert(
                 id,
@@ -111,8 +114,16 @@ impl Workspace {
         false
     }
 
-    pub(super) fn new(options: GuiOptions, _cx: &mut Context<super::WorkspaceWindow>) -> Self {
+    pub(super) fn new(options: GuiOptions, cx: &mut Context<super::WorkspaceWindow>) -> Self {
+        let mut fonts = Fonts::default();
+        let font = fonts.select(options.font_path.as_deref(), cx.text_system());
+        Self::with_fonts(options, Rc::new(RefCell::new(fonts)), font)
+    }
+
+    fn with_fonts(options: GuiOptions, fonts: Rc<RefCell<Fonts>>, font: GridFont) -> Self {
         Self {
+            fonts,
+            font,
             ime: Default::default(),
             panes: BTreeMap::new(),
             layout: None,
@@ -207,7 +218,13 @@ impl Workspace {
                     window.focus(&pane.focus, cx);
                 }
             }
-            GuiEvent::ReloadOptions(options) => self.options = *options,
+            GuiEvent::ReloadOptions(options) => {
+                self.font = self
+                    .fonts
+                    .borrow_mut()
+                    .select(options.font_path.as_deref(), cx.text_system());
+                self.options = *options;
+            }
             GuiEvent::FileInfos { pane_id, infos } => {
                 if let Some(pane) = self.panes.get_mut(&pane_id) {
                     pane.infos = infos;
@@ -603,6 +620,7 @@ impl Workspace {
         let Some(pane) = self.panes.get(&id) else {
             return div().into_any_element();
         };
+        let cell_width = self.font.cell_width;
         let grid = pane.engine.grid();
         let snapshot = pane.engine.snapshot();
         let root = pane.root.display();
@@ -634,7 +652,7 @@ impl Workspace {
         let engine = Arc::clone(&pane.engine);
         // The decoration column never enters the editable buffer or the IME range.
         let gutter = if pane.branch.is_some() || !pane.badges.is_empty() {
-            2. * CELL_WIDTH
+            2. * cell_width
         } else {
             0.
         };
@@ -669,7 +687,7 @@ impl Workspace {
                     bounds_map.borrow_mut().remove(&id);
                 }
                 let columns =
-                    (((bounds.size.width - px(gutter)) / px(CELL_WIDTH)) as u16).clamp(12, 512);
+                    (((bounds.size.width - px(gutter)) / px(cell_width)) as u16).clamp(12, 512);
                 let rows = ((bounds.size.height / px(ROW_HEIGHT)) as u16).clamp(4, 256);
                 if last_size.get() != Some((columns, rows))
                     && engine
@@ -696,7 +714,7 @@ impl Workspace {
             div()
                 .absolute()
                 .left(px(
-                    col as f32 * CELL_WIDTH + if command { 8. } else { gutter }
+                    col as f32 * cell_width + if command { 8. } else { gutter }
                 ))
                 .top(px(row as f32 * ROW_HEIGHT + if command { 4. } else { 0. }))
                 .when(self.ime.owns(id), |layer| {
@@ -719,7 +737,7 @@ impl Workspace {
                     .absolute()
                     .top_0()
                     .left_0()
-                    .w(px(CELL_WIDTH))
+                    .w(px(cell_width))
                     .h(px(ROW_HEIGHT)),
                 )
         });
@@ -868,7 +886,8 @@ impl Workspace {
                 }
             }))
             .child(div().px_2().py_1().bg(rgb(0x1b2b38)).child(format!(
-                    "{}{}{}{}",
+                    "{}{}{}{}{}",
+                    if self.font.warning { "[Font fallback] " } else {""},
                     if pane.filtered {"[Filter] "} else {""},
                     root,
                     pane.branch
@@ -887,14 +906,14 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .font_family("Consolas")
+                    .font_family(self.font.family.clone())
                     .text_size(px(15.))
                     .child(hitbox)
                     .children(grid.into_iter().flat_map(|grid| {
                         let row_count = grid.rows.len();
                         let mut rendered = Vec::with_capacity(row_count);
                         for (y, row) in grid.rows.iter().enumerate() {
-                            let mut runs: Vec<(u32, u32, String)> = Vec::new();
+                            let mut runs: Vec<(u32, u32, String, usize)> = Vec::new();
                             for (x, cell) in row.iter().enumerate() {
                                 let colors = grid.colors(cell.highlight);
                                 let mut fg = colors.foreground.unwrap_or(0xecf3fa);
@@ -902,15 +921,17 @@ impl Workspace {
                                 if colors.reverse ^ (active && grid.cursor == (y, x)) {
                                     std::mem::swap(&mut fg, &mut bg);
                                 }
-                                if let Some((last_fg, last_bg, text)) =
-                                    runs.last_mut().filter(|(last_fg, last_bg, _)| {
-                                        *last_fg == fg && *last_bg == bg
+                                // An empty grid cell is the continuation of a wide
+                                // glyph. Include it in the same run even at the cursor.
+                                if let Some((_, _, text, cells)) =
+                                    runs.last_mut().filter(|(last_fg, last_bg, _, _)| {
+                                        cell.text.is_empty() || (*last_fg == fg && *last_bg == bg)
                                     })
                                 {
-                                    let _ = (last_fg, last_bg);
+                                    *cells += 1;
                                     text.push_str(&cell.text);
                                 } else {
-                                    runs.push((fg, bg, cell.text.to_string()));
+                                    runs.push((fg, bg, cell.text.to_string(), 1));
                                 }
                             }
                             let badge = painted
@@ -939,8 +960,14 @@ impl Workspace {
                                                 ),
                                         )
                                     })
-                                    .children(runs.into_iter().map(|(fg, bg, text)| {
-                                        div().bg(rgb(bg)).text_color(rgb(fg)).child(text)
+                                    .children(runs.into_iter().map(|(fg, bg, text, cells)| {
+                                        div()
+                                            .flex_none()
+                                            .w(px(cells as f32 * cell_width))
+                                            .whitespace_nowrap()
+                                            .bg(rgb(bg))
+                                            .text_color(rgb(fg))
+                                            .child(text)
                                     })),
                             );
                         }
@@ -953,7 +980,7 @@ impl Workspace {
                     .relative()
                     .px_2()
                     .py_1()
-                    .font_family("Consolas")
+                    .font_family(self.font.family.clone())
                     .text_size(px(15.))
                     .bg(rgb(0x1b2b38))
                     .flex()

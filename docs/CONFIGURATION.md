@@ -249,21 +249,20 @@ are not summarized by `confirm_detail`.
 
 ### Fonts and icons
 
-fyler bundles **Moralerspace Argon HW** (SIL OFL 1.1) and always registers it. It covers Latin,
-Japanese, and the Nerd Font icon glyphs that fyler draws, so text and icons render without
-relying on system fonts.
-
-`font` accepts only an absolute font-file path and overrides the **text** font only. When set,
-the user font is tried first and the built-in font stays behind it as a Japanese and icon
-fallback. Relative paths are ignored with a warning, and a font file that fails to load is
-skipped in favor of the built-in font. TOML literal strings keep Windows paths readable:
+The GPUI editor and status line use the bundled **Moralerspace Argon HW**
+(SIL OFL 1.1). `font` overrides the text face; use a local fixed-pitch font
+with Japanese coverage for alignment with the Neovim grid. For example:
 
 ```toml
-font = 'C:\Windows\Fonts\meiryo.ttc'
+font = 'C:\Windows\Fonts\consola.ttf'
 ```
 
-Tree and dock icons always use the embedded font through a dedicated font family, so they render
-identically regardless of `font`. There is no icon-style setting.
+A missing or invalid file falls back to the bundled face with a notice.
+The grid is measured from the chosen font. Windows font fallback supplies
+missing glyphs. Fonts are loaded into the application only, never installed.
+Use `:reload` to switch the configured path. The two windows share a cache of
+four custom font paths (32 MiB per file); restart to replace an already loaded
+font in place or free registered faces.
 
 ### Bookmarks
 

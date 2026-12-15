@@ -35,6 +35,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::confirm::{ConfirmChoice, ConfirmDetail};
 use crate::{chrome, cmdline, confirm, icon, input, modeline, theme, tree_view};
 
+pub const BUILTIN_FONT_BYTES: &[u8] =
+    include_bytes!("../assets/fonts/MoralerspaceArgonHW-Regular.ttf");
 const BUILTIN_FONT_NAME: &str = "fyler-builtin";
 const INITIAL_WINDOW_SCALE: f32 = 0.7;
 /// ファイルpickerで候補を確定したときの動作。
@@ -3858,9 +3860,6 @@ pub fn run(
 ///
 /// ユーザーフォントの読み込みに失敗しても起動は止めず、組み込みフォントへfallbackする。
 fn install_fallback_font(context: &egui::Context, configured: Option<&Path>) {
-    const BUILTIN_FONT_BYTES: &[u8] =
-        include_bytes!("../assets/fonts/MoralerspaceArgonHW-Regular.ttf");
-
     let mut definitions = egui::FontDefinitions::default();
     definitions.font_data.insert(
         BUILTIN_FONT_NAME.to_owned(),
