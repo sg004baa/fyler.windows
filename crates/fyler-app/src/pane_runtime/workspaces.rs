@@ -86,6 +86,65 @@ impl std::fmt::Display for Review {
 impl std::error::Error for Review {}
 
 impl Review {
+    pub fn window(
+        source: PaneId,
+        layout: &PaneLayout,
+        panes: &BTreeMap<PaneId, PaneSession>,
+    ) -> Self {
+        Self {
+            source,
+            layout: layout.clone(),
+            incoming: None,
+            command: String::new(),
+            closing: panes
+                .iter()
+                .map(|(&id, pane)| {
+                    let snap = pane.engine.snapshot();
+                    (id, (pane.root.clone(), snap.changedtick, snap.dirty))
+                })
+                .collect(),
+        }
+    }
+
+    // Keep only whole tabs with at least one successful save, never the
+    // interrupted tab, an unprocessed sibling, or an unrelated clean tab.
+    fn completed(mut self, pending: &VecDeque<PaneId>) -> Option<Self> {
+        self.incoming = None;
+        self.command.clear();
+        let mut succeeded = BTreeSet::new();
+        for tab in tabs(&self.layout, self.source) {
+            let ids = tab.layout.leaves();
+            if ids
+                .iter()
+                .all(|id| self.closing.contains_key(id) && !pending.contains(id))
+                && ids.iter().any(|id| self.closing[id].2)
+            {
+                succeeded.extend(ids);
+            }
+        }
+        self.closing.retain(|id, _| succeeded.contains(id));
+        (!self.closing.is_empty()).then_some(self)
+    }
+
+    fn may_retire(&self, tab: &Tab, panes: &BTreeMap<PaneId, PaneSession>) -> bool {
+        self.layout.contains(tab.active)
+            && self.layout.visible(tab.active) == &tab.layout
+            && tab.layout.leaves().iter().all(|id| {
+                let Some((root, tick, dirty)) = self.closing.get(id) else {
+                    return false;
+                };
+                let pane = &panes[id];
+                let snap = pane.engine.snapshot();
+                root == &pane.root
+                    && !pane.crashed
+                    && !pane.tab.pinned
+                    && !snap.dirty
+                    && (*dirty || *tick == snap.changedtick)
+                    && pane.save_controller.is_idle()
+                    && !pane.save_controller.is_offline()
+            })
+    }
+
     pub fn dirty(&self) -> impl Iterator<Item = PaneId> + '_ {
         self.closing
             .iter()
@@ -142,7 +201,7 @@ impl Review {
         let snap = pane.engine.snapshot();
         ensure!(
             self.unchanged(id, pane) && self.closing[&id].1 == snap.changedtick,
-            "Pane changed before save. Remaining saves stopped; tabs kept."
+            "Pane changed before save. Remaining saves stopped; edits kept."
         );
         let mut guard = Frozen(vec![(pane.nvim.clone(), true)]);
         ensure!(
@@ -153,7 +212,7 @@ impl Review {
                 )
                 .await
             })??,
-            "Pane changed while preparing save; tabs kept."
+            "Pane changed while preparing save; edits kept."
         );
         let result = pane
             .save_controller
@@ -190,6 +249,51 @@ impl Review {
 pub(super) enum Approval {
     Discard(Review),
     Saved(Review),
+    Partial(Review),
+}
+
+pub(super) struct Settling {
+    review: Review,
+    partial: bool,
+    deadline: std::time::Instant,
+}
+
+impl Settling {
+    pub fn new(review: Review, partial: bool) -> Self {
+        Self {
+            review,
+            partial,
+            deadline: std::time::Instant::now() + Duration::from_secs(2),
+        }
+    }
+    pub fn ready(&self, panes: &BTreeMap<PaneId, PaneSession>) -> bool {
+        std::time::Instant::now() >= self.deadline
+            || self
+                .review
+                .dirty()
+                .all(|id| panes.get(&id).is_none_or(|p| !p.engine.snapshot().dirty))
+    }
+    pub fn into_event(mut self, active: PaneId) -> (AppEvent, Approval) {
+        if self.partial {
+            // Do not reopen the original workspace or replay the interrupted
+            // command. Work from the current focus, retaining it when possible.
+            self.review.source = active;
+            (self.review.command_event(), Approval::Partial(self.review))
+        } else {
+            (self.review.command_event(), Approval::Saved(self.review))
+        }
+    }
+}
+
+pub(super) fn interrupt(
+    saving: &mut Option<Review>,
+    settled: &mut Option<Settling>,
+    pending: &mut VecDeque<PaneId>,
+) {
+    if let Some(success) = saving.take().and_then(|r| r.completed(pending)) {
+        *settled = Some(Settling::new(success, true));
+    }
+    pending.clear();
 }
 
 // Resolve only saved directory rows, never a pending buffer name. Check
@@ -410,6 +514,7 @@ pub(super) fn run(
     let mut right = false;
     let mut reopen = false;
     let incoming = match verb {
+        _ if matches!(approval, Some(Approval::Partial(_))) => None,
         "tab" => {
             let (op, value) = name.split_once(' ').unwrap_or((name, ""));
             match op {
@@ -537,6 +642,13 @@ pub(super) fn run(
         }
     };
     let mut keep = tabs(layout, *active);
+    if let Some(Approval::Partial(original)) = &approval {
+        keep.retain(|tab| !original.may_retire(tab, panes));
+        if keep.is_empty() || keep.len() == tabs(layout, *active).len() {
+            return Ok(());
+        }
+        close_one = !keep.iter().any(|tab| tab.layout.contains(source));
+    }
     if close_one {
         keep.retain(|tab| !tab.layout.contains(source));
     }
@@ -592,6 +704,15 @@ pub(super) fn run(
                 "The tab or workspace changed. No edits were discarded."
             );
             Some(original)
+        }
+        Some(Approval::Partial(_)) => {
+            // freeze_reviewed additionally checks every live changedtick. A
+            // concurrent edit can veto closure but never prompt for discard.
+            ensure!(
+                review.dirty().next().is_none(),
+                "Tab edited again; kept open"
+            );
+            None
         }
         Some(Approval::Saved(original)) => {
             ensure!(
@@ -734,6 +855,55 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupted_save_only_retires_complete_tabs_and_never_replays_the_command() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(PaneId::new);
+        let layout = PaneLayout::from_tabs(vec![
+            Tab {
+                active: a,
+                layout: PaneLayout::leaf(a),
+            },
+            Tab {
+                active: b,
+                layout: PaneLayout::Split {
+                    direction: fyler_core::pane::SplitDirection::Vertical,
+                    ratio: 0.5,
+                    first: Box::new(PaneLayout::leaf(b)),
+                    second: Box::new(PaneLayout::leaf(c)),
+                },
+            },
+            Tab {
+                active: d,
+                layout: PaneLayout::leaf(d),
+            },
+        ])
+        .unwrap();
+        let base = Review {
+            source: a,
+            command: "open Other".into(),
+            layout,
+            incoming: None,
+            closing: [a, b, c, d]
+                .into_iter()
+                .map(|id| (id, (PathBuf::from("fixture"), 10, id != d)))
+                .collect(),
+        };
+        assert!(base.clone().completed(&VecDeque::from([a, b, c])).is_none());
+        for pending in [vec![b, c], vec![c], vec![b]] {
+            let mut queue = VecDeque::from(pending);
+            let mut saving = Some(base.clone());
+            let mut settled = None;
+            interrupt(&mut saving, &mut settled, &mut queue);
+            assert!(queue.is_empty() && saving.is_none());
+            let (_, Approval::Partial(partial)) = settled.unwrap().into_event(c) else {
+                panic!("Must not apply original replacement")
+            };
+            assert!(partial.command.is_empty() && partial.incoming.is_none());
+            assert_eq!(partial.closing.keys().copied().collect::<Vec<_>>(), [a]);
+            assert_eq!(partial.source, c);
+        }
+    }
+
     #[test]
     fn changing_ratio_only_affects_the_requested_tab() {
         let [a, b, c] = [1, 2, 3].map(PaneId::new);
@@ -995,6 +1165,37 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
         std::fs::read_to_string(root.join("example.txt"))?,
         "original"
     );
+    // Simulate a successful standalone tab followed by one interrupted
+    // split. The controller receives a success first, Neovim catches up
+    // later. The clean pinned tab and both halves of the split survive.
+    let split = active;
+    let saved = *panes
+        .keys()
+        .find(|&&id| id != first && id != source && id != split)
+        .unwrap();
+    for id in [saved, source, split] {
+        wait(&panes[&id].engine, false)?;
+        panes[&id].engine.send(EditorCommand::Text("X".into()))?;
+        wait(&panes[&id].engine, true)?;
+    }
+    let review = action!("open Layout").unwrap_err().downcast::<Review>()?;
+    let mut pending = VecDeque::from([split]);
+    let mut settled = None;
+    interrupt(&mut Some(review), &mut settled, &mut pending);
+    let settled = settled.unwrap();
+    assert!(!settled.ready(&panes));
+    let saved_engine = panes[&saved].engine.clone();
+    saved_engine.send(EditorCommand::Undo)?;
+    wait(&saved_engine, false)?;
+    assert!(settled.ready(&panes));
+    let (_, partial) = settled.into_event(active);
+    action!("", Some(partial))?;
+    assert_eq!(active, split);
+    assert!(!panes.contains_key(&saved));
+    assert_eq!(panes.len(), 3);
+    assert!(panes[&source].engine.snapshot().dirty && panes[&split].engine.snapshot().dirty);
+    assert!(Arc::ptr_eq(&pinned, &panes[&first].engine));
+    assert!(matches!(layout.visible(active), PaneLayout::Split { .. }));
     Ok(())
 }
 
