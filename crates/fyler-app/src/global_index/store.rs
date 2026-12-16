@@ -65,8 +65,15 @@ impl Store {
             "filename-v1.sqlite3-shm",
         ] {
             let path = cache.join(name);
-            match std::fs::symlink_metadata(path) {
-                Ok(meta) => ensure!(plain_file(&meta), "Index cache file is not a regular file"),
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    ensure!(plain_file(&meta), "Index cache file is not a regular file");
+                    #[cfg(windows)]
+                    ensure!(
+                        fyler_fsops::index_io::single_cache_file(&path)?,
+                        "Index cache file is linked"
+                    );
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
                 Err(err) => return Err(err.into()),
             }

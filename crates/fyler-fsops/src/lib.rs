@@ -32,6 +32,7 @@ pub mod gitstatus;
 #[cfg(windows)]
 pub mod host_pipe;
 pub mod identity;
+pub mod index_io;
 pub mod info;
 pub mod known_folders;
 pub mod link;
