@@ -8,7 +8,8 @@ use std::{
     time::Duration,
 };
 
-use fyler_core::editor::IndexedFileAction;
+use fyler_core::editor::{IndexedEdit, IndexedFileAction, IndexedPlacement};
+use fyler_core::shell_menu::ShellMenuEntry;
 use fyler_fsops::preview::Document;
 use gpui::{AnyElement, Context, Keystroke, Window, div, prelude::*, px, rgb};
 
@@ -36,6 +37,7 @@ struct View {
     preview_work: Option<PreviewWork>,
     note: &'static str,
     enrollment: Option<(PathEdit, String)>,
+    shell_menu: Option<(Hit, Vec<ShellMenuEntry>)>,
 }
 struct PreviewWork(Arc<AtomicBool>);
 impl Drop for PreviewWork {
@@ -56,8 +58,20 @@ impl View {
             .filter(|hit| hit.fresh())
             .cloned()
     }
+    fn checked_selection(&self) -> Option<Vec<Hit>> {
+        if self.marked.is_empty() {
+            Some(self.selected().into_iter().collect())
+        } else {
+            let displayed = self.shown.borrow();
+            self.marked
+                .iter()
+                .map(|old| displayed.iter().find(|hit| old.is_same_mark(hit)).cloned())
+                .collect()
+        }
+    }
     fn clear_preview(&mut self, window: &mut Window) {
         self.preview_work.take();
+        self.shell_menu = None;
         if let Some((_, preview)) = self.preview.take() {
             preview.clear(window);
         }
@@ -153,6 +167,7 @@ impl WorkspaceWindow {
             preview_work: None,
             note: "",
             enrollment: None,
+            shell_menu: None,
         });
         global.handle.query("");
         self.workspace.ime.interrupt();
@@ -226,7 +241,8 @@ impl WorkspaceWindow {
         let code = key.key.as_str();
         view.interaction = view.interaction.wrapping_add(1);
         if code == "escape" {
-            let in_preview = view.preview.is_some() || view.preview_work.is_some();
+            let in_preview =
+                view.preview.is_some() || view.preview_work.is_some() || view.shell_menu.is_some();
             view.clear_preview(window);
             view.note = "";
             if view.enrollment.take().is_none() && !in_preview {
@@ -246,7 +262,7 @@ impl WorkspaceWindow {
             };
             let hit = hit.clone();
             if page != next {
-                self.dispatch_indexed(hit, Some(next), None, window, cx);
+                self.dispatch_indexed(hit, Some(next), Intent::Reveal, window, cx);
             }
         } else if key.modifiers.control {
             view.clear_preview(window);
@@ -277,6 +293,14 @@ impl WorkspaceWindow {
                         }
                     }
                 }
+                "backspace" if key.modifiers.shift && view.enrollment.is_none() => {
+                    if let Some(pane_id) = self.workspace.active() {
+                        self.send(fyler_gui::app::GuiAction::Editor {
+                            pane_id,
+                            event: fyler_core::EditorEvent::StageIndexedCut(vec![]),
+                        });
+                    }
+                }
                 "backspace" if view.enrollment.is_none() => {
                     view.marked.clear();
                 }
@@ -288,6 +312,9 @@ impl WorkspaceWindow {
                     view.note = "Session search history cleared";
                 }
                 "r" => global.handle.control(Control::Resume),
+                "x" if key.modifiers.shift && view.enrollment.is_none() => {
+                    self.stage_indexed_cut(window, cx)
+                }
                 "x" => global.handle.control(Control::Pause),
                 "d" => global.handle.control(Control::Disable),
                 "l" | "u" => {
@@ -312,13 +339,38 @@ impl WorkspaceWindow {
                         String::new(),
                     ));
                 }
-                "p" if view.enrollment.is_none() => self.global_result(true, None, window, cx),
+                "p" if view.enrollment.is_none() => {
+                    self.global_result(true, Intent::Reveal, window, cx)
+                }
+                "t" if view.enrollment.is_none() => {
+                    self.global_result(false, Intent::Place(IndexedPlacement::Tab), window, cx);
+                }
+                "s" if view.enrollment.is_none() => {
+                    self.global_result(false, Intent::Place(IndexedPlacement::Split), window, cx);
+                }
+                "w" if view.enrollment.is_none() => {
+                    self.global_result(false, Intent::Place(IndexedPlacement::Window), window, cx);
+                }
+                "m" if view.enrollment.is_none() => {
+                    if let Some(hit) = view.selected() {
+                        self.open_indexed_shell(hit, window, cx);
+                    }
+                }
+                "n" if view.enrollment.is_none() => {
+                    self.global_result(false, Intent::Edit(IndexedEdit::Rename), window, cx);
+                }
+                "delete" if view.enrollment.is_none() => {
+                    self.global_result(false, Intent::Edit(IndexedEdit::MarkDeletion), window, cx);
+                }
                 "o" if view.enrollment.is_none() => {
-                    self.global_result(false, Some(IndexedFileAction::Open), window, cx)
+                    self.global_result(false, Intent::Shell(IndexedFileAction::Open), window, cx)
                 }
-                "i" if view.enrollment.is_none() => {
-                    self.global_result(false, Some(IndexedFileAction::Properties), window, cx)
-                }
+                "i" if view.enrollment.is_none() => self.global_result(
+                    false,
+                    Intent::Shell(IndexedFileAction::Properties),
+                    window,
+                    cx,
+                ),
                 _ => (),
             }
         } else {
@@ -339,7 +391,7 @@ impl WorkspaceWindow {
                             "Enter a literal drive folder or UNC share; another request may be pending"
                         };
                     } else {
-                        self.global_result(false, None, window, cx);
+                        self.global_result(false, Intent::Reveal, window, cx);
                     }
                 }
                 "up" => view.selected = view.selected.saturating_sub(1),
@@ -385,7 +437,7 @@ impl WorkspaceWindow {
     fn global_result(
         &mut self,
         preview: bool,
-        action: Option<IndexedFileAction>,
+        action: Intent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -402,6 +454,104 @@ impl WorkspaceWindow {
         global.history.remember(&view.query);
         self.dispatch_indexed(hit, preview.then_some(1), action, window, cx);
     }
+    fn open_indexed_shell(&mut self, mut hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.global.as_mut().and_then(|g| g.view.as_mut()) else {
+            return;
+        };
+        let origin = (view.session, view.interaction);
+        view.clear_preview(window);
+        view.note = "Loading the Windows Shell menu…";
+        let weak = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let menu = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let path = hit.begin_shell_menu()?;
+                        let snapshot = crate::shell_host::list_menu(&[path], false)?;
+                        anyhow::ensure!(
+                            snapshot.identities.as_slice() == std::slice::from_ref(&hit.id),
+                            "Shell returned a different object"
+                        );
+                        hit.verify()?;
+                        let items = snapshot
+                            .entries
+                            .into_iter()
+                            .filter(|entry| {
+                                entry.enabled
+                                    && fyler_fsops::shell_menu::supports_external(&entry.verb)
+                            })
+                            .take(32)
+                            .collect::<Vec<_>>();
+                        Ok::<_, anyhow::Error>((hit, items))
+                    })
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    weak.update(cx, |this, cx| {
+                        let Some(view) = this
+                            .global
+                            .as_mut()
+                            .and_then(|g| g.view.as_mut())
+                            .filter(|v| (v.session, v.interaction) == origin)
+                        else {
+                            return;
+                        };
+                        if let Ok((hit, entries)) = menu
+                            && hit.fresh()
+                        {
+                            view.note = if entries.is_empty() {
+                                "No additional supported Windows Shell items"
+                            } else {
+                                ""
+                            };
+                            view.shell_menu = Some((hit, entries));
+                        } else {
+                            view.note = "Windows Shell menu unavailable for this result";
+                        }
+                        cx.notify();
+                    })
+                });
+            })
+            .detach();
+    }
+
+    fn stage_indexed_cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.global.as_mut().and_then(|g| g.view.as_mut()) else {
+            return;
+        };
+        let Some(hits) = view.checked_selection().filter(|hits| !hits.is_empty()) else {
+            view.note = "Indexed cut needs a still-current displayed selection";
+            return;
+        };
+        let origin = (view.session, view.interaction);
+        let pane = self.workspace.active();
+        let cancel = Arc::new(AtomicBool::new(false));
+        view.preview_work = Some(PreviewWork(cancel.clone()));
+        let weak = cx.entity().downgrade();
+        window.spawn(cx, async move |cx| {
+            let tickets = cx.background_executor().spawn(async move {
+                hits.iter().map(|hit| {
+                    anyhow::ensure!(!cancel.load(Ordering::Acquire), "Cut cancelled");
+                    hit.cut_ticket()
+                }).collect::<anyhow::Result<Vec<_>>>()
+            }).await;
+            let _ = cx.update(|_, cx| weak.update(cx, |this, cx| {
+                let Some(g) = this.global.as_mut() else { return; };
+                let Some(v) = g.view.as_mut().filter(|v| (v.session, v.interaction) == origin) else { return; };
+                v.preview_work.take();
+                if let (Some(pane_id), Ok(tickets)) = (pane.filter(|id| Some(*id) == this.workspace.active()), tickets)
+                    && tickets.iter().all(|ticket| ticket.permit.current()) {
+                    g.view = None;
+                    g.handle.query("");
+                    this.send(fyler_gui::app::GuiAction::Editor { pane_id, event: fyler_core::EditorEvent::StageIndexedCut(tickets) });
+                } else {
+                    v.note = "Indexed cut unavailable; only verified ordinary files are accepted";
+                }
+                cx.notify();
+            }));
+        }).detach();
+    }
+
     fn copy_global_selection(&mut self, files: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(global) = self.global.as_mut() else {
             return;
@@ -409,20 +559,9 @@ impl WorkspaceWindow {
         let Some(view) = global.view.as_mut() else {
             return;
         };
-        let hits = if view.marked.is_empty() {
-            view.selected().into_iter().collect::<Vec<_>>()
-        } else {
-            let displayed = view.shown.borrow();
-            let Some(current) = view
-                .marked
-                .iter()
-                .map(|old| displayed.iter().find(|hit| old.is_same_mark(hit)).cloned())
-                .collect::<Option<Vec<_>>>()
-            else {
-                view.note = "Result changed; clear old marks with Ctrl+Backspace";
-                return;
-            };
-            current
+        let Some(hits) = view.checked_selection() else {
+            view.note = "Result changed; clear old marks with Ctrl+Backspace";
+            return;
         };
         if hits.is_empty() || hits.iter().any(|hit| !hit.fresh()) {
             view.note = "Selected results are not current; select them again";
@@ -493,7 +632,7 @@ impl WorkspaceWindow {
         &mut self,
         mut hit: Hit,
         page: Option<u32>,
-        action: Option<IndexedFileAction>,
+        action: Intent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -503,6 +642,7 @@ impl WorkspaceWindow {
         let Some(view) = global.view.as_mut() else {
             return;
         };
+        let select_in_parent = matches!(&action, Intent::Edit(_));
         let query = view.query.clone();
         let session = view.session;
         let interaction = view.interaction;
@@ -534,7 +674,11 @@ impl WorkspaceWindow {
                             hit.finish_preview()?;
                             Reply::Preview(document)
                         } else {
-                            let location = hit.reveal()?;
+                            let location = if select_in_parent {
+                                hit.location(true)?
+                            } else {
+                                hit.reveal()?
+                            };
                             hit.verify()?;
                             Reply::Reveal(location)
                         };
@@ -573,13 +717,29 @@ impl WorkspaceWindow {
                                     this.send(fyler_gui::app::GuiAction::Editor {
                                         pane_id,
                                         event: match action {
-                                            Some(action) => fyler_core::EditorEvent::ActOnIndexed {
-                                                target: Box::new(target),
-                                                action,
-                                            },
-                                            None => fyler_core::EditorEvent::RevealIndexed(
-                                                Box::new(target),
-                                            ),
+                                            Intent::Shell(action) => {
+                                                fyler_core::EditorEvent::ActOnIndexed {
+                                                    target: Box::new(target),
+                                                    action,
+                                                }
+                                            }
+                                            Intent::Edit(edit) => {
+                                                fyler_core::EditorEvent::EditIndexed {
+                                                    target: Box::new(target),
+                                                    edit,
+                                                }
+                                            }
+                                            Intent::Place(placement) => {
+                                                fyler_core::EditorEvent::PlaceIndexed {
+                                                    target: Box::new(target),
+                                                    placement,
+                                                }
+                                            }
+                                            Intent::Reveal => {
+                                                fyler_core::EditorEvent::RevealIndexed(Box::new(
+                                                    target,
+                                                ))
+                                            }
                                         },
                                     });
                                 }
@@ -650,7 +810,10 @@ impl WorkspaceWindow {
             .child(format!("Scopes ready: {}/{} · Page {}", snapshot.roots_ready, snapshot.roots_total, snapshot.page.saturating_add(1)))
             .when(snapshot.more, |d| d.child("Page Down: retrieve next verified results"))
             .child("Enter: reveal · Ctrl+P: preview (PDF ←/→) · Ctrl+X: pause · Ctrl+D: disable · Ctrl+R: resume")
-            .child("Ctrl+O: open file · Ctrl+I: file properties (verified local files)")
+            .child("Ctrl+O: open file · Ctrl+I: file properties · Ctrl+M: Windows Shell menu")
+            .child("Ctrl+N: rename · Ctrl+Delete: mark for deletion (opens reviewed edit in pane; :w to review)")
+            .child("Ctrl+T: new tab · Ctrl+S: split · Ctrl+W: new window")
+            .child("Ctrl+Shift+X: stage an in-app cut · Ctrl+Shift+Backspace: clear cut")
             .child("Default: fuzzy name · exact: · contains: · glob: · re: · path:")
             .child(r#"Scopes: scope:pc · scope:registered · drive:D · in:"C:\folder" · under:"C:\folder""#)
             .child("Add attributes before the pattern (e.g. ext:pdf size:>1MB) · Ctrl+Enter: remember · Ctrl+↑/↓: history · Ctrl+H: clear")
@@ -676,7 +839,7 @@ impl WorkspaceWindow {
                     .bg(rgb(if selected {0x345472}else{0x18242e}))
                     .child(if marked { format!("[x] {}", h.display()) } else { h.display() })
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                        if event.is_right_click() || this.workspace.ime.composing() { return; }
+                        if this.workspace.ime.composing() { return; }
                         let Some(view) = this.global.as_mut().and_then(|g| g.view.as_mut())
                             .filter(|view| view.session == session && view.enrollment.is_none()) else { return; };
                         let position = view.shown.borrow().iter().position(|on_screen| hit.is_same_mark(on_screen));
@@ -684,13 +847,33 @@ impl WorkspaceWindow {
                         view.selected = index;
                         view.interaction = view.interaction.wrapping_add(1);
                         view.clear_preview(window);
-                        if event.click_count() >= 2 {
-                            this.global_result(false, None, window, cx);
+                        if event.is_right_click() {
+                            this.open_indexed_shell(hit.clone(), window, cx);
+                        } else if event.click_count() >= 2 {
+                            this.global_result(false, Intent::Reveal, window, cx);
                         }
                         cx.stop_propagation();
                         cx.notify();
                     }))
             }))
+            .when_some(view.shell_menu.as_ref().filter(|(hit, _)| hit.fresh()), |d, (hit, entries)| {
+                d.child(div().border_1().p_2().child("Windows Shell")
+                    .children(entries.iter().enumerate().map(|(index, entry)| {
+                        let entry = entry.clone();
+                        let picked = hit.clone();
+                        let owner = (view.session, view.interaction);
+                        div().id(("indexed-shell", index)).cursor_pointer().py_1().child(entry.label.clone())
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                                if event.is_right_click() { return; }
+                                let Some(view) = this.global.as_mut().and_then(|g| g.view.as_mut())
+                                    .filter(|v| (v.session, v.interaction) == owner && v.shell_menu.is_some()) else { return; };
+                                view.interaction = view.interaction.wrapping_add(1);
+                                this.dispatch_indexed(picked.clone(), None,
+                                    Intent::Shell(IndexedFileAction::ShellMenu(entry.clone())), window, cx);
+                                cx.stop_propagation();
+                            }))
+                    })))
+            })
             .when_some(view.preview.as_ref().filter(|(hit,_)|hit.fresh()),|d,(_,preview)| {
                 d.child(div().pt_2().child(preview.draw()))
             });
@@ -708,6 +891,14 @@ impl WorkspaceWindow {
                 .into_any_element(),
         )
     }
+}
+
+#[derive(Clone)]
+enum Intent {
+    Reveal,
+    Shell(IndexedFileAction),
+    Edit(IndexedEdit),
+    Place(IndexedPlacement),
 }
 
 enum Reply {

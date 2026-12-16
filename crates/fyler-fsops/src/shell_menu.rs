@@ -31,6 +31,12 @@ pub fn invoke(
     anyhow::bail!("Windows Shell actions are unavailable on this platform")
 }
 
+/// Same filtered Shell verbs as the ordinary pane context menu.
+#[cfg(windows)]
+pub fn supports_external(verb: &str) -> bool {
+    external_verb(verb)
+}
+
 /// The standard actions are represented by the existing fyler actions. The
 /// Shell cannot invoke them from this menu, where approval and jobs are absent.
 #[cfg(any(windows, test))]

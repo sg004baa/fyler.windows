@@ -260,7 +260,10 @@ struct LoaderOwner {
 enum RootChangeIntent {
     /// gd/^/:cd/bookmark/recent/drive等の通常のroot変更。
     Normal,
-    Indexed(Box<fyler_core::editor::IndexedLocation>),
+    Indexed {
+        target: Box<fyler_core::editor::IndexedLocation>,
+        edit: Option<(fyler_core::editor::IndexedEdit, u64)>,
+    },
     #[cfg(any(windows, test))]
     External {
         location: crate::launch::Location,
@@ -1358,6 +1361,9 @@ pub(super) fn run() -> anyhow::Result<()> {
             let mut drag_cleanup = None;
             let mut native_drop = None;
             let mut cut_clipboard = None;
+            #[cfg(windows)]
+            let mut indexed_cut = None::<IndexedCut>;
+
             let mut shell_dialogs = BTreeSet::new();
             let mut shell_queries = HashMap::new();
             let mut shell_menus = HashMap::new();
@@ -1882,6 +1888,26 @@ pub(super) fn run() -> anyhow::Result<()> {
                             return;
                         }
                     }
+                    #[cfg(windows)]
+                    AppEvent::Editor(pane_id, EditorEvent::StageIndexedCut(tickets)) => {
+                        if pane_id == active && tickets.is_empty() {
+                            indexed_cut = None;
+                            if send_gui_message(&gui_event_tx, pane_id, MessageKind::Info,
+                                "Indexed cut cleared").is_err() { return; }
+                            continue;
+                        }
+                        let clean = indexed_cut_sources_clean(&panes, &tickets);
+                        if pane_id != active || tickets.is_empty() || tickets.len() > 60 || !clean
+                            || tickets.iter().any(|ticket| !ticket.permit.current() || ticket.kind != EntryKind::File)
+                        {
+                            if send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
+                                "Indexed cut refused; the selection or a related pane changed").is_err() { return; }
+                            continue;
+                        }
+                        indexed_cut = Some(IndexedCut { clipboard: fyler_fsops::clipboard::sequence(), tickets });
+                        if send_gui_message(&gui_event_tx, pane_id, MessageKind::Info,
+                            "Cut staged. Open the destination folder and use Paste to review the move.").is_err() { return; }
+                    }
                     AppEvent::Editor(pane_id, request @ (EditorEvent::ClipboardPasteRequested { .. } | EditorEvent::ClipboardPasteIntoRootRequested)) => {
                         if pane_id != active {
                             continue;
@@ -1890,6 +1916,19 @@ pub(super) fn run() -> anyhow::Result<()> {
                             EditorEvent::ClipboardPasteRequested { line } => Some(line),
                             _ => None,
                         };
+                        #[cfg(windows)]
+                        if let Some(cut) = indexed_cut.take()
+                            && cut.clipboard == fyler_fsops::clipboard::sequence() {
+                            cut_clipboard = None;
+                            if handle_indexed_paste(
+                                pane_id, line, cut, &panes,
+                                dialog_owner.is_some() || loader_owner.is_some() || apply_owner.is_some()
+                                    || transfer.is_awaiting() || transfer.is_running() || import.is_awaiting()
+                                    || import.is_running() || extract.is_awaiting() || extract.is_running() || drag_out.is_busy(),
+                                &mut preflight, &gui_event_tx,
+                            ).is_err() {return}
+                            continue;
+                        }
                         if handle_clipboard_paste_request(
                             pane_id,
                             line,
@@ -2364,6 +2403,23 @@ pub(super) fn run() -> anyhow::Result<()> {
                         }
                     }
                     #[cfg(windows)]
+                    AppEvent::Editor(pane_id, EditorEvent::PlaceIndexed { target, placement }) => {
+                        if pane_id != active || dialog_owner.is_some() || loader_owner.is_some() || apply_owner.is_some()
+                            || transfer.is_awaiting() || transfer.is_running() || import.is_awaiting()
+                            || import.is_running() || extract.is_awaiting() || extract.is_running() || drag_out.is_busy()
+                        {
+                            if send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
+                                "Finish the current operation before opening an indexed result").is_err() { return; }
+                            continue;
+                        }
+                        if open_indexed_pane(
+                            &runtime, &nvim_exe, &bindings, &target, placement,
+                            pane_id, &mut next_pane_id, &mut panes, &mut layout, &mut active,
+                            &mut last_active, &shared_ids, &event_tx, &gui_event_tx, &book,
+                            &mut git, &mut catalogs,
+                        ).is_err() { return; }
+                    }
+                    #[cfg(windows)]
                     AppEvent::Editor(pane_id, EditorEvent::ActOnIndexed { target, action }) => {
                         let Some(pane) = panes.get(&pane_id) else { continue; };
                         let prepared = (|| -> anyhow::Result<_> {
@@ -2392,22 +2448,36 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 let events = event_tx.clone();
                                 let spawned = thread::Builder::new().name("fyler-indexed-file-action".into()).spawn(move || {
                                     use fyler_core::editor::IndexedFileAction;
-                                    let (result, history_error) = super::shell_history::record(
-                                        match action { IndexedFileAction::Open => "open-indexed", IndexedFileAction::Properties => "properties-indexed" },
-                                        std::slice::from_ref(&path),
-                                        || {
-                                            anyhow::ensure!(indexed_destination(&target).is_some(), "Indexed result changed before dispatch");
-                                            fyler_fsops::index_io::with_pinned_local_file(&path, &target.destination_id, &target.item_id, || {
-                                                anyhow::ensure!(target.permit.current(), "Indexed result expired");
-                                                match action {
+                                    let observed = (|| -> anyhow::Result<_> {
+                                        anyhow::ensure!(indexed_destination(&target).is_some(), "Indexed result changed before dispatch");
+                                        fyler_fsops::index_io::with_pinned_local_file(&path, &target.destination_id, &target.item_id, || {
+                                            anyhow::ensure!(target.permit.current(), "Indexed result expired");
+                                            Ok(super::shell_history::record(
+                                                match &action {
+                                                    IndexedFileAction::Open => "open-indexed",
+                                                    IndexedFileAction::Properties => "properties-indexed",
+                                                    IndexedFileAction::ShellMenu(item) => &item.verb,
+                                                },
+                                                std::slice::from_ref(&path),
+                                                || match &action {
                                                     IndexedFileAction::Open => fyler_fsops::open::open_with_default_app(&path),
                                                     IndexedFileAction::Properties => shell_host::show(Dialog::Properties, std::slice::from_ref(&path)),
-                                                }
-                                            })
-                                        },
-                                    );
+                                                    IndexedFileAction::ShellMenu(item) => {
+                                                        anyhow::ensure!(item.enabled && fyler_fsops::shell_menu::supports_external(&item.verb),
+                                                            "Shell item must use the reviewed file operation flow");
+                                                        shell_host::invoke_menu(std::slice::from_ref(&path), false,
+                                                            std::slice::from_ref(&target.item_id), item)
+                                                    }
+                                                },
+                                            ))
+                                        })
+                                    })();
+                                    let (result, history_error, paths) = match observed {
+                                        Ok((result, history_error)) => (result, history_error, [path].into_iter().collect()),
+                                        Err(error) => (Err(error), None, Default::default()),
+                                    };
                                     let _ = events.send(AppEvent::ShellDialogFinished {
-                                        pane_id, paths: [path].into_iter().collect(),
+                                        pane_id, paths,
                                         result: result.map_err(|error| format!("{error:#}")), history_error,
                                     });
                                 });
@@ -3349,14 +3419,20 @@ pub(super) fn run() -> anyhow::Result<()> {
                                     return;
                                 }
                             }
-                            EditorEvent::RevealIndexed(target) => {
+                            indexed @ (EditorEvent::RevealIndexed(_) | EditorEvent::EditIndexed { .. }) => {
+                                let (target, edit) = match indexed {
+                                    EditorEvent::RevealIndexed(target) => (target, None),
+                                    EditorEvent::EditIndexed { target, edit } =>
+                                        (target, Some((edit, session.engine.snapshot().changedtick))),
+                                    _ => unreachable!(),
+                                };
                                 let Some((new_root, leaf)) = indexed_path(&target) else {
                                     if send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
                                         "Indexed result changed or is unavailable. No action was taken.").is_err() {return}
                                     continue;
                                 };
                                 if request_session_root_change(
-                                    pane_id, new_root, leaf, RootChangeIntent::Indexed(target),
+                                    pane_id, new_root, leaf, RootChangeIntent::Indexed { target, edit },
                                     session, &shared_ids, &event_tx, &gui_event_tx,
                                     &mut loader_owner, &mut dialog_owner,
                                     feedback_open || apply_owner.is_some() || transfer.is_awaiting()
@@ -5862,6 +5938,9 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 !pane_matches(*source, &plan.from_root) || !pane_matches(*target, &plan.to_root),
                             TransferDraft::Import { pane, pane_root, .. } => !pane_matches(*pane, pane_root),
                         };
+                        #[cfg(windows)]
+                        let stale = stale || matches!(&draft, TransferDraft::Import { indexed: Some((tickets, _)), .. }
+                            if !indexed_cut_sources_clean(&panes, tickets));
                         if stale || active_picker.is_some() || feedback_open || apply_owner.is_some()
                             || dialog_owner.is_some() || loader_owner.is_some() || eject_preparing || eject_running
                             || transfer.is_awaiting() || transfer.is_running() || import.is_awaiting()
@@ -6654,6 +6733,129 @@ pub(super) fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn open_indexed_pane(
+    runtime: &tokio::runtime::Runtime,
+    nvim_exe: &Path,
+    bindings: &[KeyBinding],
+    target: &fyler_core::editor::IndexedLocation,
+    placement: fyler_core::editor::IndexedPlacement,
+    source: PaneId,
+    next_pane_id: &mut u64,
+    panes: &mut BTreeMap<PaneId, PaneSession>,
+    layout: &mut PaneLayout,
+    active: &mut PaneId,
+    last_active: &mut PaneId,
+    ids: &Arc<Mutex<IdAllocator>>,
+    events: &CountingSender<AppEvent>,
+    gui: &CountingSender<GuiEvent>,
+    window_book: &session::WindowBook,
+    git: &mut GitRefresher,
+    catalogs: &mut CatalogService,
+) -> Result<(), mpsc::SendError<GuiEvent>> {
+    use fyler_core::editor::IndexedPlacement;
+    let prepared = (|| -> anyhow::Result<_> {
+        let pane = panes.get(&source).context("Source pane closed")?;
+        anyhow::ensure!(
+            panes.len() < MAX_PANES,
+            "No free pane; close a tab before opening another"
+        );
+        anyhow::ensure!(
+            placement != IndexedPlacement::Window || !window_book.has_live_secondary(),
+            "A secondary window is already open"
+        );
+        anyhow::ensure!(
+            placement != IndexedPlacement::Split || layout.visible(source).leaves().len() < 2,
+            "This tab already has two panes"
+        );
+        let id = PaneId::new(*next_pane_id);
+        let next = next_pane_id
+            .checked_add(1)
+            .context("Pane identifiers exhausted")?;
+        let projected = match placement {
+            IndexedPlacement::Tab | IndexedPlacement::Window => layout.with_tab(source, id),
+            IndexedPlacement::Split => layout.split(source, SplitDirection::Vertical, id),
+        }
+        .context("Requested placement is no longer available")?;
+        let (root, name) =
+            indexed_destination(target).context("Indexed result was replaced or expired")?;
+        // Use ordinary pane initialization and its watcher; never inject a
+        // pathname into an existing Dirty pane or fall back to another item.
+        let mut new = create_pane(
+            runtime,
+            id,
+            root.clone(),
+            nvim_exe,
+            bindings,
+            pane.save_controller.scan_options(),
+            pane.config_sort,
+            pane.sort_explicit,
+            ids.clone(),
+            events,
+            None,
+            None,
+        )?;
+        anyhow::ensure!(
+            indexed_destination(target).as_ref() == Some(&(root, name.clone()))
+                && new.save_controller.bound_root_identity().as_ref()
+                    == Some(&target.destination_id),
+            "Indexed destination changed during initialization"
+        );
+        if placement == IndexedPlacement::Split {
+            new.tab = pane.tab.clone();
+        }
+        if let Some(name) = name {
+            let row = new
+                .save_controller
+                .find_top_level_line(&name)
+                .context("The selected file is not visible under current pane options")?;
+            new.engine.send(EditorCommand::SetCursorLine(row))?;
+        }
+        anyhow::ensure!(target.permit.current(), "Indexed result expired");
+        Ok((projected, next, new))
+    })();
+    let (projected, next, mut pane) = match prepared {
+        Ok(result) => result,
+        Err(error) => {
+            return send_gui_message(
+                gui,
+                source,
+                MessageKind::Warn,
+                format!("Could not open indexed result: {error:#}"),
+            );
+        }
+    };
+    let id = pane.id;
+    *next_pane_id = next;
+    gui.send(GuiEvent::AddPane {
+        pane_id: id,
+        engine: pane.engine.clone(),
+        root: pane.root.clone(),
+    })?;
+    gui.send(workspaces::details(&pane, false))?;
+    send_view_state(gui, id, &mut pane.save_controller, &pane.computed_dir_sizes)?;
+    git.request(id, pane.root.clone());
+    catalogs.register_pane(
+        id,
+        pane.root.clone(),
+        pane.save_controller.bound_root_identity(),
+    );
+    panes.insert(id, pane);
+    *layout = projected;
+    workspaces::pinned_first(layout, panes);
+    *last_active = layout.visible(id).sibling_leaf(id).unwrap_or(id);
+    *active = id;
+    gui.send(GuiEvent::LayoutChanged {
+        layout: layout.clone(),
+        active: id,
+    })?;
+    if placement == IndexedPlacement::Window {
+        gui.send(GuiEvent::MoveGroup(vec![id], None))?;
+    }
+    gui.send(GuiEvent::ActivateWindow(id))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_pane_action(
     action: PaneAction,
@@ -6919,6 +7121,11 @@ enum TransferDraft {
         pane: PaneId,
         pane_root: PathBuf,
         plan: ImportPlan,
+        #[cfg(windows)]
+        indexed: Option<(
+            Vec<fyler_core::editor::IndexedLocation>,
+            fyler_core::undo::FileIdentity,
+        )>,
     },
 }
 
@@ -6973,6 +7180,45 @@ impl TransferPreflight {
                     }
                     TransferDraft::Import { plan, .. } => {
                         let paths = fyler_fsops::preflight_import(plan);
+                        #[cfg(windows)]
+                        if let TransferDraft::Import {
+                            indexed: Some((tickets, destination)),
+                            ..
+                        } = &draft
+                        {
+                            let verified = (|| -> anyhow::Result<_> {
+                                anyhow::ensure!(
+                                    paths.blocked.is_empty() && paths.overwritable.is_empty(),
+                                    "Indexed cut does not overwrite. Choose a vacant destination."
+                                );
+                                let expected = tickets
+                                    .iter()
+                                    .map(|ticket| {
+                                        let (parent, name) = indexed_destination(ticket)
+                                            .context("A cut source changed or expired")?;
+                                        Ok((
+                                            parent.join(
+                                                name.context("Cut requires an ordinary file")?,
+                                            ),
+                                            ticket.item_id.clone(),
+                                            ticket.destination_id.clone(),
+                                        ))
+                                    })
+                                    .collect::<anyhow::Result<Vec<_>>>()?;
+                                let approval = TransferApproval::for_indexed_cut(
+                                    plan,
+                                    &expected,
+                                    destination,
+                                )?;
+                                Ok((vec![], approval))
+                            })();
+                            verified.map_err(|e| format!("{e:#}"))
+                        } else {
+                            check(paths.blocked, paths.overwritable, &|paths| {
+                                TransferApproval::for_import(plan, paths)
+                            })
+                        }
+                        #[cfg(not(windows))]
                         check(paths.blocked, paths.overwritable, &|paths| {
                             TransferApproval::for_import(plan, paths)
                         })
@@ -7273,6 +7519,98 @@ fn shell_dialog_targets(
         .collect()
 }
 
+#[cfg(windows)]
+struct IndexedCut {
+    clipboard: u32,
+    tickets: Vec<fyler_core::editor::IndexedLocation>,
+}
+
+#[cfg(windows)]
+fn indexed_cut_sources_clean(
+    panes: &BTreeMap<PaneId, PaneSession>,
+    tickets: &[fyler_core::editor::IndexedLocation],
+) -> bool {
+    tickets.iter().all(|ticket| {
+        indexed_path(ticket).is_some_and(|(root, name)| {
+            name.is_some_and(|name| {
+                let path = root.join(name);
+                !panes.values().any(|pane| {
+                    pane.engine.snapshot().dirty && shell_paths_related(&path, &pane.root)
+                })
+            })
+        })
+    })
+}
+
+#[cfg(windows)]
+fn handle_indexed_paste(
+    pane: PaneId,
+    line: Option<usize>,
+    cut: IndexedCut,
+    panes: &BTreeMap<PaneId, PaneSession>,
+    busy: bool,
+    preflight: &mut TransferPreflight,
+    gui: &CountingSender<GuiEvent>,
+) -> Result<(), mpsc::SendError<GuiEvent>> {
+    let checked = (|| -> anyhow::Result<_> {
+        let target = panes.get(&pane).context("Paste pane was closed")?;
+        let snapshot = target.engine.snapshot();
+        let state = TransferPaneState {
+            dirty: snapshot.dirty,
+            idle: target.save_controller.is_idle(),
+            crashed: target.crashed,
+            offline: target.save_controller.is_offline(),
+        };
+        if let Some(reason) = import_flow::start_rejection(state, busy || preflight.pending) {
+            anyhow::bail!(reason);
+        }
+        anyhow::ensure!(
+            indexed_cut_sources_clean(panes, &cut.tickets),
+            "Cut selection expired or a related pane is being edited"
+        );
+        let resolved =
+            line.and_then(|line| target.save_controller.resolve_line(&snapshot.lines, line));
+        let dir = destination_directory(line.is_none() || snapshot.lines.is_empty(), resolved)
+            .context("No paste destination")?;
+        anyhow::ensure!(
+            dir.is_root(),
+            "Open the exact destination folder before pasting an indexed cut"
+        );
+        let destination = target
+            .save_controller
+            .bound_root_identity()
+            .context("Cannot verify destination folder")?;
+        let sources = cut
+            .tickets
+            .iter()
+            .map(|ticket| {
+                let (parent, name) = indexed_path(ticket).context("A cut source expired")?;
+                Ok(parent.join(name.context("Cut requires an ordinary file")?))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let plan = ImportPlan::build(sources, target.root.clone(), DropEffect::Move);
+        anyhow::ensure!(
+            !plan.is_empty() && plan.ops.len() == cut.tickets.len(),
+            "Cut cannot move this selection to its current location or to duplicate names"
+        );
+        Ok(TransferDraft::Import {
+            pane,
+            pane_root: target.root.clone(),
+            plan,
+            indexed: Some((cut.tickets, destination)),
+        })
+    })();
+    match checked {
+        Ok(draft) => preflight.start(pane, draft, gui),
+        Err(error) => send_gui_message(
+            gui,
+            pane,
+            MessageKind::Warn,
+            format!("Indexed paste refused: {error:#}. Select Cut again."),
+        ),
+    }
+}
+
 fn handle_clipboard_paste_request(
     pane_id: PaneId,
     line: Option<usize>,
@@ -7409,6 +7747,8 @@ fn start_import(
             pane: pane_id,
             pane_root: root.to_owned(),
             plan,
+            #[cfg(windows)]
+            indexed: None,
         },
         gui_event_tx,
     )
@@ -7908,7 +8248,7 @@ fn indexed_path(
         .relative
         .split('/')
         .fold(target.scope.clone(), |p, c| p.join(c));
-    if target.kind == EntryKind::Dir {
+    if target.kind == EntryKind::Dir && !target.select_in_parent {
         Some((item, None))
     } else {
         Some((
@@ -8001,7 +8341,7 @@ fn request_session_root_change(
     );
     *dialog_owner = Some(pane_id);
     let indexed = match &intent {
-        RootChangeIntent::Indexed(target) => Some(target.clone()),
+        RootChangeIntent::Indexed { target, .. } => Some(target.clone()),
         _ => None,
     };
     *loader_owner = Some(LoaderOwner {
@@ -8549,7 +8889,7 @@ fn finish_session_root_change(
     git: &mut GitRefresher,
     catalogs: &mut CatalogService,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
-    if let RootChangeIntent::Indexed(target) = &intent
+    if let RootChangeIntent::Indexed { target, .. } = &intent
         && indexed_path(target).is_none_or(|(expected, _)| expected != new_root)
     {
         return send_gui_message(
@@ -8559,6 +8899,26 @@ fn finish_session_root_change(
             "Indexed location changed while loading. No action was taken.",
         );
     }
+    #[cfg(any(windows, test))]
+    let indexed_edit = if let RootChangeIntent::Indexed {
+        edit: Some((edit, tick)),
+        target,
+    } = &intent
+    {
+        match external::lock_current(_runtime, session, *tick) {
+            Ok(lock) => Some((*edit, target.clone(), lock)),
+            Err(error) => {
+                return send_gui_message(
+                    gui_event_tx,
+                    pane_id,
+                    MessageKind::Warn,
+                    format!("Indexed edit was not applied: {error:#}"),
+                );
+            }
+        }
+    } else {
+        None
+    };
     let new_watcher = match fyler_fsops::watch::watch(&new_root, session.watch_tx.clone()) {
         Ok(watcher) => watcher,
         Err(error) => {
@@ -8620,7 +8980,7 @@ fn finish_session_root_change(
         RootChangeIntent::External { .. } => {
             unreachable!("external launches use normal navigation history")
         }
-        RootChangeIntent::Normal | RootChangeIntent::Indexed(_) => {
+        RootChangeIntent::Normal | RootChangeIntent::Indexed { .. } => {
             session.save_controller.collapse_all_dirs();
             session.history.record_normal(from);
             session.root_entered_via_link = false;
@@ -8663,16 +9023,56 @@ fn finish_session_root_change(
     // root変更は別ディレクトリのbaselineへ切り替わるため、カーソル行dirサイズの
     // overlayと実行中ジョブを破棄する(issue #38フォローアップ、案B)。
     invalidate_dir_size_overlay(&mut session.dir_size_job, &mut session.computed_dir_sizes);
-    if let Err(error) = session.engine.send(EditorCommand::SetLines {
+    #[cfg(any(windows, test))]
+    let edit_expected =
+        cursor_line.and_then(|line| new_lines.get(line).map(|entry| (line, entry.text.clone())));
+    let shown = session.engine.send(EditorCommand::SetLines {
         lines: new_lines,
         cursor_line,
-    }) {
+    });
+    #[cfg(any(windows, test))]
+    let published = shown.is_ok();
+    if let Err(error) = shown {
         send_gui_message(
             gui_event_tx,
             pane_id,
             MessageKind::Error,
             format!("Failed to display new directory: {error:#}"),
         )?;
+    }
+    #[cfg(any(windows, test))]
+    if let Some((edit, target, lock)) = indexed_edit {
+        // The engine queue sees updated lines, unlock, then an atomic
+        // expected-row check before any edit. No operation bypasses :w/review.
+        drop(lock);
+        let eligible = edit_expected.filter(|_| published && target.permit.current());
+        if let Some((line, expected)) = eligible
+            && let Some(name) = cursor_target
+            && session
+                .save_controller
+                .bind_indexed_edit(name, target.item_id, target.destination_id)
+                .is_ok()
+        {
+            if let Err(error) = session.engine.send(EditorCommand::EditCheckedRow {
+                line,
+                expected: expected.to_string(),
+                edit,
+            }) {
+                send_gui_message(
+                    gui_event_tx,
+                    pane_id,
+                    MessageKind::Warn,
+                    format!("Indexed edit refused: {error:#}"),
+                )?;
+            }
+        } else {
+            send_gui_message(
+                gui_event_tx,
+                pane_id,
+                MessageKind::Warn,
+                "Indexed edit refused: selected file is no longer visible or current",
+            )?;
+        }
     }
     #[cfg(any(windows, test))]
     if let Some((location, _lock)) = selection {
@@ -8960,6 +9360,7 @@ mod tests {
             kind: EntryKind::File,
             item_id: fyler_fsops::identity::capture_identity(&leaf)?,
             destination_id: fyler_fsops::catalog::current_root_identity(&folder).unwrap(),
+            select_in_parent: false,
             permit: fyler_core::editor::IndexedPermit::new(|| true),
         };
         assert_eq!(
@@ -9023,6 +9424,8 @@ mod tests {
             pane,
             pane_root: destination.clone(),
             plan: ImportPlan::build([source.clone()], destination.clone(), DropEffect::Copy),
+            #[cfg(windows)]
+            indexed: None,
         };
         let (events, work) = mpsc::channel();
         let event_gauge = Arc::new(QueueGauge::new());

@@ -13,6 +13,7 @@
 
 ## 設計と、実装として残る部分
 
+- 復元先の親は標準 Shell に渡す間もハンドルで固定する。確認できる衝突・親消失は、別名や上書きへ切り替えず当該行だけをスキップする。他の承認済み項目は継続。実行後に起きた結果不明をスキップとは呼ばない。
 - 製品の Host は復元前の承認 Shell ID/パス、元の親の ID、復元されたファイルの ID、ボリュームがすべて一致したときだけ証拠を記録する。異なる証拠は「結果不明」で止める。復元結果に保存した証拠件数を表示するが、Undo ボタンは有効化しない。
 - 生成ファイルだけで、確定した Host 結果から行番号で同じ証拠を再取得 → レビュー → 承認した組を再比較 → 共通 Host ロック → 実行直前の同一性確認 → 同じ行に一度だけ実行を許す同期済みマーカー → 開始・戻り値を同期記録、を通す。途中で結果を証明できない場合は復旧記録を残し、既知の前進操作にも自動リプレイしない。これは OS ごみ箱へ書かない生成バックエンドで、Windows 製品の逆操作は未実装。
 - [ITransferSource::RecycleItem](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-itransfersource-recycleitem) は削除ではなくリサイクル専用だが、入力は既に検証したファイルハンドルではなく `IShellItem`。[IFileOperation::DeleteItem](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-deleteitem) と [FOFX_RECYCLEONDELETE](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags) にも同じ対象の固定問題がある。事後の `IShellItem` やコールバックで差し替えを知っても誤った物への操作を取り消せない。[IFileSystemBindData2](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifilesystembinddata2) は名前解析の最適化であり、この拘束を追加する契約ではない。

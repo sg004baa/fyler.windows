@@ -78,6 +78,19 @@ impl Approval {
         }
     }
 
+    pub(crate) fn matches_indexed(
+        &self,
+        path: &TreePath,
+        item: &FileIdentity,
+        parent: &FileIdentity,
+    ) -> bool {
+        self.root_identity.as_ref() == Some(parent)
+            && self
+                .entries
+                .iter()
+                .any(|(p, e)| p == path && &e.identity == item)
+    }
+
     pub(super) fn validate(&self) -> anyhow::Result<()> {
         let mut paths = HashSet::new();
         for (path, _) in &self.entries {

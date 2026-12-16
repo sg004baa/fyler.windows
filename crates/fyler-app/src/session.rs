@@ -73,6 +73,13 @@ impl WindowBook {
             *state = (members, suspended)
         }
     }
+    #[cfg(windows)]
+    pub fn has_live_secondary(&self) -> bool {
+        self.members
+            .lock()
+            .map_or(true, |state| !state.1 && !state.0.is_empty())
+    }
+
     // Resolve whole tabs against the last projection. New split siblings
     // inherit their tab's owner even before the GUI has published its layout.
     // Saved shutdown-only membership must not affect a rejoined desktop.

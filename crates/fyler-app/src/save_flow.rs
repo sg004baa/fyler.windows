@@ -407,6 +407,7 @@ pub struct SaveController {
     pending_cursor: Option<(TreePath, usize, u64)>,
     pending_overwrites: HashSet<TreePath>,
     pending_approval: Approval,
+    indexed_edit: Option<(TreePath, FileIdentity, FileIdentity)>,
     retained_overwrites: Vec<retry::VisibleOverwrite>,
     pending_edits: retry::PendingEdits,
     apply_cancel: Option<Arc<AtomicBool>>,
@@ -534,6 +535,7 @@ impl SaveController {
             pending_cursor: None,
             pending_overwrites: HashSet::new(),
             pending_approval: Approval::default(),
+            indexed_edit: None,
             retained_overwrites: Vec::new(),
             pending_edits: retry::PendingEdits::default(),
             apply_cancel: None,
@@ -1282,6 +1284,7 @@ impl SaveController {
         {
             self.volume = fyler_fsops::drives::VolumeLocation::capture(&root).ok();
         }
+        self.indexed_edit = None;
         self.root = root;
         self.baseline = baseline;
         self.pending_cursor = None;
@@ -1292,6 +1295,23 @@ impl SaveController {
         if was_offline && let Err(error) = self.engine.send(EditorCommand::SetModifiable(true)) {
             eprintln!("Failed to restore buffer modifiable setting after root change: {error:#}");
         }
+        Ok(())
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn bind_indexed_edit(
+        &mut self,
+        name: &std::ffi::OsStr,
+        item: FileIdentity,
+        parent: FileIdentity,
+    ) -> anyhow::Result<()> {
+        let name = name.to_str().context("The selected name is not Unicode")?;
+        anyhow::ensure!(
+            fyler_fsops::index_io::safe_relative(name) && !name.contains('/'),
+            "Expected one checked source row"
+        );
+        let path = TreePath::from_components([name]);
+        self.indexed_edit = Some((path, item, parent));
         Ok(())
     }
 
@@ -1360,6 +1380,19 @@ impl SaveController {
         let overwrites = conflicts.overwritable;
         self.pending_overwrites = overwrites.iter().cloned().collect();
         self.pending_approval = Approval::capture(&self.root, &plan, &self.pending_overwrites);
+        if let Some((path, item, parent)) = &self.indexed_edit
+            && plan.ops.iter().any(|op| match op {
+                fyler_core::plan::FsOperation::Move { from, .. }
+                | fyler_core::plan::FsOperation::Copy { from, .. } => from == path,
+                fyler_core::plan::FsOperation::Delete { path: deleted, .. } => deleted == path,
+                _ => false,
+            })
+            && !self.pending_approval.matches_indexed(path, item, parent)
+        {
+            return self.validation_failed(vec![ValidateError::IndexedSourceChanged {
+                path: path.clone(),
+            }]);
+        }
         self.pending_edits = retry::PendingEdits::capture(
             &self.root,
             &self.baseline,
@@ -1498,6 +1531,21 @@ impl SaveController {
     ) -> SaveFlowResult {
         if !matches!(self.state, SaveState::Applying { .. }) {
             return SaveFlowResult::Ignored;
+        }
+
+        if let Some((path, ..)) = &self.indexed_edit
+            && report.results.iter().any(|result| {
+                matches!(result.outcome, OpOutcome::Success)
+                    && match &result.op {
+                        fyler_core::plan::FsOperation::Move { from, .. } => from == path,
+                        fyler_core::plan::FsOperation::Delete { path: deleted, .. } => {
+                            deleted == path
+                        }
+                        _ => false,
+                    }
+            })
+        {
+            self.indexed_edit = None;
         }
 
         let effects = self.apply_event(SaveEvent::ApplyFinished {
@@ -5199,6 +5247,30 @@ mod tests {
         assert_eq!(result, SaveFlowResult::Ignored);
         assert!(!cancel.load(Ordering::Relaxed));
         assert!(controller.is_applying());
+    }
+
+    #[test]
+    fn indexed_save_rejects_a_same_name_replacement_before_any_review() {
+        let root = tempdir().unwrap();
+        let selected = root.path().join("a.txt");
+        fs::write(&selected, "selected generated object").unwrap();
+        let item = fyler_fsops::identity::capture_identity(&selected).unwrap();
+        let parent = super::super::save_recovery::capture_root(root.path()).unwrap();
+        let (mut flow, _) = controller(root.path());
+        flow.bind_indexed_edit(std::ffi::OsStr::new("a.txt"), item, parent)
+            .unwrap();
+        fs::rename(&selected, root.path().join("selected-still-exists.txt")).unwrap();
+        fs::write(&selected, "same name but not the object chosen").unwrap();
+        let result = flow.on_commit(1, &lines(&["/001 renamed.txt"]));
+        assert!(
+            matches!(result, SaveFlowResult::ShowValidationErrors(errors)
+            if matches!(errors.as_slice(), [ValidateError::IndexedSourceChanged { path }] if path == &TreePath::parse("a.txt")))
+        );
+        assert_eq!(
+            fs::read_to_string(selected).unwrap(),
+            "same name but not the object chosen"
+        );
+        assert!(!root.path().join("renamed.txt").exists());
     }
 
     #[test]

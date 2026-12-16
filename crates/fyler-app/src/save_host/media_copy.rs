@@ -94,6 +94,30 @@ pub(crate) enum Outcome {
 }
 
 impl Request {
+    pub(crate) fn attests_cut(
+        &self,
+        expected: &[(PathBuf, FileIdentity, FileIdentity)],
+        destination: &FileIdentity,
+    ) -> bool {
+        self.items.len() == expected.len()
+            && expected.iter().all(|(path, item_id, parent_id)| {
+                self.items
+                    .iter()
+                    .filter(|item| {
+                        item.moving
+                            && &item.from == path
+                            && item.approval.as_ref().is_ok_and(|proof| {
+                                proof.previous.is_none()
+                                    && &proof.target_parent == destination
+                                    && item_id == &proof.source
+                                    && parent_id == &proof.source_parent
+                            })
+                    })
+                    .count()
+                    == 1
+            })
+    }
+
     pub(crate) fn new(root: &Path, items: Vec<CopyItem>) -> Self {
         Self {
             version: VERSION,

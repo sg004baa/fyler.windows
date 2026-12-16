@@ -69,6 +69,9 @@ pub enum ValidateError {
     #[error("entry cannot be edited in this view: {path}")]
     OutsideEditableProjection { path: TreePath },
 
+    #[error("indexed item changed after selection: {path}; refresh and select it again")]
+    IndexedSourceChanged { path: TreePath },
+
     #[error("operation includes entries outside the view: {path}")]
     HiddenDescendants { path: TreePath },
 }

@@ -156,6 +156,7 @@ pub(crate) enum Outcome {
     Restored,
     RestoredWithEvidence(Box<fyler_fsops::recycle::restore_evidence::RestoreEvidence>),
     Missing,
+    Skipped(String),
     Rejected(String),
     Unknown(String),
     NotStarted,
@@ -384,6 +385,7 @@ pub(super) fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow:
                         Outcome::RestoredWithEvidence(evidence)
                     }
                     RestoreOutcome::Missing => Outcome::Missing,
+                    RestoreOutcome::Skipped(e) => Outcome::Skipped(e),
                     RestoreOutcome::Rejected(e) => Outcome::Rejected(e),
                     RestoreOutcome::Unknown(e) => Outcome::Unknown(e),
                 }
@@ -608,6 +610,33 @@ mod tests {
         assert!(journal.latest_for_root(parent)?.is_none());
         assert!(journal.scan_on_startup()?.is_empty());
         assert!(path.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn known_restore_collision_skips_only_the_colliding_frozen_row() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let rows = [row(fixture.path(), 1), row(fixture.path(), 2)];
+        let journal = UndoJournal::at_dir(fixture.path().to_owned());
+        let plan = Plan::freeze(Action::Restore, &rows, &[0, 1])?;
+        let result = run(
+            &journal,
+            &plan,
+            |_, _| Ok(true),
+            |row| match row.shell_id()[0] {
+                1 => Outcome::Skipped("Original name occupied".into()),
+                2 => Outcome::Restored,
+                _ => unreachable!(),
+            },
+        )?;
+        assert_eq!(
+            result.outcomes,
+            [
+                Outcome::Skipped("Original name occupied".into()),
+                Outcome::Restored
+            ]
+        );
+        assert!(journal.scan_on_startup()?.is_empty());
         Ok(())
     }
 

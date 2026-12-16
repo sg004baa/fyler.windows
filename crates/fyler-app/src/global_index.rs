@@ -136,8 +136,14 @@ impl Hit {
         Ok(())
     }
     pub(super) fn reveal(&self) -> Result<fyler_core::editor::IndexedLocation> {
+        self.location(false)
+    }
+    pub(super) fn location(
+        &self,
+        select_in_parent: bool,
+    ) -> Result<fyler_core::editor::IndexedLocation> {
         let path = self.verify()?;
-        let destination = if self.kind == EntryKind::Dir {
+        let destination = if !select_in_parent && self.kind == EntryKind::Dir {
             path.as_path()
         } else {
             path.parent().context("Missing indexed parent")?
@@ -152,11 +158,34 @@ impl Hit {
             kind: self.kind,
             item_id: self.id.clone(),
             destination_id,
+            select_in_parent,
             permit: {
                 let live = self.clone();
                 fyler_core::editor::IndexedPermit::new(move || live.fresh())
             },
         })
+    }
+    pub(super) fn begin_shell_menu(&mut self) -> Result<PathBuf> {
+        let path = self.verify()?;
+        ensure!(
+            self.kind == EntryKind::File,
+            "Indexed Shell menu requires an ordinary file"
+        );
+        self.until = Instant::now() + Duration::from_secs(20);
+        Ok(path)
+    }
+    pub(super) fn cut_ticket(&self) -> Result<fyler_core::editor::IndexedLocation> {
+        ensure!(
+            self.kind == EntryKind::File,
+            "Indexed Cut supports ordinary files only"
+        );
+        let mut ticket = self.location(true)?;
+        let expiry = Instant::now() + Duration::from_secs(120);
+        let hit = self.clone();
+        ticket.permit = fyler_core::editor::IndexedPermit::new(move || {
+            hit.admitted() && Instant::now() < expiry
+        });
+        Ok(ticket)
     }
     pub(super) fn verify(&self) -> Result<PathBuf> {
         self.verify_metadata().map(|(path, _)| path)

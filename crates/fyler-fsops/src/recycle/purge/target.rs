@@ -25,6 +25,22 @@ pub struct PurgeTarget {
     restore_parent: Option<FileIdentity>,
 }
 
+#[derive(Debug)]
+pub(super) enum RestoreSkip {
+    ParentMissing,
+    NameOccupied,
+}
+
+impl std::fmt::Display for RestoreSkip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ParentMissing => "Original directory is missing; this item was not restored",
+            Self::NameOccupied => "Original location already has an item; nothing was overwritten",
+        })
+    }
+}
+impl std::error::Error for RestoreSkip {}
+
 impl PurgeTarget {
     /// Bind the supplied UI entries to their current Shell rows and snapshot exact targets.
     pub fn prepare(entries: &[RecycleEntry]) -> anyhow::Result<Vec<Self>> {
@@ -115,6 +131,13 @@ impl PurgeTarget {
 
     pub(super) fn restore_destination(&self) -> anyhow::Result<&Path> {
         let parent = self.original.parent().context("Missing original parent")?;
+        match std::fs::symlink_metadata(crate::long_path::to_fs(parent)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(RestoreSkip::ParentMissing.into());
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => (),
+        }
         let expected = self
             .restore_parent
             .as_ref()
@@ -127,8 +150,23 @@ impl PurgeTarget {
         match std::fs::symlink_metadata(crate::long_path::to_fs(&self.original)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(&self.original),
             Err(e) => Err(e.into()),
-            Ok(_) => bail!("Original location occupied; no overwrite allowed"),
+            Ok(_) => Err(RestoreSkip::NameOccupied.into()),
         }
+    }
+
+    pub(super) fn pin_restore_parent(
+        &self,
+    ) -> anyhow::Result<crate::apply::fixture_rename::LocalDirectory> {
+        let dest = self.restore_destination()?;
+        let parent = dest.parent().context("Missing original parent")?;
+        let pin =
+            crate::apply::fixture_rename::LocalDirectory::open(&crate::long_path::from_fs(parent))?;
+        anyhow::ensure!(
+            Some(pin.identity()?) == self.restore_parent,
+            "Original directory changed before native restore"
+        );
+        self.restore_destination()?;
+        Ok(pin)
     }
 
     /// Optional evidence only for exact, ordinary stored files. The shell

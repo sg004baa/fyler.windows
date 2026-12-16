@@ -104,6 +104,13 @@ pub enum EditorCommand {
     DeleteLine {
         line: usize,
     },
+    /// Nested under an ordinary pane publication. Refuse a changed row or a
+    /// buffer edited since publication; only :w may create a filesystem plan.
+    EditCheckedRow {
+        line: usize,
+        expected: String,
+        edit: IndexedEdit,
+    },
     /// Replace the configured buffer-local key bindings.
     ConfigureBindings(Vec<crate::keymap::KeyBinding>),
 }
@@ -463,10 +470,24 @@ impl PartialEq for IndexedPermit {
 }
 impl Eq for IndexedPermit {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexedFileAction {
     Open,
     Properties,
+    ShellMenu(crate::shell_menu::ShellMenuEntry),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexedEdit {
+    Rename,
+    MarkDeletion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexedPlacement {
+    Tab,
+    Split,
+    Window,
 }
 
 /// Live identity ticket checked independently by the index and pane loader.
@@ -478,6 +499,7 @@ pub struct IndexedLocation {
     pub kind: crate::tree::EntryKind,
     pub item_id: crate::undo::FileIdentity,
     pub destination_id: crate::undo::FileIdentity,
+    pub select_in_parent: bool,
     pub permit: IndexedPermit,
 }
 
@@ -568,6 +590,16 @@ pub enum EditorEvent {
         target: Box<IndexedLocation>,
         action: IndexedFileAction,
     },
+    EditIndexed {
+        target: Box<IndexedLocation>,
+        edit: IndexedEdit,
+    },
+    StageIndexedCut(Vec<IndexedLocation>),
+    PlaceIndexed {
+        target: Box<IndexedLocation>,
+        placement: IndexedPlacement,
+    },
+
     /// ユーザーがソート条件の変更、または現在条件の表示を要求した。
     /// `query`は`date` / `date!` / `name`などの生引数文字列。
     /// `None`は現在のソート条件表示要求。

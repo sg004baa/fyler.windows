@@ -1124,6 +1124,30 @@ async fn handle_command(
         EngineCommand::Editor(EditorCommand::BeginNameEdit { line }) => {
             begin_name_edit(nvim, buffer, line).await?;
         }
+        EngineCommand::Editor(EditorCommand::EditCheckedRow {
+            line,
+            expected,
+            edit,
+        }) => {
+            let column = name_start_column(&expected);
+            let delete = edit == fyler_core::editor::IndexedEdit::MarkDeletion;
+            nvim.exec_lua(
+                r#"local row, expected, col, delete = ...
+                    local b = vim.api.nvim_get_current_buf()
+                    if vim.api.nvim_get_mode().mode ~= 'n'
+                       or vim.bo[b].modified or not vim.bo[b].modifiable
+                       or vim.api.nvim_buf_get_lines(b, row, row + 1, false)[1] ~= expected then
+                      vim.api.nvim_echo({{"Indexed edit refused: the reviewed row or buffer changed", "WarningMsg"}}, true, {})
+                      return
+                    end
+                    if delete then vim.api.nvim_buf_set_lines(b, row, row + 1, true, {})
+                    else
+                      vim.api.nvim_win_set_cursor(0, {row + 1, col})
+                      vim.cmd.startinsert()
+                    end"#,
+                vec![Value::from(line as u64), Value::from(expected), Value::from(column), Value::from(delete)],
+            ).await.map_err(|e| anyhow::anyhow!("Apply expected indexed row edit: {e}"))?;
+        }
         EngineCommand::Editor(EditorCommand::DeleteLine { line }) => {
             delete_line(nvim, buffer, line).await?;
         }

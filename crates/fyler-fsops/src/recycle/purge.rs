@@ -59,15 +59,19 @@ pub fn restore_approved(target: &PurgeTarget) -> RestoreOutcome {
         Ok(None) => return RestoreOutcome::Missing,
         Err(error) => return RestoreOutcome::Rejected(error.to_string()),
     };
+    let _parent = match target.pin_restore_parent() {
+        Ok(pin) => pin,
+        Err(error) => return before_restore_failed(error),
+    };
     let prepared = match native::prepare_restore(&item, target) {
         Ok(operation) => operation,
-        Err(error) => return RestoreOutcome::Rejected(error.to_string()),
+        Err(error) => return before_restore_failed(error),
     };
     if let Err(error) = target
         .verify_item(&item)
         .and_then(|()| target.restore_destination())
     {
-        return RestoreOutcome::Rejected(error.to_string());
+        return before_restore_failed(error);
     }
     let exact = target.capture_restore_evidence().ok();
     match native::perform_restore(prepared).and_then(|()| target.confirm_restored()) {
@@ -79,11 +83,20 @@ pub fn restore_approved(target: &PurgeTarget) -> RestoreOutcome {
     }
 }
 
+fn before_restore_failed(error: anyhow::Error) -> RestoreOutcome {
+    if error.is::<target::RestoreSkip>() {
+        RestoreOutcome::Skipped(error.to_string())
+    } else {
+        RestoreOutcome::Rejected(error.to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreOutcome {
     Restored,
     RestoredWithEvidence(Box<super::restore_evidence::RestoreEvidence>),
     Missing,
+    Skipped(String),
     Rejected(String),
     Unknown(String),
 }

@@ -93,6 +93,23 @@ impl TransferApproval {
         )
     }
 
+    #[cfg(windows)]
+    pub(super) fn for_indexed_cut(
+        plan: &ImportPlan,
+        expected: &[(PathBuf, FileIdentity, FileIdentity)],
+        destination: &FileIdentity,
+    ) -> anyhow::Result<Self> {
+        let mut approval = Self::for_import(plan, &[]);
+        ensure!(
+            approval.media_copy.attests_cut(expected, destination),
+            "Cut source or destination changed since selection"
+        );
+        // Use the very evidence checked above, never a second independent
+        // pathname-only snapshot captured by the managed fast path.
+        approval.managed = None;
+        Ok(approval)
+    }
+
     pub(super) fn for_transfer(plan: &TransferPlan, overwrites: &[PathBuf]) -> Self {
         Self::capture(
             plan.ops.iter().map(|op| {

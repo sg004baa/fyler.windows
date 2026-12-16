@@ -2525,6 +2525,70 @@ async fn begin_name_edit_starts_insert_at_name_start_and_is_undoable() -> anyhow
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
+async fn indexed_row_edit_rejects_stale_and_marks_only_the_reviewed_row() -> anyhow::Result<()> {
+    use fyler_core::editor::IndexedEdit;
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let nvim = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "nvim".into());
+    let (engine, _events) =
+        NvimEngine::start(NvimConfig::new(nvim, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![
+        EditorLine::new("/001 control"),
+        EditorLine::new("/002 同名"),
+    ])?;
+    wait_for_lines(&engine, |lines| lines.len() == 2).await?;
+    engine.send(EditorCommand::EditCheckedRow {
+        line: 0,
+        expected: "/100 wrong identity".into(),
+        edit: IndexedEdit::MarkDeletion,
+    })?;
+    engine.send(EditorCommand::EditCheckedRow {
+        line: 1,
+        expected: "/002 同名".into(),
+        edit: IndexedEdit::Rename,
+    })?;
+    wait_for_mode(&engine, Mode::Insert).await?;
+    wait_for_cursor(&engine, |line, col| line == 1 && col == 5).await?;
+    engine.send(EditorCommand::Text("X".into()))?;
+    wait_for_lines(&engine, |lines| {
+        lines.len() == 2
+            && lines[0].text.as_ref() == "/001 control"
+            && lines[1].text.as_ref() == "/002 X同名"
+    })
+    .await?;
+    engine.send(key_command(Key::Esc))?;
+    wait_for_mode(&engine, Mode::Normal).await?;
+    engine.send(EditorCommand::EditCheckedRow {
+        line: 1,
+        expected: "/002 X同名".into(),
+        edit: IndexedEdit::MarkDeletion,
+    })?;
+    engine.send(EditorCommand::SetCursorLine(0))?;
+    wait_for_cursor(&engine, |line, _| line == 0).await?;
+    assert_eq!(engine.snapshot().lines[1].text.as_ref(), "/002 X同名");
+    engine.send(EditorCommand::SetLines {
+        lines: vec![
+            EditorLine::new("/001 control"),
+            EditorLine::new("/002 同名"),
+        ],
+        cursor_line: None,
+    })?;
+    engine.send(EditorCommand::EditCheckedRow {
+        line: 1,
+        expected: "/002 同名".into(),
+        edit: IndexedEdit::MarkDeletion,
+    })?;
+    wait_for_lines(&engine, |lines| {
+        lines.len() == 1 && lines[0].text.as_ref() == "/001 control"
+    })
+    .await?;
+    assert!(engine.snapshot().dirty);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
 async fn delete_line_removes_only_the_target_line() -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;
     let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")

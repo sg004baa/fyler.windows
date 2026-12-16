@@ -947,7 +947,10 @@ impl FylerApp {
                     EditorEvent::DirSizeRequested { .. } => {}
                     EditorEvent::ChangeDirectory { .. }
                     | EditorEvent::RevealIndexed(_)
-                    | EditorEvent::ActOnIndexed { .. } => {}
+                    | EditorEvent::ActOnIndexed { .. }
+                    | EditorEvent::EditIndexed { .. }
+                    | EditorEvent::PlaceIndexed { .. }
+                    | EditorEvent::StageIndexedCut(_) => {}
                     EditorEvent::ChangeSort { .. } => {}
                     EditorEvent::ToggleHidden | EditorEvent::Filter(_) => {}
                     EditorEvent::ToggleDockFocus => self.navigation_dock.toggle_focus(),

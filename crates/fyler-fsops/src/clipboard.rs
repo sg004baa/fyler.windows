@@ -189,6 +189,11 @@ pub fn write_if_current(
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn sequence() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
 /// clipboardから `CF_HDROP` + `Preferred DropEffect` を読み取る。
 ///
 /// `CF_HDROP`形式がない、またはfile一覧が空なら `Ok(None)`
