@@ -63,6 +63,7 @@ mod undo_journal;
 mod window_layout;
 #[cfg(any(test, all(windows, target_env = "msvc")))]
 mod workspace_palette;
+mod workspace_studio;
 #[cfg(all(windows, target_env = "msvc"))]
 mod workspace_window;
 

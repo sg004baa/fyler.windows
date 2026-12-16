@@ -950,6 +950,7 @@ impl FylerApp {
                     EditorEvent::NavigateInto { .. } => {}
                     EditorEvent::OpenTerminal { .. } => {}
                     EditorEvent::NavigateParent => {}
+                    EditorEvent::NavigateTrail { .. } => {}
                     EditorEvent::HistoryBack => {}
                     EditorEvent::HistoryForward => {}
                     EditorEvent::RefreshRequested => {}

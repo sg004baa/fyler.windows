@@ -330,6 +330,18 @@ impl View {
         true
     }
 
+    fn nominal_dock_width(&self) -> f32 {
+        352. + 32. * f32::from(self.width)
+    }
+
+    pub(super) fn dock_width_at(&self, window_width: f32) -> f32 {
+        if self.side && !self.popup {
+            self.nominal_dock_width().min(window_width * 0.6)
+        } else {
+            0.
+        }
+    }
+
     fn render(&self, cx: &mut Context<WorkspaceWindow>) -> AnyElement {
         let mut title = if self.focused {
             "Preview · Esc back"
@@ -438,7 +450,7 @@ impl View {
                 .into_any_element()
         } else {
             panel
-                .w(px(352. + 32. * f32::from(self.width)))
+                .w(px(self.nominal_dock_width()))
                 .max_w(relative(0.6))
                 .h_full()
                 .flex_none()

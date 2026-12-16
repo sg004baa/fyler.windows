@@ -646,7 +646,18 @@ impl Render for WorkspaceWindow {
         self.record_geometry(window);
         let global = self.render_global(cx);
         let preview = self.draw_preview(window, cx);
-        let workspace = self.workspace.render(window, cx);
+        let (preview, popup) = if self.preview.popup {
+            (None, preview)
+        } else {
+            (preview, None)
+        };
+        let width = window.viewport_size().width.as_f32();
+        let workspace =
+            self.workspace
+                .render(window, width - self.preview.dock_width_at(width), cx);
+        let terminal =
+            self.workspace
+                .render_terminal(window, !self.has_modal() && !self.preview.focused, cx);
         let dialog = self.dialogs.render(
             self.workspace.input_focus(),
             &self.workspace.ime,
@@ -724,8 +735,17 @@ impl Render for WorkspaceWindow {
             }))
             .relative()
             .flex()
-            .child(div().flex_1().min_w_0().h_full().child(workspace))
-            .children(preview)
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().flex_1().min_w_0().h_full().child(workspace))
+                    .children(preview),
+            )
+            .children(terminal)
+            .children(popup)
             .children(dialog)
             .children(global)
     }

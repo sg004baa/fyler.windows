@@ -585,6 +585,11 @@ pub enum EditorEvent {
     ChangeDirectory {
         query: Option<String>,
     },
+    /// A Trail selection collected under the displayed pane root.
+    NavigateTrail {
+        from: std::path::PathBuf,
+        target: TrailTarget,
+    },
     RevealIndexed(Box<IndexedLocation>),
     ActOnIndexed {
         target: Box<IndexedLocation>,
@@ -739,6 +744,19 @@ pub enum EditorEvent {
     /// エンジンプロセスのクラッシュ・異常終了(M1: GUIに通知して操作を止める)。
     EngineCrashed {
         reason: String,
+    },
+}
+
+/// Explicit pane-local folder projection, not a filesystem index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrailTarget {
+    Ancestor(std::path::PathBuf),
+    /// Immediate directory from one clean committed listing, never a
+    /// guessed name, editable line without an ID, or positional index alone.
+    Child {
+        line: usize,
+        entry: crate::EntryId,
+        changedtick: u64,
     },
 }
 

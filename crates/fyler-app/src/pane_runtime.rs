@@ -3642,6 +3642,38 @@ fn run_session(
                                         || import.is_running() || extract.is_running() || drag_out.is_busy(),
                                 ).is_err() {return}
                             }
+                            EditorEvent::NavigateTrail { from, target } => {
+                                if active != pane_id {
+                                    continue;
+                                }
+                                let snapshot = session.engine.snapshot();
+                                let Some(target) = crate::workspace_studio::trail_navigation(
+                                    &session.root, &from, &target, &snapshot,
+                                    session.save_controller.baseline(),
+                                ) else {
+                                    if send_gui_message(
+                                        &gui_event_tx, pane_id, MessageKind::Info,
+                                        "Trail selection is no longer current; choose it again.",
+                                    ).is_err() { return; }
+                                    continue;
+                                };
+                                if request_session_root_change(
+                                    pane_id,
+                                    target,
+                                    None,
+                                    RootChangeIntent::Normal,
+                                    session,
+                                    &shared_ids,
+                                    &event_tx,
+                                    &gui_event_tx,
+                                    &mut loader_owner,
+                                    &mut dialog_owner,
+                                    feedback_open || apply_owner.is_some() || transfer.is_awaiting()
+                                        || transfer.is_running() || import.is_awaiting()
+                                        || extract.is_awaiting() || import.is_running()
+                                        || extract.is_running() || drag_out.is_busy(),
+                                ).is_err() { return; }
+                            }
                             EditorEvent::ChangeDirectory { query } => {
                                 let Some(query) = query else {
                                     let drives = fyler_fsops::drives::list_drives();

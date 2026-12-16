@@ -1,5 +1,7 @@
 #[path = "shell_ui.rs"]
 mod shell_ui;
+#[path = "studio_chrome.rs"]
+mod studio_chrome;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
@@ -10,10 +12,10 @@ use std::{
 
 use fyler_core::{
     EditorCommand, EditorEngine, EditorEvent, EntryId, PaneId, PaneLayout,
-    editor::{EditorSnapshot, Key, KeyInput, Modifiers},
+    editor::{CmdlineState, EditorSnapshot, Key, KeyInput, Modifiers},
     gitstatus::GitBadge,
     grid::GridColors,
-    pane::SplitDirection,
+    pane::{SplitDirection, Tab},
     shell_menu::ShellSelection,
 };
 use fyler_gui::app::{GuiAction, GuiEvent, GuiOptions, TreeRowClickKind};
@@ -24,7 +26,10 @@ use gpui::{
 
 const ROW_HEIGHT: f32 = 20.;
 use crate::grid_font::{Fonts, GridFont};
-use crate::workspace_palette::{ListingMarks, Palette, RowSignal};
+use crate::{
+    workspace_palette::{ListingMarks, Palette, RowSignal},
+    workspace_studio::view::{TrailState, TrailVisibility, terminal_hints},
+};
 
 struct RowDrag {
     pane: PaneId,
@@ -46,8 +51,7 @@ struct Pane {
     engine: Arc<dyn EditorEngine>,
     focus: gpui::FocusHandle,
     root: PathBuf,
-    command: Option<String>,
-    command_column: usize,
+    command: Option<CmdlineState>,
     message: Option<String>,
     can_go_back: bool,
     can_go_forward: bool,
@@ -68,6 +72,8 @@ pub(super) struct Workspace {
     options: GuiOptions,
     fonts: Rc<RefCell<Fonts>>,
     font: GridFont,
+    trail: TrailState,
+    terminal_hints: String,
     bounds: Rc<RefCell<BTreeMap<PaneId, PaintedPane>>>,
     shell_ui: shell_ui::ShellUi,
     icons: RefCell<crate::shell_icons::Cache<Arc<gpui::RenderImage>>>,
@@ -135,6 +141,8 @@ impl Workspace {
             panes: BTreeMap::new(),
             layout: None,
             active: None,
+            trail: TrailState::default(),
+            terminal_hints: terminal_hints(&options.help_entries),
             options,
             bounds: Rc::default(),
             shell_ui: shell_ui::ShellUi::default(),
@@ -163,7 +171,6 @@ impl Workspace {
                         focus: cx.focus_handle(),
                         root,
                         command: None,
-                        command_column: 0,
                         message: None,
                         can_go_back: false,
                         can_go_forward: false,
@@ -232,6 +239,7 @@ impl Workspace {
                     .fonts
                     .borrow_mut()
                     .select(options.font_path.as_deref(), cx.text_system());
+                self.terminal_hints = terminal_hints(&options.help_entries);
                 self.options = *options;
             }
             GuiEvent::ShellIcon { key, rgba } => {
@@ -325,16 +333,7 @@ impl Workspace {
         match event {
             EditorEvent::SnapshotUpdated => pane.engine.acknowledge_snapshot_update(),
             EditorEvent::GridUpdated => pane.engine.acknowledge_grid_update(),
-            EditorEvent::CmdlineShow(state) => {
-                pane.command_column = 1 + state
-                    .content
-                    .get(..state.cursor)
-                    .unwrap_or_default()
-                    .chars()
-                    .map(|c| if c.is_ascii() { 1 } else { 2 })
-                    .sum::<usize>();
-                pane.command = Some(format!("{}{}", state.prompt, state.content))
-            }
+            EditorEvent::CmdlineShow(state) => pane.command = Some(state),
             EditorEvent::CmdlineHide => pane.command = None,
             EditorEvent::Message(message) => pane.message = Some(message.text),
             EditorEvent::EngineCrashed { reason } => {
@@ -459,9 +458,19 @@ impl Workspace {
         self.icons.borrow_mut().requests()
     }
 
+    fn chrome_palette(&self) -> Palette {
+        Palette::for_grid(
+            self.active
+                .and_then(|id| self.panes.get(&id))
+                .and_then(|pane| pane.engine.grid())
+                .map_or(Default::default(), |grid| grid.defaults),
+        )
+    }
+
     pub(super) fn render(
         &mut self,
         window: &mut Window,
+        content_width: f32,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> AnyElement {
         self.icons
@@ -469,16 +478,22 @@ impl Workspace {
             .begin_frame(std::time::Instant::now(), |image| {
                 let _ = window.drop_image(image);
             });
-        let chrome = Palette::for_grid(
-            self.active
-                .and_then(|id| self.panes.get(&id))
-                .and_then(|pane| pane.engine.grid())
-                .map_or(Default::default(), |grid| grid.defaults),
-        );
+        let chrome = self.chrome_palette();
+        let trail_visibility = self.trail.visibility(content_width);
+        let toolbar = self.studio_toolbar(chrome, trail_visibility, cx);
+        let trail = if trail_visibility == TrailVisibility::On {
+            self.studio_trail(chrome, cx)
+        } else {
+            None
+        };
+        let tabs = match &self.layout {
+            Some(PaneLayout::Tabs(tabs)) => Some(self.render_tabs(tabs, chrome, cx)),
+            _ => None,
+        };
         let body = self
             .layout
             .as_ref()
-            .map(|layout| self.render_layout(layout, chrome, window, cx));
+            .map(|layout| self.render_layout(layout, window, cx));
         let menu = self.shell_ui.render(cx);
         let view = cx.entity().downgrade();
         let drag_observer = canvas(
@@ -552,83 +567,109 @@ impl Workspace {
                     }
                 }),
             )
+            .flex()
+            .flex_col()
             .child(drag_observer)
-            .children(body)
+            .children(tabs)
+            .child(toolbar)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .px_2()
+                    .py_2()
+                    .gap_2()
+                    .children(trail)
+                    .child(div().flex_1().min_w_0().h_full().children(body)),
+            )
             .children(menu)
             .into_any_element()
+    }
+
+    fn render_tabs(
+        &self,
+        tabs: &[Tab],
+        chrome: Palette,
+        cx: &mut Context<super::WorkspaceWindow>,
+    ) -> AnyElement {
+        let mut bar = div()
+            .id("workspace-tabs")
+            .flex()
+            .flex_none()
+            .overflow_x_scroll()
+            .border_b_1()
+            .border_color(rgb(chrome.border))
+            .bg(rgb(chrome.canvas));
+        for tab in tabs {
+            let selected = self.active.is_some_and(|id| tab.layout.contains(id));
+            let pane_id = tab.active;
+            let Some(pane) = self.panes.get(&pane_id) else {
+                continue;
+            };
+            let dirty = tab.layout.leaves().iter().any(|id| {
+                self.panes
+                    .get(id)
+                    .is_some_and(|p| p.engine.snapshot().dirty)
+            });
+            let root = pane
+                .root
+                .file_name()
+                .unwrap_or(pane.root.as_os_str())
+                .to_string_lossy();
+            bar = bar.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .border_b_1()
+                    .when(selected, |tab| {
+                        tab.bg(rgb(chrome.tab)).border_color(rgb(chrome.focus))
+                    })
+                    .text_color(rgb(if selected {
+                        chrome.tab_text()
+                    } else {
+                        chrome.chrome_text(false)
+                    }))
+                    .child(format!(
+                        "{}{}{}",
+                        if pane.tab.pinned { "◆ " } else { "" },
+                        if pane.tab.title.is_empty() {
+                            root.as_ref()
+                        } else {
+                            &pane.tab.title
+                        },
+                        if dirty { " •" } else { "" }
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if !this.has_modal() {
+                                this.send(GuiAction::RequestPaneFocus { pane_id });
+                            }
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+        bar.into_any_element()
     }
 
     fn render_layout(
         &self,
         layout: &PaneLayout,
-        chrome: Palette,
         window: &Window,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> AnyElement {
         match layout {
-            PaneLayout::Tabs(tabs) => {
-                let mut bar = div()
-                    .id("workspace-tabs")
-                    .flex()
-                    .overflow_x_scroll()
-                    .bg(rgb(chrome.canvas));
-                for tab in tabs {
-                    let selected = self.active.is_some_and(|id| tab.layout.contains(id));
-                    let pane_id = tab.active;
-                    let Some(pane) = self.panes.get(&pane_id) else {
-                        continue;
-                    };
-                    let dirty = tab.layout.leaves().iter().any(|id| {
-                        self.panes
-                            .get(id)
-                            .is_some_and(|p| p.engine.snapshot().dirty)
-                    });
-                    let root = pane
-                        .root
-                        .file_name()
-                        .unwrap_or(pane.root.as_os_str())
-                        .to_string_lossy();
-                    bar = bar.child(
-                        div()
-                            .px_3()
-                            .py_1()
-                            .cursor_pointer()
-                            .bg(rgb(if selected { chrome.tab } else { chrome.header }))
-                            .text_color(rgb(chrome.chrome_text(selected)))
-                            .child(format!(
-                                "{}{}{}",
-                                if pane.tab.pinned { "◆ " } else { "" },
-                                if pane.tab.title.is_empty() {
-                                    root.as_ref()
-                                } else {
-                                    &pane.tab.title
-                                },
-                                if dirty { " •" } else { "" }
-                            ))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    if !this.has_modal() {
-                                        this.send(GuiAction::RequestPaneFocus { pane_id });
-                                    }
-                                    cx.stop_propagation();
-                                }),
-                            ),
-                    );
-                }
-                let current = self
-                    .active
-                    .and_then(|active| tabs.iter().find(|t| t.layout.contains(active)));
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .child(bar)
-                    .child(div().flex_1().min_h_0().children(
-                        current.map(|tab| self.render_layout(&tab.layout, chrome, window, cx)),
-                    ))
-                    .into_any_element()
-            }
+            PaneLayout::Tabs(tabs) => self
+                .active
+                .and_then(|active| tabs.iter().find(|tab| tab.layout.contains(active)))
+                .map(|tab| self.render_layout(&tab.layout, window, cx))
+                .unwrap_or_else(|| div().into_any_element()),
             PaneLayout::Leaf(id) => self.render_pane(*id, window, cx),
             PaneLayout::Split {
                 direction,
@@ -654,8 +695,8 @@ impl Workspace {
                     .flex()
                     .when(vertical, |parent| parent.flex_col())
                     .children([
-                        child(self.render_layout(first, chrome, window, cx), *ratio),
-                        child(self.render_layout(second, chrome, window, cx), 1. - ratio),
+                        child(self.render_layout(first, window, cx), *ratio),
+                        child(self.render_layout(second, window, cx), 1. - ratio),
                     ])
                     .into_any_element()
             }
@@ -692,16 +733,17 @@ impl Workspace {
                 &pane.infos
             },
         );
-        let left = pane.command.clone().unwrap_or_else(|| {
-            let mut text = status.cluster(&self.options.statusline_left);
-            if snapshot.dirty {
-                text.insert_str(0, "Modified · ");
-            }
-            if let Some(message) = &pane.message {
-                text = format!("{message} · {text}");
-            }
-            text
-        });
+        let mut left = status.cluster(&self.options.statusline_left);
+        if snapshot.dirty {
+            left.insert_str(0, "Modified · ");
+        }
+        // The active editor's messages live in the common terminal strip,
+        // except while its command is visible. Other panes keep their own.
+        if (!active || pane.command.is_some())
+            && let Some(message) = &pane.message
+        {
+            left = format!("{message} · {left}");
+        }
         let right = status.cluster(&self.options.statusline_right);
         let bounds_map = Rc::clone(&self.bounds);
         let last_size = Rc::clone(&pane.grid_size);
@@ -761,20 +803,14 @@ impl Workspace {
         .size_full();
         let focus = pane.focus.clone();
         let command = pane.command.is_some();
-        let (row, col) = if command {
-            (0, pane.command_column)
-        } else {
-            grid.as_ref().map(|g| g.cursor).unwrap_or_default()
-        };
-        let mut caret = active.then(|| {
+        let caret = (active && !command).then(|| {
             let handle = focus.clone();
             let input = cx.entity();
+            let (row, col) = grid.as_ref().map(|g| g.cursor).unwrap_or_default();
             div()
                 .absolute()
-                .left(px(
-                    col as f32 * cell_width + if command { 8. } else { gutter }
-                ))
-                .top(px(row as f32 * ROW_HEIGHT + if command { 4. } else { 0. }))
+                .left(px(col as f32 * cell_width + gutter))
+                .top(px(row as f32 * ROW_HEIGHT))
                 .when(self.ime.owns(id), |layer| {
                     layer
                         .bg(rgb(0xb8dfff))
@@ -1180,7 +1216,7 @@ impl Workspace {
                         }
                         rendered
                     }))
-                    .when(!command, |d| d.children(caret.take())),
+                    .children(caret),
             )
             .child(
                 div()
@@ -1194,8 +1230,7 @@ impl Workspace {
                     .flex()
                     .justify_between()
                     .child(div().min_w_0().truncate().child(left))
-                    .when(!command, |d| d.child(div().pl_2().flex_none().child(right)))
-                    .children(caret),
+                    .child(div().pl_2().flex_none().child(right)),
             )
             .into_any_element()
     }

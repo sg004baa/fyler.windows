@@ -131,6 +131,22 @@ impl Palette {
         }
     }
 
+    pub(crate) fn tab_text(self) -> u32 {
+        if contrast(self.text, self.tab) >= 4.5 {
+            self.text
+        } else {
+            contrasting_gray(self.tab)
+        }
+    }
+
+    pub(crate) fn terminal_mode(self, focused: bool) -> (u32, u32) {
+        if focused {
+            (contrasting_gray(self.focus), self.focus)
+        } else {
+            (self.tab_text(), self.tab)
+        }
+    }
+
     pub(crate) fn row(self, signal: RowSignal) -> u32 {
         match signal {
             RowSignal::Plain => self.workspace,
@@ -327,6 +343,10 @@ mod tests {
         assert_eq!((p.focus, p.mark), (0x86bdc4, 0xe8b17b));
         assert_eq!(p.chrome_text(false), 0xaaaeb1);
         assert_eq!(p.tab, 0x292c2f);
+        for focused in [true, false] {
+            let (fg, bg) = p.terminal_mode(focused);
+            assert!(contrast(fg, bg) >= 4.5);
+        }
         let cursor = RowSignal::new(true, false);
         let mark = RowSignal::new(false, true);
         let both = RowSignal::new(true, true);
@@ -587,6 +607,10 @@ mod tests {
             (0xedc645, 0x101020)
         );
         assert!(contrast(p.chrome_text(true), p.header) >= 4.5);
+        for focused in [true, false] {
+            let (fg, bg) = p.terminal_mode(focused);
+            assert!(contrast(fg, bg) >= 4.5);
+        }
         assert!(contrast(p.focus, p.header) >= 3.0);
         assert!(contrast(p.mark, p.workspace) >= 3.0);
     }

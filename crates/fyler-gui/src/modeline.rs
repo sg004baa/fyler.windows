@@ -77,6 +77,21 @@ pub struct StatusContext {
 }
 
 impl StatusContext {
+    /// Same real editor mode label for the pane status and GPUI terminal strip.
+    pub fn mode_label(mode: &Mode) -> &str {
+        match mode {
+            Mode::Normal => "NORMAL",
+            Mode::Insert => "INSERT",
+            Mode::Replace => "REPLACE",
+            Mode::Visual => "VISUAL",
+            Mode::VisualLine => "VISUAL LINE",
+            Mode::VisualBlock => "VISUAL BLOCK",
+            Mode::OperatorPending => "OPERATOR",
+            Mode::Cmdline => "CMDLINE",
+            Mode::Other(mode) => mode,
+        }
+    }
+
     /// Render a configured cluster without reading the filesystem on the UI thread.
     pub fn cluster(&self, items: &[StatusItem]) -> String {
         items
@@ -101,18 +116,7 @@ impl StatusContext {
         branch: Option<&str>,
         file_infos: &HashMap<EntryId, FileInfo>,
     ) -> Self {
-        let mode = match &snapshot.mode {
-            Mode::Normal => "NORMAL",
-            Mode::Insert => "INSERT",
-            Mode::Replace => "REPLACE",
-            Mode::Visual => "VISUAL",
-            Mode::VisualLine => "VISUAL LINE",
-            Mode::VisualBlock => "VISUAL BLOCK",
-            Mode::OperatorPending => "OPERATOR",
-            Mode::Cmdline => "CMDLINE",
-            Mode::Other(mode) => mode,
-        }
-        .to_owned();
+        let mode = Self::mode_label(&snapshot.mode).to_owned();
         let (line, column) = snapshot
             .lines
             .get(snapshot.cursor.line)
