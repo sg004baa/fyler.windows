@@ -253,6 +253,13 @@ pub enum GuiEvent {
         operation: String,
         modified: Vec<String>,
     },
+    /// One projection update: brand-new tabs open in the issuing window.
+    LayoutChangedAlongside {
+        layout: PaneLayout,
+        active: PaneId,
+        source: PaneId,
+        added: Vec<PaneId>,
+    },
     MoveGroup(Vec<PaneId>, Option<StartupWindow>),
     ActivateWindow(PaneId),
     TabDetails {
@@ -887,7 +894,8 @@ impl FylerApp {
                         self.dialog = None;
                     }
                 }
-                GuiEvent::LayoutChanged { layout, active } => {
+                GuiEvent::LayoutChanged { layout, active }
+                | GuiEvent::LayoutChangedAlongside { layout, active, .. } => {
                     self.layout = Some(layout);
                     self.active = Some(active);
                 }

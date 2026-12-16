@@ -26,6 +26,8 @@ OutputDir=..\dist
 OutputBaseFilename=fyler-v{#AppVersion}-windows-x64-setup
 WizardStyle=modern
 ChangesAssociations=yes
+; Keep existing registration when upgrading, but never reselect the opt-in task.
+UsePreviousTasks=no
 
 [Tasks]
 Name: "contextmenu"; Description: "Add 'Open in fyler' to context menu"; GroupDescription: "Add:"; Flags: unchecked
@@ -58,17 +60,13 @@ function RestoreExplorerRegistration: Boolean;
 var
   ResultCode: Integer;
 begin
-  Result := True;
-  if FileExists(ExpandConstant('{localappdata}\fyler\explorer-integration\explorer-registration.json')) then
+  Result := Exec(ExpandConstant('{app}\fyler.exe'), '--restore-explorer-for-uninstall',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+  if not Result then
   begin
-    Result := Exec(ExpandConstant('{app}\fyler.exe'), '--restore-explorer',
-      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
-    if not Result then
-    begin
-      Log('fyler: Explorer restoration needs attention; keeping the executable and recovery record');
-      if not UninstallSilent then
-        MsgBox('Explorer integration could not be restored. fyler and its recovery record have been kept. See Local AppData\fyler\explorer-integration.', mbError, MB_OK);
-    end;
+    Log('fyler: Explorer restoration needs attention; keeping the executable and recovery record');
+    if not UninstallSilent then
+      MsgBox('Explorer integration could not be checked or restored. fyler and its recovery record have been kept. See Local AppData\fyler\explorer-integration.', mbError, MB_OK);
   end;
 end;
 

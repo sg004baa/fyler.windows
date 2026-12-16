@@ -1,10 +1,13 @@
 //! Typed Win32 access for per-user Explorer registration.
 
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+};
+use windows::Win32::Storage::FileSystem::{CommitTransaction, CreateTransaction};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
-    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegFlushKey, RegOpenKeyExW,
-    RegQueryValueExW, RegSetValueExW,
+    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyTransactedW, RegDeleteValueW, RegOpenKeyExW,
+    RegOpenKeyTransactedW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
 use windows::core::PCWSTR;
@@ -68,33 +71,83 @@ fn query(key: &Key, name: &[u16]) -> anyhow::Result<Option<(u32, Vec<u8>)>> {
     Ok(Some((kind.0, bytes)))
 }
 
-pub fn set(key: &str, name: &str, value: Option<(u32, &[u8])>) -> anyhow::Result<()> {
+struct Transaction(HANDLE);
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        // Closing the final handle rolls back a transaction that did not commit.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Compare and replace a raw value in HKCU without a check-then-write window.
+/// Do not retry non-transactionally if this user hive or policy rejects TxR.
+pub fn compare_replace(
+    key: &str,
+    name: &str,
+    expected: Option<(u32, &[u8])>,
+    value: Option<(u32, &[u8])>,
+) -> anyhow::Result<bool> {
     let subkey = wide(key);
     let name = wide(name);
-    let mut handle = HKEY::default();
     let subkey = PCWSTR(subkey.as_ptr());
-    let status = if value.is_some() {
-        unsafe {
-            RegCreateKeyExW(
+    let mut handle = HKEY::default();
+    let access = KEY_QUERY_VALUE | KEY_SET_VALUE;
+    let transaction = Transaction(unsafe {
+        CreateTransaction(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            PCWSTR::null(),
+        )
+    }?);
+    let mut status = unsafe {
+        RegOpenKeyTransactedW(
+            HKEY_CURRENT_USER,
+            subkey,
+            None,
+            access,
+            &mut handle,
+            transaction.0,
+            None,
+        )
+    };
+    if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+        if expected.is_some() {
+            return Ok(false);
+        }
+        if value.is_none() {
+            return Ok(true);
+        }
+        status = unsafe {
+            RegCreateKeyTransactedW(
                 HKEY_CURRENT_USER,
                 subkey,
                 None,
                 PCWSTR::null(),
                 REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE,
+                access,
                 None,
                 &mut handle,
                 None,
+                transaction.0,
+                None,
             )
-        }
-    } else {
-        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey, None, KEY_SET_VALUE, &mut handle) }
-    };
-    if value.is_none() && matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
-        return Ok(());
+        };
     }
     status.ok()?;
     let key = Key(handle);
+    let observed = query(&key, &name)?;
+    if observed
+        .as_ref()
+        .map(|(kind, bytes)| (*kind, bytes.as_slice()))
+        != expected
+    {
+        return Ok(false);
+    }
     let name = PCWSTR(name.as_ptr());
     let status = match value {
         Some((kind, bytes)) => unsafe {
@@ -105,9 +158,9 @@ pub fn set(key: &str, name: &str, value: Option<(u32, &[u8])>) -> anyhow::Result
     if status != ERROR_SUCCESS && !(value.is_none() && status == ERROR_FILE_NOT_FOUND) {
         status.ok()?;
     }
-    // Keep the recovery record until all registry writes have reached disk.
-    unsafe { RegFlushKey(key.0) }.ok()?;
-    Ok(())
+    drop(key);
+    unsafe { CommitTransaction(transaction.0) }?;
+    Ok(true)
 }
 
 pub fn notify_shell() {
@@ -119,6 +172,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "writes only a disposable unique test key; run on the isolated Windows acceptance VM"]
     fn temporary_current_user_key_round_trips_raw_values() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let suffix = SystemTime::now()
@@ -139,9 +193,13 @@ mod tests {
         }
         let _cleanup = Cleanup(wide(&path));
         assert_eq!(read(&path, "").unwrap(), None);
-        set(&path, "", Some((3, &[0, 10, 0, 255]))).unwrap();
+        let value = (3, &[0, 10, 0, 255][..]);
+        assert!(compare_replace(&path, "", None, Some(value)).unwrap());
         assert_eq!(read(&path, "").unwrap(), Some((3, vec![0, 10, 0, 255])));
-        set(&path, "", None).unwrap();
+        assert!(!compare_replace(&path, "", None, Some((1, &[1, 2]))).unwrap());
+        assert!(!compare_replace(&path, "", Some((3, &[0])), None).unwrap());
+        assert_eq!(read(&path, "").unwrap(), Some((3, vec![0, 10, 0, 255])));
+        assert!(compare_replace(&path, "", Some(value), None).unwrap());
         assert_eq!(read(&path, "").unwrap(), None);
     }
 }

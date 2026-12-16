@@ -202,7 +202,8 @@ impl Workspace {
                 }
                 self.shell_ui.close();
             }
-            GuiEvent::LayoutChanged { layout, active } => {
+            GuiEvent::LayoutChanged { layout, active }
+            | GuiEvent::LayoutChangedAlongside { layout, active, .. } => {
                 if self.active != Some(active) {
                     self.ime.interrupt();
                 }

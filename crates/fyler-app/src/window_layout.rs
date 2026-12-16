@@ -55,6 +55,33 @@ impl Placement {
         }
         true
     }
+    pub fn inherit_new_tabs(
+        &mut self,
+        previous: &PaneLayout,
+        next: &PaneLayout,
+        source: PaneId,
+        tabs: &[PaneId],
+    ) {
+        if !previous.contains(source)
+            || !previous
+                .visible(source)
+                .leaves()
+                .iter()
+                .any(|p| self.detached.contains(p))
+        {
+            return;
+        }
+        let old = previous.leaves();
+        for &tab in tabs {
+            if next.contains(tab) {
+                let fresh = next.visible(tab).leaves();
+                if fresh.iter().all(|pane| !old.contains(pane)) {
+                    self.detached.extend(fresh);
+                }
+            }
+        }
+    }
+
     pub fn project(&mut self, layout: &PaneLayout, active: PaneId) -> Option<(View, Option<View>)> {
         let tabs = match layout {
             PaneLayout::Tabs(tabs) => tabs.clone(),
@@ -247,4 +274,26 @@ mod tests {
         assert_eq!(main.active, b);
         assert!(!p.move_tab(&main.layout, b));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn new_tabs_inherit_the_existing_window_without_moving_old_tabs() {
+    let [a, b, c, fresh, nonexistent] = [1, 2, 3, 4, 5].map(PaneId::new);
+    let before = PaneLayout::leaf(a)
+        .with_tab(a, b)
+        .unwrap()
+        .with_tab(b, c)
+        .unwrap();
+    let after = before.with_tab(b, fresh).unwrap();
+    let mut placement = Placement::default();
+    assert!(placement.move_tab(&before, b));
+    placement.inherit_new_tabs(&before, &after, a, &[fresh]);
+    placement.inherit_new_tabs(&before, &after, nonexistent, &[fresh]);
+    assert_eq!(placement.detached, BTreeSet::from([b]));
+    placement.inherit_new_tabs(&before, &after, b, &[a, c, fresh, nonexistent]);
+    let (primary, detached) = placement.project(&after, fresh).unwrap();
+    assert_eq!(placement.detached, BTreeSet::from([b, fresh]));
+    assert_eq!(primary.layout.leaves(), [a, c]);
+    assert_eq!(detached.unwrap().active, fresh);
 }

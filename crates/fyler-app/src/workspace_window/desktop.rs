@@ -270,11 +270,28 @@ impl Desktop {
             self.project(main, window, cx);
             return;
         }
-        if let GuiEvent::LayoutChanged { layout, active } = event {
-            self.all = Some((layout, active));
-            self.project(main, window, cx);
-            return;
-        }
+        let event = match event {
+            GuiEvent::LayoutChanged { layout, active } => {
+                self.all = Some((layout, active));
+                self.project(main, window, cx);
+                return;
+            }
+            GuiEvent::LayoutChangedAlongside {
+                layout,
+                active,
+                source,
+                added,
+            } => {
+                if let Some((previous, _)) = &self.all {
+                    self.placement
+                        .inherit_new_tabs(previous, &layout, source, &added);
+                }
+                self.all = Some((layout, active));
+                self.project(main, window, cx);
+                return;
+            }
+            other => other,
+        };
         if let GuiEvent::Editor {
             pane_id,
             event: EditorEvent::MoveTabWindow,

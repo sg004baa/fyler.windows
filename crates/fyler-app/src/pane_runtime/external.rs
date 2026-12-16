@@ -119,6 +119,8 @@ pub(super) fn open(
     let mut requested = None;
     let mut after = *active;
     let mut detached = Vec::new();
+    let mut alongside = Vec::new();
+    let source = *active;
     for location in request.locations {
         let existing = find(panes, layout, *active, &location);
         let id = if let Some(id) = existing {
@@ -181,6 +183,8 @@ pub(super) fn open(
             after = id;
             if target == ExternalOpen::Window {
                 detached.push(id);
+            } else {
+                alongside.push(id);
             }
             id
         };
@@ -195,9 +199,11 @@ pub(super) fn open(
             .unwrap_or(target);
         layout.remember(target);
         workspaces::pinned_first(layout, panes);
-        gui.send(GuiEvent::LayoutChanged {
+        gui.send(GuiEvent::LayoutChangedAlongside {
             layout: layout.clone(),
             active: target,
+            source,
+            added: alongside,
         })?;
         if !detached.is_empty() {
             gui.send(GuiEvent::MoveGroup(detached, None))?;

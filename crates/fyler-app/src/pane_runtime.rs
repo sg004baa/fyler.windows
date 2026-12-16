@@ -6950,9 +6950,18 @@ fn finish_indexed_placement(
     workspaces::pinned_first(layout, panes);
     *last_active = layout.visible(id).sibling_leaf(id).unwrap_or(id);
     *active = id;
-    gui.send(GuiEvent::LayoutChanged {
-        layout: layout.clone(),
-        active: id,
+    gui.send(if placement == IndexedPlacement::Tab {
+        GuiEvent::LayoutChangedAlongside {
+            layout: layout.clone(),
+            active: id,
+            source,
+            added: vec![id],
+        }
+    } else {
+        GuiEvent::LayoutChanged {
+            layout: layout.clone(),
+            active: id,
+        }
     })?;
     if placement == IndexedPlacement::Window {
         gui.send(GuiEvent::MoveGroup(vec![id], None))?;
@@ -7108,9 +7117,18 @@ fn handle_pane_action(
                 *active
             };
             *active = new_id;
-            gui_event_tx.send(GuiEvent::LayoutChanged {
-                layout: layout.clone(),
-                active: *active,
+            gui_event_tx.send(if action == PaneAction::TabNew {
+                GuiEvent::LayoutChangedAlongside {
+                    layout: layout.clone(),
+                    active: *active,
+                    source,
+                    added: vec![new_id],
+                }
+            } else {
+                GuiEvent::LayoutChanged {
+                    layout: layout.clone(),
+                    active: *active,
+                }
             })?;
         }
         PaneAction::Close | PaneAction::TabClose => {

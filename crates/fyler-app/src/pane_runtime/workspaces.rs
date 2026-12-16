@@ -904,6 +904,16 @@ pub(super) fn run(
         git.remove(id);
         send(GuiEvent::RemovePane(id))?;
     }
+    let staged_tabs = if move_group.is_empty() {
+        let remaining = ready.iter().map(|p| p.id).collect::<BTreeSet<_>>();
+        tabs(&next, focus)
+            .into_iter()
+            .filter(|t| t.layout.leaves().iter().all(|p| remaining.contains(p)))
+            .map(|t| t.active)
+            .collect()
+    } else {
+        Vec::new()
+    };
     for mut pane in ready {
         let id = pane.id;
         send(GuiEvent::AddPane {
@@ -933,9 +943,11 @@ pub(super) fn run(
     *layout = next;
     *active = focus;
     *last_active = layout.visible(focus).sibling_leaf(focus).unwrap_or(focus);
-    send(GuiEvent::LayoutChanged {
+    send(GuiEvent::LayoutChangedAlongside {
         layout: layout.clone(),
         active: focus,
+        source,
+        added: staged_tabs,
     })?;
     if !move_group.is_empty() {
         send(GuiEvent::MoveGroup(move_group, placement))?;

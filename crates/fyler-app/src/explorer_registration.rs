@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const REGISTER: &str = "--register-explorer";
 pub(crate) const RESTORE: &str = "--restore-explorer";
 pub(crate) const STATUS: &str = "--explorer-status";
+const UNINSTALL: &str = "--restore-explorer-for-uninstall";
 
 const SCOPES: [(&str, &str); 3] = [
     (
@@ -101,7 +102,14 @@ struct Record {
 
 trait Registry {
     fn read(&self, slot: &Slot) -> anyhow::Result<Option<Value>>;
-    fn set(&mut self, slot: &Slot, value: Option<&Value>) -> anyhow::Result<()>;
+    /// A mismatch performs no write. Implementations must keep the compare and
+    /// write inside a single boundary; a separate second read cannot close the race.
+    fn replace(
+        &mut self,
+        slot: &Slot,
+        expected: Option<&Value>,
+        value: Option<&Value>,
+    ) -> anyhow::Result<bool>;
 }
 
 #[cfg(windows)]
@@ -114,11 +122,17 @@ impl Registry for ExplorerRegistry {
             .map(|(kind, bytes)| Value { kind, bytes }))
     }
 
-    fn set(&mut self, slot: &Slot, value: Option<&Value>) -> anyhow::Result<()> {
-        fyler_fsops::explorer_registry::set(
+    fn replace(
+        &mut self,
+        slot: &Slot,
+        expected: Option<&Value>,
+        value: Option<&Value>,
+    ) -> anyhow::Result<bool> {
+        fyler_fsops::explorer_registry::compare_replace(
             &slot.key,
             slot.name,
-            value.map(|value| (value.kind, value.bytes.as_slice())),
+            expected.map(|v| (v.kind, v.bytes.as_slice())),
+            value.map(|v| (v.kind, v.bytes.as_slice())),
         )
     }
 }
@@ -216,7 +230,12 @@ impl Store {
                 slot.name
             );
             if current.as_ref() != target {
-                registry.set(&slot, target)?;
+                ensure!(
+                    registry.replace(&slot, current.as_ref(), target)?,
+                    "Explorer registry value changed during registration: {} ({})",
+                    slot.key,
+                    slot.name
+                );
             }
         }
         Ok(())
@@ -233,9 +252,10 @@ impl Store {
             if current == record.before[index] {
                 continue;
             }
-            if current.as_ref() == Some(&record.applied[index]) {
-                registry.set(&slot, record.before[index].as_ref())?;
-            } else {
+            let ours = Some(&record.applied[index]);
+            if current.as_ref() != ours
+                || !registry.replace(&slot, ours, record.before[index].as_ref())?
+            {
                 conflicts.push(format!("{} ({})", slot.key, slot.name));
             }
         }
@@ -246,6 +266,43 @@ impl Store {
         );
         fs::remove_file(&self.path)?;
         Ok(())
+    }
+
+    fn restore_from_uninstaller(
+        &self,
+        registry: &mut impl Registry,
+        current: &Path,
+        same_file: impl FnOnce(&Path, &Path) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
+        let Some(record) = self.load()? else {
+            return Ok(true);
+        };
+        if record.applied != registration(current)? {
+            let icon = &record.applied[1]; // first verb's executable
+            ensure!(
+                icon.kind == 1 && icon.bytes.len() % 2 == 0,
+                "Invalid Explorer owner"
+            );
+            let mut units = icon
+                .bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect::<Vec<_>>();
+            ensure!(
+                units.pop() == Some(0) && !units.contains(&0),
+                "Invalid Explorer owner"
+            );
+            let stored = PathBuf::from(String::from_utf16(&units)?);
+            ensure!(
+                registration(&stored)? == record.applied,
+                "Invalid Explorer owner"
+            );
+            if !same_file(&stored, current)? {
+                return Ok(false);
+            }
+        }
+        self.restore(registry)?;
+        Ok(true)
     }
 
     fn status(&self, registry: &impl Registry) -> anyhow::Result<&'static str> {
@@ -276,6 +333,7 @@ pub(crate) enum Action {
     Inspect,
     Register,
     Restore,
+    Uninstall,
 }
 
 pub(crate) fn command(argument: &str) -> Option<i32> {
@@ -283,6 +341,7 @@ pub(crate) fn command(argument: &str) -> Option<i32> {
         STATUS => Action::Inspect,
         REGISTER => Action::Register,
         RESTORE => Action::Restore,
+        UNINSTALL => Action::Uninstall,
         _ => return None,
     };
     Some(match run(action) {
@@ -324,6 +383,28 @@ pub(crate) fn run(action: Action) -> anyhow::Result<&'static str> {
         }
         Action::Register => store.enable(&mut registry, registration(&std::env::current_exe()?)?),
         Action::Restore => store.restore(&mut registry),
+        Action::Uninstall => {
+            let current = std::env::current_exe()?;
+            match store.restore_from_uninstaller(&mut registry, &current, |stored, running| {
+                // Different text could be the same Windows executable on a
+                // case-insensitive path, an alias or a hardlink. Do not guess
+                // that this installation is unrelated when identity is unknown.
+                let installed = fyler_fsops::identity::capture_identity(running)?;
+                let registered = fyler_fsops::identity::capture_identity(stored)
+                    .context("Could not verify which executable owns Explorer registration; use explicit recovery first")?;
+                if installed != registered {
+                    return Ok(false);
+                }
+                let a = fs::canonicalize(stored)?;
+                let b = fs::canonicalize(running)?;
+                ensure!(a == b, "Explorer owner has a different executable path; use explicit recovery first");
+                Ok(true)
+            }) {
+                Ok(false) => return Ok("Active for another executable"),
+                Ok(true) => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
     };
     fyler_fsops::explorer_registry::notify_shell();
     let result = result.and_then(|_| store.status(&registry));
@@ -400,6 +481,7 @@ mod tests {
     struct TestRegistry {
         data: BTreeMap<(String, &'static str), Value>,
         fail_at: Option<usize>,
+        race_at: Option<(usize, Value)>,
         writes: usize,
     }
 
@@ -407,16 +489,32 @@ mod tests {
         fn read(&self, slot: &Slot) -> anyhow::Result<Option<Value>> {
             Ok(self.data.get(&(slot.key.clone(), slot.name)).cloned())
         }
-        fn set(&mut self, slot: &Slot, value: Option<&Value>) -> anyhow::Result<()> {
+        fn replace(
+            &mut self,
+            slot: &Slot,
+            expected: Option<&Value>,
+            value: Option<&Value>,
+        ) -> anyhow::Result<bool> {
             ensure!(self.fail_at != Some(self.writes), "injected write failure");
-            self.writes += 1;
             let key = (slot.key.clone(), slot.name);
+            if self
+                .race_at
+                .as_ref()
+                .is_some_and(|(index, _)| *index == self.writes)
+            {
+                let (_, outside) = self.race_at.take().unwrap();
+                self.data.insert(key.clone(), outside);
+            }
+            if self.data.get(&key) != expected {
+                return Ok(false);
+            }
+            self.writes += 1;
             if let Some(value) = value {
                 self.data.insert(key, value.clone());
             } else {
                 self.data.remove(&key);
             }
-            Ok(())
+            Ok(true)
         }
     }
 
@@ -463,7 +561,11 @@ mod tests {
             bytes: vec![0, 7, 0],
         };
         let mut registry = TestRegistry::default();
-        registry.set(&original_slot, Some(&original)).unwrap();
+        assert!(
+            registry
+                .replace(&original_slot, None, Some(&original))
+                .unwrap()
+        );
         registry.fail_at = Some(4);
 
         assert!(store.enable(&mut registry, applied.clone()).is_err());
@@ -482,6 +584,73 @@ mod tests {
     }
 
     #[test]
+    fn silent_uninstall_leaves_other_executable_and_uncertain_owner_untouched() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let mut registry = TestRegistry::default();
+        let portable = Path::new("portable/fyler.exe");
+        let installed = Path::new("installed/fyler.exe");
+        store
+            .enable(&mut registry, registration(portable).unwrap())
+            .unwrap();
+        let count = registry.writes;
+        assert!(
+            !store
+                .restore_from_uninstaller(&mut registry, installed, |a, b| {
+                    assert_eq!(a, portable);
+                    assert_eq!(b, installed);
+                    Ok(false)
+                })
+                .unwrap()
+        );
+        assert_eq!(registry.writes, count);
+        assert!(
+            store
+                .restore_from_uninstaller(&mut registry, installed, |_, _| {
+                    anyhow::bail!("identity unavailable")
+                })
+                .is_err()
+        );
+        assert_eq!(registry.writes, count);
+        assert!(store.load().unwrap().is_some());
+        assert!(
+            store
+                .restore_from_uninstaller(&mut registry, installed, |_, _| Ok(true))
+                .unwrap()
+        );
+        assert!(registry.data.is_empty());
+    }
+
+    #[test]
+    fn concurrent_external_replacement_is_never_overwritten() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let applied = registration(Path::new("fyler.exe")).unwrap();
+        let outside = Value::string("changed after the observation");
+        let mut registry = TestRegistry {
+            race_at: Some((0, outside.clone())),
+            ..Default::default()
+        };
+        let first = slots().next().unwrap();
+
+        assert!(store.enable(&mut registry, applied.clone()).is_err());
+        assert_eq!(registry.writes, 0);
+        assert_eq!(registry.read(&first).unwrap(), Some(outside.clone()));
+        assert!(store.load().unwrap().is_some());
+
+        // A fresh owned registration is now raced while being restored.
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let mut registry = TestRegistry::default();
+        store.enable(&mut registry, applied).unwrap();
+        let last = slots().last().unwrap();
+        registry.race_at = Some((registry.writes, outside.clone()));
+        assert!(store.restore(&mut registry).is_err());
+        assert_eq!(registry.read(&last).unwrap(), Some(outside));
+        assert!(store.load().unwrap().is_some());
+    }
+
+    #[test]
     fn preserves_third_party_changes_and_the_recovery_record() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path()).unwrap();
@@ -491,7 +660,9 @@ mod tests {
             .unwrap();
         let slot = slots().nth(2).unwrap();
         let outside = Value::string("replacement");
-        registry.set(&slot, Some(&outside)).unwrap();
+        registry
+            .data
+            .insert((slot.key.clone(), slot.name), outside.clone());
         assert_eq!(store.status(&registry).unwrap(), "Conflict");
         assert!(store.restore(&mut registry).is_err());
         assert_eq!(registry.read(&slot).unwrap(), Some(outside));
