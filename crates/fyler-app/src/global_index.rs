@@ -589,13 +589,7 @@ impl QueryFeed {
 fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
     let _background = index_io::Background::begin()?;
     let base = fyler_fsops::known_folders::local_app_data().context("No local profile storage")?;
-    index_io::local_cache_available(&base)?;
-    let cache = base.join("fyler-filename-index");
-    match std::fs::create_dir(&cache) {
-        Ok(()) => (),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => (),
-        Err(err) => return Err(err.into()),
-    }
+    let cache = fyler_fsops::index_cache::prepare(&base)?;
     let disabled = cache.join("disabled");
     // Until an isolated Windows run establishes disk budgets, this is only
     // an emergency reserve that protects the volume from being filled.

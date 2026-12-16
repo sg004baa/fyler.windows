@@ -194,6 +194,9 @@ try {
     $acl = Run-Bounded $cargo ($options + @('-p','fyler-fsops','--lib',$aclName,
         '--','--exact','--nocapture','--test-threads=1')) 1200 (Join-Path $report 'ntfs-listing-acl.log')
     Assert-TestPassed $acl 'existing isolated NTFS directory-list ACL fixture'
+    $private = Run-Bounded $cargo ($options + @('-p','fyler-fsops','--lib','index_cache::',
+        '--','--nocapture','--test-threads=1')) 180 (Join-Path $report 'index-cache-dacl.log')
+    Assert-TestPassed $private 'isolated NTFS index cache privacy fixture'
 
     $test = 'picker::sqlite_prototype::tests::generated_release_trial_report'
     $rows = @()

@@ -49,6 +49,10 @@ impl Identity {
         process_identity(unsafe { GetCurrentProcess() })
     }
 
+    pub(crate) fn user_sid(&self) -> &str {
+        &self.user
+    }
+
     pub fn pipe_name(&self) -> String {
         self.scoped_pipe_name("fixture-v1")
     }
@@ -230,7 +234,7 @@ fn token_info(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u
     Ok(buffer)
 }
 
-fn sid_string(sid: PSID) -> io::Result<String> {
+pub(crate) fn sid_string(sid: PSID) -> io::Result<String> {
     let mut text = null_mut();
     check(unsafe { ConvertSidToStringSidW(sid, &mut text) })?;
     let memory = LocalMemory(text.cast());
