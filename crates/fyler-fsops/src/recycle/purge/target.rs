@@ -123,9 +123,35 @@ impl PurgeTarget {
         }
     }
 
+    /// Optional evidence only for exact, ordinary stored files. The shell
+    /// object/parent have already been rebound; no inaccessible guess.
+    pub(super) fn capture_restore_evidence(
+        &self,
+    ) -> anyhow::Result<crate::recycle::restore_evidence::RestoreEvidence> {
+        let (file, attrs) = crate::identity::observe_move_file(&self.physical_path)?
+            .context("Approved Recycle Bin file not present")?;
+        anyhow::ensure!(file == self.identity, "Approved Recycle Bin file changed");
+        crate::recycle::restore_evidence::RestoreEvidence::capture(
+            self.original.clone(),
+            self.restore_parent
+                .clone()
+                .context("Original parent unavailable")?,
+            file,
+            attrs,
+            self.volume.clone(),
+            self.shell_id.clone(),
+        )
+    }
+
     pub(super) fn confirm_restored(&self) -> anyhow::Result<()> {
         self.confirm_removed()?;
-        self.verify_root_path(&self.original)
+        self.verify_root_path(&self.original)?;
+        let parent = self.original.parent().context("Missing original parent")?;
+        anyhow::ensure!(
+            Some(crate::identity::capture_move_parent(parent)?) == self.restore_parent,
+            "The admitted original directory changed during restore"
+        );
+        Ok(())
     }
 
     /// Rebind only the captured Shell parsing ID; never resolve by path/name.

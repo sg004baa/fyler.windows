@@ -69,8 +69,12 @@ pub fn restore_approved(target: &PurgeTarget) -> RestoreOutcome {
     {
         return RestoreOutcome::Rejected(error.to_string());
     }
+    let exact = target.capture_restore_evidence().ok();
     match native::perform_restore(prepared).and_then(|()| target.confirm_restored()) {
-        Ok(()) => RestoreOutcome::Restored,
+        Ok(()) => match exact.filter(|evidence| evidence.validate().is_ok()) {
+            Some(evidence) => RestoreOutcome::RestoredWithEvidence(Box::new(evidence)),
+            None => RestoreOutcome::Restored,
+        },
         Err(error) => RestoreOutcome::Unknown(error.to_string()),
     }
 }
@@ -78,6 +82,7 @@ pub fn restore_approved(target: &PurgeTarget) -> RestoreOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreOutcome {
     Restored,
+    RestoredWithEvidence(Box<super::restore_evidence::RestoreEvidence>),
     Missing,
     Rejected(String),
     Unknown(String),

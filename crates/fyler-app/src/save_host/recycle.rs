@@ -152,10 +152,21 @@ fn protected_path(path: &Path, roots: &[std::path::PathBuf]) -> bool {
 pub(crate) enum Outcome {
     Purged,
     Restored,
+    RestoredWithEvidence(Box<fyler_fsops::recycle::restore_evidence::RestoreEvidence>),
     Missing,
     Rejected(String),
     Unknown(String),
     NotStarted,
+}
+
+impl Outcome {
+    fn description(&self) -> String {
+        if matches!(self, Self::RestoredWithEvidence(_)) {
+            "Restored (identity evidence recorded; automatic Undo unavailable)".into()
+        } else {
+            format!("{self:?}")
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -175,13 +186,17 @@ impl Report {
         {
             lines.push("Result unknown. Review recovery before Undo or further changes. Do not retry automatically.".into());
         }
+        if plan.action == Action::Restore {
+            lines.push("No automatic Undo is available for Recycle Bin restores.".into());
+        }
         lines.extend(
             plan.entries
                 .iter()
                 .zip(&self.outcomes)
                 .map(|(row, status)| {
                     format!(
-                        "{status:?}: {}",
+                        "{}: {}",
+                        status.description(),
                         row.original_parent.join(&row.name).display()
                     )
                 }),
@@ -234,9 +249,16 @@ fn run(
         stopped |= matches!(result, Outcome::Rejected(_) | Outcome::Unknown(_));
         unknown |= matches!(result, Outcome::Unknown(_));
         append(&mut log, &Record::Finished(index, result.clone()))?;
-        outcomes.push(result);
+        // A receipt can contain a long private Shell identifier. The
+        // durable journal owns it; do not copy it into the GUI job frame.
+        outcomes.push(match result {
+            Outcome::RestoredWithEvidence(_) => Outcome::Restored,
+            other => other,
+        });
     }
     if !unknown {
+        // A restore witness is logged but never converted to RemoveCreated:
+        // a path-only recycle inverse cannot prove the same object is recycled.
         // Empty step list is deliberately skipped by latest_committed.
         journal.commit(&UndoTransaction {
             id: id.clone(),
@@ -262,7 +284,7 @@ pub(crate) fn recovery_descriptions(dir: &Path) -> Vec<String> {
         for line in lines {
             let (i, status) = match serde_json::from_str::<Record>(&line?)? {
                 Record::Started(i) => (i, "Result unknown; inspect before retrying".into()),
-                Record::Finished(i, result) => (i, format!("{result:?}")),
+                Record::Finished(i, result) => (i, result.description()),
             };
             *states.get_mut(i).context("Bad Recycle Bin record index")? = status;
         }
@@ -329,6 +351,9 @@ pub(super) fn serve(mut input: impl BufRead, output: &mut impl Write) -> anyhow:
             if plan.action == Action::Restore {
                 match purge::restore_approved(target) {
                     RestoreOutcome::Restored => Outcome::Restored,
+                    RestoreOutcome::RestoredWithEvidence(evidence) => {
+                        Outcome::RestoredWithEvidence(evidence)
+                    }
                     RestoreOutcome::Missing => Outcome::Missing,
                     RestoreOutcome::Rejected(e) => Outcome::Rejected(e),
                     RestoreOutcome::Unknown(e) => Outcome::Unknown(e),
@@ -508,6 +533,52 @@ mod tests {
             &dir.path().join("STATE/undo/old"),
             &[dir.path().join("state")]
         ));
+    }
+
+    #[test]
+    fn exact_restore_evidence_is_synced_but_never_becomes_a_path_based_undo() -> anyhow::Result<()>
+    {
+        let logs = tempfile::tempdir()?;
+        let generated = tempfile::tempdir()?;
+        let parent = generated.path();
+        let path = parent.join("同名.txt");
+        std::fs::write(&path, b"restored fixture; never a live Shell item")?;
+        let parent_id = fyler_fsops::identity::capture_move_parent(parent)?;
+        let (file_id, post) = fyler_fsops::identity::observe_move_file(&path)?.unwrap();
+        let receipt: fyler_fsops::recycle::restore_evidence::RestoreEvidence =
+            serde_json::from_value(serde_json::json!({
+                "original":path,"parent_id":parent_id,"file_id":file_id,"post":post,
+                "volume":parent,"shell_id":[172]
+            }))?;
+        let journal = UndoJournal::at_dir(logs.path().into());
+        let plan = Plan::freeze(Action::Restore, &[row(parent, 172)], &[0])?;
+        let report = run(
+            &journal,
+            &plan,
+            |_, _| Ok(true),
+            |_| Outcome::RestoredWithEvidence(Box::new(receipt.clone())),
+        )?;
+        assert_eq!(report.outcomes, [Outcome::Restored]);
+        assert!(
+            report
+                .lines(&plan)
+                .iter()
+                .any(|line| line.contains("No automatic Undo"))
+        );
+        let folder = logs.path().join(&report.id);
+        let log = std::fs::read_to_string(folder.join(LOG))?;
+        let last: Record = serde_json::from_str(
+            log.lines()
+                .last()
+                .context("No result in restore evidence fixture")?,
+        )?;
+        assert!(
+            matches!(last,Record::Finished(0,Outcome::RestoredWithEvidence(saved)) if *saved==receipt)
+        );
+        assert!(journal.latest_for_root(parent)?.is_none());
+        assert!(journal.scan_on_startup()?.is_empty());
+        assert!(path.is_file());
+        Ok(())
     }
 
     #[test]

@@ -8,6 +8,7 @@ use trash::TrashItem;
 
 #[cfg(windows)]
 pub mod purge;
+pub mod restore_evidence;
 #[cfg(windows)]
 pub mod watch;
 

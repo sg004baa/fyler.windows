@@ -203,6 +203,9 @@ try {
     $notify = Run-Bounded $cargo ($options + @('-p','fyler-fsops','--lib','index_io::',
         '--','--nocapture','--test-threads=1')) 180 (Join-Path $report 'index-notifications.log')
     Assert-TestPassed $notify 'bounded index notification bridge and scopes'
+    $restoreProof = Run-Bounded $cargo ($options + @('-p','fyler-fsops','--lib','restore_evidence',
+        '--','--nocapture','--test-threads=1')) 180 (Join-Path $report 'generated-restore-evidence.log')
+    Assert-TestPassed $restoreProof 'ordinary file restore witness without touching the Recycle Bin'
 
     $test = 'picker::sqlite_prototype::tests::generated_release_trial_report'
     $rows = @()
