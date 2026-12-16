@@ -82,6 +82,18 @@ impl Identity {
         self.check_process(pid)
     }
 
+    /// Only used synchronously within an out-of-process COM callback.
+    /// Never dispatch or touch the Shell item until the process token is back.
+    pub(crate) fn check_com_caller(&self) -> anyhow::Result<()> {
+        use windows::Win32::System::Com::{CoImpersonateClient, CoRevertToSelf};
+        unsafe { CoImpersonateClient()? };
+        let peer = thread_identity();
+        if unsafe { CoRevertToSelf() }.is_err() {
+            std::process::abort();
+        }
+        Ok(self.verify(peer?)?)
+    }
+
     fn check_server(&self, pipe: &NamedPipeClient) -> io::Result<()> {
         let mut pid = 0;
         check(unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) })?;
@@ -191,6 +203,13 @@ pub async fn write(pipe: &mut (impl AsyncWrite + Unpin), message: &[u8]) -> io::
     }
     pipe.write_u32_le(message.len() as u32).await?;
     pipe.write_all(message).await
+}
+
+fn thread_identity() -> io::Result<Identity> {
+    let mut token = null_mut();
+    check(unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) })?;
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    identity(token.as_raw_handle())
 }
 
 fn process_identity(process: HANDLE) -> io::Result<Identity> {

@@ -396,6 +396,42 @@ fn main() {
         return;
     }
     #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--internal-folder-com"))
+    {
+        // No registered server is started from ordinary application startup.
+        let result = fyler_fsops::explorer_com::serve_once(|paths| {
+            let paths = launch_broker::checked_shell_paths(paths)?;
+            std::process::Command::new(std::env::current_exe()?)
+                .arg(launch_broker::SHELL_OPEN)
+                .args(paths)
+                .spawn()?;
+            Ok(())
+        });
+        if let Err(error) = result {
+            eprintln!("fyler Shell class failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--retarget-registrations-from"))
+    {
+        let result = (|| {
+            anyhow::ensure!(
+                std::env::args_os().len() == 3,
+                "Supply exactly one previous executable path"
+            );
+            let previous = std::env::args_os().nth(2).expect("checked argument count");
+            explorer_registration::retarget_from(std::path::Path::new(&previous))
+        })();
+        if let Err(error) = result {
+            eprintln!("fyler could not move integration: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(windows)]
     if let Some(argument) = std::env::args_os().nth(1)
         && let Some(code) = argument.to_str().and_then(explorer_registration::command)
     {

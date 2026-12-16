@@ -140,6 +140,13 @@ pub(super) fn open(
         let id = if let Some(id) = existing {
             id
         } else {
+            if target == ExternalOpen::Window && book.has_live_secondary() {
+                request.warnings.push(format!(
+                    "No additional window for {}. The existing windows and tabs were kept.",
+                    location.root.display()
+                ));
+                continue;
+            }
             if panes.len() >= MAX_PANES {
                 request.warnings.push(format!(
                     "No free tab for {}. Current edits kept.",
@@ -399,7 +406,7 @@ fn forwarding_reuses_clean_location_but_does_not_disturb_live_edits() -> anyhow:
     let count = panes.len();
     forward!([new_dir.clone().into_os_string()]);
     assert_eq!(panes.len(), count);
-    let owner = loader.unwrap();
+    let owner = loader.take().unwrap();
     assert_eq!(owner.root, new_dir);
     assert!(matches!(
         owner.kind,
@@ -410,5 +417,16 @@ fn forwarding_reuses_clean_location_but_does_not_disturb_live_edits() -> anyhow:
     ));
     assert!(lock_current(&runtime, &panes[&active], u64::MAX).is_err());
     assert_eq!(std::fs::read_to_string(&item)?, "original");
+    // An explicit requested window must not be silently substituted with a
+    // primary tab when another HWND already occupies the supported limit.
+    target = ExternalOpen::Window;
+    book.project(BTreeSet::from([active]), false);
+    let old_layout = layout.clone();
+    let old_count = panes.len();
+    let yet_another = root.join("would-be-third-window");
+    std::fs::create_dir(&yet_another)?;
+    forward!([yet_another.into_os_string()]);
+    assert_eq!(panes.len(), old_count);
+    assert_eq!(layout, old_layout);
     Ok(())
 }

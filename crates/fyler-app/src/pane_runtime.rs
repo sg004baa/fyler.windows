@@ -877,26 +877,55 @@ pub(super) fn run() -> anyhow::Result<()> {
     {
         use crate::launch_broker::{self, Instance};
         let mode = paths.first().and_then(|path| path.to_str());
+        if mode == Some(launch_broker::EXPLORER_REVEAL) {
+            return launch_broker::reveal_here(&paths[1..]);
+        }
+        let from_shell = mode == Some(launch_broker::SHELL_OPEN);
+        let paths = if from_shell {
+            launch_broker::checked_shell_paths(&paths[1..])?
+        } else {
+            paths
+        };
+        // Only copy the non-path command classification before moving paths.
+        let mode = if from_shell {
+            None
+        } else {
+            paths.first().and_then(|path| path.to_str())
+        };
         if mode == Some(launch_broker::EXIT_RESIDENT) && paths.len() == 1 {
             return launch_broker::exit_resident();
         }
         let only_resident = mode == Some(launch_broker::START_RESIDENT) && paths.len() == 1;
-        let can_reside = cfg!(target_env = "msvc") && !fyler_fsops::privilege::is_elevated()?;
+        let elevated = fyler_fsops::privilege::is_elevated()?;
+        anyhow::ensure!(
+            !from_shell || !elevated,
+            "Shell handler will not start an elevated desktop"
+        );
+        let can_reside = cfg!(target_env = "msvc") && !elevated;
         if only_resident && !(can_reside && super::config::load().0.keep_running) {
             // Opting into logon startup never implicitly enables residency.
             return Ok(());
         }
-        if fyler_fsops::privilege::is_elevated()? {
+        if elevated {
             return run_session(super::launch::Request::resolve(paths, MAX_PANES)?, None);
         }
-        let broker = match launch_broker::start(&paths, only_resident)? {
+        let broker = match launch_broker::start(&paths, only_resident, from_shell)? {
             Instance::Forwarded => return Ok(()),
             Instance::Owner(broker) => broker,
         };
         let first = if only_resident {
-            broker.next()?.map(|envelope| envelope.request)
+            broker
+                .next(super::config::load().0.win_e_while_running)?
+                .map(|envelope| envelope.request)
         } else {
-            Some(Ok(super::launch::Request::resolve(paths, MAX_PANES)?))
+            match super::launch::Request::resolve(paths.iter().cloned(), MAX_PANES) {
+                Ok(request) => Some(Ok(request)),
+                Err(error) if from_shell => {
+                    launch_broker::reveal_later(&paths).with_context(|| format!("{error:#}"))?;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
         };
         let mut next = first;
         while let Some(launch) = next {
@@ -910,7 +939,9 @@ pub(super) fn run() -> anyhow::Result<()> {
             if let Err(error) = result {
                 super::report_startup_error(&error);
             }
-            next = broker.next()?.map(|envelope| envelope.request);
+            next = broker
+                .next(super::config::load().0.win_e_while_running)?
+                .map(|envelope| envelope.request);
         }
         Ok(())
     }
@@ -1684,6 +1715,7 @@ fn run_session(
                             let _=send_gui_message(&gui_event_tx,source,MessageKind::Warn,"Win+E: finish the current dialog before opening another tab");
                             continue;
                         }
+                        let previous_active = active;
                         active = source;
                         let before = panes.len();
                         if handle_pane_action(PaneAction::TabNew,source,&runtime,&nvim_exe,&bindings,scan_options,config_sort,&shared_ids,&event_tx,&gui_event_tx,&mut panes,&mut layout,&mut active,&mut last_active,&mut next_pane_id,&mut git,&mut catalogs,dialog_owner,&book,false).is_err() {
@@ -1696,6 +1728,8 @@ fn run_session(
                             if gui_event_tx.send(GuiEvent::ActivateWindow(active)).is_err() {
                                 return;
                             }
+                        } else {
+                            active = previous_active;
                         }
                     }
                     #[cfg(windows)]

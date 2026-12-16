@@ -79,7 +79,12 @@ mod native {
                     ACTIVE.with(|slot| {
                         *slot.borrow_mut() = Some(Active {
                             live: owned,
-                            press: Press::default(),
+                            // A physically held key started before this registration;
+                            // do not newly bind a repeat during window/idle handoff.
+                            press: Press {
+                                down: unsafe { GetAsyncKeyState(i32::from(b'E')) } < 0,
+                                claimed: false,
+                            },
                             submit: Box::new(submit),
                         })
                     });

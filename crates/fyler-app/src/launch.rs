@@ -14,6 +14,20 @@ pub(crate) struct Location {
     pub reveal_hidden: bool,
 }
 
+#[cfg(any(test, windows))]
+#[derive(Clone, Copy)]
+pub(crate) enum Handoff {
+    Unsent,
+    Started,
+}
+
+#[cfg(any(test, windows))]
+impl Handoff {
+    pub(crate) fn can_reveal(self, from_shell: bool) -> bool {
+        from_shell && matches!(self, Self::Unsent)
+    }
+}
+
 pub(crate) struct Request {
     pub locations: Vec<Location>,
     pub warnings: Vec<String>,
@@ -195,6 +209,13 @@ mod tests {
         assert!(Request::resolve([b.join("missing").into_os_string()], 4).is_err());
         let req = Request::resolve([], 4).unwrap();
         assert!(req.layout().is_none());
+    }
+    #[test]
+    fn explorer_failover_requires_proof_that_no_request_started() {
+        assert!(Handoff::Unsent.can_reveal(true));
+        assert!(!Handoff::Unsent.can_reveal(false));
+        assert!(!Handoff::Started.can_reveal(true));
+        assert!(!Handoff::Started.can_reveal(false));
     }
     #[test]
     fn visual_selection_never_includes_an_unrequested_neighbor() {

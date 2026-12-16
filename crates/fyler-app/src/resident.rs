@@ -94,6 +94,24 @@ impl<T> Inbox<T> {
         })
     }
 
+    /// A native shortcut callback must never wait for a lock or perform I/O.
+    pub(crate) fn try_accept_idle(&self, item: T) -> bool {
+        let (lock, wake) = &*self.shared;
+        let Ok(mut state) = lock.try_lock() else {
+            return false;
+        };
+        if state.deliver.is_some()
+            || state.stopped
+            || state.stopping
+            || state.queued.len() >= self.capacity
+        {
+            return false;
+        }
+        state.queued.push_back(item);
+        wake.notify_one();
+        true
+    }
+
     pub(crate) fn next(&self) -> anyhow::Result<Option<T>> {
         let (lock, wake) = &*self.shared;
         let error = |_| anyhow::anyhow!("Launch inbox unavailable");
@@ -197,9 +215,13 @@ mod tests {
         drop(desktop);
         assert_eq!(inbox.next().unwrap(), Some("during-close"));
         let reopened = inbox.attach(|_| Ok(())).unwrap();
+        assert!(!inbox.try_accept_idle("native action for visible desktop"));
         drop(reopened);
+        assert!(inbox.try_accept_idle("native wake"));
+        assert_eq!(inbox.next().unwrap(), Some("native wake"));
         let shutdown = inbox.begin_stop_idle().unwrap();
         assert!(!inbox.accepting());
+        assert!(!inbox.try_accept_idle("while stopping"));
         drop(shutdown);
         assert_eq!(inbox.next().unwrap(), None);
         assert!(inbox.accept("after-stop").is_err());

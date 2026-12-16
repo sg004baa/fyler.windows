@@ -39,11 +39,38 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 Name: "{userprograms}\fyler"; Filename: "{app}\fyler.exe"; WorkingDir: "{app}"; IconFilename: "{app}\fyler.exe"
 
 [Code]
+var
+  PreviousIntegrationExe: String;
+
+function InitializeSetup: Boolean;
+begin
+  PreviousIntegrationExe := GetPreviousData('FylerIntegrationExe', '');
+  Result := True;
+end;
+
+procedure RegisterPreviousData(PreviousDataKey: Integer);
+begin
+  SetPreviousData(PreviousDataKey, 'FylerIntegrationExe', ExpandConstant('{app}\fyler.exe'));
+end;
+
 // The executable owns the recovery record and restores individual values.
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
 begin
+  if (CurStep = ssPostInstall) and (PreviousIntegrationExe <> '') and
+      (CompareText(PreviousIntegrationExe, ExpandConstant('{app}\fyler.exe')) <> 0) then
+  begin
+    if not Exec(ExpandConstant('{app}\fyler.exe'),
+        '--retarget-registrations-from "' + PreviousIntegrationExe + '"',
+        '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    begin
+      Log('fyler: previous integrations were not fully moved; recovery has been preserved');
+      if not WizardSilent then
+        MsgBox('An existing integration could not be moved. Its recovery information has been kept. See Local AppData\fyler\explorer-integration.', mbError, MB_OK);
+      Exit;
+    end;
+  end;
   if (CurStep = ssPostInstall) and WizardIsTaskSelected('contextmenu') then
   begin
     if not Exec(ExpandConstant('{app}\fyler.exe'), '--register-explorer',

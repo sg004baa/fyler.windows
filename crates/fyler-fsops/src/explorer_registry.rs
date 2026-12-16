@@ -80,19 +80,16 @@ impl Drop for Transaction {
     }
 }
 
-/// Compare and replace a raw value in HKCU without a check-then-write window.
-/// Do not retry non-transactionally if this user hive or policy rejects TxR.
-pub fn compare_replace(
-    key: &str,
-    name: &str,
-    expected: Option<(u32, &[u8])>,
-    value: Option<(u32, &[u8])>,
-) -> anyhow::Result<bool> {
-    let subkey = wide(key);
-    let name = wide(name);
-    let subkey = PCWSTR(subkey.as_ptr());
-    let mut handle = HKEY::default();
-    let access = KEY_QUERY_VALUE | KEY_SET_VALUE;
+pub struct Change<'a> {
+    pub key: &'a str,
+    pub name: &'a str,
+    pub expected: Option<(u32, &'a [u8])>,
+    pub value: Option<(u32, &'a [u8])>,
+}
+
+/// Check and change values while all keys are enlisted in the same HKCU
+/// transaction. Never retry non-transactionally if this hive rejects TxR.
+pub fn compare_batch(changes: &[Change<'_>]) -> anyhow::Result<bool> {
     let transaction = Transaction(unsafe {
         CreateTransaction(
             std::ptr::null_mut(),
@@ -104,6 +101,41 @@ pub fn compare_replace(
             PCWSTR::null(),
         )
     }?);
+    for change in changes {
+        if !compare_in(&transaction, change)? {
+            return Ok(false);
+        }
+    }
+    unsafe { CommitTransaction(transaction.0) }?;
+    Ok(true)
+}
+
+pub fn compare_replace(
+    key: &str,
+    name: &str,
+    expected: Option<(u32, &[u8])>,
+    value: Option<(u32, &[u8])>,
+) -> anyhow::Result<bool> {
+    compare_batch(&[Change {
+        key,
+        name,
+        expected,
+        value,
+    }])
+}
+
+fn compare_in(transaction: &Transaction, change: &Change<'_>) -> anyhow::Result<bool> {
+    let Change {
+        key,
+        name,
+        expected,
+        value,
+    } = *change;
+    let subkey = wide(key);
+    let name = wide(name);
+    let subkey = PCWSTR(subkey.as_ptr());
+    let mut handle = HKEY::default();
+    let access = KEY_QUERY_VALUE | KEY_SET_VALUE;
     let mut status = unsafe {
         RegOpenKeyTransactedW(
             HKEY_CURRENT_USER,
@@ -148,6 +180,9 @@ pub fn compare_replace(
     {
         return Ok(false);
     }
+    if value == expected {
+        return Ok(true);
+    }
     let name = PCWSTR(name.as_ptr());
     let status = match value {
         Some((kind, bytes)) => unsafe {
@@ -158,9 +193,36 @@ pub fn compare_replace(
     if status != ERROR_SUCCESS && !(value.is_none() && status == ERROR_FILE_NOT_FOUND) {
         status.ok()?;
     }
-    drop(key);
-    unsafe { CommitTransaction(transaction.0) }?;
     Ok(true)
+}
+
+/// Publish a flushed backup name. Only an already-locked, validated ledger
+/// transition may ask to replace its active record.
+pub fn publish_recovery_record(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    replace: bool,
+) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let wide = |path: &std::path::Path| {
+        crate::long_path::to_fs(path)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let from = wide(from);
+    let to = wide(to);
+    let flags = if replace {
+        MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING
+    } else {
+        MOVEFILE_WRITE_THROUGH
+    };
+    unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), flags) }?;
+    Ok(())
 }
 
 pub fn notify_shell() {

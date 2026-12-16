@@ -26,7 +26,11 @@ pub mod drives;
 pub mod drop_target;
 pub mod eject;
 #[cfg(windows)]
+pub mod explorer_com;
+#[cfg(windows)]
 pub mod explorer_registry;
+#[cfg(windows)]
+pub mod explorer_reveal;
 pub mod extract;
 pub mod gitstatus;
 #[cfg(windows)]

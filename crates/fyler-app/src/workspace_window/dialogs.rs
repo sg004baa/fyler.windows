@@ -876,11 +876,18 @@ impl Dialogs {
                     Some(Ok(state)) => format!("Status: {state}"),
                     Some(Err(error)) => format!("Error: {error}"),
                 };
+                let (title, scope, recovery) = view.section.display();
                 let hint = match (view.pending, &view.result) {
                     (Some(ExplorerAction::Register), _) => {
                         "Add “Open in fyler” to this user's directory, background and drive menus? Ctrl+Y confirm · Esc cancel"
                     }
-                    (Some(ExplorerAction::Restore), _) => {
+                    (Some(ExplorerAction::FolderComEnable | ExplorerAction::FolderEnable), _) => {
+                        "Try a reversible current-user folder handler? Windows behavior is unverified. Ctrl+Y confirm · Esc cancel"
+                    }
+                    (Some(ExplorerAction::LogonRegister), _) => {
+                        "Start the idle listener at this user's next logon? Ctrl+Y confirm · Esc cancel"
+                    }
+                    (Some(ExplorerAction::Restore | ExplorerAction::FolderComRestore | ExplorerAction::FolderRestore | ExplorerAction::LogonRestore), _) => {
                         "Restore previous values where fyler still owns them? Other applications’ changes are kept. Ctrl+Y confirm · Esc cancel"
                     }
                     (_, None) => "Please wait…",
@@ -892,11 +899,12 @@ impl Dialogs {
                     (_, Some(Err(_))) => "F5 check · Esc close",
                 };
                 panel
-                    .child(div().text_xl().child("Explorer · current user"))
+                    .child(div().text_xl().child(title))
                     .child(div().py_2().child(status))
-                    .child("Context menu only. Default folder handler and Win+E are unchanged.")
+                    .child(scope)
                     .child(div().py_2().text_color(rgb(0x77afdb)).child(hint))
-                    .child("Emergency recovery without the GUI: fyler.exe --restore-explorer")
+                    .child("F2 switches integration. Changing tabs does not register anything.")
+                    .child(format!("Emergency recovery without the GUI: fyler.exe {recovery}"))
             }
             Dialog::RecycleBin(view) => panel.w(px(940.)).p_0().child(view.render(recycle_icon)),
             Dialog::Plan {

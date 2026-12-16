@@ -19,6 +19,8 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(4);
 const CAP: usize = 8;
 const STOP_IDLE: &[u8] = b"stop-dormant-desktop-v1";
+pub const SHELL_OPEN: &str = "--internal-shell-open";
+pub const EXPLORER_REVEAL: &str = "--internal-explorer-reveal";
 pub const START_RESIDENT: &str = "--start-resident";
 pub const EXIT_RESIDENT: &str = "--exit-resident";
 
@@ -31,6 +33,7 @@ pub struct Incoming {
 pub struct Broker {
     _runtime: Runtime,
     inbox: resident::Inbox<Incoming>,
+    permits: Arc<Semaphore>,
 }
 
 impl Broker {
@@ -59,7 +62,27 @@ impl Broker {
         })
     }
 
-    pub fn next(&self) -> Result<Option<Incoming>> {
+    pub fn next(&self, win_e: bool) -> Result<Option<Incoming>> {
+        let _temporary_hotkey = if win_e {
+            let inbox = self.inbox.clone();
+            let permits = self.permits.clone();
+            fyler_fsops::win_e::RunningWinE::start(move || {
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    return false;
+                };
+                inbox.try_accept_idle(Incoming {
+                    request: Ok(crate::launch::Request {
+                        locations: Vec::new(),
+                        warnings: Vec::new(),
+                    }),
+                    foreground_monitor: None,
+                    permit,
+                })
+            })
+            .ok()
+        } else {
+            None
+        };
         self.inbox.next()
     }
 }
@@ -112,8 +135,10 @@ fn check(bytes: &[u8]) -> Result<Vec<OsString>> {
     Ok(result)
 }
 
-async fn forward(name: &str, bytes: &[u8]) -> Result<()> {
+async fn forward(name: &str, bytes: &[u8], before_write: impl FnOnce()) -> Result<()> {
     let mut client = host_pipe::client(name).await?;
+    // Even a partial first write makes delivery ambiguous.
+    before_write();
     host_pipe::write(&mut client, bytes).await?;
     // No retry after sending: a dropped reply cannot authorize a second
     // process, an automatic replay or opening an unrelated Explorer folder.
@@ -140,27 +165,35 @@ fn runtime() -> Result<Runtime> {
 pub fn exit_resident() -> Result<()> {
     let name = endpoint(&Identity::process()?)?;
     runtime()?.block_on(async {
-        timeout(DEADLINE, forward(&name, STOP_IDLE))
+        timeout(DEADLINE, forward(&name, STOP_IDLE, || {}))
             .await
             .context("No dormant desktop accepted the exit request")?
     })
 }
 
-pub fn start(paths: &[OsString], resident_only: bool) -> Result<Instance> {
+pub fn start(paths: &[OsString], resident_only: bool, from_shell: bool) -> Result<Instance> {
     let identity = Identity::process()?;
     let name = endpoint(&identity)?;
     let runtime = runtime()?;
     let inbox = resident::Inbox::new(CAP);
+    let permits = Arc::new(Semaphore::new(CAP));
     let listener = {
         let _entered = runtime.enter();
         host_pipe::server(&name, &identity, true)
     };
     match listener {
         Ok(listener) => {
-            runtime.spawn(serve(listener, name, identity, inbox.clone()));
+            runtime.spawn(serve(
+                listener,
+                name,
+                identity,
+                inbox.clone(),
+                permits.clone(),
+            ));
             Ok(Instance::Owner(Broker {
                 _runtime: runtime,
                 inbox,
+                permits,
             }))
         }
         Err(error) => {
@@ -170,18 +203,51 @@ pub fn start(paths: &[OsString], resident_only: bool) -> Result<Instance> {
                 return Ok(Instance::Forwarded);
             }
             let bytes = encode(paths.iter().cloned())?;
-            runtime
+            let phase = std::cell::Cell::new(crate::launch::Handoff::Unsent);
+            let result = runtime
                 .block_on(async {
-                    timeout(DEADLINE, forward(&name, &bytes))
-                        .await
-                        .context("Existing window did not respond; request not retried")?
+                    timeout(
+                        DEADLINE,
+                        forward(&name, &bytes, || phase.set(crate::launch::Handoff::Started)),
+                    )
+                    .await
+                    .context("Existing window did not respond; request not retried")?
                 })
                 .with_context(|| {
                     format!("Could not start or contact the current desktop ({error})")
-                })?;
+                });
+            if result.is_err() && phase.get().can_reveal(from_shell) {
+                reveal_later(paths)?;
+            } else {
+                result?;
+            }
             Ok(Instance::Forwarded)
         }
     }
+}
+
+pub fn checked_shell_paths(paths: &[OsString]) -> Result<Vec<OsString>> {
+    ensure!(!paths.is_empty(), "No selected file or folder");
+    check(&encode(paths.iter().cloned())?)
+}
+
+pub fn reveal_later(paths: &[OsString]) -> Result<()> {
+    let paths = checked_shell_paths(paths)?;
+    std::process::Command::new(std::env::current_exe()?)
+        .arg(EXPLORER_REVEAL)
+        .args(paths)
+        .spawn()?;
+    Ok(())
+}
+
+pub fn reveal_here(paths: &[OsString]) -> Result<()> {
+    let paths = checked_shell_paths(paths)?;
+    fyler_fsops::explorer_reveal::selected(
+        &paths
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect::<Vec<_>>(),
+    )
 }
 
 async fn serve(
@@ -189,8 +255,8 @@ async fn serve(
     name: String,
     identity: Identity,
     inbox: resident::Inbox<Incoming>,
+    permits: Arc<Semaphore>,
 ) {
-    let permits = Arc::new(Semaphore::new(CAP));
     loop {
         if listener.connect().await.is_err() {
             let _ = listener.disconnect();
@@ -314,9 +380,15 @@ mod tests {
             let name = identity.scoped_pipe_name(&format!("test-open-{}", std::process::id()));
             let first = host_pipe::server(&name, &identity, true)?;
             assert!(host_pipe::server(&name, &identity, true).is_err());
-            tokio::spawn(serve(first, name.clone(), identity, inbox));
+            tokio::spawn(serve(
+                first,
+                name.clone(),
+                identity,
+                inbox,
+                Arc::new(Semaphore::new(CAP)),
+            ));
             let bytes = encode(std::iter::once(dir.as_os_str().to_owned()))?;
-            timeout(DEADLINE, forward(&name, &bytes)).await??;
+            timeout(DEADLINE, forward(&name, &bytes, || {})).await??;
             let AppEvent::ExternalLaunch { request: Ok(r), .. } = rx.recv_timeout(DEADLINE)? else {
                 anyhow::bail!("missing request")
             };

@@ -1,6 +1,8 @@
 //! The narrower filesystem-only fallback can be reviewed even on a platform
 //! whose Shell is not yet known to honor the proposed default verb.
-use super::{Registry, Slot, Value};
+#[cfg(any(windows, test))]
+use super::Registry;
+use super::{Slot, Value};
 use anyhow::{Context, ensure};
 use std::path::Path;
 
@@ -10,47 +12,161 @@ const SHELL: [&str; 2] = [
     r"Software\Classes\Drive\shell",
 ];
 
+#[cfg(any(test, windows))]
 struct Entry {
     slot: Slot,
     before: Option<Value>,
     after: Value,
 }
 
+#[cfg(any(test, windows))]
 struct Plan {
     entries: Vec<Entry>,
 }
 
+const COM_VERB: &str = "fyler.folder.com.93358674";
+
+fn clsid() -> &'static str {
+    #[cfg(windows)]
+    {
+        fyler_fsops::explorer_com::CLSID_TEXT
+    }
+    #[cfg(not(windows))]
+    {
+        "{912227AE-5E13-4FDE-94F4-7171FA204104}"
+    }
+}
+
+fn class_key(key: &str) -> String {
+    format!(r"Software\Classes\CLSID\{}\{key}", clsid())
+}
+
+pub(super) fn is_default(slot: &Slot) -> bool {
+    slot.name.is_empty() && SHELL.contains(&slot.key.as_str())
+}
+
+pub(super) fn slots(com: bool) -> Vec<Slot> {
+    let verb = if com { COM_VERB } else { VERB };
+    let mut result = Vec::new();
+    if com {
+        result.push(Slot {
+            key: class_key("LocalServer32"),
+            name: "",
+        });
+    }
+    for root in SHELL {
+        let own = format!(r"{root}\{verb}");
+        let command = format!(r"{own}\command");
+        result.push(Slot {
+            key: own,
+            name: "MUIVerb",
+        });
+        result.push(Slot {
+            key: command.clone(),
+            name: "",
+        });
+        if com {
+            result.push(Slot {
+                key: command,
+                name: "DelegateExecute",
+            });
+        }
+        result.push(Slot {
+            key: root.into(),
+            name: "",
+        });
+    }
+    result
+}
+
+pub(super) fn competing_callbacks(com: bool) -> Vec<Slot> {
+    let verb = if com { COM_VERB } else { VERB };
+    let mut result = Vec::new();
+    if com {
+        result.extend([
+            Slot {
+                key: class_key("LocalServer32"),
+                name: "ServerExecutable",
+            },
+            Slot {
+                key: class_key("InprocServer32"),
+                name: "",
+            },
+            Slot {
+                key: class_key("TreatAs"),
+                name: "",
+            },
+            Slot {
+                key: class_key("AutoTreatAs"),
+                name: "",
+            },
+        ]);
+    }
+    for root in SHELL {
+        let own = format!(r"{root}\{verb}");
+        result.extend([
+            Slot {
+                key: own.clone(),
+                name: "ExplorerCommandHandler",
+            },
+            Slot {
+                key: format!(r"{own}\DropTarget"),
+                name: "CLSID",
+            },
+            Slot {
+                key: format!(r"{own}\ddeexec"),
+                name: "",
+            },
+        ]);
+        if !com {
+            result.push(Slot {
+                key: format!(r"{own}\command"),
+                name: "DelegateExecute",
+            });
+        }
+    }
+    result
+}
+
+pub(super) fn values(exe: &Path, com: bool) -> anyhow::Result<Vec<Value>> {
+    let exe = exe.to_str().context("Unrepresentable executable path")?;
+    ensure!(!exe.contains('"'), "Invalid executable path");
+    let verb = if com { COM_VERB } else { VERB };
+    let mut values = Vec::new();
+    if com {
+        values.push(Value::string(&format!(r#""{exe}" --internal-folder-com"#)));
+    }
+    for _ in SHELL {
+        values.push(Value::string("Open folder in fyler"));
+        values.push(Value::string(&format!(
+            r#""{exe}" --internal-shell-open "%1\.""#
+        )));
+        if com {
+            values.push(Value::string(clsid()));
+        }
+        values.push(Value::string(verb));
+    }
+    Ok(values)
+}
+
+pub(super) fn owner_path(command: &str) -> anyhow::Result<&str> {
+    command
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix(r#"" --internal-shell-open "%1\.""#))
+        .context("Invalid folder handler owner")
+}
+
+#[cfg(any(test, windows))]
 impl Plan {
-    fn prepare(registry: &impl Registry, exe: &Path) -> anyhow::Result<Self> {
-        let exe = exe.to_str().context("Unrepresentable executable path")?;
-        ensure!(!exe.contains('"'), "Invalid executable path");
+    fn prepare(registry: &impl Registry, exe: &Path, com: bool) -> anyhow::Result<Self> {
         let mut entries = Vec::with_capacity(6);
-        let mut observe = |key: String, name, after| {
-            let slot = Slot { key, name };
+        for (slot, after) in slots(com).into_iter().zip(values(exe, com)?) {
             let before = registry.read(&slot)?;
             entries.push(Entry {
                 slot,
                 before,
                 after,
             });
-            anyhow::Ok(())
-        };
-        for root in SHELL {
-            // Create a named verb before pointing the default to it. Restoring
-            // the plan goes in reverse order; the optional context-menu verb
-            // is not shared with this fallback or Win+E.
-            let own = format!(r"{root}\{VERB}");
-            observe(
-                own.clone(),
-                "MUIVerb",
-                Value::string("Open folder in fyler"),
-            )?;
-            observe(
-                format!(r"{own}\command"),
-                "",
-                Value::string(&format!(r#""{exe}" "%1\.""#)),
-            )?;
-            observe(root.into(), "", Value::string(VERB))?;
         }
         Ok(Self { entries })
     }
@@ -88,8 +204,13 @@ impl Plan {
     }
 }
 
-pub(super) fn preview(registry: &impl Registry, exe: &Path) -> anyhow::Result<Vec<String>> {
-    Ok(Plan::prepare(registry, exe)?.report())
+#[cfg(any(test, windows))]
+pub(super) fn preview(
+    registry: &impl Registry,
+    exe: &Path,
+    com: bool,
+) -> anyhow::Result<Vec<String>> {
+    Ok(Plan::prepare(registry, exe, com)?.report())
 }
 
 #[cfg(test)]
@@ -109,11 +230,12 @@ mod tests {
             name: "",
         };
         assert!(registry.replace(&selected, None, Some(&existing)).unwrap());
-        let plan = Plan::prepare(&registry, Path::new("fyler.exe")).unwrap();
+        let plan = Plan::prepare(&registry, Path::new("fyler.exe"), false).unwrap();
         assert_eq!(registry.read(&selected).unwrap(), Some(existing.clone()));
         assert_eq!(plan.entries.len(), 6);
         assert!(
-            preview(&registry, Path::new("fyler.exe")).unwrap()[0].contains("no registry changes")
+            preview(&registry, Path::new("fyler.exe"), false).unwrap()[0]
+                .contains("no registry changes")
         );
         assert!(
             plan.entries
@@ -126,6 +248,6 @@ mod tests {
         assert_eq!(reverse[0].0.key, SHELL[1]);
         assert_eq!(reverse[3].0.key, SHELL[0]);
         assert_eq!(reverse[3].2, Some(&existing));
-        assert!(Plan::prepare(&registry, Path::new("bad\"exe")).is_err());
+        assert!(Plan::prepare(&registry, Path::new("bad\"exe"), false).is_err());
     }
 }
