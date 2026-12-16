@@ -23,7 +23,24 @@ struct View {
     selected: usize,
     preview: Option<(Hit, String)>,
     note: &'static str,
-    enrollment: Option<(bool, String)>,
+    enrollment: Option<(PathEdit, String)>,
+}
+#[derive(Clone, Copy)]
+enum PathEdit {
+    Register,
+    Unregister,
+    Exclude,
+    Include,
+}
+impl PathEdit {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Register => "Register explicit scope",
+            Self::Unregister => "Remove explicit scope",
+            Self::Exclude => "Exclude path from PC filename index",
+            Self::Include => "Remove exclusion and rebuild",
+        }
+    }
 }
 impl Global {
     pub(super) fn new() -> Self {
@@ -165,7 +182,25 @@ impl WorkspaceWindow {
                 "d" => global.handle.control(Control::Disable),
                 "l" | "u" => {
                     view.preview = None;
-                    view.enrollment = Some((code == "u", String::new()));
+                    view.enrollment = Some((
+                        if code == "u" {
+                            PathEdit::Unregister
+                        } else {
+                            PathEdit::Register
+                        },
+                        String::new(),
+                    ));
+                }
+                "e" => {
+                    view.preview = None;
+                    view.enrollment = Some((
+                        if key.modifiers.shift {
+                            PathEdit::Include
+                        } else {
+                            PathEdit::Exclude
+                        },
+                        String::new(),
+                    ));
                 }
                 "p" if view.enrollment.is_none() => self.global_result(true, window, cx),
                 _ => (),
@@ -173,8 +208,15 @@ impl WorkspaceWindow {
         } else {
             match code {
                 "enter" => {
-                    if let Some((remove, path)) = view.enrollment.take() {
-                        view.note = if global.handle.enroll(&path, remove) {
+                    if let Some((edit, path)) = view.enrollment.take() {
+                        let entered = match edit {
+                            PathEdit::Register => global.handle.enroll(&path, false),
+                            PathEdit::Unregister => global.handle.enroll(&path, true),
+                            PathEdit::Exclude => global.handle.exclude(&path, false),
+                            PathEdit::Include => global.handle.exclude(&path, true),
+                        };
+                        view.selected = 0;
+                        view.note = if entered {
                             ""
                         } else {
                             "Enter a literal drive folder or UNC share; another request may be pending"
@@ -349,10 +391,7 @@ impl WorkspaceWindow {
             )
         });
         let prompt = match &view.enrollment {
-            Some((remove, path)) => format!(
-                "{} explicit scope: {path} (Enter / Esc)",
-                if *remove { "Remove" } else { "Register" }
-            ),
+            Some((edit, path)) => format!("{}: {path} (Enter / Esc)", edit.label()),
             None => format!("Query: {}", view.query),
         };
         let panel=div().id("global-filename-search").occlude().w(px(720.)).max_h(px(640.))
@@ -365,7 +404,9 @@ impl WorkspaceWindow {
             .child(format!("Scopes ready: {}/{}",snapshot.roots_ready,snapshot.roots_total))
             .child("Enter: reveal · Ctrl+P: text preview · Ctrl+X: pause · Ctrl+D: disable · Ctrl+R: resume")
             .child("Default: fuzzy name · exact: · contains: · glob: · re: · path:")
-            .child("Ctrl+L: register drive/UNC folder · Ctrl+U: unregister same path")
+            .child("Ctrl+L/U: register/remove scope · Ctrl+E: exclude · Ctrl+Shift+E: remove exclusion")
+            .when(view.enrollment.as_ref().is_some_and(|(mode,_)|matches!(mode,PathEdit::Include)),|d|
+                d.children(snapshot.exclusions.iter().map(|path|div().truncate().child(path.display().to_string()))))
             .child(view.note)
             .child(snapshot.action_note)
             .child(snapshot.query_note)

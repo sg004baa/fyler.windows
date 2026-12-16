@@ -11,6 +11,13 @@ pub(super) const CHUNK: usize = 256;
 const APP_ID: i64 = 0x46594958; // FYIX; distinct from the generated prototype.
 const VERSION: i64 = 2;
 const CACHE_FILE: &str = "filename-v1.sqlite3";
+const EXCLUSION_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS exclusion (
+    path TEXT PRIMARY KEY,
+    root TEXT NOT NULL,
+    identity BLOB NOT NULL,
+    volume TEXT
+) STRICT, WITHOUT ROWID;";
 const REGISTRATION_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS registered_scope (
     root TEXT PRIMARY KEY,
@@ -124,6 +131,7 @@ impl Store {
             );
         }
         tx.execute_batch(REGISTRATION_SCHEMA)?;
+        tx.execute_batch(EXCLUSION_SCHEMA)?;
         tx.commit()?;
         Ok(Self {
             db,
@@ -192,6 +200,68 @@ impl Store {
             });
         }
         Ok(roots)
+    }
+
+    pub(super) fn exclude(&mut self, rule: &super::exclusion::Rule) -> Result<()> {
+        let key = rule
+            .path
+            .to_str()
+            .context("Exclusion path is not Unicode")?;
+        let root = rule
+            .scope
+            .path
+            .to_str()
+            .context("Exclusion scope is not Unicode")?;
+        let volume = rule.scope.volume.as_ref().and_then(|v| v.to_str());
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let count: i64 =
+            tx.query_row("SELECT count(*) FROM exclusion WHERE path<>?", [key], |r| {
+                r.get(0)
+            })?;
+        ensure!(count < 128, "Exclusion list is full");
+        tx.execute(
+            "INSERT INTO exclusion VALUES(?,?,?,?) ON CONFLICT(path) DO
+            UPDATE SET root=excluded.root,identity=excluded.identity,volume=excluded.volume",
+            params![key, root, id_bytes(&rule.scope.identity), volume],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub(super) fn include(&mut self, path: &Path) -> Result<bool> {
+        let key = path.to_str().context("Exclusion path is not Unicode")?;
+        Ok(self
+            .db
+            .execute("DELETE FROM exclusion WHERE path=?", [key])?
+            != 0)
+    }
+    pub(super) fn exclusions(&self) -> Result<Vec<super::exclusion::Rule>> {
+        let mut q = self
+            .db
+            .prepare("SELECT path,root,identity,volume FROM exclusion ORDER BY path LIMIT 129")?;
+        let mut rows = q.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let path = PathBuf::from(row.get::<_, String>(0)?);
+            let bound = PathBuf::from(row.get::<_, String>(1)?);
+            ensure!(
+                path.is_absolute()
+                    && bound.is_absolute()
+                    && fyler_fsops::index_io::within_path(&path, &bound)
+                    && out.len() < 128,
+                "Invalid or excessive filename-index exclusions"
+            );
+            out.push(super::exclusion::Rule {
+                path,
+                scope: fyler_fsops::index_io::IndexRoot {
+                    path: bound,
+                    identity: parse_id(&row.get::<_, Vec<u8>>(2)?)?,
+                    volume: row.get::<_, Option<String>>(3)?.map(PathBuf::from),
+                },
+            });
+        }
+        Ok(out)
     }
 
     /// Drop at most one chunk of discarded rows per call. Only the cache is

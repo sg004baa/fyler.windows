@@ -159,24 +159,75 @@ pub fn safe_relative(path: &str) -> bool {
         })
 }
 
+/// Component-by-component containment, not a string prefix.
+pub fn within_path(path: &Path, prefix: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let prefix = crate::long_path::from_fs(prefix);
+        let path = crate::long_path::from_fs(path);
+        let mut parts = path.components();
+        prefix.components().all(|c| {
+            parts
+                .next()
+                .is_some_and(|a| same_component(a.as_os_str(), c.as_os_str()))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(prefix)
+    }
+}
+
+pub fn valid_exclusion_target(root: &IndexRoot, path: &Path) -> bool {
+    if !root.current() || !within_path(path, &root.path) {
+        return false;
+    }
+    let parts = path
+        .components()
+        .skip(root.path.components().count())
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        return root.current();
+    }
+    let Some(parts) = parts
+        .iter()
+        .map(|part| match part {
+            std::path::Component::Normal(p) => p.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let relative = parts.join("/");
+    if !safe_relative(&relative) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(crate::long_path::to_fs(path)) else {
+        return false;
+    };
+    if crate::scan::is_link_or_reparse(&meta) {
+        return false;
+    }
+    let kind = if meta.is_dir() {
+        EntryKind::Dir
+    } else if meta.is_file() {
+        EntryKind::File
+    } else {
+        return false;
+    };
+    crate::catalog::current_candidate(&root.path, &relative, kind, true).is_some_and(
+        |(id, attrs)| {
+            !attrs.is_placeholder
+                && id.volume == root.identity.volume
+                && (kind == EntryKind::File
+                    || crate::catalog::current_root_identity(path).as_ref() == Some(&id))
+        },
+    ) && root.current()
+}
+
 fn is_excluded(path: &Path, excluded: &[PathBuf]) -> bool {
-    excluded.iter().any(|p| {
-        #[cfg(windows)]
-        {
-            let p = crate::long_path::from_fs(p);
-            let path = crate::long_path::from_fs(path);
-            let mut parts = path.components();
-            p.components().all(|c| {
-                parts
-                    .next()
-                    .is_some_and(|a| same_component(a.as_os_str(), c.as_os_str()))
-            })
-        }
-        #[cfg(not(windows))]
-        {
-            path.starts_with(p)
-        }
-    })
+    excluded.iter().any(|root| within_path(path, root))
 }
 #[cfg(windows)]
 fn same_component(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
