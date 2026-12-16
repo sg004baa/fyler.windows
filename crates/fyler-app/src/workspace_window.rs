@@ -661,6 +661,7 @@ impl Render for WorkspaceWindow {
         let dialog = self.dialogs.render(
             self.workspace.input_focus(),
             &self.workspace.ime,
+            self.workspace.confirm_detail(),
             |key| self.workspace.shell_icon(key),
             cx,
         );

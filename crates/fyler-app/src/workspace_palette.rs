@@ -6,6 +6,7 @@ use fyler_core::{
     editor::{EditorSnapshot, Mode},
     grid::{Grid, GridColors},
 };
+use fyler_gui::tree_view::INDENT_UNIT_PX;
 
 const STOCK_FOREGROUND: u32 = 0xe0e2ea;
 const STOCK_BACKGROUND: u32 = 0x14161b;
@@ -190,6 +191,83 @@ impl Palette {
     }
 }
 
+/// The startup Neovim line grid uses ordinary 8-cell tabs. If a view does
+/// not attest to this shape (e.g. user tabstop, list mode or scroll), keep
+/// its native cells and cursor positions instead of guessing.
+const NATIVE_TAB: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GridIndent {
+    pub depth: usize,
+    pub editor_cells: usize,
+}
+
+impl GridIndent {
+    pub(crate) fn for_row(row: &[fyler_core::grid::GridCell], raw: &str) -> Self {
+        let line = fyler_gui::conceal::conceal_line(raw);
+        if line.depth == 0 || line.display.is_empty() {
+            return Self::default();
+        }
+        let editor_cells = line.depth.saturating_mul(NATIVE_TAB);
+        let Some((indent, drawn_name)) = row.split_at_checked(editor_cells) else {
+            return Self::default();
+        };
+        if !indent.iter().all(|cell| cell.text.as_ref() == " ")
+            || !shows_name_prefix(drawn_name, line.display)
+        {
+            return Self::default();
+        }
+        Self {
+            depth: line.depth,
+            editor_cells,
+        }
+    }
+
+    pub(crate) fn indent_cell_width(self) -> f32 {
+        if self.editor_cells == 0 {
+            0.
+        } else {
+            INDENT_UNIT_PX / NATIVE_TAB as f32
+        }
+    }
+
+    pub(crate) fn guide_x(level: usize) -> f32 {
+        (level as f32 + 0.5) * INDENT_UNIT_PX
+    }
+
+    pub(crate) fn caret_x(self, column: usize, text_cell_width: f32, gutter: f32) -> f32 {
+        if column < self.editor_cells {
+            column as f32 * self.indent_cell_width()
+        } else {
+            self.depth as f32 * INDENT_UNIT_PX
+                + gutter
+                + (column - self.editor_cells) as f32 * text_cell_width
+        }
+    }
+}
+
+fn shows_name_prefix(cells: &[fyler_core::grid::GridCell], mut name: &str) -> bool {
+    let mut described_name = false;
+    for cell in cells {
+        let part = cell.text.as_ref();
+        if name.is_empty() {
+            // A shifted/copied neighbor is not an authority; require full
+            // equality plus ordinary end-of-row blanks when it fits.
+            if !part.is_empty() && part != " " {
+                return false;
+            }
+        } else if let Some(rest) = name.strip_prefix(part) {
+            described_name |= part.chars().any(|ch| ch != ' ');
+            name = rest;
+        } else {
+            return false;
+        }
+    }
+    // A genuine right clip can still show part of the name, but a blank row
+    // or a left-clipped suffix must not become an independent decoration.
+    described_name
+}
+
 /// Pane-local presentation only; never adds rows to the transfer selection.
 #[derive(Default)]
 pub(crate) struct ListingMarks {
@@ -360,6 +438,61 @@ mod tests {
         assert!(contrast(p.focus, p.header) >= 3.0);
         assert!(contrast(p.mark, p.row(both)) >= 3.0);
         assert!(contrast(p.muted, p.workspace) >= 4.5);
+    }
+
+    #[test]
+    fn fold_indent_moves_icons_text_and_caret_by_twenty_per_level() {
+        use fyler_core::grid::GridCell;
+        let cells = |name: &str| {
+            name.chars()
+                .flat_map(|ch| {
+                    let mut glyphs = vec![GridCell {
+                        text: ch.to_string().into(),
+                        highlight: 0,
+                    }];
+                    if ch == '確' || ch == '認' {
+                        glyphs.push(GridCell {
+                            text: "".into(),
+                            highlight: 0,
+                        });
+                    }
+                    glyphs
+                })
+                .collect::<Vec<_>>()
+        };
+        let nested = cells("                 確認.txt  ");
+        let mapped = GridIndent::for_row(&nested, "/4999 \t\t 確認.txt");
+        assert_eq!(
+            mapped,
+            GridIndent {
+                depth: 2,
+                editor_cells: 16
+            }
+        );
+        assert_eq!(mapped.indent_cell_width() * 16., 40.);
+        assert_eq!(GridIndent::guide_x(0), 10.);
+        assert_eq!(GridIndent::guide_x(1), 30.);
+        assert_eq!(mapped.caret_x(16, 9., 22.), 62.);
+        assert_eq!(mapped.caret_x(18, 9., 22.), 80.);
+        assert_eq!(mapped.caret_x(8, 9., 22.), 20.);
+        assert_eq!(
+            GridIndent::for_row(&cells("        確認"), "/4 \t確認-long.txt").depth,
+            1
+        );
+        for row in [
+            "    確認.txt",
+            "        other.txt",
+            "                 ",
+            "  確認.txt",
+        ] {
+            assert_eq!(
+                GridIndent::for_row(&cells(row), "/1 \t確認.txt"),
+                GridIndent::default()
+            );
+        }
+        let ordinary = GridIndent::for_row(&cells("ordinary.txt"), "/1 ordinary.txt");
+        assert_eq!(ordinary, GridIndent::default());
+        assert_eq!(ordinary.caret_x(2, 9., 22.), 40.);
     }
 
     #[test]

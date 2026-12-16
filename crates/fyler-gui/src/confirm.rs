@@ -397,7 +397,7 @@ pub fn draw_undo_plan(ui: &mut egui::Ui, lines: &[String]) -> Option<ConfirmChoi
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpKind {
+pub enum OpKind {
     Create,
     Rename,
     Move,
@@ -416,7 +416,7 @@ impl OpKind {
         }
     }
 
-    fn heading(self) -> &'static str {
+    pub fn heading(self) -> &'static str {
         match self {
             Self::Create => "CREATE",
             Self::Rename => "RENAME",
@@ -426,7 +426,7 @@ impl OpKind {
         }
     }
 
-    fn marker(self) -> &'static str {
+    pub fn marker(self) -> &'static str {
         match self {
             Self::Create => "+",
             Self::Rename => "~",
@@ -444,14 +444,16 @@ impl OpKind {
     }
 }
 
-struct OpGroup {
-    kind: OpKind,
-    entries: Vec<String>,
+/// Operation review content shared by both the released and GPUI renderers.
+pub struct OpGroup {
+    pub kind: OpKind,
+    pub count: usize,
+    pub entries: Vec<String>,
 }
 
 /// 操作を種別ごとにまとめ、見出し(種別)配下へ表示する内容を返す。
 /// Full か 5件以下なら各操作を1行ずつ、それ以外は種別ごとの件数へ畳む。
-fn plan_groups(plan: &OperationPlan, detail: ConfirmDetail) -> Vec<OpGroup> {
+pub fn plan_groups(plan: &OperationPlan, detail: ConfirmDetail) -> Vec<OpGroup> {
     let expanded = detail == ConfirmDetail::Full || plan.ops.len() <= 5;
     let mut groups: Vec<OpGroup> = Vec::new();
     for kind in [
@@ -475,7 +477,11 @@ fn plan_groups(plan: &OperationPlan, detail: ConfirmDetail) -> Vec<OpGroup> {
             let count = matching.len();
             vec![format!("{count} item{}", if count == 1 { "" } else { "s" })]
         };
-        groups.push(OpGroup { kind, entries });
+        groups.push(OpGroup {
+            kind,
+            count: matching.len(),
+            entries,
+        });
     }
     groups
 }
@@ -944,7 +950,7 @@ fn outcome_label(operation: String, outcome: &OpOutcome) -> String {
 }
 
 /// transfer操作を確認・進捗・結果ダイアログで共通利用する表示ラベルへ変換する。
-pub(crate) fn transfer_operation_label(operation: &TransferOp, target: Option<PaneId>) -> String {
+pub fn transfer_operation_label(operation: &TransferOp, target: Option<PaneId>) -> String {
     let kind = match operation.kind {
         TransferKind::Move => "MOVE",
         TransferKind::Copy => "COPY",
@@ -1176,6 +1182,54 @@ mod tests {
                 (OpKind::Delete, vec!["1 item".to_owned()]),
             ]
         );
+    }
+
+    #[test]
+    fn grouped_review_keeps_unicode_destinations_and_distinguishes_move_from_rename() {
+        let plan = OperationPlan {
+            ops: vec![
+                FsOperation::Move {
+                    id: EntryId(1),
+                    from: TreePath::parse("before/a.txt"),
+                    to: TreePath::parse("新規/a.txt"),
+                },
+                FsOperation::Delete {
+                    id: EntryId(2),
+                    path: TreePath::parse("old.txt"),
+                },
+                FsOperation::Create {
+                    path: TreePath::parse("added"),
+                    kind: fyler_core::EntryKind::File,
+                },
+                FsOperation::Copy {
+                    src: EntryId(3),
+                    from: TreePath::parse("a.txt"),
+                    to: TreePath::parse("copies/a.txt"),
+                },
+                FsOperation::Move {
+                    id: EntryId(4),
+                    from: TreePath::parse("新規/file.txt"),
+                    to: TreePath::parse("新規/renamed.txt"),
+                },
+            ],
+        };
+        let groups = plan_groups(&plan, ConfirmDetail::Full);
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| (group.kind.heading(), group.count))
+                .collect::<Vec<_>>(),
+            [
+                ("CREATE", 1),
+                ("RENAME", 1),
+                ("MOVE", 1),
+                ("COPY", 1),
+                ("DELETE", 1)
+            ],
+        );
+        assert_eq!(groups[1].entries, ["新規/file.txt → 新規/renamed.txt"]);
+        assert_eq!(groups[2].entries, ["before/a.txt → 新規/a.txt"]);
+        assert_eq!(groups[3].entries, ["a.txt → copies/a.txt"]);
     }
 
     #[test]

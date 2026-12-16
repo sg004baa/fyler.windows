@@ -3154,3 +3154,81 @@ async fn grid_marks_use_the_exact_files_not_visual_highlight() -> anyhow::Result
     assert_eq!(engine.snapshot().changedtick, tick);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Neovim; GPUI fold indentation fixture"]
+async fn grid_fold_draws_saved_child_indent_without_changing_buffer_tabs() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let fixture = std::env::temp_dir().join("fyler-grid-fold-fixture");
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "nvim".into());
+    let (engine, mut events) =
+        NvimEngine::start_with_grid(NvimConfig::new(exe, fixture), 48, 12).await?;
+    let directory = EditorLine::new("/001 src/");
+    engine.set_initial_lines(vec![directory.clone()])?;
+    wait_for_lines(&engine, |lines| {
+        lines.len() == 1 && lines[0].text.as_ref() == "/001 src/"
+    })
+    .await?;
+    engine.send(key_command(Key::Char('z')))?;
+    engine.send(key_command(Key::Char('a')))?;
+    wait_for_event(&mut events, |event| {
+        matches!(
+            event,
+            EditorEvent::Fold {
+                op: fyler_core::editor::FoldOp::Toggle,
+                line: 0
+            }
+        )
+    })
+    .await?;
+    let expected = vec![
+        directory.clone(),
+        EditorLine::new("/002 	確認/"),
+        EditorLine::new("/6543 		 file.txt"),
+        EditorLine::new("/7 peer.txt"),
+    ];
+    engine.send(EditorCommand::SetLines {
+        lines: expected.clone(),
+        cursor_line: Some(0),
+    })?;
+    wait_for_lines(&engine, |lines| lines == expected).await?;
+    let tick = engine.snapshot().changedtick;
+    let grid = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(grid) = engine.grid()
+                && grid.changedtick == Some(tick)
+                && grid
+                    .visible_lines
+                    .as_ref()
+                    .is_some_and(|range| range.end >= 4)
+            {
+                break grid;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    // Even with multi-byte names and another identifier width, native
+    // indent starts with verified 8-cell blocks and literal spaces stay in the name.
+    for (row, whitespace, name) in [
+        (0, 0, "src/"),
+        (1, 8, "確認/"),
+        (2, 17, "file.txt"),
+        (3, 0, "peer.txt"),
+    ] {
+        let drawn: String = grid.rows[row]
+            .iter()
+            .map(|cell| cell.text.as_ref())
+            .collect();
+        assert_eq!(
+            drawn.len() - drawn.trim_start_matches(' ').len(),
+            whitespace
+        );
+        assert_eq!(drawn.trim(), name);
+    }
+    assert_eq!(engine.snapshot().lines.as_ref(), expected);
+    assert!(!engine.snapshot().dirty);
+    Ok(())
+}

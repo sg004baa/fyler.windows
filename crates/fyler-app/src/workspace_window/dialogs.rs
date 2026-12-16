@@ -15,7 +15,7 @@ use fyler_core::{
 };
 use fyler_gui::{
     app::{FeedbackResultKind, GuiAction, GuiEvent},
-    confirm::ConfirmChoice,
+    confirm::{ConfirmChoice, ConfirmDetail, OpKind, plan_groups, transfer_operation_label},
 };
 use gpui::{AnyElement, Context, Keystroke, div, prelude::*, px, rgb};
 
@@ -45,6 +45,7 @@ enum Dialog {
         title: String,
         approve_label: String,
         zip_keep_both: Option<PaneId>,
+        review: Option<OperationPlan>,
         lines: Vec<Line>,
         warnings: Vec<String>,
         overwrites: Vec<String>,
@@ -289,7 +290,8 @@ impl Dialogs {
                         "Overwrite + apply"
                     }
                     .into(),
-                    lines: plan_lines(&plan),
+                    review: Some(plan),
+                    lines: vec![],
                     warnings,
                     overwrites: overwrites.into_iter().map(|p| p.to_string()).collect(),
                     waiting: false,
@@ -329,7 +331,7 @@ impl Dialogs {
                 overwrites,
             } => {
                 self.dialog = Some(Dialog::Plan {
-                    title: format!("Confirm transfer to pane {target:?}"),
+                    title: "Confirm changes".into(),
                     approve_label: if overwrites.is_empty() {
                         "Approve (y)"
                     } else {
@@ -339,8 +341,9 @@ impl Dialogs {
                     lines: plan
                         .ops
                         .iter()
-                        .map(|op| Line::normal(transfer_label(op)))
+                        .map(|op| Line::normal(transfer_operation_label(op, Some(target))))
                         .collect(),
+                    review: None,
                     warnings: vec![],
                     overwrites: overwrites
                         .into_iter()
@@ -356,7 +359,7 @@ impl Dialogs {
                 overwrites,
             } => {
                 self.dialog = Some(Dialog::Plan {
-                    title: format!("Confirm {} import", effect_label(plan.effect)),
+                    title: "Confirm import".into(),
                     approve_label: if overwrites.is_empty() {
                         "Approve (y)"
                     } else {
@@ -368,6 +371,7 @@ impl Dialogs {
                         .iter()
                         .map(|op| Line::normal(import_label(op, plan.effect)))
                         .collect(),
+                    review: None,
                     warnings: vec![],
                     overwrites: overwrites
                         .into_iter()
@@ -843,6 +847,7 @@ impl Dialogs {
         &self,
         focus: Option<gpui::FocusHandle>,
         ime: &crate::ime::Composition,
+        confirm_detail: ConfirmDetail,
         recycle_icon: impl FnMut(
             fyler_core::shell_menu::ShellIcon,
         ) -> Option<std::sync::Arc<gpui::RenderImage>>,
@@ -911,22 +916,29 @@ impl Dialogs {
                 title,
                 approve_label,
                 zip_keep_both,
+                review,
                 lines,
                 warnings,
                 overwrites,
                 waiting,
             } => {
                 let mut view = panel.child(div().text_xl().mb_3().child(title.clone()));
-                for line in lines {
-                    view = view.child(render_line(line));
-                }
-                for warning in warnings {
-                    view = view.child(render_line(&Line::warning(warning)));
+                if let Some(review) = review {
+                    view = view.child(save_review(review, confirm_detail));
+                } else {
+                    for line in lines {
+                        view = view.child(render_line(line));
+                    }
                 }
                 if !overwrites.is_empty() {
+                    if review.is_some() {
+                        view = view.child(
+                            div().mt_3().text_color(rgb(0xffce62)).child("OVERWRITE"),
+                        );
+                    }
                     view = view.child(
                         div()
-                            .mt_3()
+                            .mt_2()
                             .text_color(rgb(0xffce62))
                             .child("Existing paths moved to the Recycle Bin before overwrite:"),
                     );
@@ -934,13 +946,21 @@ impl Dialogs {
                         view = view.child(render_line(&Line::warning(path)));
                     }
                 }
+                for warning in warnings {
+                    view = view.child(render_line(&Line::warning(warning)));
+                }
+                let apply = if review.is_some() {
+                    format!("{approve_label} (↵ / y)")
+                } else {
+                    approve_label.clone()
+                };
                 view.child(
                     div()
                         .mt_4()
                         .flex()
                         .gap_2()
                         .child(action_button(
-                            approve_label,
+                            &apply,
                             GuiAction::Confirm(ConfirmChoice::Approve),
                             *waiting,
                             cx,
@@ -1299,6 +1319,7 @@ fn plan_dialog(
         title: title.into(),
         approve_label: approve_label.into(),
         zip_keep_both: None,
+        review: None,
         lines,
         warnings: vec![],
         overwrites: vec![],
@@ -1345,11 +1366,64 @@ impl ProgressLabel for ImportOp {
     }
 }
 
-fn plan_lines(plan: &OperationPlan) -> Vec<Line> {
-    plan.ops
-        .iter()
-        .map(|op| Line::normal(fs_label(op)))
-        .collect()
+fn save_review(plan: &OperationPlan, detail: ConfirmDetail) -> impl IntoElement {
+    let groups = plan_groups(plan, detail);
+    let role = |kind| match kind {
+        OpKind::Create => 0x91d49b,
+        OpKind::Rename | OpKind::Move | OpKind::Copy => 0x91cafa,
+        OpKind::Delete => 0xffa092,
+    };
+    let mut counts = div().flex().flex_wrap().gap_2().mb_2();
+    // Match the released badge order, which differs from the group order.
+    for kind in [
+        OpKind::Create,
+        OpKind::Rename,
+        OpKind::Copy,
+        OpKind::Move,
+        OpKind::Delete,
+    ] {
+        if let Some(group) = groups.iter().find(|group| group.kind == kind) {
+            counts = counts.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(0x24333e))
+                    .text_color(rgb(role(kind)))
+                    .text_size(px(12.))
+                    .child(format!(
+                        "{} {}",
+                        group.count,
+                        kind.heading().to_ascii_lowercase()
+                    )),
+            );
+        }
+    }
+    div()
+        .child(counts)
+        .child(div().border_t_1().border_color(rgb(0x405365)))
+        .children(groups.into_iter().map(|group| {
+            let color = rgb(role(group.kind));
+            let marker = group.kind.marker();
+            div()
+                .mt_2()
+                .font_family("Consolas")
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(color)
+                        .child(group.kind.heading()),
+                )
+                .children(group.entries.into_iter().map(move |entry| {
+                    div()
+                        .flex()
+                        .gap_2()
+                        .pl_2()
+                        .text_size(px(13.))
+                        .child(div().flex_none().text_color(color).child(marker))
+                        .child(div().min_w_0().child(entry))
+                }))
+        }))
 }
 
 fn fs_label(op: &FsOperation) -> String {

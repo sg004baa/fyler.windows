@@ -15,7 +15,7 @@ use fyler_core::pane::PaneId;
 use crate::{conceal, icon, theme};
 
 /// 1階層ぶんの装飾インデント。文字列のタブ幅とは独立したGUI座標。
-const INDENT_UNIT_PX: f32 = 20.0;
+pub const INDENT_UNIT_PX: f32 = 20.0;
 const TREE_LEFT_PADDING: f32 = 12.0;
 /// VisualLine選択矩形の最小幅。名前が空/極小幅の行でも1px程度は塗る
 /// (nvimのV選択が空行でも1セル分ハイライトされるのに合わせる)。

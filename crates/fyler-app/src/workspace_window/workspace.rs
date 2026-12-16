@@ -27,7 +27,7 @@ use gpui::{
 const ROW_HEIGHT: f32 = 20.;
 use crate::grid_font::{Fonts, GridFont};
 use crate::{
-    workspace_palette::{ListingMarks, Palette, RowSignal},
+    workspace_palette::{GridIndent, ListingMarks, Palette, RowSignal},
     workspace_studio::view::{TrailState, TrailVisibility, terminal_hints},
 };
 
@@ -380,6 +380,10 @@ impl Workspace {
             add("Recent", path);
         }
         entries
+    }
+
+    pub(super) fn confirm_detail(&self) -> fyler_gui::confirm::ConfirmDetail {
+        self.options.confirm_detail
     }
 
     pub(super) fn help_entries(&self) -> Vec<fyler_core::keymap::HelpEntry> {
@@ -771,6 +775,23 @@ impl Workspace {
                     .min(visible.end.saturating_sub(visible.start)),
             ))
         });
+        let row_indents = grid
+            .as_ref()
+            .map(|grid| {
+                grid.rows
+                    .iter()
+                    .enumerate()
+                    .map(|(y, row)| {
+                        painted
+                            .filter(|&(_, _, count)| y < count)
+                            .and_then(|(_, first, _)| snapshot.lines.get(first + y))
+                            .map_or_else(GridIndent::default, |raw| {
+                                GridIndent::for_row(row, &raw.text)
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let hitbox = canvas(
             move |bounds, _, _| {
                 if let Some((revision, first_line, row_count)) = painted {
@@ -807,9 +828,10 @@ impl Workspace {
             let handle = focus.clone();
             let input = cx.entity();
             let (row, col) = grid.as_ref().map(|g| g.cursor).unwrap_or_default();
+            let indent = row_indents.get(row).copied().unwrap_or_default();
             div()
                 .absolute()
-                .left(px(col as f32 * cell_width + gutter))
+                .left(px(indent.caret_x(col, cell_width, gutter)))
                 .top(px(row as f32 * ROW_HEIGHT))
                 .when(self.ime.owns(id), |layer| {
                     layer
@@ -1050,6 +1072,7 @@ impl Workspace {
                         let row_count = grid.rows.len();
                         let mut rendered = Vec::with_capacity(row_count);
                         for (y, row) in grid.rows.iter().enumerate() {
+                            let indent = row_indents.get(y).copied().unwrap_or_default();
                             let index = painted
                                 .filter(|&(_, _, count)| {
                                     !snapshot.dirty && !pane.offline && y < count
@@ -1070,7 +1093,9 @@ impl Workspace {
                             } else {
                                 None
                             };
-                            let mut runs: Vec<(u32, u32, String, usize)> = Vec::new();
+                            type Run = (u32, u32, String, usize);
+                            let mut leading: Vec<Run> = Vec::new();
+                            let mut runs: Vec<Run> = Vec::new();
                             for (x, cell) in row.iter().enumerate() {
                                 let attributes = grid
                                     .colors
@@ -1086,6 +1111,11 @@ impl Workspace {
                                     }
                                 } else {
                                     palette.cell(attributes, signal, focused, caret)
+                                };
+                                let runs = if x < indent.editor_cells {
+                                    &mut leading
+                                } else {
+                                    &mut runs
                                 };
                                 // An empty grid cell is the continuation of a wide
                                 // glyph. Include it in the same run even at the cursor.
@@ -1173,6 +1203,17 @@ impl Workspace {
                                 Some(GitBadge::Deleted | GitBadge::Conflicted) => 0xff7878,
                                 _ => 0x95adbd,
                             };
+                            let paint_runs = |runs: Vec<Run>, width: f32| {
+                                runs.into_iter().map(move |(fg, bg, text, cells)| {
+                                    div()
+                                        .flex_none()
+                                        .w(px(cells as f32 * width))
+                                        .whitespace_nowrap()
+                                        .bg(rgb(bg))
+                                        .text_color(rgb(fg))
+                                        .child(text)
+                                })
+                            };
                             rendered.push(
                                 div()
                                     .relative()
@@ -1180,17 +1221,16 @@ impl Workspace {
                                     .flex_none()
                                     .flex()
                                     .bg(rgb(palette.row(signal)))
-                                    .when(signal.has_cursor(), |row| {
-                                        row.child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .top(px(2.))
-                                                .w(px(2.))
-                                                .h(px(ROW_HEIGHT - 4.))
-                                                .bg(rgb(palette.focus)),
-                                        )
-                                    })
+                                    .children(paint_runs(leading, indent.indent_cell_width()))
+                                    .children((0..indent.depth).map(|level| {
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(px(GridIndent::guide_x(level)))
+                                            .w(px(1.))
+                                            .h(px(ROW_HEIGHT))
+                                            .bg(rgb(palette.border))
+                                    }))
                                     .child(icon)
                                     .when(git_width > 0., |r| {
                                         r.child(
@@ -1203,15 +1243,18 @@ impl Workspace {
                                                 ),
                                         )
                                     })
-                                    .children(runs.into_iter().map(|(fg, bg, text, cells)| {
-                                        div()
-                                            .flex_none()
-                                            .w(px(cells as f32 * cell_width))
-                                            .whitespace_nowrap()
-                                            .bg(rgb(bg))
-                                            .text_color(rgb(fg))
-                                            .child(text)
-                                    })),
+                                    .children(paint_runs(runs, cell_width))
+                                    .when(signal.has_cursor(), |row| {
+                                        row.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top(px(2.))
+                                                .w(px(2.))
+                                                .h(px(ROW_HEIGHT - 4.))
+                                                .bg(rgb(palette.focus)),
+                                        )
+                                    }),
                             );
                         }
                         rendered

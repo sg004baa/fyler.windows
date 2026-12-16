@@ -2703,6 +2703,73 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "requires Neovim; exercises the actual :w to review plan without applying"]
+    async fn real_write_command_shows_legacy_review_content_before_any_changes()
+    -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use fyler_core::editor::{EditorEvent, Key, KeyInput};
+        use fyler_engine_nvim::{NvimConfig, NvimEngine};
+        use fyler_gui::confirm::{ConfirmDetail, OpKind, plan_groups};
+        use std::time::Duration;
+
+        let fixture = tempdir()?;
+        let root = fixture.path().to_path_buf();
+        fs::write(root.join("old-a.txt"), "fixture")?;
+        let exe = std::env::var_os("FYLER_NVIM_EXE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "nvim".into());
+        let mut ids = IdAllocator::new();
+        let baseline = fyler_fsops::scan::scan_baseline(&root, &mut ids)?;
+        let (engine, mut events) =
+            NvimEngine::start_with_grid(NvimConfig::new(exe, root.clone()), 48, 10).await?;
+        let mut save = SaveController::new(root.clone(), ids, baseline, engine.clone());
+        let initial = save.visible_lines();
+        engine.set_initial_lines(initial.clone())?;
+        let wait = Duration::from_secs(3);
+        tokio::time::timeout(wait, async {
+            while engine.snapshot().lines.as_ref() != initial {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let key = |key| {
+            engine.send(EditorCommand::Key(KeyInput {
+                key,
+                mods: Default::default(),
+            }))
+        };
+        for command in ["s/old-/新規-/", "w"] {
+            key(Key::Char(':'))?;
+            engine.send(EditorCommand::Text(command.into()))?;
+            key(Key::Enter)?;
+        }
+        let (tick, lines) = tokio::time::timeout(wait, async {
+            while let Some(event) = events.recv().await {
+                if let EditorEvent::CommitRequested { changedtick, lines } = event {
+                    return Some((changedtick, lines));
+                }
+            }
+            None
+        })
+        .await?
+        .context("Neovim :w commit event")?;
+        let SaveFlowResult::ShowPlan {
+            plan, overwrites, ..
+        } = save.on_commit(tick, &lines)
+        else {
+            anyhow::bail!(":w did not produce the standard review modal");
+        };
+        let groups = plan_groups(&plan, ConfirmDetail::Full);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].kind, OpKind::Rename);
+        assert_eq!(groups[0].entries, ["old-a.txt → 新規-a.txt"]);
+        assert!(overwrites.is_empty());
+        assert_eq!(fs::read_to_string(root.join("old-a.txt"))?, "fixture");
+        assert!(!root.join("新規-a.txt").exists());
+        Ok(())
+    }
+
     #[derive(Default)]
     struct RecordingEngine {
         commands: Mutex<Vec<EditorCommand>>,
