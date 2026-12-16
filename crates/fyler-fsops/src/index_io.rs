@@ -20,15 +20,15 @@ pub struct IndexRoot {
 }
 impl IndexRoot {
     pub fn current(&self) -> bool {
-        if crate::catalog::current_root_identity(&self.path).as_ref() != Some(&self.identity) {
-            return false;
-        }
+        let current =
+            crate::catalog::current_root_identity(&self.path).as_ref() == Some(&self.identity);
         #[cfg(windows)]
-        if let Some(expected) = &self.volume {
-            return crate::drives::VolumeLocation::capture(&self.path)
-                .is_ok_and(|location| &location.volume_device() == expected);
-        }
-        true
+        let current = current
+            && self.volume.as_ref().is_none_or(|expected| {
+                crate::drives::VolumeLocation::capture(&self.path)
+                    .is_ok_and(|location| &location.volume_device() == expected)
+            });
+        current
     }
 }
 
