@@ -369,10 +369,48 @@ pub fn observed_leaf(root: &IndexRoot, relative: &str) -> Result<Option<FileIden
     );
     #[cfg(windows)]
     ensure!(
-        fs::canonicalize(crate::long_path::to_fs(&path))?.file_name() == path.file_name(),
+        authoritative_spelling(&path, &id)?,
         "Notified spelling is not authoritative"
     );
     Ok(Some(id))
+}
+
+#[cfg(windows)]
+fn authoritative_spelling(path: &Path, id: &FileIdentity) -> Result<bool> {
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW,
+        },
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags((FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(crate::long_path::to_fs(path))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && !crate::scan::is_link_or_reparse(&metadata),
+        "Notified spelling changed to a non-ordinary object"
+    );
+    let handle = HANDLE(file.as_raw_handle());
+    ensure!(
+        &crate::identity::capture_handle_identity(handle)? == id,
+        "Notified file changed during spelling validation"
+    );
+    let mut name = vec![0; 32_768];
+    // Query only the name of this metadata handle; do not canonicalize
+    // through a different opened file or request any content from a provider.
+    let len =
+        unsafe { GetFinalPathNameByHandleW(handle, &mut name, FILE_NAME_NORMALIZED) } as usize;
+    ensure!(
+        len > 0 && len < name.len(),
+        "Notified file spelling unavailable"
+    );
+    let path_from_handle = PathBuf::from(std::ffi::OsString::from_wide(&name[..len]));
+    Ok(path_from_handle.file_name() == path.file_name())
 }
 
 /// Parse only literal absolute Windows paths. Lexical admission never
