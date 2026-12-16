@@ -93,6 +93,24 @@ impl Hit {
             .split('/')
             .fold(self.root.path.clone(), |p, c| p.join(c))
     }
+    pub(super) fn begin_preview(&mut self) -> Result<fyler_fsops::preview::IndexedSource> {
+        self.verify()?;
+        ensure!(self.kind == EntryKind::File, "Only files can be previewed");
+        // A specific preview can run for up to four seconds. Extend its
+        // request proof only after checking the live hit, never from elapsed I/O.
+        self.until = Instant::now() + Duration::from_secs(5);
+        Ok(fyler_fsops::preview::IndexedSource {
+            scope: self.root.path.clone(),
+            scope_id: self.root.identity.clone(),
+            relative: self.relative.clone(),
+            file_id: self.id.clone(),
+        })
+    }
+    pub(super) fn finish_preview(&mut self) -> Result<()> {
+        self.verify()?;
+        self.until = Instant::now() + READ_LEASE;
+        Ok(())
+    }
     pub(super) fn reveal(&self) -> Result<fyler_core::editor::IndexedLocation> {
         let path = self.verify()?;
         let destination = if self.kind == EntryKind::Dir {
@@ -938,13 +956,17 @@ mod tests {
             || true,
         )?;
         assert_eq!(state.hits.len(), 2);
-        let held = state
+        let mut held = state
             .hits
             .iter()
             .find(|h| h.path().starts_with(&excluded))
             .unwrap()
             .clone();
+        let source = held.begin_preview()?;
+        let doc = fyler_fsops::preview::read_indexed(&source, 1, 0)?;
+        assert_eq!(doc.data, b"generated private fixture");
         policy.invalidate();
+        assert!(held.finish_preview().is_err());
         assert!(!held.fresh());
         assert!(held.verify().is_err());
         search_step(

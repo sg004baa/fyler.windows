@@ -87,7 +87,7 @@ impl EntityInputHandler for WorkspaceWindow {
         {
             if self.workspace.ime.commit(target, text) {
                 match target {
-                    Target::Global(session) => self.commit_global(session, text),
+                    Target::Global(session) => self.commit_global(session, text, window),
                     Target::Pane(pane) => self.workspace.commit_ime(pane, text),
                     Target::Picker(session) => {
                         if let Some(action) = self.dialogs.commit_picker(session, text) {

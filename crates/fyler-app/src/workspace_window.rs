@@ -57,6 +57,7 @@ impl WorkspaceWindow {
             .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.cancel_global_preview(window);
                 this.workspace.ime.interrupt();
                 if let Some(state) = this.dialogs.recycle_view() {
                     state.close_preview(window);

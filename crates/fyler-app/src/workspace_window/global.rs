@@ -1,7 +1,13 @@
 //! Separate filename-index result view. It never replaces the local Picker.
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
-use fyler_fsops::preview::{Header, read_matching};
+use fyler_fsops::preview::Document;
 use gpui::{AnyElement, Context, Keystroke, Window, div, prelude::*, px, rgb};
 
 use super::WorkspaceWindow;
@@ -21,9 +27,24 @@ struct View {
     interaction: u64,
     query: String,
     selected: usize,
-    preview: Option<(Hit, String)>,
+    preview: Option<(Hit, super::preview::Snapshot)>,
+    preview_work: Option<PreviewWork>,
     note: &'static str,
     enrollment: Option<(PathEdit, String)>,
+}
+struct PreviewWork(Arc<AtomicBool>);
+impl Drop for PreviewWork {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+impl View {
+    fn clear_preview(&mut self, window: &mut Window) {
+        self.preview_work.take();
+        if let Some((_, preview)) = self.preview.take() {
+            preview.clear(window);
+        }
+    }
 }
 #[derive(Clone, Copy)]
 enum PathEdit {
@@ -56,6 +77,12 @@ impl Global {
     }
 }
 impl WorkspaceWindow {
+    pub(super) fn cancel_global_preview(&mut self, window: &mut Window) {
+        if let Some(view) = self.global.as_mut().and_then(|g| g.view.as_mut()) {
+            view.interaction = view.interaction.wrapping_add(1);
+            view.clear_preview(window);
+        }
+    }
     pub(super) fn maybe_start_global(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(global) = self.global.as_mut() else {
             return;
@@ -102,6 +129,7 @@ impl WorkspaceWindow {
             query: String::new(),
             selected: 0,
             preview: None,
+            preview_work: None,
             note: "",
             enrollment: None,
         });
@@ -114,10 +142,16 @@ impl WorkspaceWindow {
                     cx.background_executor()
                         .timer(Duration::from_millis(180))
                         .await;
-                    let active = cx.update(|_, cx| {
+                    let active = cx.update(|window, cx| {
                         entity.update(cx, |this, cx| {
                             if this.global.as_ref().and_then(Global::session) != Some(session) {
                                 return false;
+                            }
+                            if let Some(view) = this.global.as_mut().and_then(|g| g.view.as_mut())
+                                && view.preview.as_ref().is_some_and(|(hit, _)| !hit.fresh())
+                            {
+                                view.clear_preview(window);
+                                view.note = "Preview expired or its scope changed";
                             }
                             cx.notify();
                             true
@@ -131,7 +165,7 @@ impl WorkspaceWindow {
             .detach();
         cx.notify();
     }
-    pub(super) fn commit_global(&mut self, session: u64, text: &str) {
+    pub(super) fn commit_global(&mut self, session: u64, text: &str, window: &mut Window) {
         if let Some(global) = self.global.as_mut()
             && let Some(view) = global.view.as_mut().filter(|v| v.session == session)
         {
@@ -146,7 +180,7 @@ impl WorkspaceWindow {
             }
             view.query.extend(text.chars().filter(|c| !c.is_control()));
             view.selected = 0;
-            view.preview = None;
+            view.clear_preview(window);
             view.note = "";
             global.handle.query(&view.query);
         }
@@ -170,18 +204,36 @@ impl WorkspaceWindow {
         let code = key.key.as_str();
         view.interaction = view.interaction.wrapping_add(1);
         if code == "escape" {
-            if view.enrollment.take().is_none() && view.preview.take().is_none() {
+            let in_preview = view.preview.is_some() || view.preview_work.is_some();
+            view.clear_preview(window);
+            view.note = "";
+            if view.enrollment.take().is_none() && !in_preview {
                 global.view = None;
                 global.handle.query("");
                 self.workspace.ime.interrupt();
             }
+        } else if !key.modifiers.control
+            && matches!(code, "left" | "right")
+            && let Some((hit, preview)) = view.preview.as_ref()
+            && let Some((page, pages)) = preview.pdf_position()
+        {
+            let next = if code == "left" {
+                page.saturating_sub(1).max(1)
+            } else {
+                page.saturating_add(1).min(pages)
+            };
+            let hit = hit.clone();
+            if page != next {
+                self.dispatch_indexed(hit, Some(next), window, cx);
+            }
         } else if key.modifiers.control {
+            view.clear_preview(window);
             match code {
                 "r" => global.handle.control(Control::Resume),
                 "x" => global.handle.control(Control::Pause),
                 "d" => global.handle.control(Control::Disable),
                 "l" | "u" => {
-                    view.preview = None;
+                    view.clear_preview(window);
                     view.enrollment = Some((
                         if code == "u" {
                             PathEdit::Unregister
@@ -192,7 +244,7 @@ impl WorkspaceWindow {
                     ));
                 }
                 "e" => {
-                    view.preview = None;
+                    view.clear_preview(window);
                     view.enrollment = Some((
                         if key.modifiers.shift {
                             PathEdit::Include
@@ -206,6 +258,7 @@ impl WorkspaceWindow {
                 _ => (),
             }
         } else {
+            view.clear_preview(window);
             match code {
                 "enter" => {
                     if let Some((edit, path)) = view.enrollment.take() {
@@ -243,7 +296,7 @@ impl WorkspaceWindow {
                     }
                     view.query.pop();
                     view.selected = 0;
-                    view.preview = None;
+                    view.clear_preview(window);
                     view.note = "";
                     global.handle.query(&view.query);
                 }
@@ -254,7 +307,7 @@ impl WorkspaceWindow {
                         .or_else(|| (code.chars().count() == 1).then_some(code));
                     if let Some(text) = text {
                         let session = view.session;
-                        self.commit_global(session, text);
+                        self.commit_global(session, text, window);
                     }
                 }
                 _ => (),
@@ -282,37 +335,60 @@ impl WorkspaceWindow {
         else {
             return;
         };
+        self.dispatch_indexed(hit, preview.then_some(1), window, cx);
+    }
+    fn dispatch_indexed(
+        &mut self,
+        mut hit: Hit,
+        page: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(global) = self.global.as_mut() else {
+            return;
+        };
+        let Some(view) = global.view.as_mut() else {
+            return;
+        };
         let query = view.query.clone();
         let session = view.session;
         let interaction = view.interaction;
         let pane = self.workspace.active();
-        view.note = if preview {
+        view.clear_preview(window);
+        view.note = if page.is_some() {
             "Checking preview…"
         } else {
             "Checking destination…"
         };
+        let cancel = Arc::new(AtomicBool::new(false));
+        if page.is_some() {
+            view.preview_work = Some(PreviewWork(cancel.clone()));
+        }
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        let path = hit.verify()?;
-                        let reply = if preview {
-                            let doc = read_matching(&path, 1, 0, Some(&hit.id))?;
+                        let reply = if let Some(page) = page {
+                            let source = hit.begin_preview()?;
+                            let document =
+                                crate::shell_host::preview_indexed(&source, page, &cancel)?;
                             anyhow::ensure!(
-                                matches!(doc.header, Header::Text { .. }),
-                                "This indexed preview only shows text"
+                                !cancel.load(Ordering::Acquire),
+                                "Indexed preview cancelled"
                             );
-                            Reply::Preview(String::from_utf8(doc.data)?)
+                            hit.finish_preview()?;
+                            Reply::Preview(document)
                         } else {
-                            Reply::Reveal(hit.reveal()?)
+                            let location = hit.reveal()?;
+                            hit.verify()?;
+                            Reply::Reveal(location)
                         };
-                        hit.verify()?;
                         Ok::<_, anyhow::Error>((hit, reply))
                     })
                     .await;
-                let _ = cx.update(|_, cx| {
+                let _ = cx.update(|window, cx| {
                     weak.update(cx, |this, cx| {
                         let Some(global) = this.global.as_mut() else {
                             return;
@@ -322,10 +398,18 @@ impl WorkspaceWindow {
                         }) else {
                             return;
                         };
+                        view.clear_preview(window);
                         match result {
-                            Ok((hit, Reply::Preview(text))) if hit.fresh() => {
-                                view.note = "";
-                                view.preview = Some((hit, text));
+                            Ok((hit, Reply::Preview(doc)))
+                                if hit.fresh() && pane == this.workspace.active() =>
+                            {
+                                view.preview =
+                                    super::preview::Snapshot::from_doc(doc).map(|doc| (hit, doc));
+                                view.note = if view.preview.is_some() {
+                                    ""
+                                } else {
+                                    "Preview unavailable"
+                                };
                             }
                             Ok((hit, Reply::Reveal(target)))
                                 if hit.fresh() && pane == this.workspace.active() =>
@@ -343,7 +427,7 @@ impl WorkspaceWindow {
                             }
                             _ => {
                                 view.note =
-                                    "Result unavailable, changed, or unsupported for preview";
+                                    "Result unavailable, changed, or unsupported for preview"
                             }
                         }
                         cx.notify();
@@ -402,7 +486,7 @@ impl WorkspaceWindow {
                 .when(shown,|d|d.child(self.workspace.ime.marked.clone())).children(caret))
             .child(snapshot.status.label())
             .child(format!("Scopes ready: {}/{}",snapshot.roots_ready,snapshot.roots_total))
-            .child("Enter: reveal · Ctrl+P: text preview · Ctrl+X: pause · Ctrl+D: disable · Ctrl+R: resume")
+            .child("Enter: reveal · Ctrl+P: preview (PDF ←/→) · Ctrl+X: pause · Ctrl+D: disable · Ctrl+R: resume")
             .child("Default: fuzzy name · exact: · contains: · glob: · re: · path:")
             .child("Ctrl+L/U: register/remove scope · Ctrl+E: exclude · Ctrl+Shift+E: remove exclusion")
             .when(view.enrollment.as_ref().is_some_and(|(mode,_)|matches!(mode,PathEdit::Include)),|d|
@@ -420,9 +504,8 @@ impl WorkspaceWindow {
                 let selected=i+view.selected.saturating_sub(5)==view.selected;
                 div().truncate().py_1().bg(rgb(if selected {0x345472}else{0x18242e})).child(h.display())
             }))
-            .when_some(view.preview.as_ref().filter(|(hit,_)|hit.fresh()),|d,(_,text)|{
-                d.child(div().pt_2().child("Verified text preview"))
-                    .children(text.lines().take(20).map(|line|div().truncate().child(line.chars().take(180).collect::<String>())))
+            .when_some(view.preview.as_ref().filter(|(hit,_)|hit.fresh()),|d,(_,preview)| {
+                d.child(div().pt_2().child(preview.draw()))
             });
         Some(
             div()
@@ -441,6 +524,6 @@ impl WorkspaceWindow {
 }
 
 enum Reply {
-    Preview(String),
+    Preview(Document),
     Reveal(fyler_core::editor::IndexedLocation),
 }

@@ -197,6 +197,9 @@ try {
     $private = Run-Bounded $cargo ($options + @('-p','fyler-fsops','--lib','index_cache::',
         '--','--nocapture','--test-threads=1')) 180 (Join-Path $report 'index-cache-dacl.log')
     Assert-TestPassed $private 'isolated NTFS index cache privacy fixture'
+    $preview = Run-Bounded $cargo ($options + @('-p','fyler-fsops','--lib','preview::tests::indexed_',
+        '--','--nocapture','--test-threads=1')) 180 (Join-Path $report 'indexed-rich-preview.log')
+    Assert-TestPassed $preview 'generated indexed raster and native PDF'
 
     $test = 'picker::sqlite_prototype::tests::generated_release_trial_report'
     $rows = @()

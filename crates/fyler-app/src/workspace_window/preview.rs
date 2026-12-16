@@ -122,11 +122,18 @@ impl Content {
     }
 }
 
-/// Compact reuse of the same validated text and raster view for the bin.
-pub(super) struct Snapshot(Content);
+/// Compact validated text/image/PDF preview for secondary result views.
+pub(super) struct Snapshot(Content, Option<(u32, u32)>);
 impl Snapshot {
     pub fn from_doc(doc: Document) -> Option<Self> {
-        Content::from_doc(doc).map(Self)
+        let pdf = match doc.header {
+            Header::Pdf { page, pages, .. } => Some((page, pages)),
+            _ => None,
+        };
+        Content::from_doc(doc).map(|content| Self(content, pdf))
+    }
+    pub fn pdf_position(&self) -> Option<(u32, u32)> {
+        self.1
     }
     pub fn draw(&self) -> AnyElement {
         let image = |frame: &Arc<RenderImage>, width: u32, height: u32| {
@@ -147,15 +154,18 @@ impl Snapshot {
                 width,
                 height,
             } => image(frame, *width, *height),
-            Content::Pdf { pages, strip } => div()
-                .child(format!("PDF page 1 of {pages}"))
-                .children(
-                    strip
-                        .iter()
-                        .take(1)
-                        .map(|page| image(&page.image, page.width, page.height)),
-                )
-                .into_any_element(),
+            Content::Pdf { pages, strip } => {
+                let current = self.pdf_position().map_or(1, |(page, _)| page);
+                div()
+                    .child(format!("PDF page {current} of {pages}"))
+                    .children(
+                        strip
+                            .iter()
+                            .find(|page| page.index.saturating_add(1) == current)
+                            .map(|page| image(&page.image, page.width, page.height)),
+                    )
+                    .into_any_element()
+            }
             Content::Unavailable => div().child("Preview unavailable").into_any_element(),
         }
     }
