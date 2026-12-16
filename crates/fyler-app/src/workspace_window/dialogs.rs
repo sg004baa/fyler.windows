@@ -17,7 +17,7 @@ use fyler_gui::{
     app::{FeedbackResultKind, GuiAction, GuiEvent},
     confirm::{ConfirmChoice, ConfirmDetail, OpKind, plan_groups, transfer_operation_label},
 };
-use gpui::{AnyElement, Context, Keystroke, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, Keystroke, div, prelude::*, px, rgb, rgba};
 
 enum Choice {
     Directory(String),
@@ -1282,18 +1282,21 @@ impl Dialogs {
                 view.child(local_close_button("Close (Enter / Esc)", cx))
             }
         };
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgb(0x101a23))
-                .child(element)
-                .into_any_element(),
-        )
+        Some(modal_backdrop().child(element).into_any_element())
     }
+}
+
+fn modal_backdrop() -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        // Keep pointer input blocked independently of the visual alpha.
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        // GPUI packs RGBA as 0xRRGGBBAA. Dim the owner surface, not the panel.
+        .bg(rgba(0x101a_2364))
 }
 
 fn edit_text(text: &mut String, stroke: &Keystroke) -> bool {
@@ -1629,6 +1632,30 @@ fn local_close_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modal_composition_dims_instead_of_replacing_the_workspace() {
+        let tint: gpui::Rgba = modal_backdrop()
+            .style()
+            .background
+            .as_ref()
+            .and_then(gpui::Fill::color)
+            .and_then(|color| color.as_solid())
+            .expect("solid translucent tint")
+            .into();
+        assert_eq!(tint.a, 100.0 / 255.0);
+        let pane = rgb(0x1c1e20);
+        let file_name = rgb(0xe9e8e4);
+        let dimmed_pane = pane.blend(tint);
+        let dimmed_file_name = file_name.blend(tint);
+        assert_ne!(dimmed_pane, pane, "the workspace should visibly dim");
+        assert_ne!(
+            dimmed_file_name, dimmed_pane,
+            "the file listing stays visible"
+        );
+        assert_eq!(dimmed_pane.a, 1.0, "the app window itself remains opaque");
+    }
+
     #[test]
     fn zip_keep_both_shortcut_does_not_approve_the_original_or_the_replacement() {
         let mut dialogs = Dialogs::new();
