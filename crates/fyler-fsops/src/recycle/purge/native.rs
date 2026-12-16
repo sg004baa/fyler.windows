@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use anyhow::Context;
 
-use super::target::PurgeTarget;
+use super::target::{PurgeTarget, RestoreSkip};
 use windows::{
     Win32::{
         Foundation::{E_FAIL, E_POINTER, S_OK},
@@ -270,7 +270,8 @@ pub(super) fn prepare_restore(
     // Do not use FOF_NO_UI: it includes FOF_NOCONFIRMATION, which would
     // implicitly approve an overwrite if another app races the preflight.
     unsafe {
-        let folder: IShellItem = SHCreateItemFromParsingName(PCWSTR(parent.as_ptr()), None)?;
+        let folder: IShellItem = SHCreateItemFromParsingName(PCWSTR(parent.as_ptr()), None)
+            .context(RestoreSkip::ParentUnverifiable)?;
         let operation: IFileOperation =
             CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
         operation.SetOperationFlags(FOF_SILENT | FOF_NOERRORUI | FOFX_EARLYFAILURE)?;

@@ -28,6 +28,8 @@ pub struct PurgeTarget {
 #[derive(Debug)]
 pub(super) enum RestoreSkip {
     ParentMissing,
+    ParentUnverifiable,
+    ParentChanged,
     NameOccupied,
 }
 
@@ -35,6 +37,8 @@ impl std::fmt::Display for RestoreSkip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::ParentMissing => "Original directory is missing; verify the original volume, prepare the folder separately, then refresh and review this restore again",
+            Self::ParentUnverifiable => "Could not verify the original directory or volume; check its identity and permissions, then refresh and review again",
+            Self::ParentChanged => "The approved original directory changed; verify the current directory, then refresh and review again",
             Self::NameOccupied => "Original location already has an item; nothing was overwritten. Resolve the conflict separately, refresh, and review again",
         })
     }
@@ -135,18 +139,19 @@ impl PurgeTarget {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(RestoreSkip::ParentMissing.into());
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error).context(RestoreSkip::ParentUnverifiable),
             Ok(_) => (),
         }
         let expected = self
             .restore_parent
             .as_ref()
-            .context("Cannot verify the original directory")?;
-        ensure_same_volume(&self.volume, parent)?;
-        anyhow::ensure!(
-            &crate::identity::capture_move_parent(parent)? == expected,
-            "Original directory changed"
-        );
+            .ok_or(RestoreSkip::ParentUnverifiable)?;
+        ensure_same_volume(&self.volume, parent).context(RestoreSkip::ParentUnverifiable)?;
+        let observed = crate::identity::capture_move_parent(parent)
+            .context(RestoreSkip::ParentUnverifiable)?;
+        if &observed != expected {
+            return Err(RestoreSkip::ParentChanged.into());
+        }
         match std::fs::symlink_metadata(crate::long_path::to_fs(&self.original)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(&self.original),
             Err(e) => Err(e.into()),
@@ -160,11 +165,11 @@ impl PurgeTarget {
         let dest = self.restore_destination()?;
         let parent = dest.parent().context("Missing original parent")?;
         let pin =
-            crate::apply::fixture_rename::LocalDirectory::open(&crate::long_path::from_fs(parent))?;
-        anyhow::ensure!(
-            Some(pin.identity()?) == self.restore_parent,
-            "Original directory changed before native restore"
-        );
+            crate::apply::fixture_rename::LocalDirectory::open(&crate::long_path::from_fs(parent))
+                .context(RestoreSkip::ParentUnverifiable)?;
+        if Some(pin.identity().context(RestoreSkip::ParentUnverifiable)?) != self.restore_parent {
+            return Err(RestoreSkip::ParentChanged.into());
+        }
         self.restore_destination()?;
         Ok(pin)
     }
@@ -443,7 +448,22 @@ mod tests {
             Some(RestoreSkip::ParentMissing)
         ));
         std::fs::create_dir(&parent)?;
-        assert!(frozen.restore_destination().is_err());
+        assert!(matches!(
+            frozen
+                .pin_restore_parent()
+                .unwrap_err()
+                .downcast_ref::<RestoreSkip>(),
+            Some(RestoreSkip::ParentChanged)
+        ));
+        let mut unverified = frozen.clone();
+        unverified.restore_parent = None;
+        assert!(matches!(
+            unverified
+                .pin_restore_parent()
+                .unwrap_err()
+                .downcast_ref::<RestoreSkip>(),
+            Some(RestoreSkip::ParentUnverifiable)
+        ));
         assert!(!path.exists());
 
         // A new review can capture the newly prepared parent's actual ID;

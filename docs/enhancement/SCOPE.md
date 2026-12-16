@@ -17,7 +17,7 @@
 | W05 | 既存ウィンドウへの起動委譲 | 採用 | [Epic 04](epics/04-explorer-replacement.md) |
 | W06 | 仮想ファイルの受け取り | 保留 | — |
 | W07 | ExplorerのQuick Accessとの連携 | 不採用 | — |
-| W08 | ごみ箱の閲覧・単一/複数復元・完全削除・消去（ごみ箱からの復元を取り消す操作は対象外） | 採用 | [Epic 09](epics/09-file-management-utilities.md) |
+| W08 | ごみ箱の閲覧・単一/複数復元・完全削除・消去（元の親がない・照合不能の項目はスキップ。復元を取り消す操作は対象外） | 採用 | [Epic 09](epics/09-file-management-utilities.md) |
 
 ## ファイル操作
 

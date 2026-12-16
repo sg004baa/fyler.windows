@@ -718,6 +718,62 @@ mod tests {
     }
 
     #[test]
+    fn unrestorable_parent_skips_one_row_with_reason_and_original_path() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let missing = fixture.path().join("missing-parent");
+        let unverified = fixture.path().join("unverified-parent");
+        let eligible = fixture.path().join("eligible-parent");
+        std::fs::create_dir(&eligible)?;
+        let rows = [row(&missing, 1), row(&unverified, 2), row(&eligible, 3)];
+        let journal_root = fixture.path().join("journal");
+        std::fs::create_dir(&journal_root)?;
+        let journal = UndoJournal::at_dir(journal_root.clone());
+        let plan = Plan::freeze(Action::Restore, &rows, &[0, 1, 2])?;
+        let reasons = [
+            "Original directory is missing",
+            "Could not verify the original directory or volume",
+        ];
+        let mut visited = vec![];
+        let result = run(
+            &journal,
+            &plan,
+            |_, _| Ok(true),
+            |entry| {
+                let id = entry.shell_id()[0];
+                visited.push(id);
+                match id {
+                    1 | 2 => Outcome::Skipped(reasons[usize::from(id - 1)].into()),
+                    3 => Outcome::Restored,
+                    _ => unreachable!(),
+                }
+            },
+        )?;
+        assert_eq!(visited, [1, 2, 3]);
+        assert_eq!(result.outcomes[2], Outcome::Restored);
+        let lines = result.lines(&plan);
+        let receipt = recovery_descriptions(&journal_root.join(&result.id));
+        for ((path, reason), outcome) in [missing.clone(), unverified]
+            .iter()
+            .zip(reasons)
+            .zip(&result.outcomes)
+        {
+            assert_eq!(*outcome, Outcome::Skipped(reason.into()));
+            let original = path.join("同名.txt");
+            let display = original.display().to_string();
+            for report in [&lines, &receipt] {
+                assert!(
+                    report
+                        .iter()
+                        .any(|line| line.contains(reason) && line.contains(&display))
+                );
+            }
+        }
+        assert!(!missing.exists());
+        assert!(journal.scan_on_startup()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn interrupted_callback_leaves_a_started_receipt_and_blocks_replay() {
         let dir = tempfile::tempdir().unwrap();
         let journal = UndoJournal::at_dir(dir.path().into());
