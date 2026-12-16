@@ -27,7 +27,7 @@
 - **優先度・目的** P0。選択された Shell 項目を精確に扱い、標準の衝突解決で復元結果・保全・取消を確認する。Epic 01–03、08、09 W08。 [REV-011](01-findings.md#rev-011) [REV-012](01-findings.md#rev-012)
 - **既知と不確実性** 一般の個別移動コールバックは結果と実際の作成項目を受け取る。バッチの HRESULT 成功だけでは中断を除外できない。消去 API はドライブまたは全ドライブを対象にできるが、項目別結果を返すインターフェースは文書化されていない。ごみ箱復元 verb がどの結果を返すかは未確認。 [PostMoveItem](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-postmoveitem) [GetAnyOperationsAborted](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-getanyoperationsaborted) [SHEmptyRecycleBinW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shemptyrecyclebinw)
 - **方法** 同じ元パス、別アプリ由来、複数ドライブ、親消失、容量超過・ごみ箱非対応、権限制限、元場所衝突、途中取消、表示後の項目増加、取り外しを組み合わせる。標準 UI・観測結果・一覧再照合を並べて確認する。
-- **合否・影響** 復元・削除範囲を確認でき、原本を無確認で破壊せず、項目ごとに確認済み結果か不明を返せること。undo は実体・退避経路を確認した場合だけ提示する。確認表示前に固定した集合だけに作用すること。承認後の追加項目を巻き込む一括方式は不適合。ドライブ単位消去は要検証で、ごみ箱内部の直接操作は標準で成立しない場合のみ比較する。未承認項目の完全削除や誤った復元先は失敗。W08 の実行方式と非 undo 履歴の粒度に影響する。
+- **合否・影響** 復元・削除範囲を確認でき、原本を無確認で破壊せず、項目ごとに確認済み結果か不明を返せること。復元を取り消す機能は W08-O の対象外。正常完了は既知の非 undo として通過し、不明なら D-03 の復旧障壁にする。確認表示前に固定した集合だけに作用すること。承認後の追加項目を巻き込む一括方式は不適合。ドライブ単位消去は要検証で、ごみ箱内部の直接操作は標準で成立しない場合のみ比較する。未承認項目の完全削除や誤った復元先は失敗。W08 の実行方式と非 undo 履歴の粒度に影響する。
 
 <a id="p-04"></a>
 

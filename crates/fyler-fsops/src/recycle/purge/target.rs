@@ -34,8 +34,8 @@ pub(super) enum RestoreSkip {
 impl std::fmt::Display for RestoreSkip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::ParentMissing => "Original directory is missing; this item was not restored",
-            Self::NameOccupied => "Original location already has an item; nothing was overwritten",
+            Self::ParentMissing => "Original directory is missing; verify the original volume, prepare the folder separately, then refresh and review this restore again",
+            Self::NameOccupied => "Original location already has an item; nothing was overwritten. Resolve the conflict separately, refresh, and review again",
         })
     }
 }
@@ -407,4 +407,60 @@ fn contained_path(root: &Path, path: &Path) -> anyhow::Result<Containment> {
         "Shell callback path is not a strict descendant"
     );
     Ok(Containment::Descendant)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a disposable Windows NTFS root; does not call the Recycle Bin"]
+    fn missing_parent_requires_a_fresh_review_after_separate_preparation() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let parent = fixture.path().join("original-parent");
+        let retained = fixture.path().join("retained-original-parent");
+        std::fs::create_dir(&parent)?;
+        let source = fixture.path().join("test-source-only");
+        std::fs::write(&source, "generated fixture")?;
+        let path = parent.join("original-file.txt");
+        let mut frozen = PurgeTarget {
+            shell_id: vec![65],
+            identity: crate::identity::capture_identity(&source)?,
+            physical_path: source,
+            volume: VolumeLocation::capture(&parent)?.volume_device(),
+            original: path.clone(),
+            restore_parent: Some(crate::identity::capture_move_parent(&parent)?),
+        };
+
+        // Keep the original directory allocated so the same path cannot
+        // accidentally acquire its identity again when separately prepared.
+        std::fs::rename(&parent, &retained)?;
+        assert!(matches!(
+            frozen
+                .restore_destination()
+                .unwrap_err()
+                .downcast_ref::<RestoreSkip>(),
+            Some(RestoreSkip::ParentMissing)
+        ));
+        std::fs::create_dir(&parent)?;
+        assert!(frozen.restore_destination().is_err());
+        assert!(!path.exists());
+
+        // A new review can capture the newly prepared parent's actual ID;
+        // the first, frozen approval was not silently updated by the Host.
+        frozen.restore_parent = Some(crate::identity::capture_move_parent(&parent)?);
+        let pin = frozen.pin_restore_parent()?;
+        assert_eq!(frozen.restore_destination()?, path);
+        std::fs::write(&path, "untouched collision")?;
+        assert!(matches!(
+            frozen
+                .restore_destination()
+                .unwrap_err()
+                .downcast_ref::<RestoreSkip>(),
+            Some(RestoreSkip::NameOccupied)
+        ));
+        drop(pin);
+        assert_eq!(std::fs::read_to_string(&path)?, "untouched collision");
+        Ok(())
+    }
 }

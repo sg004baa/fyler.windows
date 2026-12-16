@@ -16,8 +16,6 @@ use serde::{Deserialize, Serialize};
 use crate::undo_journal::{self, UndoJournal};
 
 const LOG: &str = "recycle-items.jsonl";
-#[cfg(all(test, not(windows)))]
-mod inverse;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -165,7 +163,7 @@ pub(crate) enum Outcome {
 impl Outcome {
     fn description(&self) -> String {
         if matches!(self, Self::RestoredWithEvidence(_)) {
-            "Restored (identity evidence recorded; automatic Undo unavailable)".into()
+            "Restored (identity evidence recorded)".into()
         } else {
             format!("{self:?}")
         }
@@ -193,7 +191,7 @@ impl Report {
         }
         if plan.action == Action::Restore {
             lines.push(format!(
-                "No automatic Undo is available for Recycle Bin restores. Exact evidence saved for {} item(s).",
+                "Recycle Bin restores do not enter the file Undo stack. Exact evidence saved for {} item(s).",
                 self.witnessed_restores
             ));
         }
@@ -283,9 +281,9 @@ fn run(
         });
     }
     if !unknown {
-        // A restore witness is logged but never converted to RemoveCreated:
-        // a path-only recycle inverse cannot prove the same object is recycled.
-        // Empty step list is deliberately skipped by latest_committed.
+        // These Recycle Bin operations are deliberately non-Undo. A
+        // committed empty step list preserves the forward receipt and lets
+        // the older supported file operations remain eligible for Undo.
         journal.commit(&UndoTransaction {
             id: id.clone(),
             root: root.clone(),
@@ -437,7 +435,7 @@ pub(crate) fn execute(
 mod tests {
     use super::*;
 
-    pub(super) fn row(root: &Path, id: u16) -> RecycleEntry {
+    fn row(root: &Path, id: u16) -> RecycleEntry {
         serde_json::from_value(serde_json::json!({
             "name":"同名.txt", "original_parent":root, "deleted_at":null,
             "size_bytes": 15, "kind":null, "identity":[id]
@@ -568,8 +566,7 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn exact_restore_evidence_is_synced_but_never_becomes_a_path_based_undo() -> anyhow::Result<()>
-    {
+    fn forward_restore_evidence_is_synced_without_creating_an_undo_step() -> anyhow::Result<()> {
         let logs = tempfile::tempdir()?;
         let generated = tempfile::tempdir()?;
         let parent = generated.path();
@@ -595,7 +592,7 @@ mod tests {
             report
                 .lines(&plan)
                 .iter()
-                .any(|line| line.contains("No automatic Undo"))
+                .any(|line| line.contains("do not enter the file Undo stack"))
         );
         let folder = logs.path().join(&report.id);
         let log = std::fs::read_to_string(folder.join(LOG))?;
@@ -610,6 +607,86 @@ mod tests {
         assert!(journal.latest_for_root(parent)?.is_none());
         assert!(journal.scan_on_startup()?.is_empty());
         assert!(path.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn completed_restore_passes_through_but_unconfirmed_restore_blocks_older_undo()
+    -> anyhow::Result<()> {
+        use fyler_core::{
+            tree::EntryKind,
+            undo::{Fingerprint, UndoStep},
+        };
+        let owned = tempfile::tempdir()?;
+        let generated = tempfile::tempdir()?;
+        let root = generated.path();
+        let journal = UndoJournal::at_dir(owned.path().into());
+        let prior = UndoTransaction {
+            id: "previous-file-operation".into(),
+            root: root.into(),
+            backup_dir: None,
+            steps: vec![UndoStep::RemoveCreated {
+                path: root.join("ordinary-file.txt"),
+                identity: None,
+                post: Fingerprint {
+                    kind: EntryKind::File,
+                    size: Some(1),
+                    mtime: None,
+                    link_target: None,
+                },
+            }],
+        };
+        journal.begin(&prior.id, root)?;
+        journal.commit(&prior)?;
+        let rows = [row(root, 10), row(root, 11)];
+        let plan = Plan::freeze(Action::Restore, &rows, &[0, 1])?;
+
+        let result = run(
+            &journal,
+            &plan,
+            |_, _| Ok(true),
+            |entry| {
+                if entry.shell_id() == [10] {
+                    Outcome::Restored
+                } else {
+                    Outcome::Missing
+                }
+            },
+        )?;
+        assert_eq!(result.outcomes, [Outcome::Restored, Outcome::Missing]);
+        let reopened = UndoJournal::at_dir(owned.path().into());
+        assert_eq!(reopened.latest_for_root(root)?, Some(prior.clone()));
+        assert!(reopened.scan_on_startup()?.is_empty());
+
+        let blocker = run(
+            &reopened,
+            &plan,
+            |_, _| Ok(true),
+            |_| Outcome::Unknown("Shell stopped without a confirmed restore result".into()),
+        )?;
+        assert!(matches!(
+            blocker.outcomes.as_slice(),
+            [Outcome::Unknown(_), Outcome::NotStarted]
+        ));
+        let reopened = UndoJournal::at_dir(owned.path().into());
+        assert!(reopened.latest_for_root(root).is_err());
+        assert!(reopened.begin_undo(&prior).is_err());
+        assert!(
+            run(
+                &reopened,
+                &plan,
+                |_, _| panic!("no replay or new action"),
+                |_| unreachable!()
+            )
+            .is_err()
+        );
+        let pending = reopened.scan_on_startup()?;
+        assert_eq!(pending.len(), 1);
+        assert!(
+            recovery_descriptions(&pending[0].dir)
+                .join("\n")
+                .contains("without a confirmed restore result")
+        );
         Ok(())
     }
 

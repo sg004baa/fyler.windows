@@ -315,7 +315,7 @@ impl UndoJournal {
         fs::rename(temp, directory.join(HOST_RESULT_FILE)).context("Publish stopped Host result")
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(crate) fn host_status(
         &self,
         id: &str,

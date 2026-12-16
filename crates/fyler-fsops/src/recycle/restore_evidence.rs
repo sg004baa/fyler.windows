@@ -1,7 +1,8 @@
-//! Evidence for a possible inverse of an exact Shell restore. It grants no
-//! filesystem operation; never convert this evidence to a path-based delete.
+//! Evidence of the observed forward Shell restore, for history and recovery.
+//! A Recycle Bin restore is not an Undo operation.
 use std::path::PathBuf;
 
+#[cfg(any(windows, test))]
 use anyhow::{Context, Result, ensure};
 use fyler_core::undo::{FileIdentity, Fingerprint};
 use serde::{Deserialize, Serialize};
@@ -20,10 +21,6 @@ pub struct RestoreEvidence {
 impl RestoreEvidence {
     pub fn names(&self, original: &std::path::Path, shell_id: &[u16]) -> bool {
         self.original == original && self.shell_id == shell_id
-    }
-
-    pub fn original(&self) -> &std::path::Path {
-        &self.original
     }
 
     #[cfg(windows)]
@@ -78,7 +75,8 @@ impl RestoreEvidence {
 
     /// Validate a *current* version of a restore receipt against the actual
     /// admitted parent and file. Merely finding the same path or size is not evidence.
-    pub fn validate(&self) -> Result<()> {
+    #[cfg(any(windows, test))]
+    pub(super) fn validate(&self) -> Result<()> {
         let parent = self.original.parent().context("Missing restored parent")?;
         #[cfg(windows)]
         ensure!(
