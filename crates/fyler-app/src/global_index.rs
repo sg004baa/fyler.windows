@@ -165,6 +165,16 @@ impl Hit {
             },
         })
     }
+    pub(super) fn placement_ticket(&self) -> Result<fyler_core::editor::IndexedLocation> {
+        let mut ticket = self.reveal()?;
+        let expiry = Instant::now() + Duration::from_secs(12);
+        let hit = self.clone();
+        ticket.permit = fyler_core::editor::IndexedPermit::new(move || {
+            hit.admitted() && Instant::now() < expiry
+        });
+        Ok(ticket)
+    }
+
     pub(super) fn begin_shell_menu(&mut self) -> Result<PathBuf> {
         let path = self.verify()?;
         ensure!(

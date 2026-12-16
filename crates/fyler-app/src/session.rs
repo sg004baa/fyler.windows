@@ -73,7 +73,7 @@ impl WindowBook {
             *state = (members, suspended)
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub fn has_live_secondary(&self) -> bool {
         self.members
             .lock()

@@ -94,6 +94,8 @@ use crate::save_flow::{RevealResult, SaveController, SaveFlowResult, ToggleColla
 
 enum AppEvent {
     #[cfg(windows)]
+    IndexedPanePrepared(Box<pane_runtime::PreparedIndexedPlacement>),
+    #[cfg(windows)]
     ExternalLaunch {
         request: Result<launch::Request, String>,
         permit: tokio::sync::OwnedSemaphorePermit,

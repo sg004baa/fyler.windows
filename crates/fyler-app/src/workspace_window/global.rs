@@ -643,6 +643,7 @@ impl WorkspaceWindow {
             return;
         };
         let select_in_parent = matches!(&action, Intent::Edit(_));
+        let placement = matches!(&action, Intent::Place(_));
         let query = view.query.clone();
         let session = view.session;
         let interaction = view.interaction;
@@ -676,6 +677,8 @@ impl WorkspaceWindow {
                         } else {
                             let location = if select_in_parent {
                                 hit.location(true)?
+                            } else if placement {
+                                hit.placement_ticket()?
                             } else {
                                 hit.reveal()?
                             };

@@ -399,7 +399,7 @@ fn resolve_scan_options(
 
 #[allow(clippy::too_many_arguments)]
 fn create_pane(
-    runtime: &tokio::runtime::Runtime,
+    runtime: &tokio::runtime::Handle,
     id: PaneId,
     root: PathBuf,
     nvim_exe: &Path,
@@ -421,7 +421,13 @@ fn create_pane(
         fyler_fsops::known_folders::downloads_dir(),
         config_sort,
     );
-    // nvim起動はflaky回避のため呼び出し元イベントループで必ず直列に行う。
+    // Keep Neovim initialization serialized even when an indexed
+    // destination is being prepared off the owner loop. Slow filesystem
+    // enumeration and watcher setup must not hold this gate.
+    static INIT: Mutex<()> = Mutex::new(());
+    let init = INIT
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Neovim initialization lock is poisoned"))?;
     let engine_config = NvimConfig {
         nvim_exe: nvim_exe.to_path_buf(),
         root: root.clone(),
@@ -432,6 +438,7 @@ fn create_pane(
     } else {
         runtime.block_on(NvimEngine::start(engine_config))
     };
+    drop(init);
     let (engine, mut engine_events) = engine_start
         .map_err(|error| {
             let Some(diagnostics) = nvim_diagnostics else {
@@ -445,14 +452,20 @@ fn create_pane(
     let mut restoration_warnings = Vec::new();
     let mut unavailable = None;
     let baseline = {
-        let mut ids = shared_ids
-            .lock()
-            .map_err(|_| anyhow::anyhow!("ID allocator lock is poisoned"))?;
-        let mut baseline = match fyler_fsops::scan::scan_baseline_shallow_with(
+        let scanned = fyler_fsops::scan::scan_baseline_shallow_cancellable_with(
             &root,
-            &mut ids,
+            |_| {
+                let mut ids = shared_ids
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("ID allocator lock is poisoned"))?;
+                Ok(ids.allocate())
+            },
             &scan_options,
-        ) {
+            |_| {},
+            &AtomicBool::new(false),
+        )
+        .and_then(|value| value.context("New pane scan was stopped"));
+        let mut baseline = match scanned {
             Ok(baseline) => baseline,
             Err(error) if restored.is_some() => {
                 unavailable = restored.cloned();
@@ -463,6 +476,9 @@ fn create_pane(
             Err(error) => return Err(error),
         };
         if let Some(restored) = restored {
+            let mut ids = shared_ids
+                .lock()
+                .map_err(|_| anyhow::anyhow!("ID allocator lock is poisoned"))?;
             let mut expanded = restored.expanded.clone();
             expanded.sort_by_key(TreePath::depth);
             for directory in expanded {
@@ -1010,7 +1026,7 @@ pub(super) fn run() -> anyhow::Result<()> {
         let sort_explicit = restored
             .is_some_and(|pane| (pane.scan_options.key, pane.scan_options.reverse) != config_sort);
         let created = create_pane(
-            &runtime,
+            runtime.handle(),
             id,
             candidate.clone(),
             &nvim_exe,
@@ -1049,7 +1065,7 @@ pub(super) fn run() -> anyhow::Result<()> {
         startup_panes.insert(
             id,
             create_pane(
-                &runtime,
+                runtime.handle(),
                 id,
                 fallback_root.clone(),
                 &nvim_exe,
@@ -1364,6 +1380,8 @@ pub(super) fn run() -> anyhow::Result<()> {
             #[cfg(windows)]
             let mut indexed_cut = None::<IndexedCut>;
 
+            #[cfg(windows)]
+            let mut indexed_placement_pending = false;
             let mut shell_dialogs = BTreeSet::new();
             let mut shell_queries = HashMap::new();
             let mut shell_menus = HashMap::new();
@@ -2404,19 +2422,42 @@ pub(super) fn run() -> anyhow::Result<()> {
                     }
                     #[cfg(windows)]
                     AppEvent::Editor(pane_id, EditorEvent::PlaceIndexed { target, placement }) => {
-                        if pane_id != active || dialog_owner.is_some() || loader_owner.is_some() || apply_owner.is_some()
-                            || transfer.is_awaiting() || transfer.is_running() || import.is_awaiting()
-                            || import.is_running() || extract.is_awaiting() || extract.is_running() || drag_out.is_busy()
+                        if indexed_placement_pending || pane_id != active || dialog_owner.is_some()
+                            || loader_owner.is_some() || apply_owner.is_some()
+                            || transfer.is_awaiting() || transfer.is_running()
+                            || import.is_awaiting() || import.is_running()
+                            || extract.is_awaiting() || extract.is_running() || drag_out.is_busy()
                         {
                             if send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
                                 "Finish the current operation before opening an indexed result").is_err() { return; }
                             continue;
                         }
-                        if open_indexed_pane(
-                            &runtime, &nvim_exe, &bindings, &target, placement,
-                            pane_id, &mut next_pane_id, &mut panes, &mut layout, &mut active,
-                            &mut last_active, &shared_ids, &event_tx, &gui_event_tx, &book,
-                            &mut git, &mut catalogs,
+                        indexed_placement_pending = match start_indexed_placement(
+                            runtime.handle(), &nvim_exe, &bindings, target, placement, pane_id,
+                            &mut next_pane_id, &panes, &layout, &shared_ids, &event_tx, &book,
+                        ) {
+                            Ok(()) => true,
+                            Err(error) => {
+                                if send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
+                                    format!("Could not prepare indexed result: {error:#}")).is_err() { return; }
+                                false
+                            }
+                        };
+                    }
+                    #[cfg(windows)]
+                    AppEvent::IndexedPanePrepared(prepared) => {
+                        indexed_placement_pending = false;
+                        if active != prepared.source || dialog_owner.is_some() || loader_owner.is_some()
+                            || apply_owner.is_some() || transfer.is_awaiting() || transfer.is_running()
+                            || import.is_awaiting() || import.is_running() || extract.is_awaiting()
+                            || extract.is_running() || drag_out.is_busy()
+                        {
+                            if send_gui_message(&gui_event_tx, prepared.source, MessageKind::Warn,
+                                "Indexed placement expired; no existing pane was changed").is_err() { return; }
+                            continue;
+                        }
+                        if finish_indexed_placement(*prepared, &mut panes, &mut layout, &mut active,
+                            &mut last_active, &gui_event_tx, &book, &mut git, &mut catalogs,
                         ).is_err() { return; }
                     }
                     #[cfg(windows)]
@@ -6734,89 +6775,153 @@ pub(super) fn run() -> anyhow::Result<()> {
 }
 
 #[cfg(windows)]
+pub(super) struct PreparedIndexedPlacement {
+    source: PaneId,
+    target: Box<fyler_core::editor::IndexedLocation>,
+    placement: fyler_core::editor::IndexedPlacement,
+    pane: anyhow::Result<PaneSession>,
+}
+
+#[cfg(any(windows, test))]
+fn indexed_placement_layout(
+    placement: fyler_core::editor::IndexedPlacement,
+    source: PaneId,
+    id: PaneId,
+    layout: &PaneLayout,
+    book: &session::WindowBook,
+) -> anyhow::Result<PaneLayout> {
+    use fyler_core::editor::IndexedPlacement;
+    let open = layout.leaves();
+    anyhow::ensure!(open.contains(&source), "Source pane closed");
+    anyhow::ensure!(
+        open.len() < MAX_PANES,
+        "No free pane; close a tab before opening another"
+    );
+    anyhow::ensure!(
+        placement != IndexedPlacement::Window || !book.has_live_secondary(),
+        "A secondary window is already open"
+    );
+    anyhow::ensure!(
+        placement != IndexedPlacement::Split || layout.visible(source).leaves().len() < 2,
+        "This tab already has two panes"
+    );
+    match placement {
+        IndexedPlacement::Tab | IndexedPlacement::Window => layout.with_tab(source, id),
+        IndexedPlacement::Split => layout.split(source, SplitDirection::Vertical, id),
+    }
+    .context("Requested placement is no longer available")
+}
+
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
-fn open_indexed_pane(
-    runtime: &tokio::runtime::Runtime,
+fn start_indexed_placement(
+    runtime: &tokio::runtime::Handle,
     nvim_exe: &Path,
     bindings: &[KeyBinding],
-    target: &fyler_core::editor::IndexedLocation,
+    target: Box<fyler_core::editor::IndexedLocation>,
     placement: fyler_core::editor::IndexedPlacement,
     source: PaneId,
     next_pane_id: &mut u64,
+    panes: &BTreeMap<PaneId, PaneSession>,
+    layout: &PaneLayout,
+    ids: &Arc<Mutex<IdAllocator>>,
+    events: &CountingSender<AppEvent>,
+    book: &session::WindowBook,
+) -> anyhow::Result<()> {
+    let id = PaneId::new(*next_pane_id);
+    indexed_placement_layout(placement, source, id, layout, book)?;
+    *next_pane_id = next_pane_id
+        .checked_add(1)
+        .context("Pane identifiers exhausted")?;
+    let origin = &panes[&source];
+    let scan = origin.save_controller.scan_options();
+    let (config_sort, sort_explicit) = (origin.config_sort, origin.sort_explicit);
+    let runtime = runtime.clone();
+    let nvim = nvim_exe.to_owned();
+    let bindings = bindings.to_vec();
+    let ids = ids.clone();
+    let events = events.clone();
+    thread::Builder::new()
+        .name("fyler-indexed-placement".into())
+        .spawn(move || {
+            let pane = (|| -> anyhow::Result<_> {
+                let (root, name) = indexed_destination(&target)
+                    .context("Indexed result was replaced or expired")?;
+                let pane = create_pane(
+                    &runtime,
+                    id,
+                    root.clone(),
+                    &nvim,
+                    &bindings,
+                    scan,
+                    config_sort,
+                    sort_explicit,
+                    ids,
+                    &events,
+                    None,
+                    None,
+                )?;
+                anyhow::ensure!(
+                    indexed_destination(&target).as_ref() == Some(&(root, name.clone()))
+                        && pane.save_controller.bound_root_identity().as_ref()
+                            == Some(&target.destination_id),
+                    "Indexed destination changed during initialization"
+                );
+                if let Some(name) = name {
+                    let row = pane
+                        .save_controller
+                        .find_top_level_line(&name)
+                        .context("The selected file is not visible under current pane options")?;
+                    pane.engine.send(EditorCommand::SetCursorLine(row))?;
+                }
+                anyhow::ensure!(target.permit.current(), "Indexed result expired");
+                Ok(pane)
+            })();
+            let prepared = PreparedIndexedPlacement {
+                source,
+                target,
+                placement,
+                pane,
+            };
+            let _ = events.send(AppEvent::IndexedPanePrepared(Box::new(prepared)));
+        })?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn finish_indexed_placement(
+    prepared: PreparedIndexedPlacement,
     panes: &mut BTreeMap<PaneId, PaneSession>,
     layout: &mut PaneLayout,
     active: &mut PaneId,
     last_active: &mut PaneId,
-    ids: &Arc<Mutex<IdAllocator>>,
-    events: &CountingSender<AppEvent>,
     gui: &CountingSender<GuiEvent>,
-    window_book: &session::WindowBook,
+    book: &session::WindowBook,
     git: &mut GitRefresher,
     catalogs: &mut CatalogService,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
     use fyler_core::editor::IndexedPlacement;
-    let prepared = (|| -> anyhow::Result<_> {
-        let pane = panes.get(&source).context("Source pane closed")?;
+    let PreparedIndexedPlacement {
+        source,
+        target,
+        placement,
+        pane,
+    } = prepared;
+    let planned = (|| -> anyhow::Result<_> {
+        let mut pane = pane?;
+        let new = indexed_placement_layout(placement, source, pane.id, layout, book)?;
         anyhow::ensure!(
-            panes.len() < MAX_PANES,
-            "No free pane; close a tab before opening another"
-        );
-        anyhow::ensure!(
-            placement != IndexedPlacement::Window || !window_book.has_live_secondary(),
-            "A secondary window is already open"
-        );
-        anyhow::ensure!(
-            placement != IndexedPlacement::Split || layout.visible(source).leaves().len() < 2,
-            "This tab already has two panes"
-        );
-        let id = PaneId::new(*next_pane_id);
-        let next = next_pane_id
-            .checked_add(1)
-            .context("Pane identifiers exhausted")?;
-        let projected = match placement {
-            IndexedPlacement::Tab | IndexedPlacement::Window => layout.with_tab(source, id),
-            IndexedPlacement::Split => layout.split(source, SplitDirection::Vertical, id),
-        }
-        .context("Requested placement is no longer available")?;
-        let (root, name) =
-            indexed_destination(target).context("Indexed result was replaced or expired")?;
-        // Use ordinary pane initialization and its watcher; never inject a
-        // pathname into an existing Dirty pane or fall back to another item.
-        let mut new = create_pane(
-            runtime,
-            id,
-            root.clone(),
-            nvim_exe,
-            bindings,
-            pane.save_controller.scan_options(),
-            pane.config_sort,
-            pane.sort_explicit,
-            ids.clone(),
-            events,
-            None,
-            None,
-        )?;
-        anyhow::ensure!(
-            indexed_destination(target).as_ref() == Some(&(root, name.clone()))
-                && new.save_controller.bound_root_identity().as_ref()
-                    == Some(&target.destination_id),
-            "Indexed destination changed during initialization"
+            target.permit.current(),
+            "Indexed result expiry or coverage changed"
         );
         if placement == IndexedPlacement::Split {
-            new.tab = pane.tab.clone();
+            pane.tab = panes[&source].tab.clone();
         }
-        if let Some(name) = name {
-            let row = new
-                .save_controller
-                .find_top_level_line(&name)
-                .context("The selected file is not visible under current pane options")?;
-            new.engine.send(EditorCommand::SetCursorLine(row))?;
-        }
-        anyhow::ensure!(target.permit.current(), "Indexed result expired");
-        Ok((projected, next, new))
+        Ok((new, pane))
     })();
-    let (projected, next, mut pane) = match prepared {
-        Ok(result) => result,
+    let (projected, mut pane) = match planned {
+        Ok(plan) => plan,
         Err(error) => {
             return send_gui_message(
                 gui,
@@ -6827,7 +6932,6 @@ fn open_indexed_pane(
         }
     };
     let id = pane.id;
-    *next_pane_id = next;
     gui.send(GuiEvent::AddPane {
         pane_id: id,
         engine: pane.engine.clone(),
@@ -6936,7 +7040,7 @@ fn handle_pane_action(
             };
             let new_id = PaneId::new(*next_pane_id);
             let new_session = match create_pane(
-                runtime,
+                runtime.handle(),
                 new_id,
                 root,
                 nvim_exe,
@@ -9378,6 +9482,48 @@ mod tests {
             "same file ID in new directory is not approved"
         );
         Ok(())
+    }
+
+    #[test]
+    fn indexed_placement_admits_only_requested_layout_without_replacing_existing_panes() {
+        use fyler_core::editor::IndexedPlacement;
+        let source = PaneId::new(1);
+        let next = PaneId::new(2);
+        let book = session::WindowBook::default();
+        let old = PaneLayout::leaf(source);
+        let split =
+            indexed_placement_layout(IndexedPlacement::Split, source, next, &old, &book).unwrap();
+        assert_eq!(old.leaves(), [source]);
+        assert_eq!(split.visible(source).leaves(), [source, next]);
+        assert!(
+            indexed_placement_layout(
+                IndexedPlacement::Split,
+                source,
+                PaneId::new(3),
+                &split,
+                &book
+            )
+            .is_err()
+        );
+        let tab =
+            indexed_placement_layout(IndexedPlacement::Tab, source, next, &old, &book).unwrap();
+        assert_eq!(tab.visible(source).leaves(), [source]);
+        assert_eq!(tab.visible(next).leaves(), [next]);
+        book.project([next].into_iter().collect(), false);
+        assert!(
+            indexed_placement_layout(
+                IndexedPlacement::Window,
+                source,
+                PaneId::new(3),
+                &tab,
+                &book
+            )
+            .is_err()
+        );
+        assert!(
+            indexed_placement_layout(IndexedPlacement::Tab, PaneId::new(99), next, &old, &book)
+                .is_err()
+        );
     }
 
     #[test]

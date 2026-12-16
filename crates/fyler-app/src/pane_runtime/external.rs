@@ -140,7 +140,7 @@ pub(super) fn open(
                 continue;
             };
             let mut pane = match create_pane(
-                runtime,
+                runtime.handle(),
                 id,
                 location.root.clone(),
                 nvim_exe,
@@ -247,7 +247,7 @@ fn forwarding_reuses_clean_location_but_does_not_disturb_live_edits() -> anyhow:
     let mut next = 2;
     let sort = (SortKey::Name, false);
     let original = create_pane(
-        &runtime,
+        runtime.handle(),
         first,
         root.clone(),
         &exe,

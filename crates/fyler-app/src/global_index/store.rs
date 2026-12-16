@@ -8,9 +8,17 @@ use fyler_core::{tree::EntryKind, undo::FileIdentity};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub(super) const CHUNK: usize = 256;
-const APP_ID: i64 = 0x46594958; // FYIX; distinct from the generated prototype.
-const VERSION: i64 = 2;
-const CACHE_FILE: &str = "filename-v1.sqlite3";
+const LEGACY_ID: i64 = 0x46594958; // FYIX, former combined store.
+const LEGACY: &str = "filename-v1.sqlite3";
+const POLICY_ID: i64 = 0x46594950; // FYIP
+const POLICY: &str = "filename-policy-v1.sqlite3";
+const POLICY_ESTABLISHED: &str = "filename-policy-established-v1";
+const CANDIDATE_ID: i64 = 0x46594943; // FYIC
+const CANDIDATES: [&str; 3] = [
+    "filename-candidates-v3.sqlite3",
+    "filename-candidates-v3-rebuild-1.sqlite3",
+    "filename-candidates-v3-rebuild-2.sqlite3",
+];
 const EXCLUSION_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS exclusion (
     path TEXT PRIMARY KEY,
@@ -66,117 +74,42 @@ impl Stamp {
 pub(super) struct Build(Stamp);
 pub(super) struct Store {
     db: Connection,
+    policy: Connection,
     session: Arc<()>,
 }
 
 impl Store {
-    /// The caller prepares a dedicated directory under the user's local cache
-    /// and verifies its ancestry. Never open tables in a settings/Undo file.
+    /// Candidate contents are disposable. Privacy policy cannot be invented
+    /// from a missing/broken table or stale fallback. Neither file is a
+    /// credential, a preview, or the authority for live candidate freshness.
     pub(super) fn open(cache: &Path) -> Result<Self> {
         ensure!(
             cache.is_absolute() && fyler_fsops::catalog::current_root_identity(cache).is_some(),
             "Index cache directory unavailable"
         );
-        let db_path = cache.join(CACHE_FILE);
-        for name in [
-            CACHE_FILE,
-            "filename-v1.sqlite3-journal",
-            "filename-v1.sqlite3-wal",
-            "filename-v1.sqlite3-shm",
-        ] {
-            let path = cache.join(name);
-            match std::fs::symlink_metadata(&path) {
-                Ok(meta) => {
-                    ensure!(plain_file(&meta), "Index cache file is not a regular file");
-                    #[cfg(windows)]
-                    ensure!(
-                        fyler_fsops::index_io::single_cache_file(&path)?,
-                        "Index cache file is linked"
-                    );
+        let slots = CANDIDATES
+            .iter()
+            .map(|name| checked_db_path(cache, name))
+            .collect::<Result<Vec<_>>>()?;
+        let current = slots.iter().rposition(|(_, exists)| *exists);
+        let policy = open_policy(cache, current.is_some())?;
+        let first = current.unwrap_or(0);
+        for (path, exists) in &slots[first..] {
+            match open_candidates(cache, path, *exists) {
+                Ok(db) => {
+                    return Ok(Self {
+                        db,
+                        policy,
+                        session: Arc::new(()),
+                    });
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-                Err(err) => return Err(err.into()),
+                Err(error) if *exists && candidate_corruption(&error) => (),
+                Err(error) => return Err(error),
             }
         }
-        let mut db = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        db.busy_timeout(std::time::Duration::ZERO)?;
-        db.execute_batch(
-            "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4096;",
-        )?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let id: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        let has = |name: &str, kind: &str| -> Result<bool> {
-            let actual = tx
-                .query_row(
-                    "SELECT type FROM sqlite_schema WHERE name=?1",
-                    [name],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            ensure!(
-                actual.as_deref().is_none_or(|actual| actual == kind),
-                "Unexpected SQLite object in filename index"
-            );
-            Ok(actual.is_some())
-        };
-        if id == 0 && version == 0 {
-            let objects: i64 =
-                tx.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
-            ensure!(objects == 0, "The index slot holds an unrelated database");
-            tx.execute_batch(SCHEMA)?;
-            tx.execute_batch(REGISTRATION_SCHEMA)?;
-            tx.execute_batch(EXCLUSION_SCHEMA)?;
-            tx.pragma_update(None, "application_id", APP_ID)?;
-            tx.pragma_update(None, "user_version", VERSION)?;
-        } else if id == APP_ID && version == 1 {
-            // Rebuild the disposable table; explicit registrations are not
-            // candidate cache data and must survive this migration.
-            ensure!(
-                has("registered_scope", "table")?,
-                "Index admission policy is missing"
-            );
-            #[cfg(windows)]
-            repair_space(cache, &db_path)?;
-            tx.execute_batch("DROP TABLE IF EXISTS leaf; DROP TABLE IF EXISTS scope;")?;
-            tx.execute_batch(SCHEMA)?;
-            // Version 1 had no saved exclusions.
-            tx.execute_batch(EXCLUSION_SCHEMA)?;
-            tx.pragma_update(None, "user_version", VERSION)?;
-        } else {
-            ensure!(
-                id == APP_ID && version == VERSION,
-                "Unsupported index cache format"
-            );
-            // A missing rule table is not an empty list. Recreating it would
-            // turn a damaged cache into permission to index excluded names.
-            ensure!(
-                has("registered_scope", "table")? && has("exclusion", "table")?,
-                "Filename index policy is missing; no scopes were rebuilt"
-            );
-            let missing_candidates =
-                !has("scope", "table")? || !has("leaf", "table")? || !has("leaf_name", "index")?;
-            if missing_candidates {
-                #[cfg(windows)]
-                repair_space(cache, &db_path)?;
-                // Only repair the two disposable, unsent candidate tables.
-                // Read and validate both policy sets in this transaction first.
-                Self::read_registrations(&tx)?;
-                Self::read_exclusions(&tx)?;
-                tx.execute_batch("DROP TABLE IF EXISTS leaf; DROP TABLE IF EXISTS scope;")?;
-                tx.execute_batch(SCHEMA)?;
-            }
-        }
-        tx.commit()?;
-        Ok(Self {
-            db,
-            session: Arc::new(()),
-        })
+        anyhow::bail!(
+            "All bounded filename-index recovery slots are unavailable; private policy was preserved"
+        )
     }
 
     /// Per-session circuit breaker, not a signed-off disk budget.
@@ -199,7 +132,7 @@ impl Store {
             .context("Registered scope path is not Unicode")?;
         let volume = root.volume.as_ref().and_then(|v| v.to_str());
         let tx = self
-            .db
+            .policy
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let count: i64 = tx.query_row(
             "SELECT count(*) FROM registered_scope WHERE root<>?",
@@ -218,32 +151,13 @@ impl Store {
 
     pub(super) fn unregister(&mut self, path: &str) -> Result<bool> {
         Ok(self
-            .db
+            .policy
             .execute("DELETE FROM registered_scope WHERE root=?", [path])?
             != 0)
     }
 
     pub(super) fn registrations(&self) -> Result<Vec<fyler_fsops::index_io::IndexRoot>> {
-        Self::read_registrations(&self.db)
-    }
-
-    fn read_registrations(db: &Connection) -> Result<Vec<fyler_fsops::index_io::IndexRoot>> {
-        let mut q =
-            db.prepare("SELECT root,identity,volume FROM registered_scope ORDER BY root LIMIT 17")?;
-        let mut rows = q.query([])?;
-        let mut roots = Vec::new();
-        while let Some(row) = rows.next()? {
-            ensure!(roots.len() < 16, "Too many index registrations");
-            let key: String = row.get(0)?;
-            let path =
-                fyler_fsops::index_io::explicit_path(&key).context("Invalid registered scope")?;
-            roots.push(fyler_fsops::index_io::IndexRoot {
-                path,
-                identity: parse_id(&row.get::<_, Vec<u8>>(1)?)?,
-                volume: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
-            });
-        }
-        Ok(roots)
+        read_registrations(&self.policy)
     }
 
     pub(super) fn exclude(&mut self, rule: &super::exclusion::Rule) -> Result<()> {
@@ -258,7 +172,7 @@ impl Store {
             .context("Exclusion scope is not Unicode")?;
         let volume = rule.scope.volume.as_ref().and_then(|v| v.to_str());
         let tx = self
-            .db
+            .policy
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let count: i64 =
             tx.query_row("SELECT count(*) FROM exclusion WHERE path<>?", [key], |r| {
@@ -276,39 +190,12 @@ impl Store {
     pub(super) fn include(&mut self, path: &Path) -> Result<bool> {
         let key = path.to_str().context("Exclusion path is not Unicode")?;
         Ok(self
-            .db
+            .policy
             .execute("DELETE FROM exclusion WHERE path=?", [key])?
             != 0)
     }
     pub(super) fn exclusions(&self) -> Result<Vec<super::exclusion::Rule>> {
-        Self::read_exclusions(&self.db)
-    }
-
-    fn read_exclusions(db: &Connection) -> Result<Vec<super::exclusion::Rule>> {
-        let mut q =
-            db.prepare("SELECT path,root,identity,volume FROM exclusion ORDER BY path LIMIT 129")?;
-        let mut rows = q.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            let path = PathBuf::from(row.get::<_, String>(0)?);
-            let bound = PathBuf::from(row.get::<_, String>(1)?);
-            ensure!(
-                path.is_absolute()
-                    && bound.is_absolute()
-                    && fyler_fsops::index_io::within_path(&path, &bound)
-                    && out.len() < 128,
-                "Invalid or excessive filename-index exclusions"
-            );
-            out.push(super::exclusion::Rule {
-                path,
-                scope: fyler_fsops::index_io::IndexRoot {
-                    path: bound,
-                    identity: parse_id(&row.get::<_, Vec<u8>>(2)?)?,
-                    volume: row.get::<_, Option<String>>(3)?.map(PathBuf::from),
-                },
-            });
-        }
-        Ok(out)
+        read_exclusions(&self.policy)
     }
 
     /// Drop at most one chunk of discarded rows per call. Only the cache is
@@ -559,17 +446,277 @@ fn parse_id(bytes: &[u8]) -> Result<FileIdentity> {
         file: u128::from_le_bytes(bytes[8..].try_into()?),
     })
 }
-#[cfg(windows)]
-fn repair_space(cache: &Path, database: &Path) -> Result<()> {
-    // Replacing candidate tables can write a rollback journal of comparable
-    // size. Protect the real free-space reserve as well as normal page limits.
-    let database = std::fs::metadata(database)?.len();
-    let needed = database.saturating_mul(2).saturating_add(256 * 1024 * 1024);
-    ensure!(
-        fyler_fsops::index_io::local_cache_available(cache)? >= needed,
-        "Insufficient space for safe filename-index repair"
-    );
-    Ok(())
+
+#[derive(Debug)]
+struct DamagedCandidates;
+impl std::fmt::Display for DamagedCandidates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Disposable SQLite candidate data is damaged")
+    }
+}
+impl std::error::Error for DamagedCandidates {}
+
+fn candidate_corruption(err: &anyhow::Error) -> bool {
+    err.is::<DamagedCandidates>()
+        || err.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+            matches!(e, rusqlite::Error::SqliteFailure(error, _) if matches!(error.code,
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase))
+        })
+}
+
+fn owned_file(cache: &Path, name: &str) -> Result<(PathBuf, bool)> {
+    let path = cache.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            ensure!(
+                plain_file(&meta),
+                "Index file is not an ordinary private file"
+            );
+            #[cfg(windows)]
+            ensure!(
+                fyler_fsops::index_io::single_cache_file(&path)?,
+                "Index file is linked"
+            );
+            Ok((path, true))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((path, false)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn checked_db_path(cache: &Path, name: &str) -> Result<(PathBuf, bool)> {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        owned_file(cache, &format!("{name}{suffix}"))?;
+    }
+    owned_file(cache, name)
+}
+
+fn private_connection(path: &Path, create: bool, writable: bool) -> Result<Connection> {
+    let flags = if writable {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let create = if create {
+        OpenFlags::SQLITE_OPEN_CREATE
+    } else {
+        OpenFlags::empty()
+    };
+    let db = Connection::open_with_flags(path, flags | create | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    db.busy_timeout(std::time::Duration::ZERO)?;
+    db.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4096;",
+    )?;
+    Ok(db)
+}
+
+fn fingerprint(db: &Connection) -> Result<(i64, i64)> {
+    Ok((
+        db.pragma_query_value(None, "application_id", |r| r.get(0))?,
+        db.pragma_query_value(None, "user_version", |r| r.get(0))?,
+    ))
+}
+
+fn has_table(db: &Connection, name: &str) -> Result<bool> {
+    Ok(db
+        .query_row(
+            "SELECT type='table' FROM sqlite_schema WHERE name=?1",
+            [name],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn no_objects(db: &Connection) -> Result<bool> {
+    Ok(db.query_row("SELECT count(*)=0 FROM sqlite_schema", [], |row| row.get(0))?)
+}
+
+fn open_policy(cache: &Path, any_candidates: bool) -> Result<Connection> {
+    let (marker, marked) = owned_file(cache, POLICY_ESTABLISHED)?;
+    let (path, exists) = checked_db_path(cache, POLICY)?;
+    let mut policy = if exists {
+        private_connection(&path, false, true)?
+    } else {
+        ensure!(
+            !marked && !any_candidates,
+            "Saved filename index privacy policy is missing"
+        );
+        private_connection(&path, true, true)?
+    };
+    let tx = policy.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    match fingerprint(&tx)? {
+        (POLICY_ID, 1) => {
+            // Even if the policy was published just before an interrupted
+            // first open, a complete policy takes precedence over legacy.
+            read_registrations(&tx)?;
+            read_exclusions(&tx)?;
+        }
+        (0, 0) if !marked && !any_candidates && no_objects(&tx)? => {
+            let (legacy, exists) = checked_db_path(cache, LEGACY)?;
+            let (roots, rules) = if exists {
+                let legacy = private_connection(&legacy, false, false)?;
+                let (_, version) = match fingerprint(&legacy)? {
+                    pair @ (LEGACY_ID, 1 | 2) => pair,
+                    _ => anyhow::bail!("Cannot authenticate the legacy filename index policy"),
+                };
+                let excluded = if version == 1 {
+                    ensure!(
+                        !has_table(&legacy, "exclusion")?,
+                        "Unexpected legacy exclusion table"
+                    );
+                    vec![]
+                } else {
+                    read_exclusions(&legacy)?
+                };
+                (read_registrations(&legacy)?, excluded)
+            } else {
+                (vec![], vec![])
+            };
+            tx.execute_batch(REGISTRATION_SCHEMA)?;
+            tx.execute_batch(EXCLUSION_SCHEMA)?;
+            for root in roots {
+                tx.execute(
+                    "INSERT INTO registered_scope VALUES(?,?,?)",
+                    params![
+                        root.path.to_str().context("Invalid legacy scope path")?,
+                        id_bytes(&root.identity),
+                        root.volume.as_ref().and_then(|volume| volume.to_str()),
+                    ],
+                )?;
+            }
+            for rule in rules {
+                tx.execute(
+                    "INSERT INTO exclusion VALUES(?,?,?,?)",
+                    params![
+                        rule.path
+                            .to_str()
+                            .context("Invalid legacy exclusion path")?,
+                        rule.scope
+                            .path
+                            .to_str()
+                            .context("Invalid legacy exclusion scope")?,
+                        id_bytes(&rule.scope.identity),
+                        rule.scope
+                            .volume
+                            .as_ref()
+                            .and_then(|volume| volume.to_str()),
+                    ],
+                )?;
+            }
+            tx.pragma_update(None, "application_id", POLICY_ID)?;
+            tx.pragma_update(None, "user_version", 1)?;
+        }
+        _ => anyhow::bail!("Cannot verify the saved filename index privacy policy"),
+    }
+    tx.commit()?;
+    if !marked {
+        match std::fs::File::create_new(&marker) {
+            Ok(file) => file.sync_all()?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                ensure!(
+                    owned_file(cache, POLICY_ESTABLISHED)?.1,
+                    "Filename index policy marker disappeared"
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(policy)
+}
+
+fn open_candidates(cache: &Path, path: &Path, exists: bool) -> Result<Connection> {
+    let mut db = private_connection(path, !exists, true)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    match fingerprint(&tx)? {
+        (0, 0) if no_objects(&tx)? => {
+            tx.execute_batch(SCHEMA)?;
+            tx.pragma_update(None, "application_id", CANDIDATE_ID)?;
+            tx.pragma_update(None, "user_version", 1)?;
+        }
+        (CANDIDATE_ID, 1) => {
+            // This worker starts only after the input window is usable. On
+            // opening an existing candidate store, catch damaged pages even
+            // if the schema and header still parse. Never read old results.
+            let check: String = tx.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+            if check != "ok" {
+                return Err(DamagedCandidates.into());
+            }
+            let name_key: bool = tx.query_row(
+                "SELECT count(*)=1 FROM sqlite_schema
+                WHERE name='leaf_name' AND type='index' AND tbl_name='leaf'",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_table(&tx, "scope")? || !has_table(&tx, "leaf")? || !name_key {
+                #[cfg(windows)]
+                {
+                    let free = fyler_fsops::index_io::local_cache_available(cache)?;
+                    let needed = std::fs::metadata(path)?
+                        .len()
+                        .saturating_mul(2)
+                        .saturating_add(256 * 1024 * 1024);
+                    ensure!(
+                        free >= needed,
+                        "Insufficient space for safe filename-index repair"
+                    );
+                }
+                tx.execute_batch("DROP TABLE IF EXISTS leaf; DROP TABLE IF EXISTS scope;")?;
+                tx.execute_batch(SCHEMA)?;
+            }
+        }
+        _ => anyhow::bail!("An unrelated database occupies the filename candidate slot"),
+    }
+    #[cfg(not(windows))]
+    let _ = cache;
+    tx.commit()?;
+    Ok(db)
+}
+
+fn read_registrations(db: &Connection) -> Result<Vec<fyler_fsops::index_io::IndexRoot>> {
+    let mut q =
+        db.prepare("SELECT root,identity,volume FROM registered_scope ORDER BY root LIMIT 17")?;
+    let mut rows = q.query([])?;
+    let mut roots = Vec::new();
+    while let Some(row) = rows.next()? {
+        ensure!(roots.len() < 16, "Too many index registrations");
+        let key: String = row.get(0)?;
+        let path =
+            fyler_fsops::index_io::explicit_path(&key).context("Invalid registered scope")?;
+        roots.push(fyler_fsops::index_io::IndexRoot {
+            path,
+            identity: parse_id(&row.get::<_, Vec<u8>>(1)?)?,
+            volume: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
+        });
+    }
+    Ok(roots)
+}
+
+fn read_exclusions(db: &Connection) -> Result<Vec<super::exclusion::Rule>> {
+    let mut q =
+        db.prepare("SELECT path,root,identity,volume FROM exclusion ORDER BY path LIMIT 129")?;
+    let mut rows = q.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let path = PathBuf::from(row.get::<_, String>(0)?);
+        let bound = PathBuf::from(row.get::<_, String>(1)?);
+        ensure!(
+            path.is_absolute()
+                && bound.is_absolute()
+                && fyler_fsops::index_io::within_path(&path, &bound)
+                && out.len() < 128,
+            "Invalid or excessive filename-index exclusions"
+        );
+        out.push(super::exclusion::Rule {
+            path,
+            scope: fyler_fsops::index_io::IndexRoot {
+                path: bound,
+                identity: parse_id(&row.get::<_, Vec<u8>>(2)?)?,
+                volume: row.get::<_, Option<String>>(3)?.map(PathBuf::from),
+            },
+        });
+    }
+    Ok(out)
 }
 
 fn plain_file(meta: &std::fs::Metadata) -> bool {
@@ -667,16 +814,120 @@ mod tests {
             .db
             .query_row("SELECT count(*) FROM leaf", [], |row| row.get(0))?;
         assert_eq!(candidates, 0);
-        db.db.execute_batch("DROP TABLE exclusion;")?;
+        db.policy.execute_batch("DROP TABLE exclusion;")?;
         drop(db);
         assert!(Store::open(dir.path()).is_err());
-        let raw = Connection::open(dir.path().join(CACHE_FILE))?;
+        let raw = Connection::open(dir.path().join(POLICY))?;
         let still_missing: i64 = raw.query_row(
             "SELECT count(*) FROM sqlite_schema WHERE name='exclusion'",
             [],
             |row| row.get(0),
         )?;
         assert_eq!(still_missing, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn heavily_damaged_candidates_rebuild_without_touching_routes_or_exclusions() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let (directory, source) = scope()?;
+        let mut store = Store::open(home.path())?;
+        let exclusion = super::super::exclusion::Rule {
+            path: directory.path().join("private"),
+            scope: fyler_fsops::index_io::IndexRoot {
+                path: directory.path().to_owned(),
+                identity: source.id.clone(),
+                volume: None,
+            },
+        };
+        let registration = fyler_fsops::index_io::IndexRoot {
+            path: PathBuf::from(r"R:\generated-never-opened"),
+            identity: FileIdentity {
+                volume: 47,
+                file: 91,
+            },
+            volume: Some(PathBuf::from("fixture-volume")),
+        };
+        store.exclude(&exclusion)?;
+        store.register(&registration)?;
+        let build = store.start(source)?;
+        let old = store.seal(build)?;
+        drop(store);
+
+        let malformed = b"generated invalid bytes; preserve the physical file";
+        let primary = home.path().join(CANDIDATES[0]);
+        std::fs::write(&primary, malformed)?;
+        let store = Store::open(home.path())?;
+        assert!(home.path().join(CANDIDATES[1]).is_file());
+        assert_eq!(std::fs::read(primary)?, malformed);
+        assert_eq!(store.exclusions()?, [exclusion]);
+        assert_eq!(store.registrations()?, [registration]);
+        assert!(store.page(&old, "", None).is_err());
+        drop(store);
+
+        // The two recovery slots are bounded; never delete evidence or fall
+        // back to a stale prior route list to make a successful result.
+        for slot in [CANDIDATES[1], CANDIDATES[2]] {
+            std::fs::write(home.path().join(slot), malformed)?;
+        }
+        assert!(Store::open(home.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_policy_migrates_once_and_is_never_reimported_after_loss() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let (directory, source) = scope()?;
+        let path = home.path().join(LEGACY);
+        let old = Connection::open(&path)?;
+        old.pragma_update(None, "application_id", LEGACY_ID)?;
+        old.pragma_update(None, "user_version", 2)?;
+        old.execute_batch(SCHEMA)?;
+        old.execute_batch(EXCLUSION_SCHEMA)?;
+        old.execute_batch(REGISTRATION_SCHEMA)?;
+        let excluded = directory.path().join("legacy-private");
+        old.execute(
+            "INSERT INTO exclusion VALUES(?1,?2,?3,NULL)",
+            params![
+                excluded.to_str(),
+                directory.path().to_str(),
+                id_bytes(&source.id)
+            ],
+        )?;
+        drop(old);
+        let mut store = Store::open(home.path())?;
+        assert_eq!(store.exclusions()?[0].path, excluded);
+        assert!(home.path().join(POLICY_ESTABLISHED).is_file());
+        assert!(store.include(&excluded)?);
+        drop(store);
+
+        // The previous format's unchanged rule list is not a valid fallback
+        // for the current policy, which has since been edited.
+        let current = Store::open(home.path())?;
+        assert!(current.exclusions()?.is_empty());
+        drop(current);
+        std::fs::remove_file(home.path().join(POLICY))?;
+        assert!(Store::open(home.path()).is_err());
+        assert!(!home.path().join(POLICY).exists());
+        assert!(path.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_or_transiently_locked_db_does_not_start_a_fallback_scan() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = Store::open(home.path())?;
+        let mut concurrent = Connection::open(home.path().join(CANDIDATES[0]))?;
+        let lock =
+            concurrent.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        assert!(Store::open(home.path()).is_err());
+        assert!(!home.path().join(CANDIDATES[1]).exists());
+        drop(lock);
+        drop(store);
+        concurrent.execute_batch("PRAGMA application_id=123; PRAGMA user_version=31;")?;
+        drop(concurrent);
+        assert!(Store::open(home.path()).is_err());
+        assert!(!home.path().join(CANDIDATES[1]).exists());
         Ok(())
     }
 
@@ -747,7 +998,7 @@ mod tests {
         assert!(storage.page(&complete, "", None)?.is_empty());
 
         let other = tempfile::tempdir()?;
-        let db = Connection::open(other.path().join(CACHE_FILE))?;
+        let db = Connection::open(other.path().join(LEGACY))?;
         db.execute("CREATE TABLE preserved(id INTEGER)", [])?;
         assert!(Store::open(other.path()).is_err());
         let existing: i64 = db.query_row(

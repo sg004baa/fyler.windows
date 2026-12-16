@@ -821,7 +821,7 @@ pub(super) fn run(
             let id = PaneId::new(*next_id);
             *next_id = next_id.checked_add(1).context("Pane IDs exhausted")?;
             let pane = create_pane(
-                runtime,
+                runtime.handle(),
                 id,
                 hint.root.clone(),
                 nvim_exe,
@@ -1117,7 +1117,7 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
     let mut next = 2;
     let sort = (SortKey::Name, false);
     let original = create_pane(
-        &runtime,
+        runtime.handle(),
         first,
         root.clone(),
         &exe,
@@ -1389,7 +1389,7 @@ fn missing_location_keeps_exact_hints_and_only_binds_on_explicit_retry() -> Resu
         scan_options: ScanOptions::default(),
     };
     let session = create_pane(
-        &runtime,
+        runtime.handle(),
         id,
         root.clone(),
         &exe,
@@ -1516,7 +1516,7 @@ fn generated_tab_only_review_cannot_remove_edits_in_a_different_window() -> Resu
     let mut panes = BTreeMap::new();
     for id in [a, b, c, d] {
         let pane = create_pane(
-            &runtime,
+            runtime.handle(),
             id,
             root.into(),
             &exe,
