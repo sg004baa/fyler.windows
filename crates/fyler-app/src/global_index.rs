@@ -1,5 +1,9 @@
 //! Product-wide search metadata and lifecycle, separate from the local Picker.
 mod exclusion;
+mod query;
+#[cfg(all(windows, target_env = "msvc"))]
+pub(crate) use query::History;
+use query::Query;
 mod store;
 
 use std::collections::BTreeMap;
@@ -52,6 +56,8 @@ pub(super) struct Snapshot {
     pub(super) scanned: u64,
     pub(super) query: String,
     pub(super) results: Vec<Hit>,
+    pub(super) more: bool,
+    pub(super) page: u64,
     pub(super) query_note: &'static str,
     pub(super) action_note: &'static str,
     pub(super) exclusions: Arc<[PathBuf]>,
@@ -65,6 +71,8 @@ impl Default for Snapshot {
             scanned: 0,
             query: String::new(),
             results: vec![],
+            more: false,
+            page: 0,
             query_note: "",
             action_note: "",
             exclusions: Arc::from([]),
@@ -80,10 +88,26 @@ pub(super) struct Hit {
     lease: IndexLease,
     policy: PolicyLease,
     until: Instant,
+    revision: u64,
 }
 impl Hit {
     pub(super) fn fresh(&self) -> bool {
-        self.lease.current() && self.policy.fresh() && Instant::now() < self.until
+        self.admitted() && Instant::now() < self.until
+    }
+
+    fn admitted(&self) -> bool {
+        self.revision == index_io::revision() && self.lease.current() && self.policy.fresh()
+    }
+
+    /// A mark can be kept while the same proven name is renewed on screen.
+    /// It cannot transfer to a refreshed notification generation or new ID.
+    pub(super) fn is_same_mark(&self, current: &Self) -> bool {
+        self.admitted()
+            && current.fresh()
+            && self.root == current.root
+            && self.relative == current.relative
+            && self.kind == current.kind
+            && self.id == current.id
     }
     pub(super) fn display(&self) -> String {
         self.path().display().to_string()
@@ -128,9 +152,16 @@ impl Hit {
             kind: self.kind,
             item_id: self.id.clone(),
             destination_id,
+            permit: {
+                let live = self.clone();
+                fyler_core::editor::IndexedPermit::new(move || live.fresh())
+            },
         })
     }
     pub(super) fn verify(&self) -> Result<PathBuf> {
+        self.verify_metadata().map(|(path, _)| path)
+    }
+    fn verify_metadata(&self) -> Result<(PathBuf, fyler_core::fileinfo::EntryMeta)> {
         ensure!(
             self.fresh() && self.root.current(),
             "Indexed source is no longer current"
@@ -158,7 +189,7 @@ impl Hit {
             self.fresh() && self.root.current(),
             "Index scope changed during validation"
         );
-        Ok(path)
+        Ok((path, attrs))
     }
 }
 
@@ -184,6 +215,7 @@ struct Shared {
     desired: Mutex<Control>,
     query: Mutex<String>,
     requests: AtomicU64,
+    page: AtomicU64,
     enrollment: Mutex<Option<Enrollment>>,
     exclusion: Mutex<Option<Enrollment>>,
     policy: Policy,
@@ -197,6 +229,7 @@ impl Handle {
                 desired: Mutex::new(Control::Auto),
                 query: Mutex::new(String::new()),
                 requests: AtomicU64::new(0),
+                page: AtomicU64::new(0),
                 enrollment: Mutex::new(None),
                 exclusion: Mutex::new(None),
                 policy: Policy::default(),
@@ -211,14 +244,27 @@ impl Handle {
         let bounded: String = query.chars().take(300).collect();
         if *current != bounded {
             *current = bounded;
+            self.shared.page.store(0, Ordering::Release);
             self.shared.requests.fetch_add(1, Ordering::AcqRel);
-            self.shared
-                .snapshot
-                .lock()
-                .expect("index snapshot")
-                .results
-                .clear();
+            self.shared.update(|view| {
+                view.results.clear();
+                view.more = false;
+                view.page = 0;
+            });
         }
+    }
+    pub(super) fn next_page(&self) -> bool {
+        let mut view = self.shared.snapshot.lock().expect("index snapshot");
+        if !view.more || view.page != self.shared.page.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(next) = view.page.checked_add(1) else {
+            return false;
+        };
+        self.shared.page.store(next, Ordering::Release);
+        view.more = false;
+        view.results.clear();
+        true
     }
     pub(super) fn enroll(&self, path: &str, remove: bool) -> bool {
         if index_io::explicit_path(path).is_none() {
@@ -228,6 +274,7 @@ impl Handle {
         if pending.is_some() {
             return false;
         }
+        self.shared.policy.invalidate();
         self.shared.requests.fetch_add(1, Ordering::AcqRel);
         *pending = Some(Enrollment {
             path: path.to_owned(),
@@ -263,9 +310,11 @@ impl Handle {
     }
     pub(super) fn control(&self, control: Control) {
         *self.shared.desired.lock().expect("index control") = control;
+        self.shared.policy.invalidate();
         self.shared.requests.fetch_add(1, Ordering::AcqRel);
         let mut view = self.shared.snapshot.lock().expect("index snapshot");
         view.results.clear();
+        view.more = false;
         view.query.clear();
         view.query_note = "";
         view.status = match control {
@@ -302,6 +351,16 @@ impl Handle {
     }
 }
 impl Shared {
+    fn restart_feed(&self, feed: &mut QueryFeed) {
+        self.page.store(0, Ordering::Release);
+        self.update(|view| {
+            view.more = false;
+            view.page = 0;
+            view.results.clear();
+        });
+        *feed = QueryFeed::new();
+    }
+
     fn update(&self, f: impl FnOnce(&mut Snapshot)) {
         f(&mut self.snapshot.lock().expect("index snapshot"));
     }
@@ -318,6 +377,8 @@ struct Live {
     verified_at: Option<Instant>,
     inaccessible: bool,
     retry_after: Instant,
+    registered: bool,
+    revision: u64,
 }
 impl Live {
     fn new(root: IndexRoot, policy: PolicyLease) -> Self {
@@ -329,10 +390,13 @@ impl Live {
             verified_at: None,
             inaccessible: false,
             retry_after: Instant::now(),
+            registered: false,
+            revision: index_io::revision(),
         }
     }
     fn ready(&self) -> bool {
-        self.policy.fresh()
+        self.revision == index_io::revision()
+            && self.policy.fresh()
             && self.ready.as_ref().is_some_and(|(_, l)| l.current())
             && self
                 .verified_at
@@ -349,7 +413,8 @@ fn build(
 ) -> Result<()> {
     live.ready = None;
     let policy = live.policy.clone();
-    let permit = || policy.fresh() && permit();
+    let expected = live.revision;
+    let permit = || expected == index_io::revision() && policy.fresh() && permit();
     let root = &live.root;
     let Some(watcher) = live.watcher.as_ref() else {
         anyhow::bail!("No index notification source")
@@ -413,7 +478,10 @@ fn reconcile(store: &mut Store, live: &mut Live, permit: impl Fn() -> bool) -> R
         return Ok(false);
     };
     ensure!(
-        live.policy.fresh() && permit() && live.root.current(),
+        live.revision == index_io::revision()
+            && live.policy.fresh()
+            && permit()
+            && live.root.current(),
         "Index scope retired"
     );
     if old.current() {
@@ -490,11 +558,11 @@ enum NameQuery {
     Regex(regex::Regex),
 }
 impl NameQuery {
-    fn parse(text: &str) -> Result<(bool, Self)> {
-        let (path, text) = text
-            .trim()
-            .strip_prefix("path:")
-            .map_or((false, text.trim()), |s| (true, s.trim_start()));
+    fn parse(text: &str) -> Result<Self> {
+        ensure!(
+            !["exact:", "contains:", "re:", "glob:"].contains(&text),
+            "Enter a search pattern"
+        );
         let query = if let Some(exact) = text.strip_prefix("exact:") {
             Self::Exact(exact.to_lowercase())
         } else if let Some(p) = text.strip_prefix("contains:") {
@@ -525,7 +593,7 @@ impl NameQuery {
         } else {
             Self::Fuzzy(text.to_lowercase())
         };
-        Ok((path, query))
+        Ok(query)
     }
     fn matches(&self, candidate: &str) -> bool {
         match self {
@@ -553,8 +621,10 @@ fn search_step<'a>(
     progress: &mut SearchProgress,
     current: impl Fn() -> bool,
 ) -> Result<bool> {
-    let (path, matcher) = NameQuery::parse(text)?;
-    let exact_name = if !path && let NameQuery::Exact(name) = &matcher {
+    let parsed = Query::parse(text)?;
+    let exact_name = if !parsed.path
+        && let NameQuery::Exact(name) = &parsed.matcher
+    {
         Some(name.as_str())
     } else {
         None
@@ -563,10 +633,19 @@ fn search_step<'a>(
     let until = Instant::now() + READ_LEASE;
     let mut pages = 0;
     let mut truncated = false;
+    let mut matched_scope = false;
+    let now = std::time::SystemTime::now();
     let mut cursors = lives
         .into_iter()
         .filter_map(|live| {
-            let (stamp, lease) = live.ready.as_ref()?;
+            if !parsed.includes_root(&live.root.path, live.registered) {
+                return None;
+            }
+            matched_scope = true;
+            let Some((stamp, lease)) = live.ready.as_ref() else {
+                truncated = true;
+                return None;
+            };
             if !live.ready() || !live.root.current() {
                 truncated = true;
                 return None;
@@ -585,7 +664,11 @@ fn search_step<'a>(
             return false;
         }
         hit.until = until;
-        hit.verify().is_ok()
+        hit.verify_metadata().is_ok_and(|(_, meta)| {
+            parsed
+                .attributes
+                .matches_metadata(hit.kind, Some(&meta), now)
+        })
     });
     // Round-robin bounded slices and a cursor for every scope. A rare match
     // late in a large volume remains reachable in subsequent worker turns.
@@ -621,12 +704,11 @@ fn search_step<'a>(
                     break;
                 }
                 *after = leaf.relative;
-                let candidate = if path {
-                    after.as_str()
-                } else {
-                    after.rsplit('/').next().unwrap_or(after)
-                };
-                if !matcher.matches(candidate) {
+                let name = after.rsplit('/').next().unwrap_or(after);
+                let candidate = if parsed.path { after.as_str() } else { name };
+                if !parsed.matcher.matches(candidate)
+                    || !parsed.attributes.matches_name(name, leaf.kind)
+                {
                     continue;
                 }
                 let hit = Hit {
@@ -637,11 +719,21 @@ fn search_step<'a>(
                     lease: (*lease).clone(),
                     policy: live.policy.clone(),
                     until,
+                    revision: live.revision,
                 };
-                if hit.verify().is_ok() {
-                    progress.hits.push(hit);
-                } else {
-                    truncated = true;
+                if !parsed.includes(&hit.path()) {
+                    continue;
+                }
+                match hit.verify_metadata() {
+                    Ok((_, meta))
+                        if parsed
+                            .attributes
+                            .matches_metadata(hit.kind, Some(&meta), now) =>
+                    {
+                        progress.hits.push(hit)
+                    }
+                    Ok(_) => (),
+                    Err(_) => truncated = true,
                 }
             }
             *done = len < CHUNK || !lease.current();
@@ -654,12 +746,13 @@ fn search_step<'a>(
         });
     }
     progress.hits.retain(Hit::fresh);
-    Ok(truncated)
+    Ok(truncated || !matched_scope)
 }
 
 struct QueryFeed {
     serial: u64,
     last: Instant,
+    page: u64,
     progress: SearchProgress,
 }
 impl QueryFeed {
@@ -667,6 +760,7 @@ impl QueryFeed {
         Self {
             serial: u64::MAX,
             last: Instant::now(),
+            page: 0,
             progress: SearchProgress::default(),
         }
     }
@@ -677,17 +771,25 @@ impl QueryFeed {
         lives: impl IntoIterator<Item = &'a Live>,
     ) {
         let request = shared.requests.load(Ordering::Acquire);
-        if request == self.serial && self.last.elapsed() < Duration::from_millis(600) {
+        let page = shared.page.load(Ordering::Acquire);
+        if request == self.serial
+            && self.page == page
+            && self.last.elapsed() < Duration::from_millis(600)
+        {
             return;
         }
         if request != self.serial {
             self.progress = SearchProgress::default();
+        } else if page != self.page {
+            self.progress.hits.clear();
         }
         self.serial = request;
+        self.page = page;
         self.last = Instant::now();
         let query = shared.query.lock().expect("index query").clone();
         let current = || {
             shared.requests.load(Ordering::Acquire) == request
+                && shared.page.load(Ordering::Acquire) == page
                 && !matches!(shared.mode(), Control::Pause | Control::Disable)
         };
         let result = if query.is_empty() {
@@ -700,11 +802,14 @@ impl QueryFeed {
                 return;
             }
             view.query = query;
+            view.page = page;
+            view.more = false;
             match result {
                 Ok(partial) => {
                     view.results = self.progress.hits.clone();
+                    view.more = partial && view.results.len() >= MAX_RESULTS;
                     view.query_note = if partial {
-                        "Verifying more candidates, or display limit reached"
+                        "Matching scopes may be unavailable, still indexing, or results are capped"
                     } else {
                         ""
                     };
@@ -721,6 +826,8 @@ impl QueryFeed {
 #[cfg(all(windows, target_env = "msvc"))]
 fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
     let _background = index_io::Background::begin()?;
+    let _power = index_io::PowerNotifications::register()?;
+    let mut revision = index_io::revision();
     let base = fyler_fsops::known_folders::local_app_data().context("No local profile storage")?;
     let cache = fyler_fsops::index_cache::prepare(&base)?;
     let disabled = cache.join("disabled");
@@ -751,6 +858,18 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
     }
     let mut missing_registered = 0;
     while let Some(shared) = weak.upgrade() {
+        let actual = index_io::revision();
+        if revision != actual {
+            revision = actual;
+            scopes.clear();
+            shared.restart_feed(&mut feed);
+            shared.update(|view| {
+                view.roots_ready = 0;
+                view.status = Status::Building;
+                view.action_note = "Storage changed or Windows resumed; verifying current scopes";
+            });
+            next_source_poll = Instant::now();
+        }
         let prune = shared.exclusion.lock().expect("index exclusion").take();
         if let Some(command) = prune {
             // Authenticate against the admitted roots that prompted this edit
@@ -784,7 +903,7 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 };
             });
             next_source_poll = Instant::now();
-            feed = QueryFeed::new();
+            shared.restart_feed(&mut feed);
         }
 
         let enrollment = shared.enrollment.lock().expect("index enrollment").take();
@@ -810,11 +929,15 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 view.results.clear();
             });
             next_source_poll = Instant::now();
-            feed = QueryFeed::new();
+            scopes.clear();
+            shared.restart_feed(&mut feed);
         }
         let mode = shared.mode();
         if control != Some(mode) {
             control = Some(mode);
+            scopes.clear();
+            next_source_poll = Instant::now();
+            shared.restart_feed(&mut feed);
             match mode {
                 Control::Disable => {
                     match std::fs::OpenOptions::new()
@@ -867,13 +990,13 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             let mut seen = index_io::fixed_roots();
             let admitted = store.registrations()?;
             let mut missing = 0;
-            for root in admitted {
+            for root in &admitted {
                 if !root.current() {
                     missing += 1;
                     continue;
                 }
-                if !seen.contains(&root) {
-                    seen.push(root);
+                if !seen.contains(root) {
+                    seen.push(root.clone());
                 }
             }
             seen.retain(|root| {
@@ -882,11 +1005,18 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                     .any(|r| r.overlaps(root) && index_io::within_path(&root.path, &r.path))
             });
             missing_registered = missing;
+            let kept = scopes.len();
             scopes.retain(|s| seen.contains(&s.root));
+            if scopes.len() != kept {
+                shared.restart_feed(&mut feed);
+            }
             for root in seen {
                 if !scopes.iter().any(|s| s.root == root) {
                     scopes.push(Live::new(root, shared.policy.lease()));
                 }
+            }
+            for scope in &mut scopes {
+                scope.registered = admitted.contains(&scope.root);
             }
             next_source_poll = Instant::now() + RETRY;
         }
@@ -902,7 +1032,7 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 };
                 if can_apply && reconcile(&mut store, live, permit).is_ok_and(|changed| changed) {
                     // Exact/fuzzy search cursors belonged to the old row set.
-                    feed = QueryFeed::new();
+                    shared.restart_feed(&mut feed);
                 } else {
                     live.ready = None;
                 }
@@ -1091,6 +1221,112 @@ mod tests {
     }
 
     #[test]
+    fn sleep_or_media_revision_discards_an_existing_generation() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        std::fs::write(root.path.join("fixture.txt"), "before")?;
+        let policy = Policy::default();
+        let mut live = Live::new(root.clone(), policy.lease());
+        // A generated old epoch rather than touching global state used by other tests.
+        let mut hit = {
+            live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+            let mut store = Store::open(cache.path())?;
+            build(&mut store, &mut live, &[], || true, || Ok(()), |_, _| {})?;
+            let mut result = SearchProgress::default();
+            search_step(&store, [&live], "exact:fixture.txt", &mut result, || true)?;
+            result.hits.remove(0)
+        };
+        let former = live.ready.as_ref().unwrap().0.clone();
+        hit.revision = hit.revision.wrapping_sub(1);
+        live.revision = hit.revision;
+        assert!(!hit.fresh());
+        assert!(!live.ready());
+        let mut reopened = Store::open(cache.path())?;
+        assert!(reopened.page(&former, "", None).is_err());
+        assert!(reconcile(&mut reopened, &mut live, || true).is_err());
+        assert!(build(&mut reopened, &mut live, &[], || true, || Ok(()), |_, _| {}).is_err());
+        drop(live);
+        std::fs::rename(root.path.join("fixture.txt"), root.path.join("offline.txt"))?;
+        let mut rebuilt = Live::new(root.clone(), policy.lease());
+        rebuilt.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        build(
+            &mut reopened,
+            &mut rebuilt,
+            &[],
+            || true,
+            || Ok(()),
+            |_, _| {},
+        )?;
+        let mut returned = SearchProgress::default();
+        search_step(
+            &reopened,
+            [&rebuilt],
+            "exact:fixture.txt",
+            &mut returned,
+            || true,
+        )?;
+        assert!(returned.hits.is_empty());
+        let mut returned = SearchProgress::default();
+        search_step(
+            &reopened,
+            [&rebuilt],
+            "exact:offline.txt",
+            &mut returned,
+            || true,
+        )?;
+        assert_eq!(returned.hits.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_next_page_and_metadata_criteria_never_mix_or_repeat_hits() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        let policy = Policy::default();
+        let mut live = Live::new(root.clone(), policy.lease());
+        live.registered = true;
+        for i in 0..(MAX_RESULTS + 7) {
+            std::fs::write(
+                root.path.join(format!("報告-{i:04}.pdf")),
+                "bounded generated data",
+            )?;
+        }
+        std::fs::write(root.path.join("報告-tiny.pdf"), "x")?;
+        std::fs::write(root.path.join("報告-large.txt"), "bounded generated data")?;
+        live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        let mut store = Store::open(cache.path())?;
+        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _| {})?;
+        let handle = Handle::new();
+        let mut feed = QueryFeed::new();
+        let query = "scope:registered ext:pdf size:>1B contains:報告";
+        handle.query(query);
+        feed.tick(&handle.shared, &store, [&live]);
+        let first = handle.snapshot();
+        assert!(first.more);
+        assert_eq!(first.results.len(), MAX_RESULTS);
+        assert!(handle.next_page());
+        assert!(!handle.next_page());
+        assert!(handle.snapshot().results.is_empty());
+        feed.tick(&handle.shared, &store, [&live]);
+        let last = handle.snapshot();
+        assert_eq!(last.page, 1);
+        assert!(!last.more);
+        assert_eq!(last.results.len(), 7);
+        assert!(
+            last.results
+                .iter()
+                .all(|hit| first.results.iter().all(|other| hit.path() != other.path()))
+        );
+        handle.query("scope:registered not-found");
+        feed.tick(&handle.shared, &store, [&live]);
+        assert!(handle.snapshot().results.is_empty());
+        assert_eq!(handle.snapshot().page, 0);
+        Ok(())
+    }
+
+    #[test]
     fn exclusion_withdraws_held_results_rebuilds_and_is_reversible() -> Result<()> {
         let home = tempfile::tempdir()?;
         let cache = tempfile::tempdir()?;
@@ -1127,10 +1363,20 @@ mod tests {
             .find(|h| h.path().starts_with(&excluded))
             .unwrap()
             .clone();
+        let reveal = held.reveal()?;
+        assert!(reveal.permit.current());
+        let mut expired = held.clone();
+        expired.until = Instant::now();
+        assert!(!expired.fresh());
+        assert!(expired.is_same_mark(&held));
+        let mut replaced = held.clone();
+        replaced.id.file ^= 1;
+        assert!(!expired.is_same_mark(&replaced));
         let source = held.begin_preview()?;
         let doc = fyler_fsops::preview::read_indexed(&source, 1, 0)?;
         assert_eq!(doc.data, b"generated private fixture");
         policy.invalidate();
+        assert!(!reveal.permit.current());
         assert!(held.finish_preview().is_err());
         assert!(!held.fresh());
         assert!(held.verify().is_err());

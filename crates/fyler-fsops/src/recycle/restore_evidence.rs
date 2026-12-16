@@ -2,7 +2,6 @@
 //! filesystem operation; never convert this evidence to a path-based delete.
 use std::path::PathBuf;
 
-#[cfg(any(windows, test))]
 use anyhow::{Context, Result, ensure};
 use fyler_core::undo::{FileIdentity, Fingerprint};
 use serde::{Deserialize, Serialize};
@@ -18,8 +17,26 @@ pub struct RestoreEvidence {
     shell_id: Vec<u16>,
 }
 
-#[cfg(any(windows, test))]
 impl RestoreEvidence {
+    pub fn names(&self, original: &std::path::Path, shell_id: &[u16]) -> bool {
+        self.original == original && self.shell_id == shell_id
+    }
+
+    pub fn original(&self) -> &std::path::Path {
+        &self.original
+    }
+
+    #[cfg(windows)]
+    pub(super) fn admits(
+        &self,
+        id: &FileIdentity,
+        parent: Option<&FileIdentity>,
+        volume: &std::path::Path,
+    ) -> bool {
+        &self.file_id == id && parent == Some(&self.parent_id) && self.volume == volume
+    }
+
+    #[cfg(any(windows, test))]
     pub(super) fn capture(
         original: PathBuf,
         parent_id: FileIdentity,

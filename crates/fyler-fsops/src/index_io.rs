@@ -1,5 +1,9 @@
 //! Read-only filesystem boundary for the separately scheduled filename index.
+mod continuity;
 mod notices;
+#[cfg(windows)]
+pub use continuity::PowerNotifications;
+pub use continuity::{note_discontinuity, revision};
 pub use notices::IndexLease;
 
 use std::fs::{self, ReadDir};
@@ -415,6 +419,23 @@ fn authoritative_spelling(path: &Path, id: &FileIdentity) -> Result<bool> {
 
 /// Parse only literal absolute Windows paths. Lexical admission never
 /// contacts a drive, resolves a share name, or reads a directory.
+/// Pin the exact ordinary local file and every parent across Shell
+/// dispatch. This does not promise that another application keeps its own
+/// future path accesses bound, or allow a move/delete through this ticket.
+#[cfg(windows)]
+pub fn with_pinned_local_file<T>(
+    path: &Path,
+    parent: &FileIdentity,
+    item: &FileIdentity,
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let (observed, attrs) =
+        crate::identity::observe_move_file(path)?.context("Indexed file is unavailable")?;
+    ensure!(&observed == item, "Indexed file was replaced");
+    let _pinned = crate::apply::fixture_rename::PinnedRead::open(path, parent, (item, &attrs))?;
+    action()
+}
+
 pub fn explicit_path(input: &str) -> Option<PathBuf> {
     if input.is_empty()
         || input.len() > 1024

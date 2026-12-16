@@ -439,6 +439,36 @@ pub enum TabDecision {
     Cancel,
 }
 
+/// Volatile in-process liveness proof. Cannot be serialized, synthesized from
+/// a path or replayed after a producer drops its underlying observation.
+#[derive(Clone)]
+pub struct IndexedPermit(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
+impl IndexedPermit {
+    pub fn new(current: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(current))
+    }
+    pub fn current(&self) -> bool {
+        (self.0)()
+    }
+}
+impl std::fmt::Debug for IndexedPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexedPermit").finish_non_exhaustive()
+    }
+}
+impl PartialEq for IndexedPermit {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for IndexedPermit {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexedFileAction {
+    Open,
+    Properties,
+}
+
 /// Live identity ticket checked independently by the index and pane loader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedLocation {
@@ -448,6 +478,7 @@ pub struct IndexedLocation {
     pub kind: crate::tree::EntryKind,
     pub item_id: crate::undo::FileIdentity,
     pub destination_id: crate::undo::FileIdentity,
+    pub permit: IndexedPermit,
 }
 
 /// エンジンからGUI/アプリ層へ届くイベント(エンジン非依存の語彙)。
@@ -533,6 +564,10 @@ pub enum EditorEvent {
         query: Option<String>,
     },
     RevealIndexed(Box<IndexedLocation>),
+    ActOnIndexed {
+        target: Box<IndexedLocation>,
+        action: IndexedFileAction,
+    },
     /// ユーザーがソート条件の変更、または現在条件の表示を要求した。
     /// `query`は`date` / `date!` / `name`などの生引数文字列。
     /// `None`は現在のソート条件表示要求。

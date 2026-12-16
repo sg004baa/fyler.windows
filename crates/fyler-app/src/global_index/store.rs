@@ -99,7 +99,7 @@ impl Store {
             }
         }
         let mut db = Connection::open_with_flags(
-            db_path,
+            &db_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -111,27 +111,67 @@ impl Store {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let id: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let has = |name: &str, kind: &str| -> Result<bool> {
+            let actual = tx
+                .query_row(
+                    "SELECT type FROM sqlite_schema WHERE name=?1",
+                    [name],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            ensure!(
+                actual.as_deref().is_none_or(|actual| actual == kind),
+                "Unexpected SQLite object in filename index"
+            );
+            Ok(actual.is_some())
+        };
         if id == 0 && version == 0 {
             let objects: i64 =
                 tx.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
             ensure!(objects == 0, "The index slot holds an unrelated database");
             tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(REGISTRATION_SCHEMA)?;
+            tx.execute_batch(EXCLUSION_SCHEMA)?;
             tx.pragma_update(None, "application_id", APP_ID)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         } else if id == APP_ID && version == 1 {
             // Rebuild the disposable table; explicit registrations are not
             // candidate cache data and must survive this migration.
-            tx.execute_batch("DROP TABLE leaf; DROP TABLE scope;")?;
+            ensure!(
+                has("registered_scope", "table")?,
+                "Index admission policy is missing"
+            );
+            #[cfg(windows)]
+            repair_space(cache, &db_path)?;
+            tx.execute_batch("DROP TABLE IF EXISTS leaf; DROP TABLE IF EXISTS scope;")?;
             tx.execute_batch(SCHEMA)?;
+            // Version 1 had no saved exclusions.
+            tx.execute_batch(EXCLUSION_SCHEMA)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         } else {
             ensure!(
                 id == APP_ID && version == VERSION,
                 "Unsupported index cache format"
             );
+            // A missing rule table is not an empty list. Recreating it would
+            // turn a damaged cache into permission to index excluded names.
+            ensure!(
+                has("registered_scope", "table")? && has("exclusion", "table")?,
+                "Filename index policy is missing; no scopes were rebuilt"
+            );
+            let missing_candidates =
+                !has("scope", "table")? || !has("leaf", "table")? || !has("leaf_name", "index")?;
+            if missing_candidates {
+                #[cfg(windows)]
+                repair_space(cache, &db_path)?;
+                // Only repair the two disposable, unsent candidate tables.
+                // Read and validate both policy sets in this transaction first.
+                Self::read_registrations(&tx)?;
+                Self::read_exclusions(&tx)?;
+                tx.execute_batch("DROP TABLE IF EXISTS leaf; DROP TABLE IF EXISTS scope;")?;
+                tx.execute_batch(SCHEMA)?;
+            }
         }
-        tx.execute_batch(REGISTRATION_SCHEMA)?;
-        tx.execute_batch(EXCLUSION_SCHEMA)?;
         tx.commit()?;
         Ok(Self {
             db,
@@ -184,12 +224,16 @@ impl Store {
     }
 
     pub(super) fn registrations(&self) -> Result<Vec<fyler_fsops::index_io::IndexRoot>> {
-        let mut q = self
-            .db
-            .prepare("SELECT root,identity,volume FROM registered_scope ORDER BY root LIMIT 16")?;
+        Self::read_registrations(&self.db)
+    }
+
+    fn read_registrations(db: &Connection) -> Result<Vec<fyler_fsops::index_io::IndexRoot>> {
+        let mut q =
+            db.prepare("SELECT root,identity,volume FROM registered_scope ORDER BY root LIMIT 17")?;
         let mut rows = q.query([])?;
         let mut roots = Vec::new();
         while let Some(row) = rows.next()? {
+            ensure!(roots.len() < 16, "Too many index registrations");
             let key: String = row.get(0)?;
             let path =
                 fyler_fsops::index_io::explicit_path(&key).context("Invalid registered scope")?;
@@ -237,9 +281,12 @@ impl Store {
             != 0)
     }
     pub(super) fn exclusions(&self) -> Result<Vec<super::exclusion::Rule>> {
-        let mut q = self
-            .db
-            .prepare("SELECT path,root,identity,volume FROM exclusion ORDER BY path LIMIT 129")?;
+        Self::read_exclusions(&self.db)
+    }
+
+    fn read_exclusions(db: &Connection) -> Result<Vec<super::exclusion::Rule>> {
+        let mut q =
+            db.prepare("SELECT path,root,identity,volume FROM exclusion ORDER BY path LIMIT 129")?;
         let mut rows = q.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
@@ -512,6 +559,19 @@ fn parse_id(bytes: &[u8]) -> Result<FileIdentity> {
         file: u128::from_le_bytes(bytes[8..].try_into()?),
     })
 }
+#[cfg(windows)]
+fn repair_space(cache: &Path, database: &Path) -> Result<()> {
+    // Replacing candidate tables can write a rollback journal of comparable
+    // size. Protect the real free-space reserve as well as normal page limits.
+    let database = std::fs::metadata(database)?.len();
+    let needed = database.saturating_mul(2).saturating_add(256 * 1024 * 1024);
+    ensure!(
+        fyler_fsops::index_io::local_cache_available(cache)? >= needed,
+        "Insufficient space for safe filename-index repair"
+    );
+    Ok(())
+}
+
 fn plain_file(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -571,6 +631,52 @@ mod tests {
         let stamp = restarted.seal(other)?;
         assert!(restarted.page(&stamp, "", None)?.is_empty());
         assert!(!restarted.trim_one(&[&stamp])?);
+        Ok(())
+    }
+
+    #[test]
+    fn cache_shape_can_be_rebuilt_but_missing_privacy_policy_cannot_be_invented() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (root, scope) = scope()?;
+        let mut db = Store::open(dir.path())?;
+        let rule = super::super::exclusion::Rule {
+            path: root.path().join("generated-excluded"),
+            scope: fyler_fsops::index_io::IndexRoot {
+                path: root.path().to_owned(),
+                identity: scope.id.clone(),
+                volume: None,
+            },
+        };
+        db.exclude(&rule)?;
+        let old = db.start(scope.clone())?;
+        db.append(
+            &old,
+            &[Leaf {
+                relative: "old.txt".into(),
+                kind: EntryKind::File,
+                id: scope.id.clone(),
+            }],
+        )?;
+        let old = db.seal(old)?;
+        db.db.execute_batch("DROP INDEX leaf_name;")?;
+        drop(db);
+        let db = Store::open(dir.path())?;
+        assert_eq!(db.exclusions()?, [rule]);
+        assert!(db.page(&old, "", None).is_err());
+        let candidates: i64 = db
+            .db
+            .query_row("SELECT count(*) FROM leaf", [], |row| row.get(0))?;
+        assert_eq!(candidates, 0);
+        db.db.execute_batch("DROP TABLE exclusion;")?;
+        drop(db);
+        assert!(Store::open(dir.path()).is_err());
+        let raw = Connection::open(dir.path().join(CACHE_FILE))?;
+        let still_missing: i64 = raw.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='exclusion'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(still_missing, 0);
         Ok(())
     }
 

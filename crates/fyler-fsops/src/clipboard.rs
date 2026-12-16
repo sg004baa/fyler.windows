@@ -159,6 +159,16 @@ pub fn decode_drop_effect(bytes: &[u8]) -> anyhow::Result<DropEffect> {
 /// 実FSは一切変更しない。
 #[cfg(windows)]
 pub fn write(paths: &[PathBuf], effect: DropEffect) -> anyhow::Result<()> {
+    write_if_current(paths, effect, || true)
+}
+
+/// Check authorization after acquiring the clipboard but before overwriting it.
+#[cfg(windows)]
+pub fn write_if_current(
+    paths: &[PathBuf],
+    effect: DropEffect,
+    current: impl FnOnce() -> bool,
+) -> anyhow::Result<()> {
     if paths.is_empty() {
         bail!("Cannot write an empty file list to the clipboard");
     }
@@ -167,6 +177,10 @@ pub fn write(paths: &[PathBuf], effect: DropEffect) -> anyhow::Result<()> {
     let effect_format = win::register_preferred_dropeffect_format()?;
 
     let _clipboard = win::ClipboardGuard::open_with_retry()?;
+    anyhow::ensure!(
+        current(),
+        "File selection changed; clipboard was not modified"
+    );
     // SAFETY: 直前に`ClipboardGuard`でclipboardを開いている。
     unsafe { windows::Win32::System::DataExchange::EmptyClipboard() }
         .map_err(|error| anyhow::anyhow!("Failed to clear the clipboard: {error}"))?;

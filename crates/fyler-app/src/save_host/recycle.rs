@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::undo_journal::{self, UndoJournal};
 
 const LOG: &str = "recycle-items.jsonl";
+#[cfg(all(test, not(windows)))]
+mod inverse;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -173,6 +175,8 @@ impl Outcome {
 pub(crate) struct Report {
     id: String,
     outcomes: Vec<Outcome>,
+    #[serde(default)]
+    witnessed_restores: usize,
 }
 
 impl Report {
@@ -187,7 +191,10 @@ impl Report {
             lines.push("Result unknown. Review recovery before Undo or further changes. Do not retry automatically.".into());
         }
         if plan.action == Action::Restore {
-            lines.push("No automatic Undo is available for Recycle Bin restores.".into());
+            lines.push(format!(
+                "No automatic Undo is available for Recycle Bin restores. Exact evidence saved for {} item(s).",
+                self.witnessed_restores
+            ));
         }
         lines.extend(
             plan.entries
@@ -238,14 +245,32 @@ fn run(
     let mut outcomes = Vec::with_capacity(plan.entries.len());
     let mut stopped = false;
     let mut unknown = false;
+    let mut witnessed_restores = 0;
     for (index, entry) in plan.entries.iter().enumerate() {
-        let result = if stopped || !before(&id, index)? {
+        let mut result = if stopped || !before(&id, index)? {
             stopped = true;
             Outcome::NotStarted
         } else {
             append(&mut log, &Record::Started(index))?;
             apply(entry)
         };
+        if let Outcome::RestoredWithEvidence(evidence) = &result {
+            let witness_matches = plan.action == Action::Restore
+                && evidence.names(&entry.original_parent.join(&entry.name), entry.shell_id());
+            #[cfg(windows)]
+            let witness_matches = witness_matches
+                && entry
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.attests_restore(evidence));
+            if witness_matches {
+                witnessed_restores += 1;
+            } else {
+                result = Outcome::Unknown(
+                    "Restore result did not match the approved Shell object".into(),
+                );
+            }
+        }
         stopped |= matches!(result, Outcome::Rejected(_) | Outcome::Unknown(_));
         unknown |= matches!(result, Outcome::Unknown(_));
         append(&mut log, &Record::Finished(index, result.clone()))?;
@@ -268,7 +293,11 @@ fn run(
         })?;
     }
     journal.record_host_stopped(&id, unknown)?;
-    Ok(Report { id, outcomes })
+    Ok(Report {
+        id,
+        outcomes,
+        witnessed_restores,
+    })
 }
 
 pub(crate) fn recovery_descriptions(dir: &Path) -> Vec<String> {
@@ -406,7 +435,7 @@ pub(crate) fn execute(
 mod tests {
     use super::*;
 
-    fn row(root: &Path, id: u16) -> RecycleEntry {
+    pub(super) fn row(root: &Path, id: u16) -> RecycleEntry {
         serde_json::from_value(serde_json::json!({
             "name":"同名.txt", "original_parent":root, "deleted_at":null,
             "size_bytes": 15, "kind":null, "identity":[id]
@@ -535,6 +564,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn exact_restore_evidence_is_synced_but_never_becomes_a_path_based_undo() -> anyhow::Result<()>
     {

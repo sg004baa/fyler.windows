@@ -1273,6 +1273,7 @@ pub(super) fn run() -> anyhow::Result<()> {
     }
     let storage_events = app_event_tx.clone();
     let _volume_notifications = fyler_fsops::eject::VolumeNotifications::register(move || {
+        fyler_fsops::index_io::note_discontinuity();
         let _ = storage_events.send(AppEvent::OfflineRetryTick {
             storage_changed: true,
         });
@@ -2362,6 +2363,68 @@ pub(super) fn run() -> anyhow::Result<()> {
                             return;
                         }
                     }
+                    #[cfg(windows)]
+                    AppEvent::Editor(pane_id, EditorEvent::ActOnIndexed { target, action }) => {
+                        let Some(pane) = panes.get(&pane_id) else { continue; };
+                        let prepared = (|| -> anyhow::Result<_> {
+                            anyhow::ensure!(
+                                !pane.engine.snapshot().dirty
+                                    && !pane.save_controller.is_offline() && pane.save_controller.is_idle(),
+                                "Save or discard edits in the active pane before using a search result"
+                            );
+                            anyhow::ensure!(!shell_dialogs.contains(&pane_id) && dialog_owner.is_none()
+                                && apply_owner.is_none() && loader_owner.is_none()
+                                && !transfer.is_awaiting() && !transfer.is_running()
+                                && !import.is_awaiting() && !import.is_running()
+                                && !extract.is_awaiting() && !extract.is_running() && !drag_out.is_busy(),
+                                "Another file operation or dialog is in progress");
+                            let (root, leaf) = indexed_path(&target).context("Indexed result expired")?;
+                            let path = root.join(leaf.context("This action requires an ordinary local file")?);
+                            anyhow::ensure!(
+                                !panes.values().any(|other| other.id != pane_id && other.engine.snapshot().dirty
+                                    && shell_paths_related(&path, &other.root)),
+                                "Save or discard edits in the related pane before opening a Windows action"
+                            );
+                            Ok(path)
+                        })();
+                        match prepared {
+                            Ok(path) => {
+                                let events = event_tx.clone();
+                                let spawned = thread::Builder::new().name("fyler-indexed-file-action".into()).spawn(move || {
+                                    use fyler_core::editor::IndexedFileAction;
+                                    let (result, history_error) = super::shell_history::record(
+                                        match action { IndexedFileAction::Open => "open-indexed", IndexedFileAction::Properties => "properties-indexed" },
+                                        std::slice::from_ref(&path),
+                                        || {
+                                            anyhow::ensure!(indexed_destination(&target).is_some(), "Indexed result changed before dispatch");
+                                            fyler_fsops::index_io::with_pinned_local_file(&path, &target.destination_id, &target.item_id, || {
+                                                anyhow::ensure!(target.permit.current(), "Indexed result expired");
+                                                match action {
+                                                    IndexedFileAction::Open => fyler_fsops::open::open_with_default_app(&path),
+                                                    IndexedFileAction::Properties => shell_host::show(Dialog::Properties, std::slice::from_ref(&path)),
+                                                }
+                                            })
+                                        },
+                                    );
+                                    let _ = events.send(AppEvent::ShellDialogFinished {
+                                        pane_id, paths: [path].into_iter().collect(),
+                                        result: result.map_err(|error| format!("{error:#}")), history_error,
+                                    });
+                                });
+                                match spawned {
+                                    Ok(_) => { shell_dialogs.insert(pane_id); }
+                                    Err(error) => {
+                                        if send_gui_message(&gui_event_tx, pane_id, MessageKind::Error,
+                                            format!("Could not open indexed action: {error}")).is_err() { return; }
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                if send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
+                                    format!("{error:#}")).is_err() { return; }
+                            }
+                        }
+                    }
                     AppEvent::Editor(pane_id, request @ (EditorEvent::OpenWith { .. } | EditorEvent::Properties { .. } | EditorEvent::RootProperties)) => {
                         let Some(pane) = panes.get(&pane_id) else {
                             continue;
@@ -3287,7 +3350,7 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 }
                             }
                             EditorEvent::RevealIndexed(target) => {
-                                let Some((new_root, leaf)) = indexed_destination(&target) else {
+                                let Some((new_root, leaf)) = indexed_path(&target) else {
                                     if send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
                                         "Indexed result changed or is unavailable. No action was taken.").is_err() {return}
                                     continue;
@@ -7831,13 +7894,35 @@ enum RootChangeRequestOutcome {
     Rejected,
 }
 
+fn indexed_path(
+    target: &fyler_core::editor::IndexedLocation,
+) -> Option<(PathBuf, Option<OsString>)> {
+    if !target.permit.current()
+        || !target.scope.is_absolute()
+        || !fyler_fsops::index_io::safe_relative(&target.relative)
+        || !matches!(target.kind, EntryKind::File | EntryKind::Dir)
+    {
+        return None;
+    }
+    let item = target
+        .relative
+        .split('/')
+        .fold(target.scope.clone(), |p, c| p.join(c));
+    if target.kind == EntryKind::Dir {
+        Some((item, None))
+    } else {
+        Some((
+            item.parent()?.to_owned(),
+            Some(item.file_name()?.to_owned()),
+        ))
+    }
+}
+
 fn indexed_destination(
     target: &fyler_core::editor::IndexedLocation,
 ) -> Option<(PathBuf, Option<OsString>)> {
-    if !fyler_fsops::index_io::safe_relative(&target.relative)
-        || !matches!(target.kind, EntryKind::File | EntryKind::Dir)
-        || fyler_fsops::catalog::current_root_identity(&target.scope).as_ref()
-            != Some(&target.scope_id)
+    let (path, name) = indexed_path(target)?;
+    if fyler_fsops::catalog::current_root_identity(&target.scope).as_ref() != Some(&target.scope_id)
     {
         return None;
     }
@@ -7847,28 +7932,16 @@ fn indexed_destination(
         target.kind,
         true,
     )?;
-    if id != target.item_id || attrs.is_placeholder {
-        return None;
-    }
-    let item = target
-        .relative
-        .split('/')
-        .fold(target.scope.clone(), |p, c| p.join(c));
-    let (path, name) = if target.kind == EntryKind::Dir {
-        (item, None)
-    } else {
-        (
-            item.parent()?.to_owned(),
-            Some(item.file_name()?.to_owned()),
-        )
-    };
-    if fyler_fsops::catalog::current_root_identity(&path).as_ref() != Some(&target.destination_id)
+    if id != target.item_id
+        || attrs.is_placeholder
+        || fyler_fsops::catalog::current_root_identity(&path).as_ref()
+            != Some(&target.destination_id)
         || fyler_fsops::catalog::current_root_identity(&target.scope).as_ref()
             != Some(&target.scope_id)
     {
         return None;
     }
-    Some((path, name))
+    target.permit.current().then_some((path, name))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7957,7 +8030,7 @@ fn request_session_root_change(
                         "Indexed location changed before loading"
                     );
                 }
-                fyler_fsops::scan::scan_baseline_shallow_cancellable_with(
+                let baseline = fyler_fsops::scan::scan_baseline_shallow_cancellable_with(
                     &worker_root,
                     move |_| {
                         let mut ids = worker_ids
@@ -7970,7 +8043,16 @@ fn request_session_root_change(
                         let _ = progress_tx.send(AppEvent::LoaderProgress(pane_id, entries));
                     },
                     &cancel,
-                )
+                )?;
+                // Probe the path and exact object again after the potentially
+                // slow enumeration, but never block the editor event loop.
+                if let Some(target) = &indexed {
+                    anyhow::ensure!(
+                        indexed_destination(target).is_some(),
+                        "Indexed location changed during loading"
+                    );
+                }
+                Ok(baseline)
             })();
             let _ = worker_event_tx.send(AppEvent::LoaderFinished {
                 pane_id,
@@ -8468,9 +8550,7 @@ fn finish_session_root_change(
     catalogs: &mut CatalogService,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
     if let RootChangeIntent::Indexed(target) = &intent
-        && (indexed_destination(target).is_none()
-            || fyler_fsops::catalog::current_root_identity(&new_root).as_ref()
-                != Some(&target.destination_id))
+        && indexed_path(target).is_none_or(|(expected, _)| expected != new_root)
     {
         return send_gui_message(
             gui_event_tx,
@@ -8880,6 +8960,7 @@ mod tests {
             kind: EntryKind::File,
             item_id: fyler_fsops::identity::capture_identity(&leaf)?,
             destination_id: fyler_fsops::catalog::current_root_identity(&folder).unwrap(),
+            permit: fyler_core::editor::IndexedPermit::new(|| true),
         };
         assert_eq!(
             indexed_destination(&target),

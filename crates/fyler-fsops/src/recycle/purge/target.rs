@@ -105,6 +105,14 @@ impl PurgeTarget {
                 .any(|c| matches!(c, std::path::Component::ParentDir))
     }
 
+    pub fn attests_restore(
+        &self,
+        evidence: &crate::recycle::restore_evidence::RestoreEvidence,
+    ) -> bool {
+        evidence.names(&self.original, &self.shell_id)
+            && evidence.admits(&self.identity, self.restore_parent.as_ref(), &self.volume)
+    }
+
     pub(super) fn restore_destination(&self) -> anyhow::Result<&Path> {
         let parent = self.original.parent().context("Missing original parent")?;
         let expected = self
