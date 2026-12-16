@@ -3045,3 +3045,112 @@ async fn filter_command_passes_conditions_without_mutating_the_buffer() -> anyho
     assert!(!engine.snapshot().dirty);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Neovim; exercises the actual GPUI line-grid protocol without a native window"]
+async fn grid_marks_use_the_exact_files_not_visual_highlight() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let fixture = std::env::temp_dir().join("fyler-quiet-grid-fixture");
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "nvim".into());
+    let (engine, _events) =
+        NvimEngine::start_with_grid(NvimConfig::new(exe, fixture), 40, 8).await?;
+    engine.set_initial_lines(vec![
+        EditorLine::new("/001 a.txt"),
+        EditorLine::new("/002 neighbor.txt"),
+        EditorLine::new("/003 確認.txt"),
+    ])?;
+    wait_for_lines(&engine, |lines| lines.len() == 3).await?;
+    let tick = engine.snapshot().changedtick;
+    let select = || {
+        engine.send(EditorCommand::SelectFiles(vec![
+            (2, "確認.txt".into()),
+            (0, "a.txt".into()),
+        ]))
+    };
+    let until_render = |marked| {
+        let engine = engine.clone();
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    if let Some(grid) = engine.grid()
+                        && grid.changedtick == Some(tick)
+                        && grid
+                            .visible_lines
+                            .as_ref()
+                            .is_some_and(|lines| lines.start == 0 && lines.end >= 3)
+                        && grid.visible_listed_marks(tick).is_some() == marked
+                    {
+                        return grid;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+        }
+    };
+    select()?;
+    let grid = until_render(true)
+        .await
+        .context("exact-file marks not painted")?;
+    let marks = grid.visible_listed_marks(tick).unwrap();
+    assert!(marks.contains(0) && marks.contains(2));
+    assert!(!marks.contains(1) && !marks.contains(3));
+    assert!(grid.visible_listed_marks(tick + 1).is_none());
+    for (row, filename) in [(0, "a.txt"), (2, "確認.txt")] {
+        let drawn: String = grid.rows[row]
+            .iter()
+            .map(|cell| cell.text.as_ref())
+            .collect();
+        assert_eq!(drawn.trim_matches(' '), filename);
+    }
+    // A marked line is still drawn with the ordinary Neovim cell colors;
+    // the GPUI palette now owns the distinct role without touching Vim Visual.
+    assert_eq!(
+        grid.colors(grid.rows[0][0].highlight),
+        grid.colors(grid.rows[1][0].highlight)
+    );
+    assert_eq!(
+        grid.colors(grid.rows[2][0].highlight),
+        grid.colors(grid.rows[1][0].highlight)
+    );
+
+    engine.send(key_command(Key::Esc))?;
+    until_render(false)
+        .await
+        .context("Esc left stale mark geometry")?;
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_mode(&engine, Mode::Cmdline).await?;
+    engine.send(EditorCommand::Text("highlight Visual guibg=#345678".into()))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_mode(&engine, Mode::Normal).await?;
+    select()?;
+    until_render(true)
+        .await
+        .context("could not reselect exact items")?;
+    engine.send(key_command(Key::Char('V')))?;
+    wait_for_mode(&engine, Mode::VisualLine).await?;
+    until_render(false)
+        .await
+        .context("Vim Visual inherited sparse marks")?;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(grid) = engine.grid()
+                && grid
+                    .rows
+                    .iter()
+                    .flatten()
+                    .any(|cell| grid.colors(cell.highlight).background == Some(0x345678))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("Vim Visual lost its native highlight")?;
+    assert!(!engine.snapshot().dirty);
+    assert_eq!(engine.snapshot().changedtick, tick);
+    Ok(())
+}

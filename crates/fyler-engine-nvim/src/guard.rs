@@ -343,10 +343,19 @@ end
 local ns = vim.api.nvim_create_namespace("fyler.exact_files")
 vim.api.nvim_buf_clear_namespace(buffer, ns, 0, -1)
 local selected
+local draws_marks = vim.b[buffer].fyler_grid_file_marks == true
+local function present_files()
+  if draws_marks then
+    vim.rpcnotify(channel, "fyler_listed_marks", vim.api.nvim_buf_get_changedtick(buffer), selected and selected.rows or {})
+  end
+end
+-- Replacing guards (including :FylerReload) invalidates old visual marks.
+present_files()
 local function clear_files()
   if not selected then return end
   selected = nil
   vim.api.nvim_buf_clear_namespace(buffer, ns, 0, -1)
+  present_files()
 end
 _G.__fyler_clear_files = clear_files
 -- Never make a synchronous RPC before sending Esc: Neovim can be blocked
@@ -368,9 +377,14 @@ _G.__fyler_select_files = function(wanted)
   end
   vim.api.nvim_win_set_cursor(0, {rows[1] + 1, column})
   for _, row in ipairs(rows) do
-    vim.api.nvim_buf_set_extmark(buffer, ns, row, 0, {line_hl_group="Visual", priority=200})
+    -- GPUI uses a typed, separate decoration. Keep the legacy Vim Visual
+    -- fallback for clients that do not consume the native line grid.
+    local options = {priority=200}
+    if not draws_marks then options.line_hl_group = "Visual" end
+    vim.api.nvim_buf_set_extmark(buffer, ns, row, 0, options)
   end
   selected = { rows=rows, tick=vim.api.nvim_buf_get_changedtick(buffer) }
+  present_files()
   return true
 end
 local function valid_files()

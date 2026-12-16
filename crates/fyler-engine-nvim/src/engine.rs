@@ -13,7 +13,7 @@ use fyler_core::editor::{
     EditorEvent, EditorLine, EditorMessage, EditorSnapshot, FoldOp, MessageKind, Mode,
     PopupmenuItem, PopupmenuState, SearchHighlight,
 };
-use fyler_core::grid::Grid;
+use fyler_core::grid::{Grid, ListedMarks};
 use fyler_core::pane::PaneAction;
 use fyler_core::transfer::TransferKind;
 use nvim_rs::compat::tokio::Compat;
@@ -230,6 +230,10 @@ impl NvimEngine {
         let (columns, rows) = grid_size.unwrap_or((80, 24));
         if grid_size.is_some() {
             ui_options.set_linegrid_external(true);
+            buffer
+                .set_var("fyler_grid_file_marks", Value::Boolean(true))
+                .await
+                .map_err(|error| anyhow::anyhow!("Set up native grid marks: {error}"))?;
             nvim.command(
                 r"setlocal conceallevel=2 concealcursor=nvic nowrap | set laststatus=0 noshowmode | syntax match FylerEntryId /^\/[0-9]\+ / conceal",
             )
@@ -787,6 +791,22 @@ impl NvimEngine {
                                         MessageKind::Error,
                                         "Failed to get the line number for directory size".to_owned(),
                                     ),
+                                }
+                            }
+                            "fyler_listed_marks" => {
+                                if let Some(task_grid) = &task_grid
+                                    && let Some(pending_grid) = pending_grid.as_mut()
+                                {
+                                    let marks = listed_marks(&notification.args).map(Arc::new);
+                                    pending_grid.listed_marks = marks.clone();
+                                    // A metadata-only repaint may not generate a grid flush.
+                                    // Keep the last known immutable cells and viewport.
+                                    let mut published = (*task_grid.load_full()).clone();
+                                    published.listed_marks = marks;
+                                    task_grid.store(Arc::new(published));
+                                    if !task_grid_notice.swap(true, Ordering::AcqRel) {
+                                        let _ = event_tx.send(EditorEvent::GridUpdated);
+                                    }
                                 }
                             }
                             "fyler_selected_files" => {
@@ -2104,6 +2124,22 @@ fn map_string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
             .then(|| map_value.as_str())
             .flatten()
     })
+}
+
+fn listed_marks(args: &[Value]) -> Option<ListedMarks> {
+    let [tick, rows] = args else { return None };
+    let changedtick = tick.as_u64()?;
+    let rows = rows.as_array()?;
+    if !(2..=256).contains(&rows.len()) {
+        return None;
+    }
+    let mut lines = rows
+        .iter()
+        .map(|row| usize::try_from(row.as_u64()?).ok())
+        .collect::<Option<Vec<_>>>()?;
+    lines.sort_unstable();
+    lines.dedup();
+    (lines.len() >= 2).then_some(ListedMarks { changedtick, lines })
 }
 
 fn selected_files_event(args: &[Value]) -> Option<EditorEvent> {

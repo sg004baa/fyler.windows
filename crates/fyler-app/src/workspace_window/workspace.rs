@@ -12,6 +12,7 @@ use fyler_core::{
     EditorCommand, EditorEngine, EditorEvent, EntryId, PaneId, PaneLayout,
     editor::{EditorSnapshot, Key, KeyInput, Modifiers},
     gitstatus::GitBadge,
+    grid::GridColors,
     pane::SplitDirection,
     shell_menu::ShellSelection,
 };
@@ -23,6 +24,7 @@ use gpui::{
 
 const ROW_HEIGHT: f32 = 20.;
 use crate::grid_font::{Fonts, GridFont};
+use crate::workspace_palette::{Palette, RowSignal, draws_exact_name};
 
 struct RowDrag {
     pane: PaneId,
@@ -467,10 +469,16 @@ impl Workspace {
             .begin_frame(std::time::Instant::now(), |image| {
                 let _ = window.drop_image(image);
             });
+        let chrome = Palette::for_grid(
+            self.active
+                .and_then(|id| self.panes.get(&id))
+                .and_then(|pane| pane.engine.grid())
+                .map_or(Default::default(), |grid| grid.defaults),
+        );
         let body = self
             .layout
             .as_ref()
-            .map(|layout| self.render_layout(layout, cx));
+            .map(|layout| self.render_layout(layout, chrome, window, cx));
         let menu = self.shell_ui.render(cx);
         let view = cx.entity().downgrade();
         let drag_observer = canvas(
@@ -517,8 +525,8 @@ impl Workspace {
         div()
             .size_full()
             .relative()
-            .bg(rgb(0x101a23))
-            .text_color(rgb(0xecf3fa))
+            .bg(rgb(chrome.canvas))
+            .text_color(rgb(chrome.chrome_text(true)))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
@@ -553,6 +561,8 @@ impl Workspace {
     fn render_layout(
         &self,
         layout: &PaneLayout,
+        chrome: Palette,
+        window: &Window,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> AnyElement {
         match layout {
@@ -561,7 +571,7 @@ impl Workspace {
                     .id("workspace-tabs")
                     .flex()
                     .overflow_x_scroll()
-                    .bg(rgb(0x101a23));
+                    .bg(rgb(chrome.canvas));
                 for tab in tabs {
                     let selected = self.active.is_some_and(|id| tab.layout.contains(id));
                     let pane_id = tab.active;
@@ -583,7 +593,8 @@ impl Workspace {
                             .px_3()
                             .py_1()
                             .cursor_pointer()
-                            .bg(rgb(if selected { 0x30485b } else { 0x1b2b38 }))
+                            .bg(rgb(if selected { chrome.tab } else { chrome.header }))
+                            .text_color(rgb(chrome.chrome_text(selected)))
                             .child(format!(
                                 "{}{}{}",
                                 if pane.tab.pinned { "◆ " } else { "" },
@@ -613,15 +624,12 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .child(bar)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .children(current.map(|tab| self.render_layout(&tab.layout, cx))),
-                    )
+                    .child(div().flex_1().min_h_0().children(
+                        current.map(|tab| self.render_layout(&tab.layout, chrome, window, cx)),
+                    ))
                     .into_any_element()
             }
-            PaneLayout::Leaf(id) => self.render_pane(*id, cx),
+            PaneLayout::Leaf(id) => self.render_pane(*id, window, cx),
             PaneLayout::Split {
                 direction,
                 ratio,
@@ -646,15 +654,20 @@ impl Workspace {
                     .flex()
                     .when(vertical, |parent| parent.flex_col())
                     .children([
-                        child(self.render_layout(first, cx), *ratio),
-                        child(self.render_layout(second, cx), 1. - ratio),
+                        child(self.render_layout(first, chrome, window, cx), *ratio),
+                        child(self.render_layout(second, chrome, window, cx), 1. - ratio),
                     ])
                     .into_any_element()
             }
         }
     }
 
-    fn render_pane(&self, id: PaneId, cx: &mut Context<super::WorkspaceWindow>) -> AnyElement {
+    fn render_pane(
+        &self,
+        id: PaneId,
+        window: &Window,
+        cx: &mut Context<super::WorkspaceWindow>,
+    ) -> AnyElement {
         let Some(pane) = self.panes.get(&id) else {
             return div().into_any_element();
         };
@@ -663,6 +676,11 @@ impl Workspace {
         let snapshot = pane.engine.snapshot();
         let root = pane.root.display();
         let active = self.active == Some(id);
+        let focused = active && window.is_window_active() && pane.focus.is_focused(window);
+        let palette = Palette::for_grid(
+            grid.as_ref()
+                .map_or(Default::default(), |grid| grid.defaults),
+        );
         let empty = HashMap::new();
         let status = fyler_gui::modeline::StatusContext::new(
             &snapshot,
@@ -789,7 +807,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .border_1()
-            .border_color(rgb(if active { 0x77afdb } else { 0x425568 }))
+            .border_color(rgb(palette.border))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -925,42 +943,104 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }))
-            .child(div().px_2().py_1().bg(rgb(0x1b2b38)).child(format!(
-                    "{}{}{}{}{}",
-                    if self.font.warning { "[Font fallback] " } else {""},
-                    if pane.filtered {"[Filter] "} else {""},
-                    root,
-                    pane.branch
-                        .as_ref()
-                        .map(|branch| format!(" · {branch}"))
-                        .unwrap_or_default(),
-                    if pane.offline {
-                        format!(" · Offline · {} unreadable", pane.unreadable)
-                    } else {
-                        String::new()
-                    }
-                )))
+            .child(
+                div()
+                    .relative()
+                    .px_2()
+                    .py_1()
+                    .bg(rgb(palette.header))
+                    .text_color(rgb(palette.chrome_text(focused)))
+                    .when(focused, |header| {
+                        header.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px(8.))
+                                .w(px(28.))
+                                .h(px(2.))
+                                .bg(rgb(palette.focus)),
+                        )
+                    })
+                    .child(format!(
+                        "{}{}{}{}{}",
+                        if self.font.warning {
+                            "[Font fallback] "
+                        } else {
+                            ""
+                        },
+                        if pane.filtered { "[Filter] " } else { "" },
+                        root,
+                        pane.branch
+                            .as_ref()
+                            .map(|branch| format!(" · {branch}"))
+                            .unwrap_or_default(),
+                        if pane.offline {
+                            format!(" · Offline · {} unreadable", pane.unreadable)
+                        } else {
+                            String::new()
+                        }
+                    )),
+            )
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
+                    .bg(rgb(palette.workspace))
                     .font_family(self.font.family.clone())
                     .text_size(px(15.))
                     .child(hitbox)
                     .children(grid.into_iter().flat_map(|grid| {
                         let row_count = grid.rows.len();
                         let mut rendered = Vec::with_capacity(row_count);
+                        let marks = (!snapshot.dirty
+                            && !pane.offline
+                            && snapshot.mode == fyler_core::editor::Mode::Normal)
+                            .then(|| grid.visible_listed_marks(snapshot.changedtick))
+                            .flatten();
                         for (y, row) in grid.rows.iter().enumerate() {
+                            let index = painted
+                                .filter(|&(_, _, count)| {
+                                    !snapshot.dirty && !pane.offline && y < count
+                                })
+                                .map(|(_, first, _)| first + y);
+                            let marked = marks.as_ref().is_some_and(|marks| marks.contains(y))
+                                && index
+                                    .and_then(|index| snapshot.lines.get(index))
+                                    .is_some_and(|line| draws_exact_name(row, &line.text));
+                            let signal = RowSignal::new(
+                                focused
+                                    && !command
+                                    && !pane.offline
+                                    && snapshot.mode == fyler_core::editor::Mode::Normal
+                                    && grid.cursor.0 == y,
+                                marked,
+                            );
+                            let default_paint =
+                                palette.cell(GridColors::default(), signal, focused, false);
+                            let default_caret = if active && grid.cursor.0 == y {
+                                Some(palette.cell(GridColors::default(), signal, focused, true))
+                            } else {
+                                None
+                            };
                             let mut runs: Vec<(u32, u32, String, usize)> = Vec::new();
                             for (x, cell) in row.iter().enumerate() {
-                                let colors = grid.colors(cell.highlight);
-                                let mut fg = colors.foreground.unwrap_or(0xecf3fa);
-                                let mut bg = colors.background.unwrap_or(0x16232d);
-                                if colors.reverse ^ (active && grid.cursor == (y, x)) {
-                                    std::mem::swap(&mut fg, &mut bg);
-                                }
+                                let attributes = grid
+                                    .colors
+                                    .get(&cell.highlight)
+                                    .copied()
+                                    .unwrap_or_default();
+                                let caret = active && grid.cursor == (y, x);
+                                let (fg, bg) = if attributes == GridColors::default() {
+                                    if caret {
+                                        default_caret.unwrap_or(default_paint)
+                                    } else {
+                                        default_paint
+                                    }
+                                } else {
+                                    palette.cell(attributes, signal, focused, caret)
+                                };
                                 // An empty grid cell is the continuation of a wide
                                 // glyph. Include it in the same run even at the cursor.
                                 if let Some((_, _, text, cells)) =
@@ -974,11 +1054,6 @@ impl Workspace {
                                     runs.push((fg, bg, cell.text.to_string(), 1));
                                 }
                             }
-                            let index = painted
-                                .filter(|&(_, _, count)| {
-                                    !snapshot.dirty && !pane.offline && y < count
-                                })
-                                .map(|(_, first, _)| first + y);
                             let badge = index
                                 .and_then(|i| snapshot.lines.get(i))
                                 .and_then(|line| GitBadge::for_line(&line.text, &pane.badges));
@@ -1035,6 +1110,16 @@ impl Workspace {
                                                 .bg(rgb(0x6dc9ff)),
                                         )
                                     })
+                                })
+                                .when(signal.has_mark(), |slot| {
+                                    slot.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(2.))
+                                            .right(px(1.))
+                                            .size(px(4.))
+                                            .bg(rgb(palette.mark)),
+                                    )
                                 });
                             let color = match badge {
                                 Some(GitBadge::Modified | GitBadge::Renamed) => 0xf2ce75,
@@ -1044,9 +1129,22 @@ impl Workspace {
                             };
                             rendered.push(
                                 div()
+                                    .relative()
                                     .h(px(ROW_HEIGHT))
                                     .flex_none()
                                     .flex()
+                                    .bg(rgb(palette.row(signal)))
+                                    .when(signal.has_cursor(), |row| {
+                                        row.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top(px(2.))
+                                                .w(px(2.))
+                                                .h(px(ROW_HEIGHT - 4.))
+                                                .bg(rgb(palette.focus)),
+                                        )
+                                    })
                                     .child(icon)
                                     .when(git_width > 0., |r| {
                                         r.child(
@@ -1081,7 +1179,8 @@ impl Workspace {
                     .py_1()
                     .font_family(self.font.family.clone())
                     .text_size(px(15.))
-                    .bg(rgb(0x1b2b38))
+                    .bg(rgb(palette.header))
+                    .text_color(rgb(palette.chrome_text(focused)))
                     .flex()
                     .justify_between()
                     .child(div().min_w_0().truncate().child(left))
