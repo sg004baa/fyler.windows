@@ -44,6 +44,19 @@ pub fn intersecting_monitor(rect: PhysicalRect) -> Option<(u64, i32)> {
     (width > 0).then_some((monitor.0 as u64, width))
 }
 
+/// The monitor of the foreground window at request receipt, not the pointer's
+/// monitor. Never persisted or accepted as a caller-controlled location.
+pub fn foreground_monitor() -> Option<u64> {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_invalid() {
+        return None;
+    }
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+    (!monitor.is_invalid()).then_some(monitor.0 as u64)
+}
+
 // 実際のモニタ配置を伴う検証(複数モニタ・DPI混在)はWindows実機側の責務。
 // ここではWindows専用APIをcfg(windows)クロスコンパイル配下でも保守しやすい
 // 形にすることだけを目的とする最小テストを置く(CIのWindows GNUクロスは

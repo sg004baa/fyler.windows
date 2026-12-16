@@ -862,6 +862,10 @@ pub(super) fn run(
                     None
                 }
             };
+            let ready = action_tx.clone();
+            window.on_next_frame(move |_, _| {
+                let _ = ready.send(GuiAction::DesktopReady);
+            });
             let view = cx.new(|cx: &mut Context<WorkspaceWindow>| {
                 WorkspaceWindow::observe_focus(window, cx);
                 WorkspaceWindow {

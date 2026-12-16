@@ -1,7 +1,7 @@
 //! Single ordinary desktop per user and interactive logon. Reuse the Host's
 //! authenticated Windows transport, **not** its mutation protocol. The only
 //! input is a list of absolute paths; an empty list requests activation.
-use crate::{AppEvent, queue_stats::CountingSender};
+use crate::{AppEvent, queue_stats::CountingSender, resident};
 use anyhow::{Context, Result, ensure};
 use fyler_fsops::host_pipe::{self, Identity};
 use std::{
@@ -11,16 +11,62 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::{
     net::windows::named_pipe::NamedPipeServer, runtime::Runtime, sync::Semaphore, time::timeout,
 };
 
 const DEADLINE: Duration = Duration::from_secs(4);
 const CAP: usize = 8;
+const STOP_IDLE: &[u8] = b"stop-dormant-desktop-v1";
+pub const START_RESIDENT: &str = "--start-resident";
+pub const EXIT_RESIDENT: &str = "--exit-resident";
+
+pub struct Incoming {
+    pub request: Result<crate::launch::Request, String>,
+    foreground_monitor: Option<u64>,
+    permit: OwnedSemaphorePermit,
+}
+
+pub struct Broker {
+    _runtime: Runtime,
+    inbox: resident::Inbox<Incoming>,
+}
+
+impl Broker {
+    pub fn attach(&self, events: CountingSender<AppEvent>) -> Result<resident::Desktop<Incoming>> {
+        self.inbox.attach(move |incoming| {
+            let event = AppEvent::ExternalLaunch {
+                request: incoming.request,
+                foreground_monitor: incoming.foreground_monitor,
+                permit: incoming.permit,
+            };
+            events.send(event).map_err(|error| {
+                let AppEvent::ExternalLaunch {
+                    request,
+                    foreground_monitor,
+                    permit,
+                } = error.0
+                else {
+                    unreachable!("this delivery sends only external launch requests")
+                };
+                Incoming {
+                    request,
+                    foreground_monitor,
+                    permit,
+                }
+            })
+        })
+    }
+
+    pub fn next(&self) -> Result<Option<Incoming>> {
+        self.inbox.next()
+    }
+}
 
 pub enum Instance {
     Forwarded,
-    Owner(Runtime),
+    Owner(Broker),
 }
 
 fn encode(paths: impl Iterator<Item = OsString>) -> Result<Vec<u8>> {
@@ -78,26 +124,52 @@ async fn forward(name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn start(events: CountingSender<AppEvent>) -> Result<Instance> {
-    let identity = Identity::process()?;
+fn endpoint(identity: &Identity) -> Result<String> {
     let mut hash = DefaultHasher::new();
     crate::config::config_dir()?.hash(&mut hash);
-    let name = identity.scoped_pipe_name(&format!("gui-v1-{:016x}", hash.finish()));
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    Ok(identity.scoped_pipe_name(&format!("gui-v1-{:016x}", hash.finish())))
+}
+
+fn runtime() -> Result<Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
-        .build()?;
+        .build()?)
+}
+
+pub fn exit_resident() -> Result<()> {
+    let name = endpoint(&Identity::process()?)?;
+    runtime()?.block_on(async {
+        timeout(DEADLINE, forward(&name, STOP_IDLE))
+            .await
+            .context("No dormant desktop accepted the exit request")?
+    })
+}
+
+pub fn start(paths: &[OsString], resident_only: bool) -> Result<Instance> {
+    let identity = Identity::process()?;
+    let name = endpoint(&identity)?;
+    let runtime = runtime()?;
+    let inbox = resident::Inbox::new(CAP);
     let listener = {
         let _entered = runtime.enter();
         host_pipe::server(&name, &identity, true)
     };
     match listener {
         Ok(listener) => {
-            runtime.spawn(serve(listener, name, identity, events));
-            Ok(Instance::Owner(runtime))
+            runtime.spawn(serve(listener, name, identity, inbox.clone()));
+            Ok(Instance::Owner(Broker {
+                _runtime: runtime,
+                inbox,
+            }))
         }
         Err(error) => {
-            let bytes = encode(std::env::args_os().skip(1))?;
+            if resident_only {
+                // Autostart should neither foreground an existing instance nor spawn
+                // a second owner when ownership is uncertain.
+                return Ok(Instance::Forwarded);
+            }
+            let bytes = encode(paths.iter().cloned())?;
             runtime
                 .block_on(async {
                     timeout(DEADLINE, forward(&name, &bytes))
@@ -116,7 +188,7 @@ async fn serve(
     mut listener: NamedPipeServer,
     name: String,
     identity: Identity,
-    events: CountingSender<AppEvent>,
+    inbox: resident::Inbox<Incoming>,
 ) {
     let permits = Arc::new(Semaphore::new(CAP));
     loop {
@@ -135,12 +207,35 @@ async fn serve(
             continue;
         };
         let identity = identity.clone();
-        let target = events.clone();
+        let target = inbox.clone();
+        let permits = permits.clone();
         tokio::spawn(async move {
             let _ = timeout(DEADLINE, async {
                 let bytes = host_pipe::read(&mut pipe).await?;
                 identity.check_client(&pipe)?;
+                if bytes == STOP_IDLE {
+                    // Don't abandon previously admitted work, including an
+                    // in-flight filesystem resolution that hasn't queued yet.
+                    ensure!(
+                        permits.available_permits() == CAP - 1,
+                        "The desktop has pending work"
+                    );
+                    let _shutdown = target
+                        .begin_stop_idle()
+                        .context("The desktop is active or has queued work")?;
+                    // Keep shutdown bounded even if the requester vanished.
+                    let result = timeout(
+                        Duration::from_millis(250),
+                        host_pipe::write(&mut pipe, b"queued"),
+                    )
+                    .await;
+                    return result
+                        .context("Could not acknowledge dormant exit")?
+                        .map_err(Into::into);
+                }
+                ensure!(target.accepting(), "The desktop is stopping");
                 let paths = check(&bytes)?;
+                let foreground_monitor = fyler_fsops::display::foreground_monitor();
                 // Resolve relative to the caller, outside GPUI and outside the
                 // manager. The permit covers slow media *and* the queued event.
                 std::thread::Builder::new()
@@ -151,7 +246,11 @@ async fn serve(
                             crate::session::MAX_SESSION_PANES,
                         )
                         .map_err(|e| format!("{e:#}"));
-                        let _ = target.send(AppEvent::ExternalLaunch { request, permit });
+                        let _ = target.accept(Incoming {
+                            request,
+                            foreground_monitor,
+                            permit,
+                        });
                     })?;
                 host_pipe::write(&mut pipe, b"queued").await?;
                 Ok::<_, anyhow::Error>(())
@@ -199,12 +298,23 @@ mod tests {
         std::fs::create_dir(&dir)?;
         let (tx, rx) = std::sync::mpsc::channel();
         let sender = CountingSender::new(tx, Arc::new(crate::queue_stats::QueueGauge::default()));
+        let inbox = resident::Inbox::<Incoming>::new(CAP);
+        let desktop = inbox.attach(move |request| {
+            sender
+                .send(AppEvent::ExternalLaunch {
+                    request: request.request,
+                    foreground_monitor: request.foreground_monitor,
+                    permit: request.permit,
+                })
+                .expect("test desktop receiving");
+            Ok(())
+        })?;
         runtime.block_on(async {
             let identity = Identity::process()?;
             let name = identity.scoped_pipe_name(&format!("test-open-{}", std::process::id()));
             let first = host_pipe::server(&name, &identity, true)?;
             assert!(host_pipe::server(&name, &identity, true).is_err());
-            tokio::spawn(serve(first, name.clone(), identity, sender));
+            tokio::spawn(serve(first, name.clone(), identity, inbox));
             let bytes = encode(std::iter::once(dir.as_os_str().to_owned()))?;
             timeout(DEADLINE, forward(&name, &bytes)).await??;
             let AppEvent::ExternalLaunch { request: Ok(r), .. } = rx.recv_timeout(DEADLINE)? else {
@@ -212,6 +322,7 @@ mod tests {
             };
             assert_eq!(r.locations[0].root, dir);
             assert!(rx.try_recv().is_err());
+            drop(desktop);
             Ok(())
         })
     }

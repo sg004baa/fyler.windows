@@ -872,25 +872,65 @@ fn capture_session(
 }
 
 pub(super) fn run() -> anyhow::Result<()> {
+    let paths: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    {
+        use crate::launch_broker::{self, Instance};
+        let mode = paths.first().and_then(|path| path.to_str());
+        if mode == Some(launch_broker::EXIT_RESIDENT) && paths.len() == 1 {
+            return launch_broker::exit_resident();
+        }
+        let only_resident = mode == Some(launch_broker::START_RESIDENT) && paths.len() == 1;
+        let can_reside = cfg!(target_env = "msvc") && !fyler_fsops::privilege::is_elevated()?;
+        if only_resident && !(can_reside && super::config::load().0.keep_running) {
+            // Opting into logon startup never implicitly enables residency.
+            return Ok(());
+        }
+        if fyler_fsops::privilege::is_elevated()? {
+            return run_session(super::launch::Request::resolve(paths, MAX_PANES)?, None);
+        }
+        let broker = match launch_broker::start(&paths, only_resident)? {
+            Instance::Forwarded => return Ok(()),
+            Instance::Owner(broker) => broker,
+        };
+        let first = if only_resident {
+            broker.next()?.map(|envelope| envelope.request)
+        } else {
+            Some(Ok(super::launch::Request::resolve(paths, MAX_PANES)?))
+        };
+        let mut next = first;
+        while let Some(launch) = next {
+            let result = launch
+                .map_err(anyhow::Error::msg)
+                .and_then(|request| run_session(request, Some(&broker)));
+            // Default after closing the last window is still process exit.
+            if !can_reside || !super::config::load().0.keep_running {
+                return result;
+            }
+            if let Err(error) = result {
+                super::report_startup_error(&error);
+            }
+            next = broker.next()?.map(|envelope| envelope.request);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    run_session(super::launch::Request::resolve(paths, MAX_PANES)?)
+}
+
+fn run_session(
+    launch: super::launch::Request,
+    #[cfg(windows)] broker: Option<&crate::launch_broker::Broker>,
+) -> anyhow::Result<()> {
     // 一回性イベントを落とさないためunboundedのまま保ち、滞留は計測する。
     let app_event_gauge = Arc::new(QueueGauge::new());
     let (app_event_inner_tx, app_event_rx) = mpsc::channel();
     let app_event_tx = CountingSender::new(app_event_inner_tx, Arc::clone(&app_event_gauge));
 
-    // Election precedes Neovim, watcher and session initialization. Internal
-    // worker commands were handled by main before reaching this point.
-    // A user-confirmed elevated editor never serves ordinary launch clients.
+    // The broker already owns election. Attaching this session only installs
+    // its event channel, not a second listener or a second management owner.
     #[cfg(windows)]
-    let _broker = if fyler_fsops::privilege::is_elevated()? {
-        None
-    } else {
-        match crate::launch_broker::start(app_event_tx.clone())? {
-            crate::launch_broker::Instance::Forwarded => return Ok(()),
-            crate::launch_broker::Instance::Owner(runtime) => Some(runtime),
-        }
-    };
-
-    let launch = super::launch::Request::resolve(std::env::args_os().skip(1), MAX_PANES)?;
+    let desktop = broker.map(|b| b.attach(app_event_tx.clone())).transpose()?;
     let explicit = !launch.locations.is_empty();
     let fallback_root = normalize_root(&default_root()?)?;
     let (config, config_warnings) = super::config::load();
@@ -941,6 +981,10 @@ pub(super) fn run() -> anyhow::Result<()> {
     );
     #[cfg(windows)]
     let mut external_open = config.external_open;
+    #[cfg(windows)]
+    let mut win_e_config = (config.win_e_while_running, config.win_e_open);
+    #[cfg(windows)]
+    let normal_desktop = broker.is_some();
     let mut picker_prefix = config.picker_prefix;
     let mut terminal_kind = config.terminal;
     let mut scan_options = ScanOptions {
@@ -1196,6 +1240,16 @@ pub(super) fn run() -> anyhow::Result<()> {
                         revision,
                         line,
                     },
+                    GuiAction::DesktopReady => {
+                        #[cfg(windows)]
+                        {
+                            AppEvent::DesktopReady
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            continue;
+                        }
+                    }
                     GuiAction::RequestPaneFocus { pane_id } => AppEvent::RequestPaneFocus(pane_id),
                     GuiAction::TreeRowClicked {
                         pane_id,
@@ -1306,6 +1360,10 @@ pub(super) fn run() -> anyhow::Result<()> {
         .name("fyler-app-events".to_owned())
         .spawn(move || {
             let mut panes = startup_panes;
+            #[cfg(windows)]
+            let mut hook = None;
+            #[cfg(windows)]
+            let mut desktop_ready = false;
             let mut layout = initial_layout;
             let mut active = initial_active;
             let mut last_active = initial_active;
@@ -1590,13 +1648,71 @@ pub(super) fn run() -> anyhow::Result<()> {
                 };
                 match event {
                     #[cfg(windows)]
-                    AppEvent::ExternalLaunch{request,permit}=>{
-                        if removal_busy {
-                            deferred_launches.push_back(AppEvent::ExternalLaunch{request,permit});
+                    AppEvent::DesktopReady => {
+                        desktop_ready = normal_desktop;
+                        if desktop_ready && win_e_config.0 && hook.is_none() {
+                            match start_win_e(&event_tx) {
+                                Ok(running) => hook = Some(running),
+                                Err(error) => {
+                                    let _ = send_gui_message(&gui_event_tx, active, MessageKind::Warn, format!("Win+E unchanged: {error:#}"));
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
+                    AppEvent::WinE(pending) => {
+                        pending.store(false, std::sync::atomic::Ordering::Release);
+                        if !hook.as_ref().is_some_and(|(_, token)| Arc::ptr_eq(token, &pending)) || !win_e_config.0 || removal_busy {
                             continue;
                         }
+                        let source = fyler_fsops::display::foreground_monitor().map_or(active, |monitor| {
+                            book.external_focus(&layout, active, |geometry| {
+                                fyler_fsops::display::intersecting_monitor(geometry.physical_outer_rect())
+                                    .is_some_and(|(observed, _)| observed == monitor)
+                            })
+                        });
+                        if win_e_config.1 == crate::config::WinEOpen::Activate {
+                            if gui_event_tx.send(GuiEvent::ActivateWindow(source)).is_err() { return; }
+                            continue;
+                        }
+                        let new_window = win_e_config.1 == crate::config::WinEOpen::Window;
+                        if new_window && book.has_live_secondary() {
+                            let _=send_gui_message(&gui_event_tx,source,MessageKind::Warn,"Win+E: no additional window available");
+                            continue;
+                        }
+                        if dialog_owner.is_some() || window_close_requested {
+                            let _=send_gui_message(&gui_event_tx,source,MessageKind::Warn,"Win+E: finish the current dialog before opening another tab");
+                            continue;
+                        }
+                        active = source;
+                        let before = panes.len();
+                        if handle_pane_action(PaneAction::TabNew,source,&runtime,&nvim_exe,&bindings,scan_options,config_sort,&shared_ids,&event_tx,&gui_event_tx,&mut panes,&mut layout,&mut active,&mut last_active,&mut next_pane_id,&mut git,&mut catalogs,dialog_owner,&book,false).is_err() {
+                            return;
+                        }
+                        if panes.len() > before {
+                            if new_window && gui_event_tx.send(GuiEvent::MoveGroup(vec![active], None)).is_err() {
+                                return;
+                            }
+                            if gui_event_tx.send(GuiEvent::ActivateWindow(active)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
+                    AppEvent::ExternalLaunch{request,foreground_monitor,permit}=>{
+                        if removal_busy {
+                            deferred_launches.push_back(AppEvent::ExternalLaunch{request,foreground_monitor,permit});
+                            continue;
+                        }
+                        let source = match foreground_monitor {
+                            Some(monitor) => book.external_focus(&layout, active, |geometry| {
+                                fyler_fsops::display::intersecting_monitor(geometry.physical_outer_rect())
+                                    .is_some_and(|(observed, _)| observed == monitor)
+                            }),
+                            None => active,
+                        };
                         let result=match request{
-                            Ok(request)=>external::open(request,external_open,&mut loader_owner,&mut dialog_owner,&runtime,&nvim_exe,&bindings,scan_options,config_sort,&shared_ids,&event_tx,&gui_event_tx,&mut panes,&mut layout,&mut active,&mut last_active,&mut next_pane_id,&mut git,&mut catalogs),
+                            Ok(request)=>external::open(request,external_open,source,&book,&mut loader_owner,&mut dialog_owner,&runtime,&nvim_exe,&bindings,scan_options,config_sort,&shared_ids,&event_tx,&gui_event_tx,&mut panes,&mut layout,&mut active,&mut last_active,&mut next_pane_id,&mut git,&mut catalogs),
                             Err(error)=>send_gui_message(&gui_event_tx,active,MessageKind::Warn,error),
                         };
                         drop(permit);
@@ -2212,7 +2328,18 @@ pub(super) fn run() -> anyhow::Result<()> {
                         config_sort = next_sort;
                         bindings = runtime_config.bindings.clone();
                         #[cfg(windows)]
-                        { external_open = runtime_config.external_open; }
+                        {
+                            external_open = runtime_config.external_open;
+                            win_e_config = (runtime_config.win_e_while_running, runtime_config.win_e_open);
+                            if !win_e_config.0 {
+                                hook = None;
+                            } else if desktop_ready && hook.is_none() {
+                                match start_win_e(&event_tx) {
+                                    Ok(running) => hook = Some(running),
+                                    Err(error) => { let _ = send_gui_message(&gui_event_tx, active, MessageKind::Warn, format!("Win+E unchanged: {error:#}")); }
+                                }
+                            }
+                        }
                         picker_prefix = runtime_config.picker_prefix;
                         terminal_kind = runtime_config.terminal;
                         feedback_endpoint = resolve_endpoint(
@@ -6754,6 +6881,8 @@ pub(super) fn run() -> anyhow::Result<()> {
         },
     );
     let final_window = window_geometry.lock().ok().and_then(|window| *window);
+    #[cfg(windows)]
+    drop(desktop);
     let _ = app_event_tx.send(AppEvent::Shutdown {
         save_session: gui_result.is_ok(),
         window: final_window,
@@ -6967,6 +7096,30 @@ fn finish_indexed_placement(
         gui.send(GuiEvent::MoveGroup(vec![id], None))?;
     }
     gui.send(GuiEvent::ActivateWindow(id))
+}
+
+#[cfg(windows)]
+fn start_win_e(
+    events: &CountingSender<AppEvent>,
+) -> anyhow::Result<(
+    fyler_fsops::win_e::RunningWinE,
+    Arc<std::sync::atomic::AtomicBool>,
+)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let token = Arc::new(AtomicBool::new(false));
+    let pending = token.clone();
+    let events = events.clone();
+    let hook = fyler_fsops::win_e::RunningWinE::start(move || {
+        if pending.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let accepted = events.send(AppEvent::WinE(pending.clone())).is_ok();
+        if !accepted {
+            pending.store(false, Ordering::Release);
+        }
+        accepted
+    })?;
+    Ok((hook, token))
 }
 
 #[allow(clippy::too_many_arguments)]

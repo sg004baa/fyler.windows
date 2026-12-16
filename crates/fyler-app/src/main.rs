@@ -46,6 +46,8 @@ mod preview;
 mod queue_stats;
 #[cfg(any(test, all(windows, target_env = "msvc")))]
 mod recycle_listing;
+#[cfg(any(windows, test))]
+mod resident;
 pub mod save_flow;
 mod save_host;
 mod save_recovery;
@@ -94,10 +96,15 @@ use crate::save_flow::{RevealResult, SaveController, SaveFlowResult, ToggleColla
 
 enum AppEvent {
     #[cfg(windows)]
+    DesktopReady,
+    #[cfg(windows)]
+    WinE(std::sync::Arc<std::sync::atomic::AtomicBool>),
+    #[cfg(windows)]
     IndexedPanePrepared(Box<pane_runtime::PreparedIndexedPlacement>),
     #[cfg(windows)]
     ExternalLaunch {
         request: Result<launch::Request, String>,
+        foreground_monitor: Option<u64>,
         permit: tokio::sync::OwnedSemaphorePermit,
     },
     Editor(PaneId, EditorEvent),

@@ -8,16 +8,21 @@ use crate::{
 fn find(
     panes: &BTreeMap<PaneId, PaneSession>,
     layout: &PaneLayout,
-    active: PaneId,
+    source: PaneId,
+    scope: &BTreeSet<PaneId>,
     location: &Location,
 ) -> Option<PaneId> {
-    std::iter::once(active).chain(layout.leaves()).find(|id| {
-        panes.get(id).is_some_and(|p| {
-            available_for_navigation(p)
-                && p.root == location.root
-                && (!location.reveal_hidden || p.save_controller.scan_options().show_hidden)
+    let leaves = layout.leaves();
+    std::iter::once(source)
+        .chain(leaves.iter().copied().filter(|p| scope.contains(p)))
+        .chain(leaves.iter().copied().filter(|p| !scope.contains(p)))
+        .find(|id| {
+            panes.get(id).is_some_and(|p| {
+                available_for_navigation(p)
+                    && p.root == location.root
+                    && (!location.reveal_hidden || p.save_controller.scan_options().show_hidden)
+            })
         })
-    })
 }
 
 pub(super) fn select(pane: &PaneSession, location: &Location, warnings: &mut Vec<String>) {
@@ -58,6 +63,8 @@ pub(super) fn lock_current(
 pub(super) fn open(
     mut request: Request,
     target: ExternalOpen,
+    source: PaneId,
+    book: &session::WindowBook,
     loader_owner: &mut Option<LoaderOwner>,
     dialog_owner: &mut Option<PaneId>,
     runtime: &tokio::runtime::Runtime,
@@ -76,18 +83,31 @@ pub(super) fn open(
     git: &mut GitRefresher,
     catalogs: &mut CatalogService,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
+    let scope = book.tab_scope(layout, source).unwrap_or_default();
     // Multiple roots are always grouped as independent tabs. A single
     // request may navigate a clean current pane using the cancellable loader.
     if target == ExternalOpen::Pane
         && let [location] = request.locations.as_slice()
-        && find(panes, layout, *active, location).is_none()
-        && let Some(pane) = panes.get(active)
+        && find(panes, layout, source, &scope, location).is_none()
+        && let Some(pane) = panes.get(&source)
         && available_for_navigation(pane)
         && !pane.tab.pinned
         && (!location.reveal_hidden || pane.save_controller.scan_options().show_hidden)
-        && matches!(
+    {
+        if source != *active {
+            *active = source;
+            *last_active = layout
+                .visible(source)
+                .sibling_leaf(source)
+                .unwrap_or(source);
+            gui.send(GuiEvent::LayoutChanged {
+                layout: layout.clone(),
+                active: source,
+            })?;
+        }
+        if matches!(
             request_session_root_change(
-                *active,
+                source,
                 location.root.clone(),
                 None,
                 RootChangeIntent::External {
@@ -103,26 +123,20 @@ pub(super) fn open(
                 false
             )?,
             RootChangeRequestOutcome::Started
-        )
-    {
-        gui.send(GuiEvent::ActivateWindow(*active))?;
-        if !request.warnings.is_empty() {
-            send_gui_message(
-                gui,
-                *active,
-                MessageKind::Warn,
-                request.warnings.join(" · "),
-            )?;
+        ) {
+            gui.send(GuiEvent::ActivateWindow(source))?;
+            if !request.warnings.is_empty() {
+                send_gui_message(gui, source, MessageKind::Warn, request.warnings.join(" · "))?;
+            }
+            return Ok(());
         }
-        return Ok(());
     }
     let mut requested = None;
-    let mut after = *active;
+    let mut after = source;
     let mut detached = Vec::new();
     let mut alongside = Vec::new();
-    let source = *active;
     for location in request.locations {
-        let existing = find(panes, layout, *active, &location);
+        let existing = find(panes, layout, source, &scope, &location);
         let id = if let Some(id) = existing {
             id
         } else {
@@ -209,11 +223,12 @@ pub(super) fn open(
             gui.send(GuiEvent::MoveGroup(detached, None))?;
         }
     }
-    gui.send(GuiEvent::ActivateWindow(*active))?;
+    let destination = requested.unwrap_or(source);
+    gui.send(GuiEvent::ActivateWindow(destination))?;
     if !request.warnings.is_empty() {
         send_gui_message(
             gui,
-            *active,
+            destination,
             MessageKind::Warn,
             request.warnings.join(" · "),
         )?;
@@ -271,11 +286,14 @@ fn forwarding_reuses_clean_location_but_does_not_disturb_live_edits() -> anyhow:
     let mut target = ExternalOpen::Tab;
     let mut loader = None;
     let mut dialog = None;
+    let book = session::WindowBook::default();
     macro_rules! forward {
         ($paths:expr) => {
             open(
                 Request::resolve($paths, MAX_PANES)?,
                 target,
+                active,
+                &book,
                 &mut loader,
                 &mut dialog,
                 &runtime,

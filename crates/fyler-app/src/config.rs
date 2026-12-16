@@ -30,6 +30,14 @@ pub enum ExternalOpen {
     Window,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum WinEOpen {
+    #[default]
+    Activate,
+    Tab,
+    Window,
+}
+
 /// ユーザー設定。無指定または不正な項目には安全な既定値を使う。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -46,6 +54,9 @@ pub struct Config {
     pub startup_workspace: Option<String>,
     pub picker_prefix: &'static str,
     pub external_open: ExternalOpen,
+    pub win_e_while_running: bool,
+    pub win_e_open: WinEOpen,
+    pub keep_running: bool,
     /// 外部terminal emulatorの起動方法。
     pub terminal: TerminalKind,
     /// 匿名フィードバック送信endpoint。空文字列は明示的無効化を表す。
@@ -75,6 +86,9 @@ impl Default for Config {
             startup_workspace: None,
             picker_prefix: "",
             external_open: ExternalOpen::Tab,
+            win_e_while_running: false,
+            win_e_open: WinEOpen::Activate,
+            keep_running: false,
             terminal: TerminalKind::Auto,
             feedback_url: None,
             confirm_detail: ConfirmDetail::Full,
@@ -193,6 +207,26 @@ pub(crate) fn load_file(path: &Path) -> (Config, Vec<String>) {
             Some("window") => config.external_open = ExternalOpen::Window,
             Some("tab") => config.external_open = ExternalOpen::Tab,
             _ => warnings.push("external_open must be tab, pane or window".to_owned()),
+        }
+    }
+    if let Some(value) = table.get("win_e_while_running") {
+        match value.as_bool() {
+            Some(enabled) => config.win_e_while_running = enabled,
+            None => warnings.push("win_e_while_running must be true or false".into()),
+        }
+    }
+    if let Some(value) = table.get("win_e_open") {
+        match value.as_str() {
+            Some("activate") => config.win_e_open = WinEOpen::Activate,
+            Some("tab") => config.win_e_open = WinEOpen::Tab,
+            Some("window") => config.win_e_open = WinEOpen::Window,
+            _ => warnings.push("win_e_open must be activate, tab or window".into()),
+        }
+    }
+    if let Some(value) = table.get("keep_running") {
+        match value.as_bool() {
+            Some(enabled) => config.keep_running = enabled,
+            None => warnings.push("keep_running must be true or false".into()),
         }
     }
     if let Some(value) = table.get("startup_workspace") {
@@ -342,6 +376,9 @@ pub(crate) fn load_file(path: &Path) -> (Config, Vec<String>) {
                 | "startup_workspace"
                 | "picker_scope"
                 | "external_open"
+                | "win_e_while_running"
+                | "win_e_open"
+                | "keep_running"
                 | "terminal"
                 | "feedback_url"
                 | "confirm_detail"
@@ -1022,4 +1059,26 @@ mod tests {
             10
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn win_e_requires_explicit_enable_and_is_independent_of_external_open() {
+    let fixture = tempfile::tempdir().unwrap();
+    let config = fixture.path().join("config.toml");
+    fs::write(&config, "external_open = 'window'\nwin_e_open = 'tab'").unwrap();
+    let (loaded, warnings) = load_file(&config);
+    assert!(warnings.is_empty());
+    assert!(!loaded.win_e_while_running);
+    assert_eq!(loaded.win_e_open, WinEOpen::Tab);
+    assert_eq!(loaded.external_open, ExternalOpen::Window);
+    fs::write(&config, "win_e_while_running = true").unwrap();
+    let (loaded, warnings) = load_file(&config);
+    assert!(warnings.is_empty());
+    assert!(loaded.win_e_while_running);
+    assert_eq!(loaded.win_e_open, WinEOpen::Activate);
+    fs::write(&config, "win_e_while_running = 'yes'").unwrap();
+    let (loaded, warnings) = load_file(&config);
+    assert!(!loaded.win_e_while_running);
+    assert_eq!(warnings.len(), 1);
 }

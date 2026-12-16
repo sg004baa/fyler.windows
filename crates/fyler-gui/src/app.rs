@@ -109,6 +109,7 @@ pub enum TreeContextItem {
 /// GUIからapp層へ返すユーザー操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuiAction {
+    DesktopReady,
     ZipKeepBoth(PaneId),
     Confirm(ConfirmChoice),
     DiscardAndClose,

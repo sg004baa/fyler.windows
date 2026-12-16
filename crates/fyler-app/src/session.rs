@@ -65,6 +65,8 @@ pub struct WindowBook {
     pub primary: Geometry,
     pub secondary: Geometry,
     members: std::sync::Arc<std::sync::Mutex<(BTreeSet<PaneId>, bool)>>,
+    #[cfg(any(test, windows))]
+    visible_focus: std::sync::Arc<std::sync::Mutex<[Option<PaneId>; 2]>>,
 }
 impl WindowBook {
     #[cfg(any(test, all(windows, target_env = "msvc")))]
@@ -78,6 +80,50 @@ impl WindowBook {
         self.members
             .lock()
             .map_or(true, |state| !state.1 && !state.0.is_empty())
+    }
+
+    #[cfg(any(test, all(windows, target_env = "msvc")))]
+    pub fn present_focus(&self, primary: PaneId, secondary: Option<PaneId>) {
+        if let Ok(mut focus) = self.visible_focus.lock() {
+            *focus = [Some(primary), secondary];
+        }
+    }
+
+    #[cfg(any(test, windows))]
+    pub fn external_focus(
+        &self,
+        layout: &PaneLayout,
+        recent: PaneId,
+        on_foreground_monitor: impl Fn(WindowGeometry) -> bool,
+    ) -> PaneId {
+        let Ok(focus) = self.visible_focus.lock().map(|f| *f) else {
+            return recent;
+        };
+        let secondary = self.has_live_secondary();
+        let same_monitor: Vec<_> = [(&self.primary, focus[0]), (&self.secondary, focus[1])]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, (geometry, id))| {
+                let id = id?;
+                if (i == 1 && !secondary) || !layout.contains(id) {
+                    return None;
+                }
+                geometry
+                    .lock()
+                    .ok()
+                    .and_then(|window| *window)
+                    .filter(|geometry| on_foreground_monitor(*geometry))
+                    .map(|_| id)
+            })
+            .collect();
+        if same_monitor.iter().any(|&id| {
+            self.tab_scope(layout, id)
+                .is_some_and(|scope| scope.contains(&recent))
+        }) {
+            recent
+        } else {
+            same_monitor.first().copied().unwrap_or(recent)
+        }
     }
 
     // Resolve whole tabs against the last projection. New split siblings
@@ -1073,4 +1119,28 @@ root = "{root}"
         assert_eq!(fs::read(primary).unwrap(), corrupt);
         assert_eq!(fs::read(fallback).unwrap(), b"invalid as well");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn external_focus_prefers_the_foreground_monitor_then_last_used_window() {
+    let [a, b, c] = [1, 2, 3].map(PaneId::new);
+    let layout = PaneLayout::leaf(a)
+        .with_tab(a, b)
+        .unwrap()
+        .with_tab(b, c)
+        .unwrap();
+    let book = WindowBook::default();
+    *book.primary.lock().unwrap() = WindowGeometry::new(400., 300., -240., 0., false, 1.25);
+    *book.secondary.lock().unwrap() = WindowGeometry::new(400., 300., 960., 0., false, 1.5);
+    book.present_focus(a, Some(c));
+    book.project(BTreeSet::from([b, c]), false);
+    let left = |geometry: WindowGeometry| geometry.physical_outer_rect().x < 0;
+    let right = |geometry: WindowGeometry| geometry.physical_outer_rect().x >= 0;
+    assert_eq!(book.external_focus(&layout, a, right), c);
+    assert_eq!(book.external_focus(&layout, b, right), b);
+    assert_eq!(book.external_focus(&layout, b, left), a);
+    assert_eq!(book.external_focus(&layout, b, |_| false), b);
+    book.project(BTreeSet::from([b, c]), true);
+    assert_eq!(book.external_focus(&layout, a, right), a);
 }

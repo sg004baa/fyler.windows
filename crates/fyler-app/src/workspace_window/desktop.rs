@@ -117,6 +117,7 @@ impl Desktop {
         let Some((a, b)) = self.placement.project(layout, *active) else {
             return;
         };
+        let secondary_focus = b.as_ref().map(|view| view.active);
         let was_active = window.is_window_active();
         let mut other_active = false;
         if let Some(handle) = self.other {
@@ -152,6 +153,7 @@ impl Desktop {
             }
         }
         self.book.project(self.placement.detached.clone(), false);
+        self.book.present_focus(a.active, secondary_focus);
         main.paired = self.other.is_some();
         main.receive(
             GuiEvent::LayoutChanged {

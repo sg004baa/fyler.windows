@@ -55,6 +55,8 @@ pub mod shortcut;
 pub mod terminal;
 pub mod undo;
 pub mod watch;
+#[cfg(any(test, windows))]
+pub mod win_e;
 #[cfg(windows)]
 pub mod window_caption;
 

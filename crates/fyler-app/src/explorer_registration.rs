@@ -7,6 +7,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(windows, test))]
+mod folder_default;
+
+#[cfg(windows)]
+fn print_folder_preview() -> anyhow::Result<()> {
+    for line in folder_default::preview(&ExplorerRegistry, &std::env::current_exe()?)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
 pub(crate) const REGISTER: &str = "--register-explorer";
 pub(crate) const RESTORE: &str = "--restore-explorer";
 pub(crate) const STATUS: &str = "--explorer-status";
@@ -137,13 +148,100 @@ impl Registry for ExplorerRegistry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Feature {
+    ContextMenu,
+    Logon,
+}
+
+impl Feature {
+    fn slots(self) -> Vec<Slot> {
+        match self {
+            Self::ContextMenu => slots().collect(),
+            Self::Logon => vec![Slot {
+                key: r"Software\Microsoft\Windows\CurrentVersion\Run".into(),
+                name: "fyler.start-resident.93358674",
+            }],
+        }
+    }
+
+    fn values(self, exe: &Path) -> anyhow::Result<Vec<Value>> {
+        match self {
+            Self::ContextMenu => registration(exe),
+            Self::Logon => {
+                let exe = exe
+                    .to_str()
+                    .context("Unrepresentable logon executable path")?;
+                ensure!(!exe.contains('"'), "Invalid logon executable path");
+                let value = format!(r#""{exe}" --start-resident"#);
+                ensure!(
+                    value.encode_utf16().count() <= 260,
+                    "Windows logon command exceeds 260 UTF-16 units"
+                );
+                Ok(vec![Value::string(&value)])
+            }
+        }
+    }
+
+    fn owner(self, values: &[Value]) -> anyhow::Result<PathBuf> {
+        let item = match self {
+            Self::ContextMenu => &values[1],
+            Self::Logon => &values[0],
+        };
+        let (chunks, tail) = item.bytes.as_chunks::<2>();
+        ensure!(
+            item.kind == 1 && tail.is_empty(),
+            "Invalid registration owner"
+        );
+        let (last, units) = chunks.split_last().context("Invalid registration owner")?;
+        ensure!(u16::from_le_bytes(*last) == 0, "Invalid registration owner");
+        let units = units
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect::<Vec<_>>();
+        ensure!(!units.contains(&0), "Invalid registration owner");
+        let command = String::from_utf16(&units)?;
+        let path = match self {
+            Self::ContextMenu => command.as_str(),
+            Self::Logon => command
+                .strip_prefix('"')
+                .and_then(|text| text.strip_suffix(r#"" --start-resident"#))
+                .context("Invalid logon registration owner")?,
+        };
+        let path = PathBuf::from(path);
+        ensure!(self.values(&path)? == values, "Invalid registration owner");
+        Ok(path)
+    }
+
+    const fn file(self) -> &'static str {
+        match self {
+            Self::ContextMenu => "explorer-registration.json",
+            Self::Logon => "logon-registration.json",
+        }
+    }
+
+    const fn active(self) -> &'static str {
+        match self {
+            Self::ContextMenu => ACTIVE,
+            Self::Logon => "Active (logon startup; Windows policy still applies)",
+        }
+    }
+}
+
 struct Store {
+    feature: Feature,
     path: PathBuf,
     _lock: fs::File,
 }
 
 impl Store {
+    #[cfg(test)]
     fn open(directory: &Path) -> anyhow::Result<Self> {
+        Self::open_feature(directory, Feature::ContextMenu)
+    }
+
+    fn open_feature(directory: &Path, feature: Feature) -> anyhow::Result<Self> {
         fs::create_dir_all(directory)?;
         let lock = OpenOptions::new()
             .read(true)
@@ -154,7 +252,8 @@ impl Store {
         lock.try_lock()
             .context("Another fyler process is managing Explorer registration")?;
         Ok(Self {
-            path: directory.join("explorer-registration.json"),
+            path: directory.join(feature.file()),
+            feature,
             _lock: lock,
         })
     }
@@ -173,7 +272,7 @@ impl Store {
         );
         let record: Record =
             serde_json::from_slice(&data).context("Invalid Explorer recovery record")?;
-        let count = slots().count();
+        let count = self.feature.slots().len();
         ensure!(
             record.version == VERSION
                 && record.before.len() == count
@@ -208,9 +307,18 @@ impl Store {
                 record
             }
             None => {
-                let before = slots()
+                let before = self
+                    .feature
+                    .slots()
+                    .into_iter()
                     .map(|slot| registry.read(&slot))
                     .collect::<anyhow::Result<_>>()?;
+                if self.feature == Feature::Logon {
+                    ensure!(
+                        before == [None],
+                        "Existing logon entry belongs to another registration"
+                    );
+                }
                 let record = Record {
                     version: VERSION,
                     before,
@@ -220,7 +328,7 @@ impl Store {
                 record
             }
         };
-        for (index, slot) in slots().enumerate() {
+        for (index, slot) in self.feature.slots().into_iter().enumerate() {
             let current = registry.read(&slot)?;
             let target = Some(&record.applied[index]);
             ensure!(
@@ -247,7 +355,7 @@ impl Store {
         };
         let mut conflicts = Vec::new();
         // Withdraw each command before restoring the corresponding presentation values.
-        for (index, slot) in slots().enumerate().collect::<Vec<_>>().into_iter().rev() {
+        for (index, slot) in self.feature.slots().into_iter().enumerate().rev() {
             let current = registry.read(&slot)?;
             if current == record.before[index] {
                 continue;
@@ -277,26 +385,8 @@ impl Store {
         let Some(record) = self.load()? else {
             return Ok(true);
         };
-        if record.applied != registration(current)? {
-            let icon = &record.applied[1]; // first verb's executable
-            ensure!(
-                icon.kind == 1 && icon.bytes.len() % 2 == 0,
-                "Invalid Explorer owner"
-            );
-            let mut units = icon
-                .bytes
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                .collect::<Vec<_>>();
-            ensure!(
-                units.pop() == Some(0) && !units.contains(&0),
-                "Invalid Explorer owner"
-            );
-            let stored = PathBuf::from(String::from_utf16(&units)?);
-            ensure!(
-                registration(&stored)? == record.applied,
-                "Invalid Explorer owner"
-            );
+        if record.applied != self.feature.values(current)? {
+            let stored = self.feature.owner(&record.applied)?;
             if !same_file(&stored, current)? {
                 return Ok(false);
             }
@@ -310,7 +400,7 @@ impl Store {
             return Ok("Disabled");
         };
         let mut installed = true;
-        for (index, slot) in slots().enumerate() {
+        for (index, slot) in self.feature.slots().into_iter().enumerate() {
             let current = registry.read(&slot)?;
             if current.as_ref() == Some(&record.applied[index]) {
                 continue;
@@ -321,7 +411,7 @@ impl Store {
             installed = false;
         }
         Ok(if installed {
-            ACTIVE
+            self.feature.active()
         } else {
             "Recovery pending"
         })
@@ -334,19 +424,35 @@ pub(crate) enum Action {
     Register,
     Restore,
     Uninstall,
+    LogonInspect,
+    LogonRegister,
+    LogonRestore,
 }
 
 pub(crate) fn command(argument: &str) -> Option<i32> {
+    #[cfg(windows)]
+    if argument == "--preview-folder-handler" {
+        return Some(match print_folder_preview() {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("{error:#}");
+                1
+            }
+        });
+    }
     let action = match argument {
         STATUS => Action::Inspect,
         REGISTER => Action::Register,
         RESTORE => Action::Restore,
         UNINSTALL => Action::Uninstall,
+        "--logon-status" => Action::LogonInspect,
+        "--register-logon" => Action::LogonRegister,
+        "--restore-logon" => Action::LogonRestore,
         _ => return None,
     };
     Some(match run(action) {
         Ok(status) => {
-            if action == Action::Inspect {
+            if matches!(action, Action::Inspect | Action::LogonInspect) {
                 println!("{status}");
             }
             0
@@ -365,53 +471,89 @@ pub(crate) fn run(action: Action) -> anyhow::Result<&'static str> {
         .join("fyler")
         .join("explorer-integration");
     // A fresh installation can run recovery without creating a state directory.
-    if action != Action::Register && !directory.try_exists()? {
+    if !matches!(action, Action::Register | Action::LogonRegister) && !directory.try_exists()? {
         return Ok("Disabled");
     }
-    let store = Store::open(&directory)?;
     let mut registry = ExplorerRegistry;
+    if action == Action::Uninstall {
+        let current = std::env::current_exe()?;
+        let mut another = false;
+        for feature in [Feature::Logon, Feature::ContextMenu] {
+            let store = Store::open_feature(&directory, feature)?;
+            match store.restore_from_uninstaller(&mut registry, &current, same_registration_owner) {
+                Ok(ours) => another |= !ours,
+                Err(error) => {
+                    let _ = fs::write(directory.join("last-error.txt"), format!("{error:#}\n"));
+                    return Err(error);
+                }
+            }
+        }
+        fyler_fsops::explorer_registry::notify_shell();
+        return Ok(if another {
+            "Active for another executable"
+        } else {
+            "Disabled"
+        });
+    }
+    let feature = if matches!(
+        action,
+        Action::LogonInspect | Action::LogonRegister | Action::LogonRestore
+    ) {
+        Feature::Logon
+    } else {
+        Feature::ContextMenu
+    };
+    let store = Store::open_feature(&directory, feature)?;
     let result = match action {
-        Action::Inspect => {
+        Action::Inspect | Action::LogonInspect => {
             let observed = store.status(&registry)?;
-            if observed == ACTIVE
+            if observed == feature.active()
                 && let Some(record) = store.load()?
-                && record.applied != registration(&std::env::current_exe()?)?
+                && record.applied != feature.values(&std::env::current_exe()?)?
             {
                 return Ok("Active for another executable");
             }
             return Ok(observed);
         }
-        Action::Register => store.enable(&mut registry, registration(&std::env::current_exe()?)?),
-        Action::Restore => store.restore(&mut registry),
-        Action::Uninstall => {
-            let current = std::env::current_exe()?;
-            match store.restore_from_uninstaller(&mut registry, &current, |stored, running| {
-                // Different text could be the same Windows executable on a
-                // case-insensitive path, an alias or a hardlink. Do not guess
-                // that this installation is unrelated when identity is unknown.
-                let installed = fyler_fsops::identity::capture_identity(running)?;
-                let registered = fyler_fsops::identity::capture_identity(stored)
-                    .context("Could not verify which executable owns Explorer registration; use explicit recovery first")?;
-                if installed != registered {
-                    return Ok(false);
-                }
-                let a = fs::canonicalize(stored)?;
-                let b = fs::canonicalize(running)?;
-                ensure!(a == b, "Explorer owner has a different executable path; use explicit recovery first");
-                Ok(true)
-            }) {
-                Ok(false) => return Ok("Active for another executable"),
-                Ok(true) => Ok(()),
-                Err(error) => Err(error),
-            }
+        Action::Register => store.enable(&mut registry, feature.values(&std::env::current_exe()?)?),
+        Action::LogonRegister => {
+            ensure!(
+                cfg!(target_env = "msvc") && !fyler_fsops::privilege::is_elevated()?,
+                "Logon startup requires the standard-user Windows MSVC release"
+            );
+            ensure!(
+                crate::config::load().0.keep_running,
+                "Enable keep_running explicitly before registering logon startup"
+            );
+            store.enable(&mut registry, feature.values(&std::env::current_exe()?)?)
         }
+        Action::Restore | Action::LogonRestore => store.restore(&mut registry),
+        Action::Uninstall => unreachable!(),
     };
-    fyler_fsops::explorer_registry::notify_shell();
+    if feature == Feature::ContextMenu {
+        fyler_fsops::explorer_registry::notify_shell();
+    }
     let result = result.and_then(|_| store.status(&registry));
     if let Err(error) = &result {
         let _ = fs::write(directory.join("last-error.txt"), format!("{error:#}\n"));
     }
     result
+}
+
+#[cfg(windows)]
+fn same_registration_owner(stored: &Path, running: &Path) -> anyhow::Result<bool> {
+    let installed = fyler_fsops::identity::capture_identity(running)?;
+    let registered = fyler_fsops::identity::capture_identity(stored).context(
+        "Could not verify which executable owns registration; use explicit recovery first",
+    )?;
+    if installed != registered {
+        return Ok(false);
+    }
+    ensure!(
+        fs::canonicalize(stored)? == fs::canonicalize(running)?,
+        "Registration owner has a different executable path; use explicit recovery first"
+    );
+    Ok(true)
 }
 
 #[cfg(not(windows))]
@@ -478,7 +620,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[derive(Default)]
-    struct TestRegistry {
+    pub(super) struct TestRegistry {
         data: BTreeMap<(String, &'static str), Value>,
         fail_at: Option<usize>,
         race_at: Option<(usize, Value)>,
@@ -581,6 +723,39 @@ mod tests {
         assert_eq!(registry.read(&original_slot).unwrap(), Some(original));
         assert_eq!(registry.data.len(), 1);
         assert_eq!(store.status(&registry).unwrap(), "Disabled");
+    }
+
+    #[test]
+    fn logon_has_a_separate_record_and_refuses_an_existing_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let portable = Path::new("portable/fyler.exe");
+        {
+            let context = Store::open(directory.path()).unwrap();
+            let mut registry = TestRegistry::default();
+            context
+                .enable(&mut registry, registration(portable).unwrap())
+                .unwrap();
+        }
+        let logon = Store::open_feature(directory.path(), Feature::Logon).unwrap();
+        let logon_slot = Feature::Logon.slots().pop().unwrap();
+        let mut registry = TestRegistry::default();
+        let foreign = Value::string("known foreign command");
+        assert!(registry.replace(&logon_slot, None, Some(&foreign)).unwrap());
+        let own = Feature::Logon.values(portable).unwrap();
+        assert!(logon.enable(&mut registry, own.clone()).is_err());
+        assert_eq!(registry.read(&logon_slot).unwrap(), Some(foreign.clone()));
+        assert!(logon.load().unwrap().is_none());
+        assert!(registry.replace(&logon_slot, Some(&foreign), None).unwrap());
+        logon.enable(&mut registry, own.clone()).unwrap();
+        assert_eq!(Feature::Logon.owner(&own).unwrap(), portable);
+        assert!(
+            logon
+                .restore_from_uninstaller(&mut registry, portable, |_, _| unreachable!())
+                .unwrap()
+        );
+        assert_eq!(registry.read(&logon_slot).unwrap(), None);
+        assert!(directory.path().join(Feature::ContextMenu.file()).exists());
+        assert!(Feature::Logon.values(Path::new(&"a".repeat(261))).is_err());
     }
 
     #[test]
