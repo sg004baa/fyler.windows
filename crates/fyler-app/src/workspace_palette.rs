@@ -2,7 +2,10 @@
 //! No GPUI objects here: palette/contrast and role precedence are testable
 //! without starting a native window or changing the Neovim highlight state.
 
-use fyler_core::grid::GridColors;
+use fyler_core::{
+    editor::{EditorSnapshot, Mode},
+    grid::{Grid, GridColors},
+};
 
 const STOCK_FOREGROUND: u32 = 0xe0e2ea;
 const STOCK_BACKGROUND: u32 = 0x14161b;
@@ -171,9 +174,69 @@ impl Palette {
     }
 }
 
+/// Pane-local presentation only; never adds rows to the transfer selection.
+#[derive(Default)]
+pub(crate) struct ListingMarks {
+    drawn_rows: Vec<usize>,
+    summary_count: Option<usize>,
+}
+
+impl ListingMarks {
+    pub(crate) fn for_grid(grid: &Grid, snapshot: &EditorSnapshot) -> Self {
+        if snapshot.dirty
+            || snapshot.mode != Mode::Normal
+            || grid.changedtick != Some(snapshot.changedtick)
+        {
+            return Self::default();
+        }
+        let Some(marks) = grid.listed_marks.as_ref().filter(|marks| {
+            marks.changedtick == snapshot.changedtick
+                && marks.lines.binary_search(&snapshot.cursor.line).is_ok()
+                && marks
+                    .lines
+                    .last()
+                    .is_some_and(|&row| row < snapshot.lines.len())
+        }) else {
+            return Self::default();
+        };
+        // Only inspect visible grid rows, never collect or scan offscreen names.
+        let mut drawn_rows = Vec::new();
+        if let (Some(visible_marks), Some(viewport)) = (
+            grid.visible_listed_marks(snapshot.changedtick),
+            grid.visible_lines.as_ref(),
+        ) {
+            for (y, row) in grid.rows.iter().enumerate() {
+                if visible_marks.contains(y)
+                    && snapshot
+                        .lines
+                        .get(viewport.start + y)
+                        .is_some_and(|line| draws_exact_name(row, &line.text))
+                {
+                    drawn_rows.push(y);
+                }
+            }
+        }
+        // If any confirmed mark cannot be placed safely, put the total in
+        // the header rather than guessing which painted row should get it.
+        let summary_count = (drawn_rows.len() < marks.lines.len()).then_some(marks.lines.len());
+        Self {
+            drawn_rows,
+            summary_count,
+        }
+    }
+
+    pub(crate) fn contains(&self, row: usize) -> bool {
+        self.drawn_rows.binary_search(&row).is_ok()
+    }
+
+    pub(crate) fn summary_count(&self) -> Option<usize> {
+        self.summary_count
+    }
+}
+
 /// Screen-to-buffer offsets can be misleading after local folds or a
 /// horizontal scroll. A marker is safe only beside the exact drawn name.
-pub(crate) fn draws_exact_name(cells: &[fyler_core::grid::GridCell], line: &str) -> bool {
+fn draws_exact_name(cells: &[fyler_core::grid::GridCell], line: &str) -> bool {
     let fyler_core::grammar::PrefixParse::WithId { rest, .. } =
         fyler_core::grammar::split_id_prefix(line)
     else {
@@ -289,6 +352,212 @@ mod tests {
         assert!(!draws_exact_name(&visible, "/8 folded-neighbor.txt"));
         assert!(!draws_exact_name(&visible, "/9 確認"));
         assert!(!draws_exact_name(&visible, "確認.txt"));
+    }
+
+    #[test]
+    fn clipped_or_offscreen_marks_use_pane_count_without_marking_a_neighbor() {
+        use fyler_core::{
+            editor::{Cursor, EditorLine},
+            grid::{GridCell, ListedMarks},
+        };
+        let display_row = |name: &str| {
+            vec![GridCell {
+                text: name.into(),
+                highlight: 0,
+            }]
+        };
+        let mut snapshot = EditorSnapshot {
+            changedtick: 7,
+            lines: [
+                EditorLine::new("/1 a-long-filename.txt"),
+                EditorLine::new("/2 neighbor.txt"),
+                EditorLine::new("/3 確認-long-filename.txt"),
+            ]
+            .into(),
+            cursor: Cursor { line: 2, col: 0 },
+            ..EditorSnapshot::empty()
+        };
+        let mut grid = Grid {
+            changedtick: Some(7),
+            visible_lines: Some(0..3),
+            listed_marks: Some(
+                ListedMarks {
+                    changedtick: 7,
+                    lines: vec![0, 2],
+                }
+                .into(),
+            ),
+            rows: vec![
+                display_row("a-long-filename.txt"),
+                // Even if a neighbor draws an identical name, it is not selected.
+                display_row("a-long-filename.txt"),
+                display_row("確認-long-filename.txt"),
+            ],
+            ..Grid::default()
+        };
+        let wide = ListingMarks::for_grid(&grid, &snapshot);
+        assert!(wide.contains(0) && wide.contains(2) && !wide.contains(1));
+        assert_eq!(wide.summary_count(), None);
+
+        grid.rows[0] = display_row("a-long-file");
+        let mixed = ListingMarks::for_grid(&grid, &snapshot);
+        assert!(mixed.contains(2) && !mixed.contains(0) && !mixed.contains(1));
+        assert_eq!(mixed.summary_count(), Some(2));
+
+        grid.rows[2] = display_row("確認-long");
+        let narrow = ListingMarks::for_grid(&grid, &snapshot);
+        assert!((0..3).all(|row| !narrow.contains(row)));
+        assert_eq!(narrow.summary_count(), Some(2));
+
+        grid.rows = vec![
+            display_row("neighbor.txt"),
+            display_row("確認-long-filename.txt"),
+        ];
+        grid.visible_lines = Some(1..3);
+        let offscreen = ListingMarks::for_grid(&grid, &snapshot);
+        assert!(!offscreen.contains(0) && offscreen.contains(1));
+        assert_eq!(offscreen.summary_count(), Some(2));
+        grid.wrapped_rows = vec![true];
+        let no_row_link = ListingMarks::for_grid(&grid, &snapshot);
+        assert!(!no_row_link.contains(1));
+        assert_eq!(no_row_link.summary_count(), Some(2));
+
+        snapshot.cursor.line = 1;
+        assert_eq!(
+            ListingMarks::for_grid(&grid, &snapshot).summary_count(),
+            None
+        );
+        snapshot.cursor.line = 2;
+        snapshot.dirty = true;
+        assert_eq!(
+            ListingMarks::for_grid(&grid, &snapshot).summary_count(),
+            None
+        );
+        snapshot.dirty = false;
+        snapshot.mode = Mode::VisualLine;
+        assert_eq!(
+            ListingMarks::for_grid(&grid, &snapshot).summary_count(),
+            None
+        );
+        snapshot.mode = Mode::Normal;
+        snapshot.changedtick += 1;
+        assert_eq!(
+            ListingMarks::for_grid(&grid, &snapshot).summary_count(),
+            None
+        );
+        snapshot.changedtick = 7;
+        grid.listed_marks = None;
+        assert_eq!(
+            ListingMarks::for_grid(&grid, &snapshot).summary_count(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Neovim; exercises the GPUI editor entry point without a native window"]
+    async fn real_grid_narrow_split_keeps_the_exact_selection_visible_as_a_count()
+    -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use fyler_core::{
+            editor::{EditorCommand, EditorEngine, EditorEvent, EditorLine, Key, KeyInput},
+            keymap::EditorAction,
+        };
+        use fyler_engine_nvim::{NvimConfig, NvimEngine};
+        use std::time::Duration;
+
+        let fixture = tempfile::tempdir()?;
+        let exe = std::env::var_os("FYLER_NVIM_EXE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "nvim".into());
+        let (engine, mut events) =
+            NvimEngine::start_with_grid(NvimConfig::new(exe, fixture.path().into()), 40, 8).await?;
+        let ascii = "a-long-filename.txt";
+        let unicode = "確認-long-filename.txt";
+        engine.set_initial_lines(vec![
+            EditorLine::new(format!("/1 {ascii}")),
+            EditorLine::new("/2 neighbor.txt"),
+            EditorLine::new(format!("/3 {unicode}")),
+        ])?;
+        let tick = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snapshot = engine.snapshot();
+                if snapshot.lines.len() == 3 {
+                    break snapshot.changedtick;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("fixture listing")?;
+        engine.send(EditorCommand::SelectFiles(vec![
+            (2, unicode.into()),
+            (0, ascii.into()),
+        ]))?;
+        let at_width = |columns| {
+            let engine = engine.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let snapshot = engine.snapshot();
+                        if let Some(grid) = engine.grid()
+                            && grid.rows.first().is_some_and(|row| row.len() == columns)
+                            && snapshot.cursor.line == 2
+                            && grid.visible_listed_marks(tick).is_some()
+                        {
+                            break ListingMarks::for_grid(&grid, &snapshot);
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+            }
+        };
+        let wide = at_width(40).await.context("wide grid")?;
+        assert!(wide.contains(0) && !wide.contains(1) && wide.contains(2));
+        assert_eq!(wide.summary_count(), None);
+
+        engine.send(EditorCommand::ResizeGrid {
+            columns: 12,
+            rows: 8,
+        })?;
+        let narrow = at_width(12).await.context("narrow grid")?;
+        assert!((0..3).all(|row| !narrow.contains(row)));
+        assert_eq!(narrow.summary_count(), Some(2));
+        for key in ['g', 'c'] {
+            engine.send(EditorCommand::Key(KeyInput {
+                key: Key::Char(key),
+                mods: Default::default(),
+            }))?;
+        }
+        // Observe read-only editor intent; never deliver it to a Host or clipboard.
+        let (lines, action_tick) = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(event) = events.recv().await {
+                if let EditorEvent::SelectedFiles {
+                    action: EditorAction::TransferCopy,
+                    lines,
+                    changedtick,
+                } = event
+                {
+                    return Some((lines, changedtick));
+                }
+            }
+            None
+        })
+        .await?
+        .context("checked sparse transfer intent")?;
+        assert_eq!(lines, [0, 2]);
+        assert_eq!(action_tick, tick);
+
+        engine.send(EditorCommand::ResizeGrid {
+            columns: 40,
+            rows: 8,
+        })?;
+        let expanded = at_width(40).await.context("expanded grid")?;
+        assert!(expanded.contains(0) && !expanded.contains(1) && expanded.contains(2));
+        assert_eq!(expanded.summary_count(), None);
+        assert_eq!(engine.snapshot().changedtick, tick);
+        assert!(!engine.snapshot().dirty);
+        Ok(())
     }
 
     #[test]

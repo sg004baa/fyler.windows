@@ -24,7 +24,7 @@ use gpui::{
 
 const ROW_HEIGHT: f32 = 20.;
 use crate::grid_font::{Fonts, GridFont};
-use crate::workspace_palette::{Palette, RowSignal, draws_exact_name};
+use crate::workspace_palette::{ListingMarks, Palette, RowSignal};
 
 struct RowDrag {
     pane: PaneId,
@@ -799,6 +799,62 @@ impl Workspace {
                     .h(px(ROW_HEIGHT)),
                 )
         });
+        let listing_marks = grid
+            .as_ref()
+            .filter(|_| !pane.offline && !command)
+            .map(|grid| ListingMarks::for_grid(grid, &snapshot))
+            .unwrap_or_default();
+        let header_title = format!(
+            "{}{}{}{}{}",
+            if self.font.warning {
+                "[Font fallback] "
+            } else {
+                ""
+            },
+            if pane.filtered { "[Filter] " } else { "" },
+            root,
+            pane.branch
+                .as_ref()
+                .map(|branch| format!(" · {branch}"))
+                .unwrap_or_default(),
+            if pane.offline {
+                format!(" · Offline · {} unreadable", pane.unreadable)
+            } else {
+                String::new()
+            }
+        );
+        let header = div()
+            .relative()
+            .px_2()
+            .py_1()
+            .bg(rgb(palette.header))
+            .text_color(rgb(palette.chrome_text(focused)))
+            .when(focused, |header| {
+                header.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(8.))
+                        .w(px(28.))
+                        .h(px(2.))
+                        .bg(rgb(palette.focus)),
+                )
+            });
+        let header = if let Some(count) = listing_marks.summary_count() {
+            header
+                .flex()
+                .gap_2()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(format!("{count} marked")),
+                )
+                .child(div().min_w_0().truncate().child(header_title))
+        } else {
+            header.child(header_title)
+        };
         div()
             .id(("workspace-pane", id.get()))
             .track_focus(&focus)
@@ -943,44 +999,7 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }))
-            .child(
-                div()
-                    .relative()
-                    .px_2()
-                    .py_1()
-                    .bg(rgb(palette.header))
-                    .text_color(rgb(palette.chrome_text(focused)))
-                    .when(focused, |header| {
-                        header.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left(px(8.))
-                                .w(px(28.))
-                                .h(px(2.))
-                                .bg(rgb(palette.focus)),
-                        )
-                    })
-                    .child(format!(
-                        "{}{}{}{}{}",
-                        if self.font.warning {
-                            "[Font fallback] "
-                        } else {
-                            ""
-                        },
-                        if pane.filtered { "[Filter] " } else { "" },
-                        root,
-                        pane.branch
-                            .as_ref()
-                            .map(|branch| format!(" · {branch}"))
-                            .unwrap_or_default(),
-                        if pane.offline {
-                            format!(" · Offline · {} unreadable", pane.unreadable)
-                        } else {
-                            String::new()
-                        }
-                    )),
-            )
+            .child(header)
             .child(
                 div()
                     .relative()
@@ -994,28 +1013,19 @@ impl Workspace {
                     .children(grid.into_iter().flat_map(|grid| {
                         let row_count = grid.rows.len();
                         let mut rendered = Vec::with_capacity(row_count);
-                        let marks = (!snapshot.dirty
-                            && !pane.offline
-                            && snapshot.mode == fyler_core::editor::Mode::Normal)
-                            .then(|| grid.visible_listed_marks(snapshot.changedtick))
-                            .flatten();
                         for (y, row) in grid.rows.iter().enumerate() {
                             let index = painted
                                 .filter(|&(_, _, count)| {
                                     !snapshot.dirty && !pane.offline && y < count
                                 })
                                 .map(|(_, first, _)| first + y);
-                            let marked = marks.as_ref().is_some_and(|marks| marks.contains(y))
-                                && index
-                                    .and_then(|index| snapshot.lines.get(index))
-                                    .is_some_and(|line| draws_exact_name(row, &line.text));
                             let signal = RowSignal::new(
                                 focused
                                     && !command
                                     && !pane.offline
                                     && snapshot.mode == fyler_core::editor::Mode::Normal
                                     && grid.cursor.0 == y,
-                                marked,
+                                listing_marks.contains(y),
                             );
                             let default_paint =
                                 palette.cell(GridColors::default(), signal, focused, false);
