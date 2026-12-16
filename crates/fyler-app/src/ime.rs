@@ -11,6 +11,8 @@ pub(crate) fn accepts(mode: &Mode) -> bool {
 pub(crate) enum Target {
     Pane(PaneId),
     Picker(u64),
+    #[cfg(all(windows, target_env = "msvc"))]
+    Global(u64),
 }
 impl From<PaneId> for Target {
     fn from(pane: PaneId) -> Self {

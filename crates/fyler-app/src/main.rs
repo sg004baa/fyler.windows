@@ -22,7 +22,11 @@ mod extract_job;
 mod feedback;
 #[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
 mod fixture_window;
-#[cfg(all(test, feature = "sqlite-index-prototype"))]
+#[cfg(any(
+    all(windows, target_env = "msvc"),
+    all(test, feature = "sqlite-index-prototype")
+))]
+#[cfg_attr(not(all(windows, target_env = "msvc")), allow(dead_code))]
 mod global_index;
 #[cfg(any(test, all(windows, target_env = "msvc")))]
 mod grid_font;

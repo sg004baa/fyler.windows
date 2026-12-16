@@ -439,6 +439,17 @@ pub enum TabDecision {
     Cancel,
 }
 
+/// Live identity ticket checked independently by the index and pane loader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedLocation {
+    pub scope: std::path::PathBuf,
+    pub scope_id: crate::undo::FileIdentity,
+    pub relative: String,
+    pub kind: crate::tree::EntryKind,
+    pub item_id: crate::undo::FileIdentity,
+    pub destination_id: crate::undo::FileIdentity,
+}
+
 /// エンジンからGUI/アプリ層へ届くイベント(エンジン非依存の語彙)。
 ///
 /// NvimEngineでは BufWriteCmd / ext_cmdline / ext_messages / プロセス監視から
@@ -521,6 +532,7 @@ pub enum EditorEvent {
     ChangeDirectory {
         query: Option<String>,
     },
+    RevealIndexed(Box<IndexedLocation>),
     /// ユーザーがソート条件の変更、または現在条件の表示を要求した。
     /// `query`は`date` / `date!` / `name`などの生引数文字列。
     /// `None`は現在のソート条件表示要求。

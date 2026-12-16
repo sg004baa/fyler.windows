@@ -260,6 +260,7 @@ struct LoaderOwner {
 enum RootChangeIntent {
     /// gd/^/:cd/bookmark/recent/drive等の通常のroot変更。
     Normal,
+    Indexed(Box<fyler_core::editor::IndexedLocation>),
     #[cfg(any(windows, test))]
     External {
         location: crate::launch::Location,
@@ -3284,6 +3285,21 @@ pub(super) fn run() -> anyhow::Result<()> {
                                 if send_history_state(&gui_event_tx, pane_id, session).is_err() {
                                     return;
                                 }
+                            }
+                            EditorEvent::RevealIndexed(target) => {
+                                let Some((new_root, leaf)) = indexed_destination(&target) else {
+                                    if send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
+                                        "Indexed result changed or is unavailable. No action was taken.").is_err() {return}
+                                    continue;
+                                };
+                                if request_session_root_change(
+                                    pane_id, new_root, leaf, RootChangeIntent::Indexed(target),
+                                    session, &shared_ids, &event_tx, &gui_event_tx,
+                                    &mut loader_owner, &mut dialog_owner,
+                                    feedback_open || apply_owner.is_some() || transfer.is_awaiting()
+                                        || transfer.is_running() || import.is_awaiting() || extract.is_awaiting()
+                                        || import.is_running() || extract.is_running() || drag_out.is_busy(),
+                                ).is_err() {return}
                             }
                             EditorEvent::ChangeDirectory { query } => {
                                 let Some(query) = query else {
@@ -7815,6 +7831,46 @@ enum RootChangeRequestOutcome {
     Rejected,
 }
 
+fn indexed_destination(
+    target: &fyler_core::editor::IndexedLocation,
+) -> Option<(PathBuf, Option<OsString>)> {
+    if !fyler_fsops::index_io::safe_relative(&target.relative)
+        || !matches!(target.kind, EntryKind::File | EntryKind::Dir)
+        || fyler_fsops::catalog::current_root_identity(&target.scope).as_ref()
+            != Some(&target.scope_id)
+    {
+        return None;
+    }
+    let (id, attrs) = fyler_fsops::catalog::current_candidate(
+        &target.scope,
+        &target.relative,
+        target.kind,
+        true,
+    )?;
+    if id != target.item_id || attrs.is_placeholder {
+        return None;
+    }
+    let item = target
+        .relative
+        .split('/')
+        .fold(target.scope.clone(), |p, c| p.join(c));
+    let (path, name) = if target.kind == EntryKind::Dir {
+        (item, None)
+    } else {
+        (
+            item.parent()?.to_owned(),
+            Some(item.file_name()?.to_owned()),
+        )
+    };
+    if fyler_fsops::catalog::current_root_identity(&path).as_ref() != Some(&target.destination_id)
+        || fyler_fsops::catalog::current_root_identity(&target.scope).as_ref()
+            != Some(&target.scope_id)
+    {
+        return None;
+    }
+    Some((path, name))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn request_session_root_change(
     pane_id: PaneId,
@@ -7871,6 +7927,10 @@ fn request_session_root_change(
         session.config_sort,
     );
     *dialog_owner = Some(pane_id);
+    let indexed = match &intent {
+        RootChangeIntent::Indexed(target) => Some(target.clone()),
+        _ => None,
+    };
     *loader_owner = Some(LoaderOwner {
         pane_id,
         root: new_root.clone(),
@@ -7890,20 +7950,28 @@ fn request_session_root_change(
         // network share上の列挙は再帰し得るため既定stackを維持する。
         .spawn(move || {
             let progress_tx = worker_event_tx.clone();
-            let result = fyler_fsops::scan::scan_baseline_shallow_cancellable_with(
-                &worker_root,
-                move |_| {
-                    let mut ids = worker_ids
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("ID allocator lock is poisoned"))?;
-                    Ok(ids.allocate())
-                },
-                &scan_options,
-                move |entries| {
-                    let _ = progress_tx.send(AppEvent::LoaderProgress(pane_id, entries));
-                },
-                &cancel,
-            );
+            let result = (|| -> anyhow::Result<_> {
+                if let Some(target) = &indexed {
+                    anyhow::ensure!(
+                        indexed_destination(target).is_some(),
+                        "Indexed location changed before loading"
+                    );
+                }
+                fyler_fsops::scan::scan_baseline_shallow_cancellable_with(
+                    &worker_root,
+                    move |_| {
+                        let mut ids = worker_ids
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("ID allocator lock is poisoned"))?;
+                        Ok(ids.allocate())
+                    },
+                    &scan_options,
+                    move |entries| {
+                        let _ = progress_tx.send(AppEvent::LoaderProgress(pane_id, entries));
+                    },
+                    &cancel,
+                )
+            })();
             let _ = worker_event_tx.send(AppEvent::LoaderFinished {
                 pane_id,
                 root: worker_root,
@@ -8399,6 +8467,18 @@ fn finish_session_root_change(
     git: &mut GitRefresher,
     catalogs: &mut CatalogService,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
+    if let RootChangeIntent::Indexed(target) = &intent
+        && (indexed_destination(target).is_none()
+            || fyler_fsops::catalog::current_root_identity(&new_root).as_ref()
+                != Some(&target.destination_id))
+    {
+        return send_gui_message(
+            gui_event_tx,
+            pane_id,
+            MessageKind::Warn,
+            "Indexed location changed while loading. No action was taken.",
+        );
+    }
     let new_watcher = match fyler_fsops::watch::watch(&new_root, session.watch_tx.clone()) {
         Ok(watcher) => watcher,
         Err(error) => {
@@ -8460,7 +8540,7 @@ fn finish_session_root_change(
         RootChangeIntent::External { .. } => {
             unreachable!("external launches use normal navigation history")
         }
-        RootChangeIntent::Normal => {
+        RootChangeIntent::Normal | RootChangeIntent::Indexed(_) => {
             session.save_controller.collapse_all_dirs();
             session.history.record_normal(from);
             session.root_entered_via_link = false;
@@ -8786,6 +8866,38 @@ fn should_defer_external_change(applying: bool, transferring: bool, loading: boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn indexed_reveal_rejects_replaced_leaf_and_destination() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("generated");
+        std::fs::create_dir(&folder)?;
+        let leaf = folder.join("file.txt");
+        std::fs::write(&leaf, b"generated")?;
+        let target = fyler_core::editor::IndexedLocation {
+            scope: temp.path().to_owned(),
+            scope_id: fyler_fsops::catalog::current_root_identity(temp.path()).unwrap(),
+            relative: "generated/file.txt".into(),
+            kind: EntryKind::File,
+            item_id: fyler_fsops::identity::capture_identity(&leaf)?,
+            destination_id: fyler_fsops::catalog::current_root_identity(&folder).unwrap(),
+        };
+        assert_eq!(
+            indexed_destination(&target),
+            Some((folder.clone(), Some("file.txt".into())))
+        );
+        std::fs::rename(&leaf, folder.join("preserved.txt"))?;
+        std::fs::write(&leaf, b"replacement")?;
+        assert!(indexed_destination(&target).is_none());
+        std::fs::rename(&folder, temp.path().join("original-folder"))?;
+        std::fs::create_dir(&folder)?;
+        std::fs::hard_link(temp.path().join("original-folder/preserved.txt"), &leaf)?;
+        assert!(
+            indexed_destination(&target).is_none(),
+            "same file ID in new directory is not approved"
+        );
+        Ok(())
+    }
+
     #[test]
     fn picker_selection_rejects_same_path_replacement_identity() {
         let fixture = tempfile::tempdir().unwrap();

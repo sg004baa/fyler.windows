@@ -188,6 +188,8 @@ try {
 
     $functional = Run-Bounded $exe[0] @('picker::sqlite_prototype','--test-threads=1') 180 (Join-Path $report 'feature-tests.log')
     Assert-TestPassed $functional 'generated prototype behavior'
+    $product = Run-Bounded $exe[0] @('global_index::','--test-threads=1') 180 (Join-Path $report 'product-index-tests.log')
+    Assert-TestPassed $product 'product index using generated roots'
     $aclName = 'catalog::tests::candidate_identity_recheck_observes_directory_list_acl_changes'
     $acl = Run-Bounded $cargo ($options + @('-p','fyler-fsops','--lib',$aclName,
         '--','--exact','--nocapture','--test-threads=1')) 1200 (Join-Path $report 'ntfs-listing-acl.log')

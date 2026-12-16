@@ -194,6 +194,17 @@ fn system_area(name: &str) -> bool {
 
 /// Session-only conservatively invalidating watcher. Ambiguous events,
 /// overflow/rescan and watcher loss must never refresh the last good lease.
+#[derive(Clone)]
+pub struct IndexLease {
+    source: Arc<AtomicU64>,
+    expected: u64,
+}
+impl IndexLease {
+    pub fn current(&self) -> bool {
+        self.source.load(Ordering::Acquire) == self.expected
+    }
+}
+
 pub struct IndexWatch {
     _watcher: RecommendedWatcher,
     epoch: Arc<AtomicU64>,
@@ -237,9 +248,56 @@ impl IndexWatch {
             epoch,
         })
     }
-    pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
+    pub fn lease(&self) -> IndexLease {
+        IndexLease {
+            source: self.epoch.clone(),
+            expected: self.epoch.load(Ordering::Acquire),
+        }
     }
+}
+impl Drop for IndexWatch {
+    fn drop(&mut self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Parse only literal absolute Windows paths. Lexical admission never
+/// contacts a drive, resolves a share name, or reads a directory.
+pub fn explicit_path(input: &str) -> Option<PathBuf> {
+    if input.is_empty()
+        || input.len() > 1024
+        || input.contains(['/', '\0'])
+        || input.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let tail = if let Some(unc) = input.strip_prefix(r"\\") {
+        let host_parts = unc.trim_end_matches('\\').split('\\').count();
+        if host_parts < 2 {
+            return None;
+        }
+        unc
+    } else {
+        let bytes = input.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || bytes[2] != b'\\'
+        {
+            return None;
+        }
+        &input[3..]
+    };
+    if !tail.is_empty()
+        && !tail.trim_end_matches('\\').split('\\').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && !part.contains([':', '?', '*', '"', '<', '>', '|'])
+                && !part.ends_with(['.', ' '])
+        })
+    {
+        return None;
+    }
+    Some(PathBuf::from(input))
 }
 
 #[cfg(windows)]
@@ -260,6 +318,142 @@ mod windows_io {
         path.as_os_str().encode_wide().chain([0]).collect()
     }
 
+    fn confirmed_internal(volume: &Path) -> bool {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                BusTypeAta, BusTypeNvme, BusTypeSas, BusTypeSata, FILE_SHARE_DELETE,
+                FILE_SHARE_READ, FILE_SHARE_WRITE, STORAGE_BUS_TYPE,
+            },
+            System::{
+                IO::DeviceIoControl,
+                Ioctl::{
+                    IOCTL_STORAGE_GET_HOTPLUG_INFO, IOCTL_STORAGE_QUERY_PROPERTY,
+                    PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_HOTPLUG_INFO,
+                    STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
+                },
+            },
+        };
+        let Ok(open) = fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .open(volume)
+        else {
+            return false;
+        };
+        let handle = HANDLE(open.as_raw_handle());
+        let mut hotplug = [0u8; std::mem::size_of::<STORAGE_HOTPLUG_INFO>()];
+        let mut got = 0;
+        // Metadata-only FILE_ANY_ACCESS control requests on this volume. Do
+        // not infer an internal disk if either storage query is unavailable.
+        if unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_GET_HOTPLUG_INFO,
+                None,
+                0,
+                Some(hotplug.as_mut_ptr().cast()),
+                hotplug.len() as u32,
+                Some(&mut got),
+                None,
+            )
+        }
+        .is_err()
+            || (got as usize) < hotplug.len()
+            || hotplug[std::mem::offset_of!(STORAGE_HOTPLUG_INFO, MediaRemovable)] != 0
+            || hotplug[std::mem::offset_of!(STORAGE_HOTPLUG_INFO, MediaHotplug)] != 0
+            || hotplug[std::mem::offset_of!(STORAGE_HOTPLUG_INFO, DeviceHotplug)] != 0
+        {
+            return false;
+        }
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut data = [0u8; 4096];
+        let bus_offset = std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType);
+        // Parse only returned byte ranges; don't reinterpret driver data as
+        // a Rust struct containing bool or enum fields.
+        if unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some((&raw const query).cast()),
+                std::mem::size_of_val(&query) as u32,
+                Some(data.as_mut_ptr().cast()),
+                data.len() as u32,
+                Some(&mut got),
+                None,
+            )
+        }
+        .is_err()
+            || (got as usize) < bus_offset + 4
+            || data[std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, RemovableMedia)] != 0
+        {
+            return false;
+        }
+        let bus = STORAGE_BUS_TYPE(i32::from_le_bytes(
+            data[bus_offset..bus_offset + 4].try_into().unwrap(),
+        ));
+        [BusTypeAta, BusTypeSata, BusTypeNvme, BusTypeSas].contains(&bus)
+    }
+
+    pub fn explicit_root(typed: &str) -> Result<IndexRoot> {
+        let path = explicit_path(typed).context("Enter an absolute drive folder or UNC share")?;
+        let drive = path
+            .ancestors()
+            .last()
+            .context("Missing drive or share root")?;
+        frugal_ancestry(&path)?;
+        let mut input = wide(drive);
+        if !input.ends_with(&[u16::from(b'\\'), 0]) {
+            input.pop();
+            input.extend([u16::from(b'\\'), 0]);
+        }
+        // This is entered by the user, never discovered from a mapped share
+        // or inferred from names under a fixed drive.
+        let drive_type = unsafe { GetDriveTypeW(PCWSTR(input.as_ptr())) };
+        let volume = if typed.starts_with(r"\\") {
+            ensure!(drive_type == 4, "The UNC share is not available");
+            None
+        } else {
+            ensure!(
+                matches!(drive_type, 2 | 3),
+                "Choose a directly mounted drive or use the UNC share name"
+            );
+            let location = crate::drives::VolumeLocation::capture(&path)?;
+            ensure!(
+                location.mounted_paths()?.iter().any(|bound| is_excluded(
+                    &path,
+                    std::slice::from_ref(bound)
+                ) && is_excluded(
+                    bound,
+                    std::slice::from_ref(&path)
+                )),
+                "Aliased drives and redirected folders are not indexed"
+            );
+            Some(location.volume_device())
+        };
+        let identity = crate::catalog::current_root_identity(&path)
+            .context("Index source cannot be listed")?;
+        Ok(IndexRoot {
+            path,
+            identity,
+            volume,
+        })
+    }
+
+    fn frugal_ancestry(path: &Path) -> Result<()> {
+        for ancestor in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            ensure!(
+                crate::catalog::current_root_identity(ancestor).is_some(),
+                "Index directory ancestry unavailable"
+            );
+        }
+        Ok(())
+    }
     pub fn fixed_roots() -> Vec<IndexRoot> {
         let mut volumes = BTreeSet::new();
         crate::drives::list_drives()
@@ -272,6 +466,9 @@ mod windows_io {
                 }
                 let location = crate::drives::VolumeLocation::capture(&path).ok()?;
                 let volume = location.volume_device();
+                if !confirmed_internal(&volume) {
+                    return None;
+                }
                 // Exclude SUBST and non-mounted aliases.
                 if !location.mounted_paths().ok()?.iter().any(|p| p == &path)
                     || !volumes.insert(volume.clone())
@@ -352,11 +549,37 @@ mod windows_io {
     }
 }
 #[cfg(windows)]
-pub use windows_io::{Background, fixed_roots, local_cache_available, single_cache_file};
+pub use windows_io::{
+    Background, explicit_root, fixed_roots, local_cache_available, single_cache_file,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_scope_requires_a_literal_absolute_drive_or_share() {
+        for approved in [
+            r"F:\",
+            r"F:\folder",
+            r"\\host\share",
+            r"\\host\share\directory",
+        ] {
+            assert!(explicit_path(approved).is_some(), "{approved}");
+        }
+        for rejected in [
+            r"F:",
+            r"\Windows",
+            r"\\.\PhysicalDrive0",
+            r"\\?\C:\Windows",
+            r"F:\..\x",
+            r"\\host",
+            r"x",
+            r"C:\a:stream",
+        ] {
+            assert!(explicit_path(rejected).is_none(), "{rejected}");
+        }
+    }
+
     #[test]
     fn index_walker_is_bounded_and_does_not_read_contents_or_excluded_data() -> Result<()> {
         let temp = tempfile::tempdir()?;

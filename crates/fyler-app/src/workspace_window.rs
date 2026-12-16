@@ -2,6 +2,7 @@
 
 mod desktop;
 mod dialogs;
+mod global;
 mod input;
 mod preview;
 mod recycle_bin;
@@ -47,6 +48,7 @@ pub struct WorkspaceWindow {
     close_after_discard: bool,
     close_after_save_pending: bool,
     recycle_query: u64,
+    global: Option<global::Global>,
 }
 
 impl WorkspaceWindow {
@@ -257,7 +259,13 @@ impl WorkspaceWindow {
     }
 
     fn has_modal(&self) -> bool {
-        self.dialogs.is_open() || self.preview.popup
+        self.dialogs.is_open()
+            || self.preview.popup
+            || self
+                .global
+                .as_ref()
+                .and_then(global::Global::session)
+                .is_some()
     }
 
     fn remember_preview(&self) {
@@ -633,7 +641,9 @@ impl Render for WorkspaceWindow {
         {
             self.workspace.ime.interrupt();
         }
+        self.maybe_start_global(window, cx);
         self.record_geometry(window);
+        let global = self.render_global(cx);
         let preview = self.draw_preview(window, cx);
         let workspace = self.workspace.render(window, cx);
         let dialog = self.dialogs.render(
@@ -647,6 +657,20 @@ impl Render for WorkspaceWindow {
         }
         div()
             .size_full()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if this.global_key(key, window, cx) {
+                    cx.stop_propagation();
+                } else if this.global.is_some()
+                    && !this.has_modal()
+                    && key.modifiers.control
+                    && key.modifiers.shift
+                    && key.key.eq_ignore_ascii_case("f")
+                {
+                    this.open_global(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if !this.has_modal() {
                     return;
@@ -702,6 +726,7 @@ impl Render for WorkspaceWindow {
             .child(div().flex_1().min_w_0().h_full().child(workspace))
             .children(preview)
             .children(dialog)
+            .children(global)
     }
 }
 
@@ -851,6 +876,7 @@ pub(super) fn run(
                     close_after_discard: false,
                     close_after_save_pending: false,
                     recycle_query: 0,
+                    global: Some(global::Global::new()),
                 }
             });
             let close = view.downgrade();

@@ -9,8 +9,14 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub(super) const CHUNK: usize = 256;
 const APP_ID: i64 = 0x46594958; // FYIX; distinct from the generated prototype.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 const CACHE_FILE: &str = "filename-v1.sqlite3";
+const REGISTRATION_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS registered_scope (
+    root TEXT PRIMARY KEY,
+    identity BLOB NOT NULL,
+    volume TEXT
+) STRICT, WITHOUT ROWID;";
 const SCHEMA: &str = "
 CREATE TABLE scope (
     generation INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -21,10 +27,12 @@ CREATE TABLE scope (
 CREATE TABLE leaf (
     generation INTEGER NOT NULL,
     relative TEXT NOT NULL COLLATE BINARY,
+    name_key TEXT NOT NULL COLLATE BINARY,
     directory INTEGER NOT NULL CHECK(directory IN(0,1)),
     identity BLOB NOT NULL,
     PRIMARY KEY(generation,relative)
-) STRICT, WITHOUT ROWID;";
+) STRICT, WITHOUT ROWID;
+CREATE INDEX leaf_name ON leaf(generation,name_key,relative);";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Scope {
@@ -42,6 +50,11 @@ pub(super) struct Stamp {
     owner: Arc<()>,
     generation: i64,
     pub(super) scope: Scope,
+}
+impl Stamp {
+    pub(super) fn generation(&self) -> i64 {
+        self.generation
+    }
 }
 pub(super) struct Build(Stamp);
 pub(super) struct Store {
@@ -98,17 +111,87 @@ impl Store {
             tx.execute_batch(SCHEMA)?;
             tx.pragma_update(None, "application_id", APP_ID)?;
             tx.pragma_update(None, "user_version", VERSION)?;
+        } else if id == APP_ID && version == 1 {
+            // Rebuild the disposable table; explicit registrations are not
+            // candidate cache data and must survive this migration.
+            tx.execute_batch("DROP TABLE leaf; DROP TABLE scope;")?;
+            tx.execute_batch(SCHEMA)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
         } else {
             ensure!(
                 id == APP_ID && version == VERSION,
                 "Unsupported index cache format"
             );
         }
+        tx.execute_batch(REGISTRATION_SCHEMA)?;
         tx.commit()?;
         Ok(Self {
             db,
             session: Arc::new(()),
         })
+    }
+
+    /// Per-session circuit breaker, not a signed-off disk budget.
+    pub(super) fn limit_growth(&self, bytes: u64) -> Result<()> {
+        let page: u64 = u64::try_from(self.db.pragma_query_value::<i64, _>(
+            None,
+            "page_size",
+            |r| r.get(0),
+        )?)?;
+        ensure!(page != 0, "Invalid index page size");
+        self.db
+            .pragma_update(None, "max_page_count", i64::try_from(bytes / page)?)?;
+        Ok(())
+    }
+
+    pub(super) fn register(&mut self, root: &fyler_fsops::index_io::IndexRoot) -> Result<()> {
+        let key = root
+            .path
+            .to_str()
+            .context("Registered scope path is not Unicode")?;
+        let volume = root.volume.as_ref().and_then(|v| v.to_str());
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM registered_scope WHERE root<>?",
+            [key],
+            |r| r.get(0),
+        )?;
+        ensure!(count < 16, "Index registration slots are full");
+        tx.execute(
+            "INSERT INTO registered_scope VALUES(?,?,?) ON CONFLICT(root) DO
+             UPDATE SET identity=excluded.identity,volume=excluded.volume",
+            params![key, id_bytes(&root.identity), volume],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn unregister(&mut self, path: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .execute("DELETE FROM registered_scope WHERE root=?", [path])?
+            != 0)
+    }
+
+    pub(super) fn registrations(&self) -> Result<Vec<fyler_fsops::index_io::IndexRoot>> {
+        let mut q = self
+            .db
+            .prepare("SELECT root,identity,volume FROM registered_scope ORDER BY root LIMIT 16")?;
+        let mut rows = q.query([])?;
+        let mut roots = Vec::new();
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let path =
+                fyler_fsops::index_io::explicit_path(&key).context("Invalid registered scope")?;
+            roots.push(fyler_fsops::index_io::IndexRoot {
+                path,
+                identity: parse_id(&row.get::<_, Vec<u8>>(1)?)?,
+                volume: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
+            });
+        }
+        Ok(roots)
     }
 
     /// Drop at most one chunk of discarded rows per call. Only the cache is
@@ -170,7 +253,7 @@ impl Store {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         {
-            let mut q = tx.prepare_cached("INSERT INTO leaf VALUES(?,?,?,?)")?;
+            let mut q = tx.prepare_cached("INSERT INTO leaf VALUES(?,?,?,?,?)")?;
             for leaf in batch {
                 ensure!(
                     safe_relative(&leaf.relative),
@@ -183,6 +266,11 @@ impl Store {
                 q.execute(params![
                     build.0.generation,
                     leaf.relative,
+                    leaf.relative
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_lowercase(),
                     i64::from(leaf.kind == EntryKind::Dir),
                     id_bytes(&leaf.id)
                 ])?;
@@ -204,13 +292,21 @@ impl Store {
         Ok(build.0)
     }
 
-    pub(super) fn page(&self, live: &Stamp, after: &str) -> Result<Vec<Leaf>> {
+    pub(super) fn page(&self, live: &Stamp, after: &str, name: Option<&str>) -> Result<Vec<Leaf>> {
         self.check(live, true)?;
-        let mut q = self.db.prepare_cached(
+        let mut q = self.db.prepare_cached(if name.is_some() {
             "SELECT relative,directory,identity FROM leaf
-             WHERE generation=? AND relative>? ORDER BY relative LIMIT ?",
-        )?;
-        let mut rows = q.query(params![live.generation, after, i64::try_from(CHUNK)?])?;
+             WHERE generation=?1 AND relative>?2 AND name_key=?4 ORDER BY relative LIMIT ?3"
+        } else {
+            "SELECT relative,directory,identity FROM leaf
+             WHERE generation=?1 AND relative>?2 ORDER BY relative LIMIT ?3"
+        })?;
+        let limit = i64::try_from(CHUNK)?;
+        let mut rows = if let Some(name) = name {
+            q.query(params![live.generation, after, limit, name])?
+        } else {
+            q.query(params![live.generation, after, limit])?
+        };
         let mut records = Vec::new();
         while let Some(row) = rows.next()? {
             let relative: String = row.get(0)?;
@@ -315,19 +411,44 @@ mod tests {
             id: root.id.clone(),
         };
         store.append(&build, &[item])?;
-        assert!(store.page(&build.0, "").is_err());
+        assert!(store.page(&build.0, "", None).is_err());
         let stamp = store.seal(build)?;
-        assert_eq!(store.page(&stamp, "")?[0].relative, "資料.txt");
+        assert_eq!(
+            store.page(&stamp, "", Some("資料.txt"))?[0].relative,
+            "資料.txt"
+        );
+        assert!(store.page(&stamp, "", Some("different.txt"))?.is_empty());
         let mut restarted = Store::open(cache.path())?;
-        assert!(restarted.page(&stamp, "").is_err());
+        assert!(restarted.page(&stamp, "", None).is_err());
         assert!(restarted.trim_one(&[])?);
         assert!(restarted.trim_one(&[])?);
         assert!(!restarted.trim_one(&[])?);
-        assert!(store.page(&stamp, "").is_err());
+        assert!(store.page(&stamp, "", None).is_err());
         let other = restarted.start(root.clone())?;
         let stamp = restarted.seal(other)?;
-        assert!(restarted.page(&stamp, "")?.is_empty());
+        assert!(restarted.page(&stamp, "", None)?.is_empty());
         assert!(!restarted.trim_one(&[&stamp])?);
+        Ok(())
+    }
+
+    #[test]
+    fn registration_is_explicit_and_keeps_original_volume_identity() -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let mut store = Store::open(cache.path())?;
+        assert!(store.registrations()?.is_empty());
+        let root = fyler_fsops::index_io::IndexRoot {
+            path: PathBuf::from(r"R:\this-generated-registration-is-never-opened"),
+            identity: FileIdentity { volume: 7, file: 9 },
+            volume: Some(PathBuf::from("generated-device")),
+        };
+        store.register(&root)?;
+        let mut reopened = Store::open(cache.path())?;
+        assert_eq!(
+            reopened.registrations()?.as_slice(),
+            std::slice::from_ref(&root)
+        );
+        assert!(reopened.unregister(root.path.to_str().unwrap())?);
+        assert!(reopened.registrations()?.is_empty());
         Ok(())
     }
 
@@ -348,7 +469,7 @@ mod tests {
                 .is_err()
         );
         let complete = storage.seal(build)?;
-        assert!(storage.page(&complete, "")?.is_empty());
+        assert!(storage.page(&complete, "", None)?.is_empty());
 
         let other = tempfile::tempdir()?;
         let db = Connection::open(other.path().join(CACHE_FILE))?;
