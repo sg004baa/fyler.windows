@@ -200,6 +200,9 @@ try {
     $preview = Run-Bounded $cargo ($options + @('-p','fyler-fsops','--lib','preview::tests::indexed_',
         '--','--nocapture','--test-threads=1')) 180 (Join-Path $report 'indexed-rich-preview.log')
     Assert-TestPassed $preview 'generated indexed raster and native PDF'
+    $notify = Run-Bounded $cargo ($options + @('-p','fyler-fsops','--lib','index_io::',
+        '--','--nocapture','--test-threads=1')) 180 (Join-Path $report 'index-notifications.log')
+    Assert-TestPassed $notify 'bounded index notification bridge and scopes'
 
     $test = 'picker::sqlite_prototype::tests::generated_release_trial_report'
     $rows = @()

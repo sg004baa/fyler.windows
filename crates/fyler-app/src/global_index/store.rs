@@ -350,6 +350,79 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn leaf(&self, stamp: &Stamp, relative: &str) -> Result<Option<Leaf>> {
+        self.check(stamp, true)?;
+        let found: Option<(bool, Vec<u8>)> = self
+            .db
+            .query_row(
+                "SELECT directory,identity FROM leaf WHERE generation=? AND relative=?",
+                params![stamp.generation, relative],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        found
+            .map(|(directory, bytes)| {
+                Ok(Leaf {
+                    relative: relative.to_owned(),
+                    kind: if directory {
+                        EntryKind::Dir
+                    } else {
+                        EntryKind::File
+                    },
+                    id: parse_id(&bytes)?,
+                })
+            })
+            .transpose()
+    }
+
+    pub(super) fn reconcile(
+        &mut self,
+        stamp: &Stamp,
+        changes: &[(String, Option<FileIdentity>)],
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.check(stamp, true)?;
+        ensure!(
+            changes.len() <= 128,
+            "Too many unverified index notifications"
+        );
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut remove = tx.prepare_cached(
+                "DELETE FROM leaf WHERE generation=? AND relative=? AND directory=0",
+            )?;
+            let mut add = tx.prepare_cached("INSERT INTO leaf VALUES(?,?,?,0,?)")?;
+            for (relative, id) in changes {
+                ensure!(safe_relative(relative), "Invalid incremental path");
+                let directory: Option<bool> = tx
+                    .query_row(
+                        "SELECT directory FROM leaf WHERE generation=? AND relative=?",
+                        params![stamp.generation, relative],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                ensure!(
+                    directory != Some(true),
+                    "Directory notification requires a full rebuild"
+                );
+                remove.execute(params![stamp.generation, relative])?;
+                if let Some(id) = id {
+                    let key = relative
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    add.execute(params![stamp.generation, relative, key, id_bytes(id)])?;
+                }
+            }
+        }
+        verify()?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(super) fn seal(&mut self, build: Build) -> Result<Stamp> {
         self.check(&build.0, false)?;
         ensure!(
@@ -498,6 +571,32 @@ mod tests {
         let stamp = restarted.seal(other)?;
         assert!(restarted.page(&stamp, "", None)?.is_empty());
         assert!(!restarted.trim_one(&[&stamp])?);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_delta_cannot_publish_a_partially_reconciled_database() -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let (_folder, root) = scope()?;
+        let mut storage = Store::open(cache.path())?;
+        let build = storage.start(root.clone())?;
+        storage.append(
+            &build,
+            &[Leaf {
+                relative: "old.txt".into(),
+                kind: EntryKind::File,
+                id: root.id.clone(),
+            }],
+        )?;
+        let stamp = storage.seal(build)?;
+        let changes = [("old.txt".into(), None), ("new.txt".into(), Some(root.id))];
+        assert!(
+            storage
+                .reconcile(&stamp, &changes, || anyhow::bail!("Interrupted evidence"))
+                .is_err()
+        );
+        assert!(storage.leaf(&stamp, "old.txt")?.is_some());
+        assert!(storage.leaf(&stamp, "new.txt")?.is_none());
         Ok(())
     }
 

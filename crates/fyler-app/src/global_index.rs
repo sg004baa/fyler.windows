@@ -348,7 +348,8 @@ fn build(
     mut progress: impl FnMut(&Store, usize),
 ) -> Result<()> {
     live.ready = None;
-    let permit = || live.policy.fresh() && permit();
+    let policy = live.policy.clone();
+    let permit = || policy.fresh() && permit();
     let root = &live.root;
     let Some(watcher) = live.watcher.as_ref() else {
         anyhow::bail!("No index notification source")
@@ -359,49 +360,127 @@ fn build(
         id: root.identity.clone(),
     })?;
     let mut batch = Vec::with_capacity(CHUNK);
-    let report = index_io::walk(
-        root,
-        excluded,
-        || lease.current() && permit(),
-        |e| {
-            batch.push(Leaf {
-                relative: e.relative,
-                kind: e.kind,
-                id: e.identity,
-            });
-            if batch.len() == CHUNK {
-                check_space()?;
-                ensure!(
-                    lease.current() && permit(),
-                    "Index changed during construction"
-                );
-                store.append(&build, &batch)?;
-                progress(store, batch.len());
-                batch.clear();
-                // Rest a bounded amount even when the volume is cached.
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Ok(())
-        },
-    )?;
+    let report = index_io::walk(root, excluded, permit, |e| {
+        batch.push(Leaf {
+            relative: e.relative,
+            kind: e.kind,
+            id: e.identity,
+        });
+        if batch.len() == CHUNK {
+            check_space()?;
+            ensure!(
+                permit() && watcher.changes_since(&lease).is_some(),
+                "Index notifications became uncertain during construction"
+            );
+            store.append(&build, &batch)?;
+            progress(store, batch.len());
+            batch.clear();
+            // Rest a bounded amount even when the volume is cached.
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    })?;
     if !batch.is_empty() {
         check_space()?;
         store.append(&build, &batch)?;
         progress(store, batch.len());
     }
     ensure!(
-        lease.current() && permit() && root.current(),
+        permit() && root.current() && watcher.changes_since(&lease).is_some(),
         "Index changed before sealing"
     );
     let stamp = store.seal(build)?;
-    ensure!(
-        lease.current() && permit(),
-        "Generation retired during seal"
-    );
+    ensure!(permit(), "Generation retired during seal");
     live.inaccessible = report.inaccessible != 0;
-    live.ready = Some((stamp, lease));
+    live.ready = Some((stamp, lease.clone()));
     live.verified_at = Some(Instant::now());
+    if !lease.current() {
+        // The snapshot is confined to this worker until all known leaf
+        // changes that arrived during enumeration have been reconciled.
+        let outcome = reconcile(store, live, permit);
+        if !outcome.is_ok_and(|changed| changed) {
+            live.ready = None;
+            anyhow::bail!("Index changed before the snapshot could be reconciled");
+        }
+    }
     Ok(())
+}
+
+/// No rescan-free update unless the *same live watcher* can supply every
+/// known path and both the durable parent and current file post-image agree.
+fn reconcile(store: &mut Store, live: &mut Live, permit: impl Fn() -> bool) -> Result<bool> {
+    let Some((stamp, old)) = live.ready.as_ref() else {
+        return Ok(false);
+    };
+    ensure!(
+        live.policy.fresh() && permit() && live.root.current(),
+        "Index scope retired"
+    );
+    if old.current() {
+        return Ok(false);
+    }
+    let watcher = live.watcher.as_ref().context("Index watcher lost")?;
+    let (fresh, paths) = watcher
+        .changes_since(old)
+        .context("Index notifications missed or uncertain")?;
+    let root = &live.root;
+    let mut changes = Vec::with_capacity(paths.len());
+    let mut parents = Vec::with_capacity(paths.len());
+    for path in paths {
+        ensure!(
+            fresh.current() && permit(),
+            "Index changed during validation"
+        );
+        let rel = index_io::notification_leaf(root, &path)?;
+        let (parent_path, parent_identity) = if let Some((parent, _)) = rel.rsplit_once('/') {
+            let entry = store
+                .leaf(stamp, parent)?
+                .context("No verified indexed parent")?;
+            ensure!(
+                entry.kind == EntryKind::Dir,
+                "Indexed parent is not a directory"
+            );
+            let full = parent
+                .split('/')
+                .fold(root.path.clone(), |base, c| base.join(c));
+            (full, entry.id)
+        } else {
+            (root.path.clone(), root.identity.clone())
+        };
+        ensure!(
+            fyler_fsops::catalog::current_root_identity(&parent_path).as_ref()
+                == Some(&parent_identity),
+            "Index parent moved, disconnected or lost access"
+        );
+        let result = index_io::observed_leaf(root, &rel)?;
+        parents.push((parent_path, parent_identity));
+        changes.push((rel, result));
+    }
+    store.reconcile(stamp, &changes, || {
+        for ((rel, id), (parent, path_id)) in changes.iter().zip(&parents) {
+            ensure!(
+                fresh.current()
+                    && permit()
+                    && fyler_fsops::catalog::current_root_identity(parent).as_ref()
+                        == Some(path_id)
+                    && &index_io::observed_leaf(root, rel)? == id,
+                "Index proof changed before incremental commit"
+            );
+        }
+        ensure!(
+            fresh.current() && live.policy.fresh() && permit() && root.current(),
+            "Index scope changed before incremental commit"
+        );
+        Ok(())
+    })?;
+    ensure!(
+        fresh.current() && live.policy.fresh() && permit(),
+        "Index changed at commit"
+    );
+    live.ready = Some((stamp.clone(), fresh));
+    // Keep the original full-walk deadline. Deltas are not a substitute
+    // for periodically reconciling the whole view or rechecking after exit.
+    Ok(true)
 }
 
 enum NameQuery {
@@ -813,7 +892,20 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
         }
         for live in &mut scopes {
             if !live.ready() {
-                live.ready = None;
+                let can_apply = live
+                    .verified_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(30 * 60))
+                    && capacity().is_ok();
+                let permit = || {
+                    !matches!(shared.mode(), Control::Pause | Control::Disable)
+                        && shared.exclusion.lock().expect("index exclusion").is_none()
+                };
+                if can_apply && reconcile(&mut store, live, permit).is_ok_and(|changed| changed) {
+                    // Exact/fuzzy search cursors belonged to the old row set.
+                    feed = QueryFeed::new();
+                } else {
+                    live.ready = None;
+                }
             }
         }
         let ready = scopes.iter().filter(|s| s.ready()).count();
@@ -923,6 +1015,79 @@ mod tests {
             identity: fyler_fsops::catalog::current_root_identity(path).unwrap(),
             volume: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watched_file_changes_advance_a_persistent_store_without_replaying_uncertain_events()
+    -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        let policy = Policy::default();
+        let mut live = Live::new(root.clone(), policy.lease());
+        std::fs::write(root.path.join("old.txt"), "old")?;
+        std::fs::write(root.path.join("delete.txt"), "delete")?;
+        live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        let mut store = Store::open(cache.path())?;
+        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _| {})?;
+        let stamp = live.ready.as_ref().unwrap().0.clone();
+        let mut old = SearchProgress::default();
+        search_step(
+            &store,
+            std::slice::from_ref(&live),
+            "exact:old.txt",
+            &mut old,
+            || true,
+        )?;
+        let held = old.hits[0].clone();
+        std::fs::rename(root.path.join("old.txt"), root.path.join("renamed.txt"))?;
+        std::fs::write(root.path.join("new.txt"), "new")?;
+        std::fs::remove_file(root.path.join("delete.txt"))?;
+        let watcher = live.watcher.as_ref().unwrap();
+        let before = &live.ready.as_ref().unwrap().1;
+        for _ in 0..100 {
+            if watcher.changes_since(before).is_some_and(|(_, changes)| {
+                ["old.txt", "renamed.txt", "new.txt", "delete.txt"]
+                    .iter()
+                    .all(|p| changes.contains(&root.path.join(p)))
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!held.fresh());
+        assert!(reconcile(&mut store, &mut live, || true)?);
+        assert!(live.ready());
+        assert_eq!(
+            live.ready.as_ref().unwrap().0.generation(),
+            stamp.generation()
+        );
+        assert!(store.leaf(&stamp, "delete.txt")?.is_none());
+        assert!(store.leaf(&stamp, "old.txt")?.is_none());
+        assert!(store.leaf(&stamp, "renamed.txt")?.is_some());
+        assert!(store.leaf(&stamp, "new.txt")?.is_some());
+
+        // A directory change is not a file delta. Never return its old set.
+        std::fs::create_dir(root.path.join("not-a-leaf"))?;
+        for _ in 0..100 {
+            if !live.ready() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!live.ready());
+        assert!(reconcile(&mut store, &mut live, || true).is_err());
+        let mut next = SearchProgress::default();
+        search_step(
+            &store,
+            std::slice::from_ref(&live),
+            "exact:renamed.txt",
+            &mut next,
+            || true,
+        )?;
+        assert!(next.hits.is_empty());
+        Ok(())
     }
 
     #[test]

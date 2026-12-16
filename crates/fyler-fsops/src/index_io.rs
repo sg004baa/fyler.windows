@@ -1,10 +1,10 @@
 //! Read-only filesystem boundary for the separately scheduled filename index.
+mod notices;
+pub use notices::IndexLease;
+
 use std::fs::{self, ReadDir};
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use fyler_core::{tree::EntryKind, undo::FileIdentity};
@@ -243,42 +243,38 @@ fn system_area(name: &str) -> bool {
         || name.eq_ignore_ascii_case("System Volume Information")
 }
 
-/// Session-only conservatively invalidating watcher. Ambiguous events,
-/// overflow/rescan and watcher loss must never refresh the last good lease.
-#[derive(Clone)]
-pub struct IndexLease {
-    source: Arc<AtomicU64>,
-    expected: u64,
-}
-impl IndexLease {
-    pub fn current(&self) -> bool {
-        self.source.load(Ordering::Acquire) == self.expected
-    }
-}
-
+/// Session-only watcher. Buffered path changes may be reconciled only if
+/// every generation since the last verified snapshot still exists in order.
 pub struct IndexWatch {
     _watcher: RecommendedWatcher,
-    epoch: Arc<AtomicU64>,
+    journal: Arc<notices::Notices>,
 }
 impl IndexWatch {
     pub fn start(root: &Path, excluded: Vec<PathBuf>) -> Result<Self> {
-        let epoch = Arc::new(AtomicU64::new(1));
-        let advance = epoch.clone();
+        use notify::event::{CreateKind, ModifyKind, RemoveKind};
+        let journal = Arc::new(notices::Notices::default());
+        let writer = journal.clone();
         let watch_root = root.to_owned();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                let invalidate = event.map_or(true, |e| {
-                    if e.need_rescan() || e.paths.is_empty() {
-                        return true;
-                    }
-                    if matches!(
-                        e.kind,
-                        EventKind::Access(_)
-                            | EventKind::Modify(notify::event::ModifyKind::Data(_))
-                    ) {
-                        return false;
-                    }
-                    e.paths.iter().any(|p| {
+                let Ok(event) = event else {
+                    writer.record(None);
+                    return;
+                };
+                if event.need_rescan() || event.paths.is_empty() || event.paths.len() > 4 {
+                    writer.record(None);
+                    return;
+                }
+                if matches!(
+                    event.kind,
+                    EventKind::Access(_) | EventKind::Modify(ModifyKind::Data(_))
+                ) {
+                    return;
+                }
+                let paths = event
+                    .paths
+                    .into_iter()
+                    .filter(|p| {
                         !is_excluded(p, &excluded)
                             && !p
                                 .strip_prefix(&watch_root)
@@ -287,29 +283,96 @@ impl IndexWatch {
                                 .and_then(|p| p.as_os_str().to_str())
                                 .is_some_and(system_area)
                     })
-                });
-                if invalidate {
-                    advance.fetch_add(1, Ordering::AcqRel);
+                    .collect::<Vec<_>>();
+                if paths.is_empty() {
+                    return;
+                }
+                let known = matches!(
+                    event.kind,
+                    EventKind::Create(CreateKind::File | CreateKind::Any)
+                        | EventKind::Remove(RemoveKind::File | RemoveKind::Any)
+                        | EventKind::Modify(ModifyKind::Name(_))
+                );
+                if known
+                    && paths
+                        .iter()
+                        .all(|p| within_path(p, &watch_root) && p.as_os_str().len() <= 4_096)
+                {
+                    writer.record(Some(paths));
+                } else {
+                    writer.record(None);
                 }
             })
             .context("Index notifications are not available")?;
         watcher.watch(root, RecursiveMode::Recursive)?;
         Ok(Self {
             _watcher: watcher,
-            epoch,
+            journal,
         })
     }
     pub fn lease(&self) -> IndexLease {
-        IndexLease {
-            source: self.epoch.clone(),
-            expected: self.epoch.load(Ordering::Acquire),
-        }
+        self.journal.lease()
+    }
+    pub fn changes_since(&self, prior: &IndexLease) -> Option<(IndexLease, BTreeSet<PathBuf>)> {
+        self.journal.since(prior)
     }
 }
 impl Drop for IndexWatch {
     fn drop(&mut self) {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.journal.record(None);
     }
+}
+
+/// Turn an absolute OS notification into a scoped relative path without
+/// following anything. Ambiguity falls back to a fresh enumeration.
+pub fn notification_leaf(root: &IndexRoot, path: &Path) -> Result<String> {
+    ensure!(
+        within_path(path, &root.path),
+        "Index notification outside its observed scope"
+    );
+    let parts = path
+        .components()
+        .skip(root.path.components().count())
+        .map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .context("Unknown indexed path component")?;
+    let name = parts.join("/");
+    ensure!(safe_relative(&name), "Unusable index notification path");
+    Ok(name)
+}
+
+/// Only ordinary file post-images are accepted for bounded reconciliation.
+/// Parent/root access, identity and stability are checked by the caller.
+pub fn observed_leaf(root: &IndexRoot, relative: &str) -> Result<Option<FileIdentity>> {
+    ensure!(safe_relative(relative), "Invalid notified leaf");
+    let path = relative
+        .split('/')
+        .fold(root.path.clone(), |p, c| p.join(c));
+    let meta = match fs::symlink_metadata(crate::long_path::to_fs(&path)) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        meta.is_file() && !crate::scan::is_link_or_reparse(&meta),
+        "Notified object needs a full index rebuild"
+    );
+    let (id, attrs) =
+        crate::catalog::current_candidate(&root.path, relative, EntryKind::File, true)
+            .context("Notify leaf cannot be checked")?;
+    ensure!(
+        id.volume == root.identity.volume && !attrs.is_placeholder,
+        "Notified object is outside or offline"
+    );
+    #[cfg(windows)]
+    ensure!(
+        fs::canonicalize(crate::long_path::to_fs(&path))?.file_name() == path.file_name(),
+        "Notified spelling is not authoritative"
+    );
+    Ok(Some(id))
 }
 
 /// Parse only literal absolute Windows paths. Lexical admission never
