@@ -1,5 +1,6 @@
 //! Index toolbar and terminal footer. The command surface renders Neovim's
 //! line and registers the pane's existing input handler; it is not an input.
+use super::super::components::workspace as ui;
 use fyler_core::{
     EditorEvent,
     editor::{CmdlineState, Mode, TrailTarget},
@@ -7,8 +8,8 @@ use fyler_core::{
 };
 use fyler_gui::{app::GuiAction, modeline::StatusContext};
 use gpui::{
-    AnyElement, Bounds, Context, FocusHandle, FontWeight, SharedString, TextAlign, TextRun, Window,
-    canvas, div, fill, font, point, prelude::*, px, relative, rgb, size,
+    AnyElement, Bounds, Context, FocusHandle, SharedString, TextAlign, TextRun, Window, canvas,
+    div, fill, font, point, prelude::*, px, relative, rgb, size,
 };
 
 use crate::{
@@ -34,40 +35,10 @@ impl Workspace {
             TrailVisibility::On => "Trail on",
             TrailVisibility::Paused => "Trail paused",
         };
-        div()
-            .flex()
-            .flex_none()
-            .min_w_0()
-            .items_center()
-            .gap_3()
-            .px_3()
-            .py_2()
-            .bg(rgb(chrome.canvas))
-            .text_size(px(15.))
+        ui::breadcrumb_toolbar(chrome)
             .child(self.breadcrumbs(chrome, cx))
             .child(
-                div()
-                    .id("studio-trail-toggle")
-                    .max_w(relative(0.34))
-                    .flex_none()
-                    .px_2()
-                    .py_1()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgb(chrome.border))
-                    .bg(rgb(if self.trail.enabled {
-                        chrome.tab
-                    } else {
-                        chrome.header
-                    }))
-                    .text_color(rgb(if self.trail.enabled {
-                        chrome.tab_text()
-                    } else {
-                        chrome.chrome_text(true)
-                    }))
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .truncate()
+                ui::trail_toggle(chrome, self.trail.enabled)
                     .child(trail_label)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.has_modal() {
@@ -82,13 +53,7 @@ impl Workspace {
     }
 
     fn breadcrumbs(&self, chrome: Palette, cx: &mut Context<WorkspaceWindow>) -> AnyElement {
-        let mut bar = div()
-            .flex()
-            .items_center()
-            .min_w_0()
-            .flex_1()
-            .gap_2()
-            .overflow_hidden();
+        let mut bar = ui::breadcrumb_path();
         let Some((id, pane)) = self.active.and_then(|id| Some((id, self.panes.get(&id)?))) else {
             return bar.into_any_element();
         };
@@ -104,65 +69,47 @@ impl Workspace {
         // space so long folder names never hide the actual current folder.
         let first = rows.len().saturating_sub(4);
         let available = self.trail_available(pane);
-        let separator = || {
-            div()
-                .flex_none()
-                .text_color(rgb(chrome.chrome_text(false)))
-                .child("›")
-        };
         if shortened || first > 0 {
-            bar = bar.child(div().flex_none().child("…")).child(separator());
+            bar = bar
+                .child(div().flex_none().child("…"))
+                .child(ui::breadcrumb_separator(chrome));
         }
         for (index, row) in rows.into_iter().enumerate().skip(first) {
             let from = from.clone();
             let actionable = available && trail_destination(&from, &from, &row.path).is_some();
             let target = row.path;
             bar = bar
-                .child(
-                    div()
-                        .id(("listing-breadcrumb", index))
-                        .min_w_0()
-                        .max_w(relative(0.22))
-                        .truncate()
-                        .text_color(rgb(chrome.chrome_text(false)))
-                        .child(row.label)
-                        .when(actionable, |crumb| {
-                            crumb
-                                .cursor_pointer()
-                                .hover(|crumb| crumb.text_color(rgb(chrome.focus)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let allowed = !this.has_modal()
-                                        && this.workspace.active == Some(id)
-                                        && this.workspace.panes.get(&id).is_some_and(|pane| {
-                                            this.workspace.trail_available(pane)
-                                                && trail_destination(&pane.root, &from, &target)
-                                                    .is_some()
-                                        });
-                                    if allowed {
-                                        this.send(GuiAction::Editor {
-                                            pane_id: id,
-                                            event: EditorEvent::NavigateTrail {
-                                                from: from.clone(),
-                                                target: TrailTarget::Ancestor(target.clone()),
-                                            },
-                                        });
-                                    }
-                                    cx.stop_propagation();
-                                }))
-                        }),
-                )
-                .child(separator());
+                .child(ui::breadcrumb_ancestor(chrome, index, row.label).when(
+                    actionable,
+                    |crumb| {
+                        crumb
+                            .cursor_pointer()
+                            .hover(|crumb| crumb.text_color(rgb(chrome.focus)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let allowed = !this.has_modal()
+                                    && this.workspace.active == Some(id)
+                                    && this.workspace.panes.get(&id).is_some_and(|pane| {
+                                        this.workspace.trail_available(pane)
+                                            && trail_destination(&pane.root, &from, &target)
+                                                .is_some()
+                                    });
+                                if allowed {
+                                    this.send(GuiAction::Editor {
+                                        pane_id: id,
+                                        event: EditorEvent::NavigateTrail {
+                                            from: from.clone(),
+                                            target: TrailTarget::Ancestor(target.clone()),
+                                        },
+                                    });
+                                }
+                                cx.stop_propagation();
+                            }))
+                    },
+                ))
+                .child(ui::breadcrumb_separator(chrome));
         }
-        bar.child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .truncate()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(chrome.chrome_text(true)))
-                .child(current.label),
-        )
-        .into_any_element()
+        bar.child(ui::breadcrumb_current(chrome, current.label))
+            .into_any_element()
     }
 
     fn trail_available(&self, pane: &Pane) -> bool {
@@ -194,58 +141,50 @@ impl Workspace {
                     TrailTarget::Child { .. } => true,
                 };
             let from = from.clone();
-            div()
-                .id(key)
-                .pl(px(8. + 8. * indent as f32))
-                .pr_2()
-                .py_1()
-                .truncate()
-                .text_color(rgb(chrome.chrome_text(actionable)))
-                .child(label)
-                .when(actionable, |item| {
-                    item.cursor_pointer()
-                        .hover(|item| item.bg(rgb(chrome.tab)).text_color(rgb(chrome.tab_text())))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let allowed = this.workspace.trail.enabled
-                                && !this.has_modal()
-                                && this.workspace.active == Some(id)
-                                && this.workspace.panes.get(&id).is_some_and(|pane| {
-                                    this.workspace.trail_available(pane)
-                                        && pane.root == from
-                                        && match &target {
-                                            TrailTarget::Ancestor(path) => {
-                                                trail_destination(&pane.root, &from, path).is_some()
-                                            }
-                                            &TrailTarget::Child {
-                                                line,
-                                                entry,
-                                                changedtick,
-                                            } => {
-                                                pane.infos
-                                                    .get(&entry)
-                                                    .is_some_and(|info| !info.is_placeholder)
-                                                    && trail_child_is_current(
-                                                        &pane.engine.snapshot(),
-                                                        line,
-                                                        entry,
-                                                        changedtick,
-                                                    )
-                                                    .is_some()
-                                            }
+            ui::trail_link(chrome, key, label, indent, actionable).when(actionable, |item| {
+                item.cursor_pointer()
+                    .hover(|item| item.bg(rgb(chrome.tab)).text_color(rgb(chrome.tab_text())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let allowed = this.workspace.trail.enabled
+                            && !this.has_modal()
+                            && this.workspace.active == Some(id)
+                            && this.workspace.panes.get(&id).is_some_and(|pane| {
+                                this.workspace.trail_available(pane)
+                                    && pane.root == from
+                                    && match &target {
+                                        TrailTarget::Ancestor(path) => {
+                                            trail_destination(&pane.root, &from, path).is_some()
                                         }
-                                });
-                            if allowed {
-                                this.send(GuiAction::Editor {
-                                    pane_id: id,
-                                    event: EditorEvent::NavigateTrail {
-                                        from: from.clone(),
-                                        target: target.clone(),
-                                    },
-                                });
-                            }
-                            cx.stop_propagation();
-                        }))
-                })
+                                        &TrailTarget::Child {
+                                            line,
+                                            entry,
+                                            changedtick,
+                                        } => {
+                                            pane.infos
+                                                .get(&entry)
+                                                .is_some_and(|info| !info.is_placeholder)
+                                                && trail_child_is_current(
+                                                    &pane.engine.snapshot(),
+                                                    line,
+                                                    entry,
+                                                    changedtick,
+                                                )
+                                                .is_some()
+                                        }
+                                    }
+                            });
+                        if allowed {
+                            this.send(GuiAction::Editor {
+                                pane_id: id,
+                                event: EditorEvent::NavigateTrail {
+                                    from: from.clone(),
+                                    target: target.clone(),
+                                },
+                            });
+                        }
+                        cx.stop_propagation();
+                    }))
+            })
         };
         let mut ancestors = div()
             .id("studio-trail-ancestors")
@@ -288,19 +227,7 @@ impl Workspace {
             None
         };
         Some(
-            div()
-                .w(px(176.))
-                .max_w(relative(0.22))
-                .h_full()
-                .min_h_0()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .border_r_1()
-                .border_color(rgb(chrome.border))
-                .bg(rgb(chrome.header))
-                .text_size(px(13.))
+            ui::trail_sidebar(chrome)
                 .child(
                     div()
                         .px_2()
@@ -367,38 +294,8 @@ impl Workspace {
             && pane.command.is_none()
             && !message_visible
             && !self.terminal_hints.is_empty();
-        let mut footer = div()
-            .id("studio-terminal")
-            .flex()
-            .flex_none()
-            .min_w_0()
-            .px_4()
-            .py_2()
-            .gap_3()
-            .items_center()
-            .overflow_hidden()
-            .bg(rgb(chrome.canvas))
-            .text_color(rgb(chrome.chrome_text(true)))
-            .font_family(self.font.family.clone())
-            .text_size(px(13.))
-            .child(
-                div()
-                    .max_w(relative(0.36))
-                    .flex_none()
-                    .truncate()
-                    .px_4()
-                    .py_2()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgb(if focused {
-                        chrome.active_tab_border
-                    } else {
-                        chrome.border
-                    }))
-                    .bg(rgb(mode_bg))
-                    .text_color(rgb(mode_fg))
-                    .child(mode),
-            );
+        let mut footer = ui::terminal_strip(chrome, self.font.family.clone())
+            .child(ui::terminal_mode(chrome, focused, mode_bg, mode_fg, mode));
         footer =
             if let Some(command) = &pane.command {
                 let marked = if focused && self.ime.owns(id) {

@@ -1,5 +1,8 @@
 //! Shared read-only popup and panel; one worker request and at most three page textures.
-use super::WorkspaceWindow;
+use super::{
+    WorkspaceWindow,
+    components::{self, Tone},
+};
 use crate::preview::syntax::Style;
 use crate::preview::{Freshness, Lease, Target};
 use fyler_fsops::preview::{Document, Header};
@@ -414,38 +417,40 @@ impl View {
             }
             None => body = body.child("Reading…"),
         }
-        let panel = div()
-            .id("preview-panel")
-            .occlude()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .bg(rgb(0x18242e))
-            .text_color(rgb(0xe5edf3))
-            .border_1()
-            .border_color(rgb(if self.focused { 0x77afdb } else { 0x405365 }))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.preview.focused = true;
-                cx.notify();
-                cx.stop_propagation();
-            }))
-            .child(div().text_size(px(13.)).child(title))
-            .child(body)
-            .child(
+        let panel = if self.popup {
+            components::popup_panel()
+        } else {
+            components::surface()
+                .border_l_1()
+                .border_color(rgb(components::OUTLINE))
+        }
+        .id("preview-panel")
+        .occlude()
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
+        .when(self.focused, |panel| {
+            panel.border_color(rgb(Tone::Accent.color()))
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.preview.focused = true;
+            cx.notify();
+            cx.stop_propagation();
+        }))
+        .child(components::dialog_header(title))
+        .child(body.mx_3())
+        .child(
+            components::dialog_footer().child(
                 div()
                     .text_size(px(12.))
-                    .text_color(rgb(0xa6bbce))
+                    .text_color(rgb(Tone::Muted.color()))
                     .child("hjkl pan · +/- zoom · r rotate · PDF n/p or # Enter"),
-            );
+            ),
+        );
         if self.popup {
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
+            components::modal_scrim(true)
                 .child(panel.w(relative(0.8)).h(relative(0.85)))
                 .into_any_element()
         } else {

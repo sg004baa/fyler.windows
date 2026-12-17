@@ -2,6 +2,7 @@
 mod shell_ui;
 #[path = "studio_chrome.rs"]
 mod studio_chrome;
+use super::components::workspace as ui;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
@@ -29,7 +30,7 @@ const TEXT_HEIGHT: f32 = 22.;
 use crate::grid_font::{Fonts, GridFont};
 use crate::{
     workspace_palette::{
-        DetailColumns, GridIndent, ListingMarks, Palette, RowSignal, displayed_entry, listing_kind,
+        DetailColumns, GridIndent, ListingMarks, Palette, RowSignal, displayed_entry,
         listing_number,
     },
     workspace_studio::view::{TrailState, TrailVisibility, terminal_hints},
@@ -556,11 +557,7 @@ impl Workspace {
         )
         .absolute()
         .size_full();
-        div()
-            .size_full()
-            .relative()
-            .bg(rgb(chrome.canvas))
-            .text_color(rgb(chrome.chrome_text(true)))
+        ui::workspace_shell(chrome)
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
@@ -592,14 +589,7 @@ impl Workspace {
             .children(tabs)
             .child(toolbar)
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .px(px(if content_width >= 780. { 28. } else { 8. }))
-                    .py_2()
-                    .gap_2()
+                ui::workspace_content(content_width)
                     .children(trail)
                     .child(div().flex_1().min_w_0().h_full().children(body)),
             )
@@ -615,15 +605,7 @@ impl Workspace {
     ) -> AnyElement {
         use fyler_core::pane::PaneAction;
 
-        let mut tabs = div()
-            .id("workspace-tabs")
-            .flex()
-            .items_center()
-            .gap_1()
-            .py_1()
-            .min_w_0()
-            .max_w(relative(1.0))
-            .overflow_x_scroll();
+        let mut tabs = ui::tab_strip();
         let ordinary = self.active.map(|id| (id, layout));
         let strip: Vec<_> = match layout {
             PaneLayout::Tabs(tabs) => tabs.iter().map(|tab| (tab.active, &tab.layout)).collect(),
@@ -656,118 +638,46 @@ impl Workspace {
                 if dirty { " •" } else { "" }
             );
             tabs = tabs.child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .w(px(148.))
-                    .h(px(42.))
-                    .pl_4()
-                    .pr_2()
-                    .gap_2()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgb(if selected {
-                        chrome.active_tab_border
-                    } else {
-                        chrome.tab
-                    }))
-                    .bg(rgb(if selected {
-                        chrome.active_tab
-                    } else {
-                        chrome.tab
-                    }))
-                    .text_color(rgb(if selected {
-                        chrome.active_tab_text()
-                    } else {
-                        chrome.tab_text()
-                    }))
+                ui::tab_item(chrome, selected)
                     .child(
-                        div()
-                            .id(("workspace-tab", pane_id.get()))
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div().flex_none().size(px(19.)).children(
-                                    folder.clone().map(|image| gpui::img(image).size_full()),
-                                ),
-                            )
-                            .child(div().min_w_0().truncate().child(title))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        ui::tab_select_target(pane_id.get(), folder.clone(), title).on_click(
+                            cx.listener(move |this, _, _, cx| {
                                 if !this.has_modal() && !this.workspace.ime.composing() {
                                     this.send(GuiAction::RequestPaneFocus { pane_id });
                                 }
                                 cx.stop_propagation();
-                            })),
+                            }),
+                        ),
                     )
                     .when_some(self.active.filter(|_| selected), |tab, active| {
-                        tab.child(
-                            div()
-                                .id(("workspace-tab-close", active.get()))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(24.))
-                                .rounded_full()
-                                .hover(|button| button.bg(rgb(chrome.tab)))
-                                .cursor_pointer()
-                                .text_size(px(19.))
-                                .child("×")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.has_modal()
-                                        && this.workspace.tab_chrome_available(active)
-                                    {
-                                        this.send(GuiAction::Editor {
-                                            pane_id: active,
-                                            event: EditorEvent::PaneAction(PaneAction::TabClose),
-                                        });
-                                    }
-                                    cx.stop_propagation();
-                                })),
-                        )
+                        tab.child(ui::tab_close(chrome, active.get()).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if !this.has_modal() && this.workspace.tab_chrome_available(active)
+                                {
+                                    this.send(GuiAction::Editor {
+                                        pane_id: active,
+                                        event: EditorEvent::PaneAction(PaneAction::TabClose),
+                                    });
+                                }
+                                cx.stop_propagation();
+                            },
+                        )))
                     }),
             );
         }
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .min_w_0()
-            .gap_2()
-            .px_3()
-            .py_1()
-            .bg(rgb(chrome.canvas))
-            .text_size(px(14.))
+        ui::tab_toolbar(chrome)
             .child(tabs)
             .when_some(self.active, |bar, active| {
                 bar.child(
-                    div()
-                        .id("workspace-tab-new")
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(33.))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .hover(|button| button.bg(rgb(chrome.tab)))
-                        .text_size(px(23.))
-                        .child("+")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.has_modal() && this.workspace.tab_chrome_available(active) {
-                                this.send(GuiAction::Editor {
-                                    pane_id: active,
-                                    event: EditorEvent::PaneAction(PaneAction::TabNew),
-                                });
-                            }
-                            cx.stop_propagation();
-                        })),
+                    ui::tab_add(chrome).on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.has_modal() && this.workspace.tab_chrome_available(active) {
+                            this.send(GuiAction::Editor {
+                                pane_id: active,
+                                event: EditorEvent::PaneAction(PaneAction::TabNew),
+                            });
+                        }
+                        cx.stop_propagation();
+                    })),
                 )
             })
             .into_any_element()
@@ -1031,23 +941,7 @@ impl Workspace {
                 String::new()
             }
         );
-        let header = div()
-            .relative()
-            .px_2()
-            .py_1()
-            .bg(rgb(palette.header))
-            .text_color(rgb(palette.chrome_text(focused)))
-            .when(focused, |header| {
-                header.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(8.))
-                        .w(px(28.))
-                        .h(px(2.))
-                        .bg(rgb(palette.focus)),
-                )
-            });
+        let header = ui::pane_header(palette, focused);
         let header = if let Some(count) = listing_marks.summary_count() {
             header
                 .flex()
@@ -1063,14 +957,7 @@ impl Workspace {
         } else {
             header.child(header_title)
         };
-        div()
-            .id(("workspace-pane", id.get()))
-            .track_focus(&focus)
-            .size_full()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .when(split, |p| p.border_1().border_color(rgb(palette.border)))
+        ui::pane_shell(id.get(), &focus, palette, split)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -1208,14 +1095,7 @@ impl Workspace {
             }))
             .when(show_header, |p| p.child(header))
             .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .bg(rgb(palette.workspace))
-                    .font_family(self.font.family.clone())
-                    .text_size(px(15.))
+                ui::pane_listing(palette, self.font.family.clone())
                     .child(hitbox)
                     .children(grid.into_iter().flat_map(|grid| {
                         let row_count = grid.rows.len();
@@ -1270,9 +1150,8 @@ impl Workspace {
                             } else {
                                 None
                             };
-                            type Run = (u32, u32, String, usize);
-                            let mut leading: Vec<Run> = Vec::new();
-                            let mut runs: Vec<Run> = Vec::new();
+                            let mut leading: Vec<ui::GridTextRun> = Vec::new();
+                            let mut runs: Vec<ui::GridTextRun> = Vec::new();
                             for (x, cell) in row.iter().enumerate() {
                                 let attributes = grid
                                     .colors
@@ -1319,105 +1198,41 @@ impl Workspace {
                                     &pane.infos,
                                 )
                             });
-                            let icon = div()
-                                .w(px(ICON_WIDTH))
-                                .h(px(ROW_HEIGHT))
-                                .relative()
-                                .flex_none()
-                                .flex()
-                                .justify_center()
-                                .items_center()
-                                .when_some(decoration, |slot, (key, cloud)| {
-                                    let folder = matches!(
-                                        key,
-                                        fyler_core::shell_menu::ShellIcon::Folder { .. }
-                                    );
-                                    let native = self
-                                        .icons
-                                        .borrow_mut()
-                                        .lookup(key, std::time::Instant::now());
-                                    let slot = if let Some(image) = native {
-                                        slot.child(gpui::img(image).size(px(22.)))
-                                    } else {
-                                        slot.child(
-                                            div()
-                                                .w(px(if folder { 14. } else { 10. }))
-                                                .h(px(if folder { 10. } else { 13. }))
-                                                .border_1()
-                                                .border_color(rgb(if folder {
-                                                    0xd8bc7a
-                                                } else {
-                                                    0x8da5b8
-                                                }))
-                                                .rounded_sm(),
-                                        )
-                                    };
-                                    slot.when(cloud, |slot| {
-                                        slot.child(
-                                            div()
-                                                .absolute()
-                                                .right_0()
-                                                .bottom_0()
-                                                .size(px(6.))
-                                                .rounded_full()
-                                                .bg(rgb(0x6dc9ff)),
-                                        )
-                                    })
-                                })
-                                .when(signal.has_mark(), |slot| {
-                                    slot.child(
-                                        div()
-                                            .absolute()
-                                            .top(px(2.))
-                                            .right(px(1.))
-                                            .size(px(4.))
-                                            .bg(rgb(palette.mark)),
-                                    )
-                                });
+                            let native_icon = decoration.map(|(key, cloud)| {
+                                let folder =
+                                    matches!(key, fyler_core::shell_menu::ShellIcon::Folder { .. });
+                                ui::ListingIcon {
+                                    image: self.shell_icon(key),
+                                    folder,
+                                    cloud,
+                                }
+                            });
+                            let icon = ui::listing_icon(
+                                palette,
+                                signal,
+                                ICON_WIDTH,
+                                ROW_HEIGHT,
+                                native_icon,
+                            );
                             let color = match badge {
                                 Some(GitBadge::Modified | GitBadge::Renamed) => 0xf2ce75,
                                 Some(GitBadge::Added) => 0x85e0a3,
                                 Some(GitBadge::Deleted | GitBadge::Conflicted) => 0xff7878,
                                 _ => 0x95adbd,
                             };
-                            let paint_runs = |runs: Vec<Run>, width: f32| {
-                                runs.into_iter().map(move |(fg, bg, text, cells)| {
-                                    div()
-                                        .flex_none()
-                                        .w(px(cells as f32 * width))
-                                        .whitespace_nowrap()
-                                        .when(bg != palette.row(signal), |run| run.bg(rgb(bg)))
-                                        .text_color(rgb(fg))
-                                        .child(text)
-                                })
-                            };
                             rendered.push(
-                                div()
-                                    .relative()
-                                    .h(px(ROW_HEIGHT))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .overflow_hidden()
-                                    .rounded(px(9.))
-                                    .bg(rgb(palette.row(signal)))
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .w(px(number_width))
-                                            .px_1()
-                                            .text_center()
-                                            .font_family("Segoe UI")
-                                            .text_size(px(14.))
-                                            .text_color(rgb(if signal.has_cursor() {
-                                                palette.text
-                                            } else {
-                                                palette.muted
-                                            }))
-                                            .truncate()
-                                            .children(number),
-                                    )
-                                    .children(paint_runs(leading, indent.indent_cell_width()))
+                                ui::listing_row(palette, signal, ROW_HEIGHT)
+                                    .child(ui::listing_number(
+                                        palette,
+                                        signal,
+                                        number_width,
+                                        number,
+                                    ))
+                                    .children(ui::grid_text_runs(
+                                        leading,
+                                        indent.indent_cell_width(),
+                                        palette.row(signal),
+                                    ))
                                     .children((0..indent.depth).map(|level| {
                                         div()
                                             .absolute()
@@ -1439,12 +1254,16 @@ impl Workspace {
                                                 ),
                                         )
                                     })
-                                    .children(paint_runs(runs, cell_width))
+                                    .children(ui::grid_text_runs(
+                                        runs,
+                                        cell_width,
+                                        palette.row(signal),
+                                    ))
                                     .when_some(
                                         info.filter(|_| details != DetailColumns::None),
                                         |row, (info, name, directory)| {
                                             row.child(
-                                                listing_details(
+                                                ui::listing_details(
                                                     details, info, name, directory, palette, signal,
                                                 )
                                                 .right(px(END_PAD)),
@@ -1452,14 +1271,7 @@ impl Workspace {
                                         },
                                     )
                                     .when(signal.has_cursor(), |row| {
-                                        row.child(
-                                            div()
-                                                .absolute()
-                                                .inset_0()
-                                                .rounded(px(9.))
-                                                .border_1()
-                                                .border_color(rgb(palette.cursor_border)),
-                                        )
+                                        row.child(ui::listing_cursor_outline(palette))
                                     }),
                             );
                         }
@@ -1468,66 +1280,16 @@ impl Workspace {
                     .children(caret),
             )
             .when(show_status, |p| {
-                p.child(
-                    div()
-                        .relative()
-                        .px_2()
-                        .py_1()
-                        .font_family(self.font.family.clone())
-                        .text_size(px(15.))
-                        .bg(rgb(palette.header))
-                        .text_color(rgb(palette.chrome_text(focused)))
-                        .flex()
-                        .justify_between()
-                        .child(div().min_w_0().truncate().child(left))
-                        .child(div().pl_2().flex_none().child(right)),
-                )
+                p.child(ui::pane_status(
+                    palette,
+                    focused,
+                    self.font.family.clone(),
+                    left,
+                    right,
+                ))
             })
             .into_any_element()
     }
-}
-
-/// Paint only cached, attested details in the space excluded from grid resizing.
-fn listing_details(
-    columns: DetailColumns,
-    info: &fyler_core::fileinfo::FileInfo,
-    name: &str,
-    directory: bool,
-    palette: Palette,
-    signal: RowSignal,
-) -> gpui::Div {
-    let cell = |width, text: String| div().w(px(width)).flex_none().px_1().truncate().child(text);
-    div()
-        .absolute()
-        .top_0()
-        .h_full()
-        .w(px(columns.width()))
-        .flex()
-        .items_center()
-        .font_family("Segoe UI")
-        .text_size(px(13.))
-        .bg(rgb(palette.row(signal)))
-        .text_color(rgb(if signal.has_cursor() {
-            palette.text
-        } else {
-            palette.muted
-        }))
-        .child(cell(
-            DetailColumns::DATE,
-            info.modified.clone().unwrap_or_default(),
-        ))
-        .when(columns == DetailColumns::All, |meta| {
-            meta.child(cell(DetailColumns::KIND, listing_kind(name, directory)))
-        })
-        .child(
-            cell(
-                DetailColumns::SIZE,
-                info.size
-                    .map(fyler_core::fileinfo::human_readable_size)
-                    .unwrap_or_default(),
-            )
-            .text_right(),
-        )
 }
 
 impl RowDrag {

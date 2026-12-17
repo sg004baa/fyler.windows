@@ -1,9 +1,12 @@
-use super::preview::Snapshot;
+use super::{
+    components::{self, Tone},
+    preview::Snapshot,
+};
 use crate::preview::Freshness;
 use crate::recycle_listing::{self, Refresh, Sort};
 use crate::save_host::recycle::{Action, Plan};
 use fyler_fsops::recycle::{RecycleEntry, purge::PurgeTarget};
-use gpui::{ScrollHandle, Window, div, prelude::*, px, rgb};
+use gpui::{ScrollHandle, Window, div, prelude::*, px, relative, rgb};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -451,38 +454,28 @@ impl View {
             || "Recycle Bin — all drives".to_owned(),
             |d| format!("Recycle Bin — {d}:"),
         );
-        let mut panel = div()
-            .id("recycle-bin-view")
-            .w(px(940.))
-            .max_h(px(700.))
-            .overflow_y_scroll()
-            .p_5()
-            .rounded_lg()
-            .bg(rgb(0x18242e))
-            .text_color(rgb(0xe8eff5))
-            .border_1()
-            .border_color(rgb(0x405365))
-            .child(div().text_xl().mb_2().child(title))
-            .child(
-                div()
-                    .text_sm()
-                    .mb_3()
-                    .text_color(rgb(0xaab8c4))
-                    .child(format!(
-                        "Find: {}{}   ·   / filter · j/k or arrows · r refresh · Esc {}",
-                        if self.filter.is_empty() {
-                            "(none)"
-                        } else {
-                            &self.filter
-                        },
-                        if self.editing { "  [editing]" } else { "" },
-                        if self.editing {
-                            "finish search"
-                        } else {
-                            "close"
-                        }
-                    )),
-            );
+        let panel = components::modal_panel("recycle-bin-view", 940.)
+            .child(components::dialog_header(title));
+        let mut body = components::dialog_body().child(
+            div()
+                .text_sm()
+                .mb_3()
+                .text_color(rgb(Tone::Muted.color()))
+                .child(format!(
+                    "Find: {}{}   ·   / filter · j/k or arrows · r refresh · Esc {}",
+                    if self.filter.is_empty() {
+                        "(none)"
+                    } else {
+                        &self.filter
+                    },
+                    if self.editing { "  [editing]" } else { "" },
+                    if self.editing {
+                        "finish search"
+                    } else {
+                        "close"
+                    }
+                )),
+        );
         if let Some(view) = &self.preview
             && !self.refresh.stale()
         {
@@ -493,7 +486,7 @@ impl View {
                     .into_any_element(),
                 _ => div().child("Checking file…").into_any_element(),
             };
-            return panel
+            body = body
                 .child(div().child(format!("{} · preview · j/k scroll · Esc back", view.name)))
                 .child(
                     div()
@@ -502,19 +495,28 @@ impl View {
                         .max_h(px(450.))
                         .overflow_y_scroll()
                         .child(content),
-                )
-                .into_any_element();
+                );
+            return panel.child(body).into_any_element();
         }
         if let Some(plan) = &self.confirmation {
+            body = body
+                .child(
+                    div()
+                        .text_color(rgb(Tone::Warning.color()))
+                        .child(plan.confirmation()),
+                )
+                .children(plan.review().map(|s| div().py_1().child(s)));
             return panel
-                .child(div().text_color(rgb(0xffc273)).child(plan.confirmation()))
-                .child("Ctrl+Y approve this exact list · Esc cancel")
-                .children(plan.review().map(|s| div().child(s)))
+                .child(body)
+                .child(
+                    components::dialog_footer()
+                        .child("Ctrl+Y approve this exact list · Esc cancel"),
+                )
                 .into_any_element();
         }
         if self.refresh.stale() && !matches!(self.state, State::Running { .. } | State::Report(_)) {
             return panel
-                .child("Checking current Recycle Bin contents…")
+                .child(body.child("Checking current Recycle Bin contents…"))
                 .into_any_element();
         }
         match &self.state {
@@ -523,7 +525,7 @@ impl View {
                 completed,
                 total,
             } => {
-                panel = panel.child(format!(
+                body = body.child(format!(
                     "{completed} / {total} completed · {}",
                     if cancel.load(Ordering::Relaxed) {
                         "Stopping after current item…"
@@ -533,7 +535,7 @@ impl View {
                 ));
             }
             State::Report(lines) => {
-                panel = panel
+                body = body
                     .child(if self.refresh.stale() {
                         "Checking current contents · r return to list · Esc close"
                     } else {
@@ -541,32 +543,42 @@ impl View {
                     })
                     .children(lines.iter().map(|line| div().child(line.clone())));
             }
-            State::Loading => panel = panel.child("Loading Recycle Bin contents…"),
+            State::Loading => body = body.child("Loading Recycle Bin contents…"),
             State::Failed(error) => {
-                panel = panel.child(div().text_color(rgb(0xff8585)).child(error.clone()))
+                body = body.child(
+                    div()
+                        .text_color(rgb(Tone::Error.color()))
+                        .child(error.clone()),
+                )
             }
             State::Ready(entries) => {
                 if self.watch.is_none() {
-                    panel = panel.child("Live notifications unavailable · r reloads the listing");
+                    body = body.child("Live notifications unavailable · r reloads the listing");
                 }
-                panel = panel.child(div().text_sm().child(format!(
+                body = body.child(div().text_sm().child(format!(
                     "o sort: {:?}{} · s reverse · p preview · name: path: kind: deleted: size:",
                     self.sort,
                     if self.reverse { " (reversed)" } else { "" }
                 )));
                 if let Some(error) = &self.filter_error {
                     return panel
-                        .child(div().text_color(rgb(0xff8585)).child(error.clone()))
+                        .child(
+                            body.child(
+                                div()
+                                    .text_color(rgb(Tone::Error.color()))
+                                    .child(error.clone()),
+                            ),
+                        )
                         .into_any_element();
                 }
-                panel=panel.child(div().text_sm().mb_2().child(format!(
+                body=body.child(div().text_sm().mb_2().child(format!(
                     "Space mark ({}) · Ctrl+A mark visible · Ctrl+R restore · Ctrl+D delete · Ctrl+E empty ALL",
                     self.marked.len()
                 )));
                 if entries.is_empty() {
-                    panel = panel.child("The Recycle Bin is empty.");
+                    body = body.child("The Recycle Bin is empty.");
                 } else if self.matches.is_empty() {
-                    panel = panel.child("No items match this search.");
+                    body = body.child("No items match this search.");
                 } else {
                     let start = self
                         .selected
@@ -574,85 +586,83 @@ impl View {
                         .saturating_sub(MAX_VISIBLE_ROWS / 2)
                         .min(self.matches.len().saturating_sub(MAX_VISIBLE_ROWS));
                     let end = (start + MAX_VISIBLE_ROWS).min(self.matches.len());
-                    panel = panel.child(
-                        div()
-                            .flex()
+                    body = body.child(
+                        components::selectable_row(false).child(
+                            recycle_columns([
+                                div().child("Name"),
+                                div().child("Original location"),
+                                div().child("Deleted"),
+                                div().child("Size"),
+                                div().child("Type"),
+                            ])
                             .text_xs()
-                            .text_color(rgb(0xaab8c4))
-                            .child(div().w(px(190.)).child("Name"))
-                            .child(div().w(px(270.)).child("Original location"))
-                            .child(div().w(px(170.)).child("Deleted"))
-                            .child(div().w(px(110.)).child("Size"))
-                            .child(div().flex_1().child("Type")),
+                            .text_color(rgb(Tone::Muted.color())),
+                        ),
                     );
                     for match_index in start..end {
                         let entry = &entries[self.matches[match_index]];
-                        let text = div()
+                        let name = div()
                             .flex()
-                            .child(
-                                div().w(px(190.)).overflow_hidden().child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(div().flex_none().w(px(16.)).h(px(16.)).when_some(
-                                            lookup(recycle_listing::icon_key(entry)),
-                                            |slot, img| slot.child(gpui::img(img).size_full()),
-                                        ))
-                                        .child(
-                                            if self.marked.contains(&self.matches[match_index]) {
-                                                format!("✓ {}", entry.name)
-                                            } else {
-                                                entry.name.clone()
-                                            },
-                                        ),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(270.))
-                                    .overflow_hidden()
-                                    .child(entry.original_parent.display().to_string()),
-                            )
-                            .child(
-                                div().w(px(170.)).overflow_hidden().child(
-                                    entry
-                                        .deleted_at
-                                        .as_deref()
-                                        .unwrap_or("Unavailable")
-                                        .to_owned(),
-                                ),
-                            )
-                            .child(
-                                div().w(px(110.)).child(
-                                    entry
-                                        .size_bytes
-                                        .map(|size| format!("{size} bytes"))
-                                        .unwrap_or_else(|| "Unavailable".into()),
-                                ),
-                            )
-                            .child(
-                                div().flex_1().overflow_hidden().child(
-                                    entry.kind.as_deref().unwrap_or("Unavailable").to_owned(),
-                                ),
-                            );
-                        panel = panel.child(
-                            div()
-                                .py_1()
-                                .px_2()
-                                .bg(rgb(if match_index == self.selected {
-                                    0x30485b
+                            .items_center()
+                            .gap_1()
+                            .child(div().flex_none().size(px(16.)).when_some(
+                                lookup(recycle_listing::icon_key(entry)),
+                                |slot, img| slot.child(gpui::img(img).size_full()),
+                            ))
+                            .child(div().min_w_0().truncate().child(
+                                if self.marked.contains(&self.matches[match_index]) {
+                                    format!("✓ {}", entry.name)
                                 } else {
-                                    0x18242e
-                                }))
-                                .child(text),
+                                    entry.name.clone()
+                                },
+                            ));
+                        let row = recycle_columns([
+                            name,
+                            div()
+                                .truncate()
+                                .child(entry.original_parent.display().to_string()),
+                            div().truncate().child(
+                                entry
+                                    .deleted_at
+                                    .as_deref()
+                                    .unwrap_or("Unavailable")
+                                    .to_owned(),
+                            ),
+                            div().truncate().child(
+                                entry
+                                    .size_bytes
+                                    .map(|size| format!("{size} bytes"))
+                                    .unwrap_or_else(|| "Unavailable".into()),
+                            ),
+                            div()
+                                .truncate()
+                                .child(entry.kind.as_deref().unwrap_or("Unavailable").to_owned()),
+                        ]);
+                        body = body.child(
+                            components::selectable_row(match_index == self.selected).child(row),
                         );
                     }
                 }
             }
         }
-        panel.into_any_element()
+        panel.child(body).into_any_element()
     }
+}
+
+/// Share the column geometry between the header and data rows. Fractions
+/// allow narrow windows without changing the selection or review behavior.
+fn recycle_columns(cells: [gpui::Div; 5]) -> gpui::Div {
+    let widths = [0.21, 0.29, 0.19, 0.15, 0.16];
+    div()
+        .flex()
+        .w_full()
+        .children(cells.into_iter().zip(widths).map(|(cell, width)| {
+            cell.w(relative(width))
+                .flex_none()
+                .min_w_0()
+                .overflow_hidden()
+                .pr_2()
+        }))
 }
 
 impl Drop for View {

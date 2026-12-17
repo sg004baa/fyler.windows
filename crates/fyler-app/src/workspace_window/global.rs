@@ -13,7 +13,13 @@ use fyler_core::shell_menu::ShellMenuEntry;
 use fyler_fsops::preview::Document;
 use gpui::{AnyElement, Context, Keystroke, Window, div, prelude::*, px, rgb};
 
-use super::WorkspaceWindow;
+use super::{
+    WorkspaceWindow,
+    components::{
+        Tone, dialog_body, dialog_footer, dialog_header, modal_panel, modal_scrim, pill,
+        selectable_row, surface,
+    },
+};
 use crate::{
     global_index::{Control, Handle, History, Hit, Status},
     ime::Target,
@@ -781,7 +787,7 @@ impl WorkspaceWindow {
         let shown = self.workspace.ime.owns(Target::Global(view.session));
         let caret = self.workspace.input_focus().map(|focus| {
             let entity = cx.entity();
-            div().relative().w(px(2.)).h(px(21.)).child(
+            div().relative().flex_none().w(px(2.)).h(px(21.)).child(
                 gpui::canvas(
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
@@ -803,14 +809,28 @@ impl WorkspaceWindow {
             Some((edit, path)) => format!("{}: {path} (Enter / Esc)", edit.label()),
             None => format!("Query: {}", view.query),
         };
-        let panel=div().id("global-filename-search").occlude().w(px(720.)).max_h(px(640.))
-            .overflow_y_scroll().p_5().rounded_lg().bg(rgb(0x18242e)).text_color(rgb(0xe8eff5))
-            .border_1().border_color(rgb(0x405365))
-            .child(div().text_xl().child("PC filename index"))
-            .child(div().flex().items_center().child(prompt)
-                .when(shown,|d|d.child(self.workspace.ime.marked.clone())).children(caret))
-            .child(snapshot.status.label())
-            .child(format!("Scopes ready: {}/{} · Page {}", snapshot.roots_ready, snapshot.roots_total, snapshot.page.saturating_add(1)))
+        // Keep the query and its real IME input bounds visible while the results scroll.
+        let query = div()
+            .flex()
+            .items_center()
+            .px_5()
+            .pb_2()
+            .min_w_0()
+            .child(div().min_w_0().truncate().child(prompt))
+            .when(shown, |row| row.child(self.workspace.ime.marked.clone()))
+            .children(caret);
+        let status_tone = match snapshot.status {
+            Status::Waiting | Status::Building => Tone::Info,
+            Status::Available => Tone::Success,
+            Status::Degraded => Tone::Warning,
+            Status::Unavailable => Tone::Error,
+            Status::Paused | Status::Disabled => Tone::Muted,
+        };
+        let body = dialog_body()
+            .child(div().flex().items_center().gap_2().flex_wrap()
+                .child(pill(status_tone).child(snapshot.status.label()))
+                .child(div().text_color(rgb(Tone::Muted.color()))
+                    .child(format!("Scopes ready: {}/{} · Page {}", snapshot.roots_ready, snapshot.roots_total, snapshot.page.saturating_add(1)))))
             .when(snapshot.more, |d| d.child("Page Down: retrieve next verified results"))
             .child("Enter: reveal · Ctrl+P: preview (PDF ←/→) · Ctrl+X: pause · Ctrl+D: disable · Ctrl+R: resume")
             .child("Ctrl+O: open file · Ctrl+I: file properties · Ctrl+M: Windows Shell menu")
@@ -838,8 +858,7 @@ impl WorkspaceWindow {
                 let marked = view.marked.iter().any(|m| m.is_same_mark(h));
                 let hit = (**h).clone();
                 let session = view.session;
-                div().id(("global-filename-hit", i)).cursor_pointer().truncate().py_1()
-                    .bg(rgb(if selected {0x345472}else{0x18242e}))
+                selectable_row(selected).id(("global-filename-hit", i)).cursor_pointer().truncate()
                     .child(if marked { format!("[x] {}", h.display()) } else { h.display() })
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                         if this.workspace.ime.composing() { return; }
@@ -860,12 +879,12 @@ impl WorkspaceWindow {
                     }))
             }))
             .when_some(view.shell_menu.as_ref().filter(|(hit, _)| hit.fresh()), |d, (hit, entries)| {
-                d.child(div().border_1().p_2().child("Windows Shell")
+                d.child(surface().p_2().child("Windows Shell")
                     .children(entries.iter().enumerate().map(|(index, entry)| {
                         let entry = entry.clone();
                         let picked = hit.clone();
                         let owner = (view.session, view.interaction);
-                        div().id(("indexed-shell", index)).cursor_pointer().py_1().child(entry.label.clone())
+                        selectable_row(false).id(("indexed-shell", index)).cursor_pointer().child(entry.label.clone())
                             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                                 if event.is_right_click() { return; }
                                 let Some(view) = this.global.as_mut().and_then(|g| g.view.as_mut())
@@ -880,19 +899,18 @@ impl WorkspaceWindow {
             .when_some(view.preview.as_ref().filter(|(hit,_)|hit.fresh()),|d,(_,preview)| {
                 d.child(div().pt_2().child(preview.draw()))
             });
-        Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui::rgba(0x00000099))
-                .child(panel)
-                .into_any_element(),
-        )
+        let panel = modal_panel("global-filename-search", 720.)
+            .child(dialog_header("PC filename index"))
+            .child(query)
+            .child(body)
+            .child(
+                dialog_footer().child(
+                    div()
+                        .text_color(rgb(Tone::Muted.color()))
+                        .child("Esc: back / close · ↑/↓: select · Enter: reveal"),
+                ),
+            );
+        Some(modal_scrim(false).child(panel).into_any_element())
     }
 }
 

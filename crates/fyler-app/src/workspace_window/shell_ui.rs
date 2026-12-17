@@ -5,7 +5,10 @@ use fyler_core::{
 use fyler_gui::app::{GuiAction, TreeContextItem};
 use gpui::{AnyElement, Context, Pixels, Point, anchored, div, prelude::*, px, rgb};
 
-use super::super::WorkspaceWindow;
+use super::super::{
+    WorkspaceWindow,
+    components::{self, Tone},
+};
 
 const MENU_WIDTH: f32 = 260.0;
 
@@ -85,18 +88,13 @@ impl ShellUi {
             changedtick: open.changedtick,
             line: open.line,
         };
-        let mut panel = div()
+        let mut panel = components::popup_panel()
             .id(("shell-menu", identity.request))
             .occlude()
             .w(px(MENU_WIDTH))
             .max_h(px(560.))
             .overflow_y_scroll()
-            .py_1()
-            .rounded_md()
-            .bg(rgb(0x18242e))
-            .text_color(rgb(0xe8eff5))
-            .border_1()
-            .border_color(rgb(0x405365));
+            .p_1();
 
         let local = local_items(identity.selection, identity.changedtick);
         let no_local_items = local.is_empty();
@@ -129,7 +127,7 @@ impl ShellUi {
                     div()
                         .px_3()
                         .py_2()
-                        .text_color(rgb(0x9aaab7))
+                        .text_color(rgb(Tone::Muted.color()))
                         .child("No actions available"),
                 );
             }
@@ -138,7 +136,7 @@ impl ShellUi {
                 div()
                     .px_3()
                     .py_2()
-                    .text_color(rgb(0x9aaab7))
+                    .text_color(rgb(Tone::Muted.color()))
                     .child("Shell actions unavailable; reopen the menu to retry."),
             );
         }
@@ -256,19 +254,19 @@ fn menu_button(
     identity: MenuIdentity,
     cx: &mut Context<WorkspaceWindow>,
 ) -> gpui::Stateful<gpui::Div> {
-    let button = div()
+    let button = components::selectable_row(false)
         .id(("shell-menu-item", id))
         .w_full()
-        .px_3()
-        .py_1()
-        .text_color(rgb(if enabled { 0xe8eff5 } else { 0x71808b }))
+        .when(!enabled, |row| {
+            row.text_color(rgb(Tone::Muted.color())).opacity(0.55)
+        })
         .child(label);
     if !enabled {
         return button;
     }
     button
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0x39586f)))
+        .hover(components::row_hover)
         .on_click(cx.listener(move |window, _, _, cx| {
             let action = match action.clone() {
                 MenuAction::Context(item) => GuiAction::TreeContextAction {

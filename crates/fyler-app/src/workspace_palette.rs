@@ -8,6 +8,11 @@ use fyler_core::{
 };
 use fyler_gui::tree_view::INDENT_UNIT_PX;
 
+// Shared by the native listing and the independent GPUI pickers and dialogs.
+pub(crate) const NATIVE_TEXT: u32 = 0xeeeef2;
+pub(crate) const NATIVE_SELECTION: u32 = 0x492575;
+pub(crate) const NATIVE_SELECTION_OUTLINE: u32 = 0x703c9e;
+
 const STOCK_FOREGROUND: u32 = 0xe0e2ea;
 const STOCK_BACKGROUND: u32 = 0x14161b;
 
@@ -65,14 +70,14 @@ impl Palette {
         tab: 0x252429,
         active_tab: 0x57258c,
         active_tab_border: 0xa654dc,
-        cursor_border: 0x703c9e,
+        cursor_border: NATIVE_SELECTION_OUTLINE,
         mode_bg: 0x7831c8,
         border: 0x39353e,
-        text: 0xeeeef2,
+        text: NATIVE_TEXT,
         muted: 0xbcb7c4,
         focus: 0xc39ce9,
         mark: 0xe8b17b,
-        cursor_row: 0x492575,
+        cursor_row: NATIVE_SELECTION,
         marked_row: 0x2b2824,
     };
 

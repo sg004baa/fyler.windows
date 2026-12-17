@@ -1,5 +1,6 @@
 //! GPUI host for the production workspace on Windows MSVC.
 
+mod components;
 mod desktop;
 mod dialogs;
 mod global;
