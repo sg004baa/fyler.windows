@@ -3,11 +3,12 @@
 use fyler_core::{
     EditorEvent,
     editor::{CmdlineState, Mode, TrailTarget},
+    options::StatusItem,
 };
 use fyler_gui::{app::GuiAction, modeline::StatusContext};
 use gpui::{
-    AnyElement, Bounds, Context, FocusHandle, SharedString, TextAlign, TextRun, Window, canvas,
-    div, fill, font, point, prelude::*, px, relative, rgb, size,
+    AnyElement, Bounds, Context, FocusHandle, FontWeight, SharedString, TextAlign, TextRun, Window,
+    canvas, div, fill, font, point, prelude::*, px, relative, rgb, size,
 };
 
 use crate::{
@@ -28,15 +29,10 @@ impl Workspace {
         trail_visibility: TrailVisibility,
         cx: &mut Context<WorkspaceWindow>,
     ) -> AnyElement {
-        let path = self
-            .active
-            .and_then(|id| self.panes.get(&id))
-            .map(|pane| pane.root.display().to_string())
-            .unwrap_or_default();
         let trail_label = match trail_visibility {
             TrailVisibility::Off => "Trail off",
             TrailVisibility::On => "Trail on",
-            TrailVisibility::Paused => "Trail paused · narrow view",
+            TrailVisibility::Paused => "Trail paused",
         };
         div()
             .flex()
@@ -45,27 +41,18 @@ impl Workspace {
             .items_center()
             .gap_3()
             .px_3()
-            .py_1()
-            .border_b_1()
-            .border_color(rgb(chrome.border))
-            .bg(rgb(chrome.header))
-            .text_size(px(13.))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(11.))
-                    .text_color(rgb(chrome.chrome_text(false)))
-                    .child("WORKSPACE"),
-            )
-            .child(div().min_w_0().flex_1().truncate().child(path))
+            .py_2()
+            .bg(rgb(chrome.canvas))
+            .text_size(px(15.))
+            .child(self.breadcrumbs(chrome, cx))
             .child(
                 div()
                     .id("studio-trail-toggle")
-                    .max_w(relative(0.58))
+                    .max_w(relative(0.34))
                     .flex_none()
                     .px_2()
                     .py_1()
-                    .rounded_sm()
+                    .rounded_full()
                     .border_1()
                     .border_color(rgb(chrome.border))
                     .bg(rgb(if self.trail.enabled {
@@ -79,6 +66,7 @@ impl Workspace {
                         chrome.chrome_text(true)
                     }))
                     .cursor_pointer()
+                    .text_size(px(12.))
                     .truncate()
                     .child(trail_label)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -91,6 +79,90 @@ impl Workspace {
                     })),
             )
             .into_any_element()
+    }
+
+    fn breadcrumbs(&self, chrome: Palette, cx: &mut Context<WorkspaceWindow>) -> AnyElement {
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .flex_1()
+            .gap_2()
+            .overflow_hidden();
+        let Some((id, pane)) = self.active.and_then(|id| Some((id, self.panes.get(&id)?))) else {
+            return bar.into_any_element();
+        };
+        let from = pane.root.clone();
+        let Trail {
+            mut rows,
+            shortened,
+        } = Trail::for_root(&from);
+        let Some(current) = rows.pop() else {
+            return bar.into_any_element();
+        };
+        // At depth, retain the nearest ancestors; share a bounded amount of
+        // space so long folder names never hide the actual current folder.
+        let first = rows.len().saturating_sub(4);
+        let available = self.trail_available(pane);
+        let separator = || {
+            div()
+                .flex_none()
+                .text_color(rgb(chrome.chrome_text(false)))
+                .child("›")
+        };
+        if shortened || first > 0 {
+            bar = bar.child(div().flex_none().child("…")).child(separator());
+        }
+        for (index, row) in rows.into_iter().enumerate().skip(first) {
+            let from = from.clone();
+            let actionable = available && trail_destination(&from, &from, &row.path).is_some();
+            let target = row.path;
+            bar = bar
+                .child(
+                    div()
+                        .id(("listing-breadcrumb", index))
+                        .min_w_0()
+                        .max_w(relative(0.22))
+                        .truncate()
+                        .text_color(rgb(chrome.chrome_text(false)))
+                        .child(row.label)
+                        .when(actionable, |crumb| {
+                            crumb
+                                .cursor_pointer()
+                                .hover(|crumb| crumb.text_color(rgb(chrome.focus)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let allowed = !this.has_modal()
+                                        && this.workspace.active == Some(id)
+                                        && this.workspace.panes.get(&id).is_some_and(|pane| {
+                                            this.workspace.trail_available(pane)
+                                                && trail_destination(&pane.root, &from, &target)
+                                                    .is_some()
+                                        });
+                                    if allowed {
+                                        this.send(GuiAction::Editor {
+                                            pane_id: id,
+                                            event: EditorEvent::NavigateTrail {
+                                                from: from.clone(),
+                                                target: TrailTarget::Ancestor(target.clone()),
+                                            },
+                                        });
+                                    }
+                                    cx.stop_propagation();
+                                }))
+                        }),
+                )
+                .child(separator());
+        }
+        bar.child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(chrome.chrome_text(true)))
+                .child(current.label),
+        )
+        .into_any_element()
     }
 
     fn trail_available(&self, pane: &Pane) -> bool {
@@ -300,14 +372,12 @@ impl Workspace {
             .flex()
             .flex_none()
             .min_w_0()
-            .px_3()
-            .py_1()
+            .px_4()
+            .py_2()
             .gap_3()
             .items_center()
             .overflow_hidden()
-            .border_t_1()
-            .border_color(rgb(chrome.border))
-            .bg(rgb(chrome.header))
+            .bg(rgb(chrome.canvas))
             .text_color(rgb(chrome.chrome_text(true)))
             .font_family(self.font.family.clone())
             .text_size(px(13.))
@@ -316,42 +386,85 @@ impl Workspace {
                     .max_w(relative(0.36))
                     .flex_none()
                     .truncate()
-                    .px_2()
-                    .py_1()
+                    .px_4()
+                    .py_2()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(if focused {
+                        chrome.active_tab_border
+                    } else {
+                        chrome.border
+                    }))
                     .bg(rgb(mode_bg))
                     .text_color(rgb(mode_fg))
                     .child(mode),
             );
-        footer = if let Some(command) = &pane.command {
-            let marked = if focused && self.ime.owns(id) {
-                self.ime.marked.as_str()
+        footer =
+            if let Some(command) = &pane.command {
+                let marked = if focused && self.ime.owns(id) {
+                    self.ime.marked.as_str()
+                } else {
+                    ""
+                };
+                let focus = focused.then(|| pane.focus.clone());
+                footer.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(command_surface(
+                            command, marked, chrome, &self.font, focus, cx,
+                        )),
+                )
             } else {
-                ""
-            };
-            let focus = focused.then(|| pane.focus.clone());
-            footer.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(command_surface(
-                        command, marked, chrome, &self.font, focus, cx,
-                    )),
-            )
-        } else {
-            footer
-                .child(div().flex_1().min_w_0().truncate().children(message))
-                .when(hints, |bar| {
-                    bar.child(
-                        div()
-                            .max_w(relative(0.64))
-                            .flex_none()
-                            .truncate()
-                            .text_color(rgb(chrome.chrome_text(false)))
-                            .child(self.terminal_hints.clone()),
+                let status = self.compact_chrome().then(|| {
+                    StatusContext::new(
+                        &snapshot,
+                        &pane.root,
+                        pane.branch.as_deref(),
+                        &Default::default(),
                     )
-                })
-        };
+                });
+                let branch = status
+                    .as_ref()
+                    .map(|status| status.cluster(&[StatusItem::Branch]));
+                let position = status.map(|status| {
+                    status.cluster(&[StatusItem::Line, StatusItem::Column, StatusItem::Percent])
+                });
+                let muted = rgb(chrome.chrome_text(false));
+                footer
+                    .child(div().flex_1().min_w_0().truncate().children(message).when(
+                        hints,
+                        |hint| {
+                            hint.text_right()
+                                .text_color(muted)
+                                .child(self.terminal_hints.clone())
+                        },
+                    ))
+                    .when_some(
+                        branch.filter(|branch| !branch.is_empty() && !message_visible),
+                        |bar, branch| {
+                            bar.child(
+                                div()
+                                    .min_w_0()
+                                    .max_w(relative(0.2))
+                                    .truncate()
+                                    .text_color(muted)
+                                    .child(branch),
+                            )
+                        },
+                    )
+                    .when_some(position, |bar, position| {
+                        bar.child(
+                            div()
+                                .flex_none()
+                                .max_w(relative(if message_visible { 0.25 } else { 0.37 }))
+                                .truncate()
+                                .text_color(muted)
+                                .child(position),
+                        )
+                    })
+            };
         Some(footer.into_any_element())
     }
 }
@@ -443,6 +556,6 @@ fn command_surface(
         },
     )
     .w_full()
-    .h(px(super::ROW_HEIGHT))
+    .h(px(super::TEXT_HEIGHT))
     .into_any_element()
 }

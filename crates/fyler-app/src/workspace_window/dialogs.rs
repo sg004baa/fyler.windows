@@ -17,7 +17,7 @@ use fyler_gui::{
     app::{FeedbackResultKind, GuiAction, GuiEvent},
     confirm::{ConfirmChoice, ConfirmDetail, OpKind, plan_groups, transfer_operation_label},
 };
-use gpui::{AnyElement, Context, Keystroke, div, prelude::*, px, rgb, rgba};
+use gpui::{AnyElement, Context, Keystroke, div, prelude::*, px, relative, rgb, rgba};
 
 enum Choice {
     Directory(String),
@@ -283,7 +283,7 @@ impl Dialogs {
                 overwrites,
             } => {
                 self.dialog = Some(Dialog::Plan {
-                    title: "Review changes".into(),
+                    title: "Confirm changes".into(),
                     approve_label: if overwrites.is_empty() {
                         "Apply"
                     } else {
@@ -854,6 +854,105 @@ impl Dialogs {
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> Option<AnyElement> {
         let dialog = self.dialog.as_ref()?;
+        if let Dialog::Plan {
+            title,
+            approve_label,
+            zip_keep_both,
+            review: Some(review),
+            warnings,
+            overwrites,
+            waiting,
+            ..
+        } = dialog
+        {
+            let confirm = |label: &str, choice, primary, close, cx: &mut Context<_>| {
+                save_review_button(label, choice, primary, close, *waiting, cx)
+            };
+            let mut body = save_review(review, confirm_detail);
+            if !overwrites.is_empty() {
+                body = body
+                    .child(div().mt_3().text_color(rgb(0xffce62)).child("OVERWRITE"))
+                    .child(
+                        div()
+                            .mt_2()
+                            .text_color(rgb(0xffce62))
+                            .child("Existing paths moved to the Recycle Bin before overwrite:"),
+                    );
+                for path in overwrites {
+                    body = body.child(render_line(&Line::warning(path)));
+                }
+            }
+            for warning in warnings {
+                body = body.child(render_line(&Line::warning(warning)));
+            }
+            let view = div()
+                .id("workspace-save-review")
+                .occlude()
+                .w(px(680.))
+                .max_w_full()
+                .max_h(relative(0.95))
+                .overflow_y_scroll()
+                .rounded(px(16.))
+                .shadow_xl()
+                .bg(rgb(0x19171d))
+                .text_color(rgb(0xeeeef2))
+                .border_1()
+                .border_color(rgb(0x65606c))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_5()
+                        .pt_4()
+                        .pb_2()
+                        .child(
+                            div()
+                                .text_size(px(19.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(title.clone()),
+                        )
+                        .child(confirm("×", ConfirmChoice::Cancel, false, true, cx)),
+                )
+                .child(body.px_5().pb_5())
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .px_5()
+                        .py_4()
+                        .border_t_1()
+                        .border_color(rgb(0x312c37))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(124.))
+                                .text_size(px(12.))
+                                .text_color(rgb(0xaaa4b1))
+                                .child("Esc / n Cancel · ↵ / y Apply"),
+                        )
+                        .when_some(*zip_keep_both, |row, pane| {
+                            row.child(action_button(
+                                "Keep both… (a)",
+                                GuiAction::ZipKeepBoth(pane),
+                                *waiting,
+                                cx,
+                            ))
+                        })
+                        .child(confirm("Cancel", ConfirmChoice::Cancel, false, false, cx))
+                        .child(confirm(
+                            approve_label,
+                            ConfirmChoice::Approve,
+                            true,
+                            false,
+                            cx,
+                        )),
+                );
+            return Some(modal_backdrop(true).px_3().child(view).into_any_element());
+        }
         let panel = div()
             .id("workspace-dialog")
             .occlude()
@@ -916,26 +1015,17 @@ impl Dialogs {
                 title,
                 approve_label,
                 zip_keep_both,
-                review,
                 lines,
                 warnings,
                 overwrites,
                 waiting,
+                ..
             } => {
                 let mut view = panel.child(div().text_xl().mb_3().child(title.clone()));
-                if let Some(review) = review {
-                    view = view.child(save_review(review, confirm_detail));
-                } else {
-                    for line in lines {
-                        view = view.child(render_line(line));
-                    }
+                for line in lines {
+                    view = view.child(render_line(line));
                 }
                 if !overwrites.is_empty() {
-                    if review.is_some() {
-                        view = view.child(
-                            div().mt_3().text_color(rgb(0xffce62)).child("OVERWRITE"),
-                        );
-                    }
                     view = view.child(
                         div()
                             .mt_2()
@@ -949,18 +1039,13 @@ impl Dialogs {
                 for warning in warnings {
                     view = view.child(render_line(&Line::warning(warning)));
                 }
-                let apply = if review.is_some() {
-                    format!("{approve_label} (↵ / y)")
-                } else {
-                    approve_label.clone()
-                };
                 view.child(
                     div()
                         .mt_4()
                         .flex()
                         .gap_2()
                         .child(action_button(
-                            &apply,
+                            approve_label,
                             GuiAction::Confirm(ConfirmChoice::Approve),
                             *waiting,
                             cx,
@@ -1282,11 +1367,11 @@ impl Dialogs {
                 view.child(local_close_button("Close (Enter / Esc)", cx))
             }
         };
-        Some(modal_backdrop().child(element).into_any_element())
+        Some(modal_backdrop(false).child(element).into_any_element())
     }
 }
 
-fn modal_backdrop() -> gpui::Div {
+fn modal_backdrop(save_review: bool) -> gpui::Div {
     div()
         .absolute()
         .inset_0()
@@ -1296,7 +1381,7 @@ fn modal_backdrop() -> gpui::Div {
         .items_center()
         .justify_center()
         // GPUI packs RGBA as 0xRRGGBBAA. Dim the owner surface, not the panel.
-        .bg(rgba(0x101a_2364))
+        .when(!save_review, |overlay| overlay.bg(rgba(0x101a_2364)))
 }
 
 fn edit_text(text: &mut String, stroke: &Keystroke) -> bool {
@@ -1369,12 +1454,13 @@ impl ProgressLabel for ImportOp {
     }
 }
 
-fn save_review(plan: &OperationPlan, detail: ConfirmDetail) -> impl IntoElement {
+fn save_review(plan: &OperationPlan, detail: ConfirmDetail) -> gpui::Div {
     let groups = plan_groups(plan, detail);
     let role = |kind| match kind {
-        OpKind::Create => 0x91d49b,
-        OpKind::Rename | OpKind::Move | OpKind::Copy => 0x91cafa,
-        OpKind::Delete => 0xffa092,
+        OpKind::Create => 0x9bd4b0,
+        OpKind::Rename => 0xc6a2f0,
+        OpKind::Move | OpKind::Copy => 0x9bbce8,
+        OpKind::Delete => 0xf0a2a5,
     };
     let mut counts = div().flex().flex_wrap().gap_2().mb_2();
     // Match the released badge order, which differs from the group order.
@@ -1391,7 +1477,7 @@ fn save_review(plan: &OperationPlan, detail: ConfirmDetail) -> impl IntoElement 
                     .px_2()
                     .py_1()
                     .rounded_sm()
-                    .bg(rgb(0x24333e))
+                    .bg(rgb(0x292530))
                     .text_color(rgb(role(kind)))
                     .text_size(px(12.))
                     .child(format!(
@@ -1402,31 +1488,107 @@ fn save_review(plan: &OperationPlan, detail: ConfirmDetail) -> impl IntoElement 
             );
         }
     }
+    let total = plan.ops.len();
+    let deletions = groups
+        .iter()
+        .find(|group| group.kind == OpKind::Delete)
+        .map(|group| group.count);
     div()
+        .child(
+            div()
+                .mb_3()
+                .text_size(px(14.))
+                .text_color(rgb(0xbcb7c4))
+                .child(format!(
+                    "Apply {total} pending file operation{}?",
+                    if total == 1 { "" } else { "s" },
+                )),
+        )
         .child(counts)
-        .child(div().border_t_1().border_color(rgb(0x405365)))
+        .child(div().border_t_1().border_color(rgb(0x312c37)))
         .children(groups.into_iter().map(|group| {
             let color = rgb(role(group.kind));
-            let marker = group.kind.marker();
             div()
-                .mt_2()
-                .font_family("Consolas")
+                .mt_3()
+                .flex()
+                .gap_2()
                 .child(
                     div()
+                        .flex_none()
+                        .w(px(62.))
+                        .pt_1()
                         .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(color)
                         .child(group.kind.heading()),
                 )
-                .children(group.entries.into_iter().map(move |entry| {
-                    div()
-                        .flex()
-                        .gap_2()
-                        .pl_2()
-                        .text_size(px(13.))
-                        .child(div().flex_none().text_color(color).child(marker))
-                        .child(div().min_w_0().child(entry))
-                }))
+                // Preserve path text verbatim. In particular, a literal arrow
+                // can occur in a filename and is not a safe split delimiter.
+                .child(
+                    div().min_w_0().flex_1().text_size(px(14.)).children(
+                        group
+                            .entries
+                            .into_iter()
+                            .map(|entry| div().py_1().child(entry)),
+                    ),
+                )
         }))
+        .when_some(deletions, |body, count| {
+            body.child(
+                div()
+                    .mt_3()
+                    .text_size(px(13.))
+                    .text_color(rgb(0xd8b6b8))
+                    .child(format!(
+                        "Includes {count} deletion{}. Review the operations before applying.",
+                        if count == 1 { "" } else { "s" },
+                    )),
+            )
+        })
+}
+
+fn save_review_button(
+    label: &str,
+    choice: ConfirmChoice,
+    primary: bool,
+    close: bool,
+    waiting: bool,
+    cx: &mut Context<super::WorkspaceWindow>,
+) -> gpui::Stateful<gpui::Div> {
+    let button = div()
+        .id(if close {
+            "save-review-close"
+        } else if primary {
+            "save-review-apply"
+        } else {
+            "save-review-cancel"
+        })
+        .rounded(px(8.))
+        .flex_none()
+        .when(close, |button| {
+            button.px_2().text_size(px(23.)).text_color(rgb(0xaaa4b1))
+        })
+        .when(!close, |button| {
+            button
+                .px_3()
+                .py_2()
+                .text_size(px(14.))
+                .border_1()
+                .border_color(rgb(if primary { 0xa15bdf } else { 0x585260 }))
+        })
+        .when(primary, |button| button.bg(rgb(0x6633a0)))
+        .when(waiting, |button| button.opacity(0.55))
+        .child(label.to_owned());
+    if waiting {
+        button
+    } else {
+        button
+            .cursor_pointer()
+            .hover(move |style| style.bg(rgb(if primary { 0x783bb9 } else { 0x292530 })))
+            .on_click(cx.listener(move |window, _, _, cx| {
+                window.dialog_action(GuiAction::Confirm(choice), cx)
+            }))
+    }
 }
 
 fn fs_label(op: &FsOperation) -> String {
@@ -1635,7 +1797,7 @@ mod tests {
 
     #[test]
     fn modal_composition_dims_instead_of_replacing_the_workspace() {
-        let tint: gpui::Rgba = modal_backdrop()
+        let tint: gpui::Rgba = modal_backdrop(false)
             .style()
             .background
             .as_ref()
@@ -1654,6 +1816,11 @@ mod tests {
             "the file listing stays visible"
         );
         assert_eq!(dimmed_pane.a, 1.0, "the app window itself remains opaque");
+    }
+
+    #[test]
+    fn save_review_does_not_tint_the_listing_under_its_backdrop() {
+        assert!(modal_backdrop(true).style().background.is_none());
     }
 
     #[test]

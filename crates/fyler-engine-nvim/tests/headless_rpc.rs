@@ -3171,6 +3171,13 @@ async fn grid_fold_draws_saved_child_indent_without_changing_buffer_tabs() -> an
         lines.len() == 1 && lines[0].text.as_ref() == "/001 src/"
     })
     .await?;
+    // Enter is the default activate operation on the real listing buffer,
+    // not a GUI shortcut. The runtime toggles directories and opens files.
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::ActivateLine { line: 0 })
+    })
+    .await?;
     engine.send(key_command(Key::Char('z')))?;
     engine.send(key_command(Key::Char('a')))?;
     wait_for_event(&mut events, |event| {

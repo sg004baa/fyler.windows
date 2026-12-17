@@ -15,7 +15,7 @@ use fyler_core::{
     editor::{CmdlineState, EditorSnapshot, Key, KeyInput, Modifiers},
     gitstatus::GitBadge,
     grid::GridColors,
-    pane::{SplitDirection, Tab},
+    pane::SplitDirection,
     shell_menu::ShellSelection,
 };
 use fyler_gui::app::{GuiAction, GuiEvent, GuiOptions, TreeRowClickKind};
@@ -24,10 +24,14 @@ use gpui::{
     rgb,
 };
 
-const ROW_HEIGHT: f32 = 20.;
+const ROW_HEIGHT: f32 = 38.;
+const TEXT_HEIGHT: f32 = 22.;
 use crate::grid_font::{Fonts, GridFont};
 use crate::{
-    workspace_palette::{GridIndent, ListingMarks, Palette, RowSignal},
+    workspace_palette::{
+        DetailColumns, GridIndent, ListingMarks, Palette, RowSignal, displayed_entry, listing_kind,
+        listing_number,
+    },
     workspace_studio::view::{TrailState, TrailVisibility, terminal_hints},
 };
 
@@ -62,6 +66,7 @@ struct Pane {
     badges: HashMap<EntryId, GitBadge>,
     infos: HashMap<EntryId, fyler_core::fileinfo::FileInfo>,
     grid_size: Rc<Cell<Option<(u16, u16)>>>,
+    detail_columns: Rc<Cell<DetailColumns>>,
 }
 
 pub(super) struct Workspace {
@@ -90,6 +95,7 @@ impl Workspace {
                 Pane {
                     focus: cx.focus_handle(),
                     grid_size: Rc::default(),
+                    detail_columns: Rc::default(),
                     ..pane.clone()
                 },
             );
@@ -181,6 +187,7 @@ impl Workspace {
                         badges: HashMap::new(),
                         infos: HashMap::new(),
                         grid_size: Rc::default(),
+                        detail_columns: Rc::default(),
                     },
                 );
                 self.layout.get_or_insert(PaneLayout::Leaf(pane_id));
@@ -471,6 +478,14 @@ impl Workspace {
         )
     }
 
+    fn compact_chrome(&self) -> bool {
+        self.active
+            .zip(self.layout.as_ref())
+            .is_some_and(|(active, layout)| matches!(layout.visible(active), PaneLayout::Leaf(_)))
+            && self.options.statusline_left == fyler_core::options::default_statusline_left()
+            && self.options.statusline_right == fyler_core::options::default_statusline_right()
+    }
+
     pub(super) fn render(
         &mut self,
         window: &mut Window,
@@ -490,10 +505,10 @@ impl Workspace {
         } else {
             None
         };
-        let tabs = match &self.layout {
-            Some(PaneLayout::Tabs(tabs)) => Some(self.render_tabs(tabs, chrome, cx)),
-            _ => None,
-        };
+        let tabs = self
+            .layout
+            .as_ref()
+            .map(|layout| self.render_tabs(layout, chrome, cx));
         let body = self
             .layout
             .as_ref()
@@ -582,7 +597,7 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .px_2()
+                    .px(px(if content_width >= 780. { 28. } else { 8. }))
                     .py_2()
                     .gap_2()
                     .children(trail)
@@ -594,72 +609,179 @@ impl Workspace {
 
     fn render_tabs(
         &self,
-        tabs: &[Tab],
+        layout: &PaneLayout,
         chrome: Palette,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> AnyElement {
-        let mut bar = div()
+        use fyler_core::pane::PaneAction;
+
+        let mut tabs = div()
             .id("workspace-tabs")
             .flex()
-            .flex_none()
-            .overflow_x_scroll()
-            .border_b_1()
-            .border_color(rgb(chrome.border))
-            .bg(rgb(chrome.canvas));
-        for tab in tabs {
-            let selected = self.active.is_some_and(|id| tab.layout.contains(id));
-            let pane_id = tab.active;
+            .items_center()
+            .gap_1()
+            .py_1()
+            .min_w_0()
+            .max_w(relative(1.0))
+            .overflow_x_scroll();
+        let ordinary = self.active.map(|id| (id, layout));
+        let strip: Vec<_> = match layout {
+            PaneLayout::Tabs(tabs) => tabs.iter().map(|tab| (tab.active, &tab.layout)).collect(),
+            _ => ordinary.into_iter().collect(),
+        };
+        let folder = self.shell_icon(fyler_core::shell_menu::ShellIcon::Folder { expanded: false });
+        for (pane_id, tree) in strip {
+            let selected = self.active.is_some_and(|id| tree.contains(id));
             let Some(pane) = self.panes.get(&pane_id) else {
                 continue;
             };
-            let dirty = tab.layout.leaves().iter().any(|id| {
+            let dirty = tree.leaves().iter().any(|id| {
                 self.panes
                     .get(id)
-                    .is_some_and(|p| p.engine.snapshot().dirty)
+                    .is_some_and(|pane| pane.engine.snapshot().dirty)
             });
             let root = pane
                 .root
                 .file_name()
                 .unwrap_or(pane.root.as_os_str())
                 .to_string_lossy();
-            bar = bar.child(
+            let title = format!(
+                "{}{}{}",
+                if pane.tab.pinned { "◆ " } else { "" },
+                if pane.tab.title.is_empty() {
+                    root.as_ref()
+                } else {
+                    &pane.tab.title
+                },
+                if dirty { " •" } else { "" }
+            );
+            tabs = tabs.child(
                 div()
-                    .px_3()
-                    .py_1()
                     .flex_none()
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .border_b_1()
-                    .when(selected, |tab| {
-                        tab.bg(rgb(chrome.tab)).border_color(rgb(chrome.focus))
-                    })
-                    .text_color(rgb(if selected {
-                        chrome.tab_text()
+                    .flex()
+                    .items_center()
+                    .w(px(148.))
+                    .h(px(42.))
+                    .pl_4()
+                    .pr_2()
+                    .gap_2()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(if selected {
+                        chrome.active_tab_border
                     } else {
-                        chrome.chrome_text(false)
+                        chrome.tab
                     }))
-                    .child(format!(
-                        "{}{}{}",
-                        if pane.tab.pinned { "◆ " } else { "" },
-                        if pane.tab.title.is_empty() {
-                            root.as_ref()
-                        } else {
-                            &pane.tab.title
-                        },
-                        if dirty { " •" } else { "" }
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            if !this.has_modal() {
-                                this.send(GuiAction::RequestPaneFocus { pane_id });
-                            }
-                            cx.stop_propagation();
-                        }),
-                    ),
+                    .bg(rgb(if selected {
+                        chrome.active_tab
+                    } else {
+                        chrome.tab
+                    }))
+                    .text_color(rgb(if selected {
+                        chrome.active_tab_text()
+                    } else {
+                        chrome.tab_text()
+                    }))
+                    .child(
+                        div()
+                            .id(("workspace-tab", pane_id.get()))
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div().flex_none().size(px(19.)).children(
+                                    folder.clone().map(|image| gpui::img(image).size_full()),
+                                ),
+                            )
+                            .child(div().min_w_0().truncate().child(title))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.has_modal() && !this.workspace.ime.composing() {
+                                    this.send(GuiAction::RequestPaneFocus { pane_id });
+                                }
+                                cx.stop_propagation();
+                            })),
+                    )
+                    .when_some(self.active.filter(|_| selected), |tab, active| {
+                        tab.child(
+                            div()
+                                .id(("workspace-tab-close", active.get()))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(24.))
+                                .rounded_full()
+                                .hover(|button| button.bg(rgb(chrome.tab)))
+                                .cursor_pointer()
+                                .text_size(px(19.))
+                                .child("×")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.has_modal()
+                                        && this.workspace.tab_chrome_available(active)
+                                    {
+                                        this.send(GuiAction::Editor {
+                                            pane_id: active,
+                                            event: EditorEvent::PaneAction(PaneAction::TabClose),
+                                        });
+                                    }
+                                    cx.stop_propagation();
+                                })),
+                        )
+                    }),
             );
         }
-        bar.into_any_element()
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .min_w_0()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .bg(rgb(chrome.canvas))
+            .text_size(px(14.))
+            .child(tabs)
+            .when_some(self.active, |bar, active| {
+                bar.child(
+                    div()
+                        .id("workspace-tab-new")
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(33.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|button| button.bg(rgb(chrome.tab)))
+                        .text_size(px(23.))
+                        .child("+")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.has_modal() && this.workspace.tab_chrome_available(active) {
+                                this.send(GuiAction::Editor {
+                                    pane_id: active,
+                                    event: EditorEvent::PaneAction(PaneAction::TabNew),
+                                });
+                            }
+                            cx.stop_propagation();
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    // Window-chrome clicks must not hijack an in-progress command or IME edit.
+    // Dirty panes still reach the normal tab guard instead of being discarded.
+    fn tab_chrome_available(&self, active: PaneId) -> bool {
+        self.active == Some(active)
+            && !self.ime.composing()
+            && self
+                .panes
+                .get(&active)
+                .is_some_and(|pane| pane.command.is_none())
     }
 
     fn render_layout(
@@ -753,13 +875,25 @@ impl Workspace {
         let last_size = Rc::clone(&pane.grid_size);
         let engine = Arc::clone(&pane.engine);
         // The decoration column never enters the editable buffer or the IME range.
-        const ICON_WIDTH: f32 = 22.;
+        const ICON_WIDTH: f32 = 38.;
+        // Keep the grid, click coordinates and IME anchor on exactly the
+        // same origin. Layout changes resize the editor, not its contents.
+        let columns_state = pane.detail_columns.clone();
+        let details = if snapshot.dirty || pane.offline {
+            DetailColumns::None
+        } else {
+            columns_state.get()
+        };
+        let digits = snapshot.lines.len().max(1).ilog10() as f32 + 1.;
+        let number_width = (digits * cell_width + 16.).max(42.);
+        const END_PAD: f32 = 8.;
         let git_width = if pane.branch.is_some() || !pane.badges.is_empty() {
             2. * cell_width
         } else {
             0.
         };
         let gutter = git_width + ICON_WIDTH;
+        let row_extras = number_width + gutter + details.width() + END_PAD;
         let painted = grid.as_ref().and_then(|grid| {
             if grid.changedtick != Some(snapshot.changedtick)
                 || grid.wrapped_rows.iter().any(|&wrapped| wrapped)
@@ -793,7 +927,13 @@ impl Workspace {
             })
             .unwrap_or_default();
         let hitbox = canvas(
-            move |bounds, _, _| {
+            move |bounds, window, _| {
+                let measured = DetailColumns::for_width(bounds.size.width.as_f32());
+                if columns_state.replace(measured) != measured {
+                    // A refresh requested while GPUI is painting is ignored.
+                    // Only schedule a frame on a tier transition (not each paint).
+                    window.request_animation_frame();
+                }
                 if let Some((revision, first_line, row_count)) = painted {
                     bounds_map.borrow_mut().insert(
                         id,
@@ -808,7 +948,7 @@ impl Workspace {
                     bounds_map.borrow_mut().remove(&id);
                 }
                 let columns =
-                    (((bounds.size.width - px(gutter)) / px(cell_width)) as u16).clamp(12, 512);
+                    (((bounds.size.width - px(row_extras)) / px(cell_width)) as u16).clamp(12, 512);
                 let rows = ((bounds.size.height / px(ROW_HEIGHT)) as u16).clamp(4, 256);
                 if last_size.get() != Some((columns, rows))
                     && engine
@@ -831,8 +971,8 @@ impl Workspace {
             let indent = row_indents.get(row).copied().unwrap_or_default();
             div()
                 .absolute()
-                .left(px(indent.caret_x(col, cell_width, gutter)))
-                .top(px(row as f32 * ROW_HEIGHT))
+                .left(px(number_width + indent.caret_x(col, cell_width, gutter)))
+                .top(px(row as f32 * ROW_HEIGHT + (ROW_HEIGHT - TEXT_HEIGHT) / 2.))
                 .when(self.ime.owns(id), |layer| {
                     layer
                         .bg(rgb(0xb8dfff))
@@ -854,7 +994,7 @@ impl Workspace {
                     .top_0()
                     .left_0()
                     .w(px(cell_width))
-                    .h(px(ROW_HEIGHT)),
+                    .h(px(TEXT_HEIGHT)),
                 )
         });
         let listing_marks = grid
@@ -862,6 +1002,16 @@ impl Workspace {
             .filter(|_| !pane.offline && !command)
             .map(|grid| ListingMarks::for_grid(grid, &snapshot))
             .unwrap_or_default();
+        let split = self
+            .layout
+            .as_ref()
+            .is_some_and(|layout| matches!(layout.visible(id), PaneLayout::Split { .. }));
+        let show_header = split
+            || self.font.warning
+            || pane.filtered
+            || pane.offline
+            || listing_marks.summary_count().is_some();
+        let show_status = !self.compact_chrome();
         let header_title = format!(
             "{}{}{}{}{}",
             if self.font.warning {
@@ -920,8 +1070,7 @@ impl Workspace {
             .min_h_0()
             .flex()
             .flex_col()
-            .border_1()
-            .border_color(rgb(palette.border))
+            .when(split, |p| p.border_1().border_color(rgb(palette.border)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -1057,7 +1206,7 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }))
-            .child(header)
+            .when(show_header, |p| p.child(header))
             .child(
                 div()
                     .relative()
@@ -1073,13 +1222,41 @@ impl Workspace {
                         let mut rendered = Vec::with_capacity(row_count);
                         for (y, row) in grid.rows.iter().enumerate() {
                             let indent = row_indents.get(y).copied().unwrap_or_default();
-                            let index = painted
-                                .filter(|&(_, _, count)| {
-                                    !snapshot.dirty && !pane.offline && y < count
-                                })
+                            let line_index = painted
+                                .filter(|&(_, _, count)| y < count)
                                 .map(|(_, first, _)| first + y);
+                            // The buffer's viewport may no longer name the painted cells
+                            // after a native fold, horizontal scroll or :set number.
+                            let entry = line_index.and_then(|i| {
+                                displayed_entry(row, &snapshot.lines.get(i)?.text, indent)
+                            });
+                            let index = line_index
+                                .filter(|_| !snapshot.dirty && !pane.offline && entry.is_some());
+                            let number = line_index
+                                .filter(|_| {
+                                    entry.is_some()
+                                        && painted.is_some_and(|(_, first, count)| {
+                                            grid.cursor.0 < count
+                                                && first + grid.cursor.0 == snapshot.cursor.line
+                                        })
+                                })
+                                .map(|i| listing_number(i, snapshot.cursor.line).to_string());
+                            let info = index.and(entry).and_then(|(id, name, directory)| {
+                                Some((pane.infos.get(&id)?, name, directory))
+                            });
+                            if line_index.is_none()
+                                && painted.is_some()
+                                && row.first().is_some_and(|c| c.text.as_ref() == "~")
+                                && row[1..].iter().all(|c| c.text.as_ref() == " ")
+                            {
+                                // Keep the slot (including mouse coordinates), omit the
+                                // read-only Neovim end-of-buffer decoration on the canvas.
+                                rendered.push(div().h(px(ROW_HEIGHT)).flex_none());
+                                continue;
+                            }
                             let signal = RowSignal::new(
-                                focused
+                                active
+                                    && window.is_window_active()
                                     && !command
                                     && !pane.offline
                                     && snapshot.mode == fyler_core::editor::Mode::Normal
@@ -1160,7 +1337,7 @@ impl Workspace {
                                         .borrow_mut()
                                         .lookup(key, std::time::Instant::now());
                                     let slot = if let Some(image) = native {
-                                        slot.child(gpui::img(image).size(px(16.)))
+                                        slot.child(gpui::img(image).size(px(22.)))
                                     } else {
                                         slot.child(
                                             div()
@@ -1209,7 +1386,7 @@ impl Workspace {
                                         .flex_none()
                                         .w(px(cells as f32 * width))
                                         .whitespace_nowrap()
-                                        .bg(rgb(bg))
+                                        .when(bg != palette.row(signal), |run| run.bg(rgb(bg)))
                                         .text_color(rgb(fg))
                                         .child(text)
                                 })
@@ -1220,13 +1397,32 @@ impl Workspace {
                                     .h(px(ROW_HEIGHT))
                                     .flex_none()
                                     .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .rounded(px(9.))
                                     .bg(rgb(palette.row(signal)))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(number_width))
+                                            .px_1()
+                                            .text_center()
+                                            .font_family("Segoe UI")
+                                            .text_size(px(14.))
+                                            .text_color(rgb(if signal.has_cursor() {
+                                                palette.text
+                                            } else {
+                                                palette.muted
+                                            }))
+                                            .truncate()
+                                            .children(number),
+                                    )
                                     .children(paint_runs(leading, indent.indent_cell_width()))
                                     .children((0..indent.depth).map(|level| {
                                         div()
                                             .absolute()
                                             .top_0()
-                                            .left(px(GridIndent::guide_x(level)))
+                                            .left(px(number_width + GridIndent::guide_x(level)))
                                             .w(px(1.))
                                             .h(px(ROW_HEIGHT))
                                             .bg(rgb(palette.border))
@@ -1244,15 +1440,25 @@ impl Workspace {
                                         )
                                     })
                                     .children(paint_runs(runs, cell_width))
+                                    .when_some(
+                                        info.filter(|_| details != DetailColumns::None),
+                                        |row, (info, name, directory)| {
+                                            row.child(
+                                                listing_details(
+                                                    details, info, name, directory, palette, signal,
+                                                )
+                                                .right(px(END_PAD)),
+                                            )
+                                        },
+                                    )
                                     .when(signal.has_cursor(), |row| {
                                         row.child(
                                             div()
                                                 .absolute()
-                                                .left_0()
-                                                .top(px(2.))
-                                                .w(px(2.))
-                                                .h(px(ROW_HEIGHT - 4.))
-                                                .bg(rgb(palette.focus)),
+                                                .inset_0()
+                                                .rounded(px(9.))
+                                                .border_1()
+                                                .border_color(rgb(palette.cursor_border)),
                                         )
                                     }),
                             );
@@ -1261,22 +1467,67 @@ impl Workspace {
                     }))
                     .children(caret),
             )
-            .child(
-                div()
-                    .relative()
-                    .px_2()
-                    .py_1()
-                    .font_family(self.font.family.clone())
-                    .text_size(px(15.))
-                    .bg(rgb(palette.header))
-                    .text_color(rgb(palette.chrome_text(focused)))
-                    .flex()
-                    .justify_between()
-                    .child(div().min_w_0().truncate().child(left))
-                    .child(div().pl_2().flex_none().child(right)),
-            )
+            .when(show_status, |p| {
+                p.child(
+                    div()
+                        .relative()
+                        .px_2()
+                        .py_1()
+                        .font_family(self.font.family.clone())
+                        .text_size(px(15.))
+                        .bg(rgb(palette.header))
+                        .text_color(rgb(palette.chrome_text(focused)))
+                        .flex()
+                        .justify_between()
+                        .child(div().min_w_0().truncate().child(left))
+                        .child(div().pl_2().flex_none().child(right)),
+                )
+            })
             .into_any_element()
     }
+}
+
+/// Paint only cached, attested details in the space excluded from grid resizing.
+fn listing_details(
+    columns: DetailColumns,
+    info: &fyler_core::fileinfo::FileInfo,
+    name: &str,
+    directory: bool,
+    palette: Palette,
+    signal: RowSignal,
+) -> gpui::Div {
+    let cell = |width, text: String| div().w(px(width)).flex_none().px_1().truncate().child(text);
+    div()
+        .absolute()
+        .top_0()
+        .h_full()
+        .w(px(columns.width()))
+        .flex()
+        .items_center()
+        .font_family("Segoe UI")
+        .text_size(px(13.))
+        .bg(rgb(palette.row(signal)))
+        .text_color(rgb(if signal.has_cursor() {
+            palette.text
+        } else {
+            palette.muted
+        }))
+        .child(cell(
+            DetailColumns::DATE,
+            info.modified.clone().unwrap_or_default(),
+        ))
+        .when(columns == DetailColumns::All, |meta| {
+            meta.child(cell(DetailColumns::KIND, listing_kind(name, directory)))
+        })
+        .child(
+            cell(
+                DetailColumns::SIZE,
+                info.size
+                    .map(fyler_core::fileinfo::human_readable_size)
+                    .unwrap_or_default(),
+            )
+            .text_right(),
+        )
 }
 
 impl RowDrag {

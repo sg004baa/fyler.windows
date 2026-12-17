@@ -1,4 +1,4 @@
-//! A Quiet surfaces and B Signal roles for the normal GPUI editor listing.
+//! Native Purple surfaces and independent signals for the normal GPUI editor listing.
 //! No GPUI objects here: palette/contrast and role precedence are testable
 //! without starting a native window or changing the Neovim highlight state.
 
@@ -44,6 +44,10 @@ pub(crate) struct Palette {
     pub workspace: u32,
     pub header: u32,
     pub tab: u32,
+    pub active_tab: u32,
+    pub active_tab_border: u32,
+    pub cursor_border: u32,
+    mode_bg: u32,
     pub border: u32,
     pub text: u32,
     pub muted: u32,
@@ -55,16 +59,20 @@ pub(crate) struct Palette {
 
 impl Palette {
     const DARK: Self = Self {
-        canvas: 0x181a1c,
-        workspace: 0x1c1e20,
-        header: 0x202225,
-        tab: 0x292c2f,
-        border: 0x303337,
-        text: 0xe9e8e4,
-        muted: 0xaaaeb1,
-        focus: 0x86bdc4,
+        canvas: 0x100f13,
+        workspace: 0x100f13,
+        header: 0x100f13,
+        tab: 0x252429,
+        active_tab: 0x57258c,
+        active_tab_border: 0xa654dc,
+        cursor_border: 0x703c9e,
+        mode_bg: 0x7831c8,
+        border: 0x39353e,
+        text: 0xeeeef2,
+        muted: 0xbcb7c4,
+        focus: 0xc39ce9,
         mark: 0xe8b17b,
-        cursor_row: 0x243940,
+        cursor_row: 0x492575,
         marked_row: 0x2b2824,
     };
 
@@ -73,12 +81,16 @@ impl Palette {
         workspace: 0xfbf9f5,
         header: 0xeeece7,
         tab: 0xe4e2dc,
+        active_tab: 0xe3d2f2,
+        active_tab_border: 0x784d9b,
+        cursor_border: 0xa278bf,
+        mode_bg: 0x653496,
         border: 0xcecbc5,
         text: 0x24272a,
         muted: 0x5a6064,
-        focus: 0x22646c,
+        focus: 0x653496,
         mark: 0x87491f,
-        cursor_row: 0xddedef,
+        cursor_row: 0xeadcf8,
         marked_row: 0xf5ece1,
     };
 
@@ -106,7 +118,7 @@ impl Palette {
         };
         let text = defaults.foreground.unwrap_or(base.text);
         let header = mix(bg, base.header, 0.72);
-        let focus = role_contrast(base.focus, header, if light { 0x144e55 } else { 0xa6e7ed });
+        let focus = role_contrast(base.focus, header, if light { 0x4d276d } else { 0xe4c8ff });
         let mark = role_contrast(base.mark, bg, if light { 0x6c3815 } else { 0xffc998 });
         Self {
             canvas: mix(bg, base.canvas, 0.72),
@@ -114,6 +126,10 @@ impl Palette {
             header,
             tab: mix(bg, base.tab, 0.72),
             border: mix(bg, base.border, 0.72),
+            active_tab: mix(bg, base.active_tab, 0.84),
+            active_tab_border: role_contrast(base.active_tab_border, header, focus),
+            cursor_border: mix(bg, focus, 0.55),
+            mode_bg: base.mode_bg,
             text,
             muted: readable_muted(text, bg),
             focus,
@@ -140,9 +156,17 @@ impl Palette {
         }
     }
 
+    pub(crate) fn active_tab_text(self) -> u32 {
+        if contrast(self.text, self.active_tab) >= 4.5 {
+            self.text
+        } else {
+            contrasting_gray(self.active_tab)
+        }
+    }
+
     pub(crate) fn terminal_mode(self, focused: bool) -> (u32, u32) {
         if focused {
-            (contrasting_gray(self.focus), self.focus)
+            (contrasting_gray(self.mode_bg), self.mode_bg)
         } else {
             (self.tab_text(), self.tab)
         }
@@ -346,6 +370,79 @@ fn draws_exact_name(cells: &[fyler_core::grid::GridCell], line: &str) -> bool {
         .is_some_and(|tail| tail.bytes().all(|b| b == b' '))
 }
 
+/// Decoration outside the Neovim grid. Narrow panes give space back to real
+/// editor cells; no filesystem / shell calls may be made by the renderer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DetailColumns {
+    #[default]
+    None,
+    DateSize,
+    All,
+}
+
+impl DetailColumns {
+    pub(crate) const DATE: f32 = 136.;
+    pub(crate) const KIND: f32 = 90.;
+    pub(crate) const SIZE: f32 = 76.;
+
+    pub(crate) fn for_width(width: f32) -> Self {
+        if width >= 780. {
+            Self::All
+        } else if width >= 560. {
+            Self::DateSize
+        } else {
+            Self::None
+        }
+    }
+
+    pub(crate) fn width(self) -> f32 {
+        match self {
+            Self::None => 0.,
+            Self::DateSize => Self::DATE + Self::SIZE,
+            Self::All => Self::DATE + Self::KIND + Self::SIZE,
+        }
+    }
+}
+
+pub(crate) fn listing_number(line: usize, cursor: usize) -> usize {
+    if line == cursor {
+        line.saturating_add(1)
+    } else {
+        line.abs_diff(cursor)
+    }
+}
+
+/// Do not attach info to a folded neighbor, a left-scrolled suffix, edited
+/// display or to a Vim window that has its own number/sign/status columns.
+pub(crate) fn displayed_entry<'a>(
+    row: &[fyler_core::grid::GridCell],
+    raw: &'a str,
+    indent: GridIndent,
+) -> Option<(fyler_core::EntryId, &'a str, bool)> {
+    use fyler_core::grammar::{self, PrefixParse};
+    let PrefixParse::WithId { id, rest } = grammar::split_id_prefix(raw) else {
+        return None;
+    };
+    let (depth, display) = grammar::split_indent(rest);
+    if depth != indent.depth || !shows_name_prefix(row.get(indent.editor_cells..)?, display) {
+        return None;
+    }
+    let (name, directory) = grammar::split_dir_suffix(display);
+    Some((id, name, directory))
+}
+
+pub(crate) fn listing_kind(name: &str, directory: bool) -> String {
+    if directory {
+        return "Folder".into();
+    }
+    // An extension is a filename classification, not a shell-registered type.
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| "File".into(), |e| e.to_uppercase())
+}
+
 fn mix(a: u32, b: u32, weight: f64) -> u32 {
     [16, 8, 0].into_iter().fold(0, |rgb, shift| {
         let channel = |color: u32| f64::from((color >> shift) & 0xff);
@@ -408,7 +505,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stock_dark_keeps_quiet_surface_and_independent_roles() {
+    fn stock_dark_uses_native_purple_and_independent_mark_role() {
         let p = Palette::for_grid(GridColors {
             foreground: Some(STOCK_FOREGROUND),
             background: Some(STOCK_BACKGROUND),
@@ -416,11 +513,17 @@ mod tests {
         });
         assert_eq!(
             (p.canvas, p.workspace, p.header, p.border),
-            (0x181a1c, 0x1c1e20, 0x202225, 0x303337)
+            (0x100f13, 0x100f13, 0x100f13, 0x39353e)
         );
-        assert_eq!((p.focus, p.mark), (0x86bdc4, 0xe8b17b));
-        assert_eq!(p.chrome_text(false), 0xaaaeb1);
-        assert_eq!(p.tab, 0x292c2f);
+        assert_eq!((p.focus, p.mark), (0xc39ce9, 0xe8b17b));
+        assert_eq!(p.chrome_text(false), 0xbcb7c4);
+        assert_eq!(p.tab, 0x252429);
+        assert_eq!(
+            (p.active_tab, p.active_tab_border, p.cursor_border),
+            (0x57258c, 0xa654dc, 0x703c9e)
+        );
+        assert_eq!(p.terminal_mode(true).1, 0x7831c8);
+        assert!(contrast(p.active_tab_text(), p.active_tab) >= 4.5);
         for focused in [true, false] {
             let (fg, bg) = p.terminal_mode(focused);
             assert!(contrast(fg, bg) >= 4.5);
@@ -438,6 +541,35 @@ mod tests {
         assert!(contrast(p.focus, p.header) >= 3.0);
         assert!(contrast(p.mark, p.row(both)) >= 3.0);
         assert!(contrast(p.muted, p.workspace) >= 4.5);
+    }
+
+    #[test]
+    fn listing_details_match_the_visible_entry_and_survive_narrow_splits() {
+        assert_eq!(
+            (0..5).map(|n| listing_number(n, 2)).collect::<Vec<_>>(),
+            [2, 1, 3, 1, 2]
+        );
+        assert_eq!(listing_number(10002, 10000), 2);
+        assert_eq!(DetailColumns::for_width(350.).width(), 0.);
+        assert_eq!(DetailColumns::for_width(620.).width(), 212.);
+        assert_eq!(DetailColumns::for_width(900.).width(), 302.);
+        let cells = |s: &str| {
+            s.chars()
+                .map(|c| fyler_core::grid::GridCell {
+                    text: c.to_string().into(),
+                    highlight: 0,
+                })
+                .collect::<Vec<_>>()
+        };
+        let raw = "/7 \tchild.txt";
+        let row = cells("        child.txt   ");
+        let (_, name, dir) = displayed_entry(&row, raw, GridIndent::for_row(&row, raw)).unwrap();
+        assert_eq!(listing_kind(name, dir), "TXT");
+        assert_eq!(listing_kind("FOLDER.rs", true), "Folder");
+        assert_eq!(listing_kind(".gitignore", false), "File");
+        assert!(displayed_entry(&cells(" 2 other"), "/7 other", GridIndent::default()).is_none());
+        assert!(displayed_entry(&cells("child.txt"), raw, GridIndent::default()).is_none());
+        assert!(displayed_entry(&cells("other"), "unsaved", GridIndent::default()).is_none());
     }
 
     #[test]
