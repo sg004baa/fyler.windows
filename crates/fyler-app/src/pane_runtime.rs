@@ -5955,7 +5955,7 @@ fn run_session(
                         // applyはReconcileでbaselineが変わり得るため、カーソル行dir
                         // サイズのoverlayを破棄する(issue #38フォローアップ、案B)。
                         session.computed_dir_sizes.clear();
-                        if send_save_result(&gui_event_tx, pane_id, result).is_err()
+                        if super::send_save_result_with_review(&gui_event_tx, pane_id, result, save_host_recovery.clone()).is_err()
                             || send_view_state(
                                 &gui_event_tx,
                                 pane_id,
@@ -6028,7 +6028,7 @@ fn run_session(
                         // undoもbaselineを変え得るため、カーソル行dirサイズの
                         // overlayを破棄する(issue #38フォローアップ、案B)。
                         session.computed_dir_sizes.clear();
-                        if send_save_result(&gui_event_tx, pane_id, result).is_err()
+                        if super::send_save_result_with_review(&gui_event_tx, pane_id, result, save_host_recovery.clone()).is_err()
                             || send_view_state(
                                 &gui_event_tx,
                                 pane_id,
@@ -6399,6 +6399,7 @@ fn run_session(
                                     title: "Extract result".to_owned(),
                                     lines,
                                     any_failed,
+                                    review: reconcile_error.clone(),
                                 }).is_err() {
                                     return;
                                 }
@@ -6456,6 +6457,7 @@ fn run_session(
                                     title: "Create ZIP result".to_owned(),
                                     lines,
                                     any_failed,
+                                    review: recovery_message.clone(),
                                 }).is_err() {
                                     return;
                                 }

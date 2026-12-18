@@ -1626,6 +1626,15 @@ fn send_save_result(
     pane_id: PaneId,
     result: SaveFlowResult,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
+    send_save_result_with_review(gui_event_tx, pane_id, result, None)
+}
+
+fn send_save_result_with_review(
+    gui_event_tx: &CountingSender<GuiEvent>,
+    pane_id: PaneId,
+    result: SaveFlowResult,
+    review: Option<String>,
+) -> Result<(), mpsc::SendError<GuiEvent>> {
     match result {
         SaveFlowResult::ShowPlan {
             plan,
@@ -1639,7 +1648,9 @@ fn send_save_result(
         SaveFlowResult::ShowValidationErrors(errors) => {
             gui_event_tx.send(GuiEvent::ShowValidationErrors(errors))
         }
-        SaveFlowResult::ShowReport(report) => gui_event_tx.send(GuiEvent::ShowReport(report)),
+        SaveFlowResult::ShowReport(report) => {
+            gui_event_tx.send(GuiEvent::ShowReport { report, review })
+        }
         SaveFlowResult::ShowUndoPlan {
             transaction,
             statuses,
@@ -1659,11 +1670,22 @@ fn send_save_result(
         }
         SaveFlowResult::ShowUndoReport(report) => {
             let (lines, any_failed) = undo_format::undo_report_lines(&report);
-            gui_event_tx.send(GuiEvent::ShowUndoReport { lines, any_failed })
+            gui_event_tx.send(GuiEvent::ShowUndoReport {
+                lines,
+                any_failed,
+                review,
+            })
         }
         SaveFlowResult::UndoReconcileFailed { report, error } => {
             let (lines, any_failed) = undo_format::undo_report_lines(&report);
-            gui_event_tx.send(GuiEvent::ShowUndoReport { lines, any_failed })?;
+            let issue = format!("Folder offline or unreachable after undo: {error}");
+            let review =
+                Some(review.map_or_else(|| issue.clone(), |earlier| format!("{earlier}\n{issue}")));
+            gui_event_tx.send(GuiEvent::ShowUndoReport {
+                lines,
+                any_failed,
+                review,
+            })?;
             send_gui_message(
                 gui_event_tx,
                 pane_id,
@@ -1674,7 +1696,10 @@ fn send_save_result(
             )
         }
         SaveFlowResult::ReconcileFailed { report, error } => {
-            gui_event_tx.send(GuiEvent::ShowReport(report))?;
+            let issue = format!("Folder offline or unreachable after the operation: {error}");
+            let review =
+                Some(review.map_or_else(|| issue.clone(), |earlier| format!("{earlier}\n{issue}")));
+            gui_event_tx.send(GuiEvent::ShowReport { report, review })?;
             send_gui_message(
                 gui_event_tx,
                 pane_id,

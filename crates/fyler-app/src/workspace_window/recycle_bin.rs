@@ -11,10 +11,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::{
-    collections::BTreeSet,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeSet, time::Instant};
 
 const MAX_VISIBLE_ROWS: usize = 24;
 
@@ -22,12 +19,6 @@ pub enum State {
     Loading,
     Ready(Vec<RecycleEntry>),
     Failed(String),
-    Running {
-        cancel: Arc<AtomicBool>,
-        completed: usize,
-        total: usize,
-    },
-    Report(Vec<String>),
 }
 
 pub enum Key {
@@ -72,7 +63,6 @@ pub struct View {
     confirmation: Option<Plan>,
     preview: Option<FilePreview>,
     preview_serial: u64,
-    after_report: Option<(Instant, anyhow::Result<Vec<RecycleEntry>>)>,
 }
 
 impl View {
@@ -95,7 +85,6 @@ impl View {
             confirmation: None,
             preview: None,
             preview_serial: 0,
-            after_report: None,
         }
     }
 
@@ -112,54 +101,20 @@ impl View {
         let invalidated = self.read_notice(now);
         (
             invalidated,
-            self.refresh.begin(
-                now,
-                self.confirmation.is_some()
-                    || matches!(self.state, State::Running { .. })
-                    || self.editing,
-            ),
+            self.refresh
+                .begin(now, self.confirmation.is_some() || self.editing),
         )
     }
 
     pub fn manual_refresh(&mut self, now: Instant) {
-        if matches!(self.state, State::Report(_)) {
-            self.state = State::Loading;
-            if let Some((at, listing)) = self.after_report.take()
-                && !self.refresh.stale()
-                && now.saturating_duration_since(at) < Duration::from_secs(3)
-            {
-                self.install_listing(listing);
-                return;
-            }
-        }
-        self.refresh.invalidate(now, true);
-    }
-
-    pub fn finish_job(&mut self, report: anyhow::Result<Vec<String>>, now: Instant) {
-        if !matches!(self.state, State::Running { .. }) {
-            return;
-        }
-        self.state = State::Report(match report {
-            Ok(lines) => lines,
-            Err(error) => vec![
-                format!("Operation outcome unavailable: {error:#}"),
-                "Review recovery before any retry.".into(),
-            ],
-        });
-        self.after_report = None;
         self.refresh.invalidate(now, true);
     }
 
     pub fn load_result(&mut self, result: anyhow::Result<Vec<RecycleEntry>>) {
         self.read_notice(Instant::now());
-        if !self.refresh.finish() {
-            return;
+        if self.refresh.finish() {
+            self.install_listing(result);
         }
-        if matches!(self.state, State::Report(_)) {
-            self.after_report = Some((Instant::now(), result));
-            return;
-        }
-        self.install_listing(result);
     }
 
     fn install_listing(&mut self, result: anyhow::Result<Vec<RecycleEntry>>) {
@@ -280,20 +235,9 @@ impl View {
             preview.scroll.set_offset(offset);
             return Key::Consume;
         }
-        if let State::Running { cancel, .. } = &self.state {
-            if key == "escape" {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            return Key::Consume;
-        }
         if let Some(plan) = self.confirmation.take() {
             if ctrl && key == "y" {
                 let cancel = Arc::new(AtomicBool::new(false));
-                self.state = State::Running {
-                    cancel: cancel.clone(),
-                    completed: 0,
-                    total: plan.review().count(),
-                };
                 return Key::Execute(plan, cancel);
             }
             if key != "escape" && key != "n" {
@@ -514,35 +458,12 @@ impl View {
                 )
                 .into_any_element();
         }
-        if self.refresh.stale() && !matches!(self.state, State::Running { .. } | State::Report(_)) {
+        if self.refresh.stale() {
             return panel
                 .child(body.child("Checking current Recycle Bin contents…"))
                 .into_any_element();
         }
         match &self.state {
-            State::Running {
-                cancel,
-                completed,
-                total,
-            } => {
-                body = body.child(format!(
-                    "{completed} / {total} completed · {}",
-                    if cancel.load(Ordering::Relaxed) {
-                        "Stopping after current item…"
-                    } else {
-                        "Esc stop after current item"
-                    }
-                ));
-            }
-            State::Report(lines) => {
-                body = body
-                    .child(if self.refresh.stale() {
-                        "Checking current contents · r return to list · Esc close"
-                    } else {
-                        "r return to list · Esc close"
-                    })
-                    .children(lines.iter().map(|line| div().child(line.clone())));
-            }
             State::Loading => body = body.child("Loading Recycle Bin contents…"),
             State::Failed(error) => {
                 body = body.child(
@@ -669,24 +590,6 @@ impl Drop for View {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
     }
-}
-
-#[cfg(test)]
-#[test]
-fn job_report_stays_visible_while_the_listing_is_reconciled() {
-    let now = Instant::now();
-    let mut view = View::new(None, 1);
-    view.state = State::Running {
-        cancel: Arc::new(AtomicBool::new(false)),
-        completed: 1,
-        total: 1,
-    };
-    view.finish_job(Ok(vec!["generated report".into()]), now);
-    assert!(view.live_read(now).1);
-    view.load_result(Ok(vec![]));
-    assert!(matches!(&view.state, State::Report(lines) if lines==&["generated report"]));
-    view.manual_refresh(Instant::now());
-    assert!(matches!(&view.state,State::Ready(rows) if rows.is_empty()));
 }
 
 #[cfg(test)]

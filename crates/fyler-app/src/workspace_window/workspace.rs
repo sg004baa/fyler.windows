@@ -534,7 +534,7 @@ impl Workspace {
                         let _ = view.update(cx, |this, cx| {
                             if let Some(drag) = this.workspace.drag.take()
                                 && drag.moved(position)
-                                && !this.has_modal()
+                                && !this.blocks_workspace_action()
                                 && this.workspace.drag_source_current(&drag)
                             {
                                 if let Err(error) = fyler_fsops::drag::release_mouse_capture() {
@@ -564,7 +564,7 @@ impl Workspace {
                     let Some(drag) = this.workspace.drag.take() else {
                         return;
                     };
-                    if this.has_modal()
+                    if this.blocks_workspace_action()
                         || !drag.moved(event.position)
                         || !this.workspace.drag_source_current(&drag)
                     {
@@ -642,7 +642,9 @@ impl Workspace {
                     .child(
                         ui::tab_select_target(pane_id.get(), folder.clone(), title).on_click(
                             cx.listener(move |this, _, _, cx| {
-                                if !this.has_modal() && !this.workspace.ime.composing() {
+                                if !this.blocks_workspace_action()
+                                    && !this.workspace.ime.composing()
+                                {
                                     this.send(GuiAction::RequestPaneFocus { pane_id });
                                 }
                                 cx.stop_propagation();
@@ -652,7 +654,8 @@ impl Workspace {
                     .when_some(self.active.filter(|_| selected), |tab, active| {
                         tab.child(ui::tab_close(chrome, active.get()).on_click(cx.listener(
                             move |this, _, _, cx| {
-                                if !this.has_modal() && this.workspace.tab_chrome_available(active)
+                                if !this.blocks_workspace_action()
+                                    && this.workspace.tab_chrome_available(active)
                                 {
                                     this.send(GuiAction::Editor {
                                         pane_id: active,
@@ -670,7 +673,9 @@ impl Workspace {
             .when_some(self.active, |bar, active| {
                 bar.child(
                     ui::tab_add(chrome).on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.has_modal() && this.workspace.tab_chrome_available(active) {
+                        if !this.blocks_workspace_action()
+                            && this.workspace.tab_chrome_available(active)
+                        {
                             this.send(GuiAction::Editor {
                                 pane_id: active,
                                 event: EditorEvent::PaneAction(PaneAction::TabNew),
@@ -961,7 +966,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                    if this.has_modal() {
+                    if this.blocks_workspace_action() {
                         return;
                     }
                     this.preview.focused = false;
@@ -989,7 +994,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                    if this.has_modal() {
+                    if this.blocks_workspace_action() {
                         return;
                     }
                     let Some((pane, line, snapshot)) =
@@ -1037,7 +1042,7 @@ impl Workspace {
                 }),
             )
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                if this.has_modal() || event.is_right_click() {
+                if this.blocks_workspace_action() || event.is_right_click() {
                     return;
                 }
                 if this
@@ -1078,6 +1083,41 @@ impl Workspace {
                     return;
                 }
                 if this.has_modal() {
+                    return;
+                }
+                if this.operation_in_flight() {
+                    let stroke = &event.keystroke;
+                    if this.workspace.active == Some(id)
+                        && !this.workspace.ime.composing()
+                        && stroke.modifiers.number_of_modifiers() == 0
+                        && let Some(pane) = this.workspace.panes.get(&id)
+                    {
+                        let snapshot = pane.engine.snapshot();
+                        if snapshot.mode == fyler_core::editor::Mode::Normal
+                            && !snapshot.lines.is_empty()
+                        {
+                            let page = pane
+                                .engine
+                                .grid()
+                                .map_or(8, |grid| grid.rows.len().saturating_sub(1).max(1));
+                            let line = snapshot.cursor.line;
+                            let target = match stroke.key.as_str() {
+                                "up" => Some(line.saturating_sub(1)),
+                                "down" => Some(line.saturating_add(1)),
+                                "pageup" => Some(line.saturating_sub(page)),
+                                "pagedown" => Some(line.saturating_add(page)),
+                                _ => None,
+                            };
+                            if let Some(target) = target {
+                                // Only move the cursor: do not execute a user
+                                // mapping (even an arrow can be remapped).
+                                let _ = pane.engine.send(EditorCommand::SetCursorLine(
+                                    target.min(snapshot.lines.len() - 1),
+                                ));
+                            }
+                        }
+                    }
+                    cx.stop_propagation();
                     return;
                 }
                 if this.workspace.active != Some(id) || this.workspace.ime.composing() {

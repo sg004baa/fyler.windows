@@ -52,6 +52,11 @@ impl Plan {
         Ok(plan)
     }
 
+    #[cfg(all(windows, target_env = "msvc"))]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     #[cfg(target_env = "msvc")]
     pub(crate) fn review(&self) -> impl Iterator<Item = String> + '_ {
         self.entries.iter().map(|row| {
@@ -178,7 +183,30 @@ pub(crate) struct Report {
     witnessed_restores: usize,
 }
 
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+pub(crate) struct JobResult {
+    pub(crate) lines: Vec<String>,
+    pub(crate) all_succeeded: bool,
+}
+
 impl Report {
+    #[cfg(any(test, all(windows, target_env = "msvc")))]
+    fn job_result(&self, plan: &Plan) -> JobResult {
+        let all_succeeded = !self.outcomes.is_empty()
+            && self.outcomes.len() == plan.entries.len()
+            && self.outcomes.iter().all(|outcome| match plan.action {
+                Action::Restore => matches!(
+                    outcome,
+                    Outcome::Restored | Outcome::RestoredWithEvidence(_)
+                ),
+                Action::Delete | Action::Empty => matches!(outcome, Outcome::Purged),
+            });
+        JobResult {
+            lines: self.lines(plan),
+            all_succeeded,
+        }
+    }
+
     #[cfg(any(test, target_env = "msvc"))]
     pub(crate) fn lines(&self, plan: &Plan) -> Vec<String> {
         let mut lines = vec![format!("Recycle Bin job {}", self.id)];
@@ -408,14 +436,19 @@ pub(crate) fn execute(
     plan: &Plan,
     cancel: &std::sync::atomic::AtomicBool,
     mut progress: impl FnMut(usize, usize),
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<JobResult> {
     use super::Reply;
     plan.validate_targets()?;
     let mut request = serde_json::to_vec(plan)?;
     request.push(b'\n');
     let (result, status) = super::exchange::<usize>(ARGUMENT, &request, cancel, |item| {
-        progress(item.completed, item.total);
-        item.total == plan.entries.len() && item.current == Some(item.completed)
+        let valid = item.total == plan.entries.len()
+            && item.completed <= item.total
+            && item.current == Some(item.completed);
+        if valid {
+            progress(item.completed, item.total);
+        }
+        valid
     })?;
     ensure!(
         status?,
@@ -423,7 +456,7 @@ pub(crate) fn execute(
     );
     match result.context("Lost Operation Host reply. Review recovery before retrying")? {
         Reply::RecycleFinished(report) if report.outcomes.len() == plan.entries.len() => {
-            Ok(report.lines(plan))
+            Ok(report.job_result(plan))
         }
         Reply::Rejected(e) => anyhow::bail!(e),
         Reply::RecoveryRequired(e) => anyhow::bail!("Check recovery before retrying: {e}"),
@@ -434,6 +467,41 @@ pub(crate) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_successful_recycle_outcomes_get_a_nonmodal_report() {
+        let fixture = tempfile::tempdir().unwrap();
+        let plan = Plan::freeze(Action::Restore, &[row(fixture.path(), 1)], &[0]).unwrap();
+        let report = |outcomes| Report {
+            id: "generated".into(),
+            outcomes,
+            witnessed_restores: 0,
+        };
+        assert!(
+            report(vec![Outcome::Restored])
+                .job_result(&plan)
+                .all_succeeded
+        );
+        for outcome in [
+            Outcome::Missing,
+            Outcome::Skipped("Destination unavailable".into()),
+            Outcome::Rejected("Identity changed".into()),
+            Outcome::Unknown("Lost reply".into()),
+            Outcome::NotStarted,
+            Outcome::Purged,
+        ] {
+            let result = report(vec![outcome]).job_result(&plan);
+            assert!(!result.all_succeeded);
+            assert!(result.lines.iter().any(|line| line.contains("同名.txt")));
+        }
+        assert!(!report(vec![]).job_result(&plan).all_succeeded);
+        let purge = Plan::freeze(Action::Delete, &[row(fixture.path(), 2)], &[0]).unwrap();
+        assert!(
+            report(vec![Outcome::Purged])
+                .job_result(&purge)
+                .all_succeeded
+        );
+    }
 
     fn row(root: &Path, id: u16) -> RecycleEntry {
         serde_json::from_value(serde_json::json!({

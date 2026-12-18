@@ -28,7 +28,7 @@ impl WorkspaceWindow {
                 && self.workspace.input_focus()?.is_focused(window))
             .then_some(Target::Picker(session));
         }
-        if self.has_modal() || self.preview.focused {
+        if self.blocks_workspace_action() || self.preview.focused {
             return None;
         }
         self.workspace.text_owner(window).map(Target::Pane)

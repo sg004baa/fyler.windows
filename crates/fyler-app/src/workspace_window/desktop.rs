@@ -12,6 +12,7 @@ pub(super) struct Desktop {
     placement: Placement,
     other: Option<WindowHandle<WorkspaceWindow>>,
     dialog_secondary: bool,
+    operation_secondary: Option<bool>,
     book: crate::session::WindowBook,
 }
 
@@ -77,6 +78,9 @@ impl Desktop {
                     close_after_discard: false,
                     close_after_save_pending: false,
                     recycle_query: 0,
+                    recycle_job: None,
+                    shared_operation_busy: main.shared_operation_busy.clone(),
+                    pending_approval: false,
                     global: None,
                 }
             });
@@ -97,10 +101,10 @@ impl Desktop {
     }
 
     fn paired_modal(&self, main: &WorkspaceWindow, cx: &mut Context<WorkspaceWindow>) -> bool {
-        main.has_modal()
+        main.blocks_workspace_action()
             || self.other.is_some_and(|handle| {
                 handle
-                    .update(cx, |view, _, _| view.has_modal())
+                    .update(cx, |view, _, _| view.blocks_workspace_action())
                     .unwrap_or(true)
             })
     }
@@ -309,7 +313,30 @@ impl Desktop {
             .all
             .as_ref()
             .is_some_and(|(_, id)| self.placement.detached.contains(id));
+        // Keep a running worker's owner independent of routing for newer
+        // file pickers, Help, and utility/confirmation dialogs.
         let secondary = match &event {
+            GuiEvent::ShowApplyProgress { .. } => {
+                self.operation_secondary = Some(self.dialog_secondary);
+                self.dialog_secondary
+            }
+            GuiEvent::ApplyProgress(_)
+            | GuiEvent::UndoProgress(_)
+            | GuiEvent::TransferProgress(_)
+            | GuiEvent::ImportProgress(_)
+            | GuiEvent::ExtractProgress(_)
+            | GuiEvent::CompressProgress(_)
+            | GuiEvent::ApplyCancelRequested => {
+                self.operation_secondary.unwrap_or(self.dialog_secondary)
+            }
+            GuiEvent::ShowReport { .. }
+            | GuiEvent::ShowUndoReport { .. }
+            | GuiEvent::ShowTransferReport(_)
+            | GuiEvent::ShowImportReport { .. }
+            | GuiEvent::ShowActionReport { .. } => self
+                .operation_secondary
+                .take()
+                .unwrap_or(self.dialog_secondary),
             // Keep non-rendering pane metadata in sync in both frames. Only
             // the owning frame renders it or accepts pointer and key input.
             GuiEvent::TabDetails {

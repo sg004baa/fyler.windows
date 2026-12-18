@@ -41,7 +41,7 @@ impl Workspace {
                 ui::trail_toggle(chrome, self.trail.enabled)
                     .child(trail_label)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.has_modal() {
+                        if !this.blocks_workspace_action() {
                             this.workspace.trail.toggle();
                             this.workspace.close_context();
                             cx.notify();
@@ -86,7 +86,7 @@ impl Workspace {
                             .cursor_pointer()
                             .hover(|crumb| crumb.text_color(rgb(chrome.focus)))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let allowed = !this.has_modal()
+                                let allowed = !this.blocks_workspace_action()
                                     && this.workspace.active == Some(id)
                                     && this.workspace.panes.get(&id).is_some_and(|pane| {
                                         this.workspace.trail_available(pane)
@@ -146,7 +146,7 @@ impl Workspace {
                     .hover(|item| item.bg(rgb(chrome.tab)).text_color(rgb(chrome.tab_text())))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let allowed = this.workspace.trail.enabled
-                            && !this.has_modal()
+                            && !this.blocks_workspace_action()
                             && this.workspace.active == Some(id)
                             && this.workspace.panes.get(&id).is_some_and(|pane| {
                                 this.workspace.trail_available(pane)
@@ -275,6 +275,7 @@ impl Workspace {
         &self,
         window: &Window,
         input_allowed: bool,
+        operation: Option<AnyElement>,
         cx: &mut Context<WorkspaceWindow>,
     ) -> Option<AnyElement> {
         let id = self.active?;
@@ -293,6 +294,7 @@ impl Workspace {
             && snapshot.mode == Mode::Normal
             && pane.command.is_none()
             && !message_visible
+            && operation.is_none()
             && !self.terminal_hints.is_empty();
         let mut footer = ui::terminal_strip(chrome, self.font.family.clone())
             .child(ui::terminal_mode(chrome, focused, mode_bg, mode_fg, mode));
@@ -351,7 +353,7 @@ impl Workspace {
                             )
                         },
                     )
-                    .when_some(position, |bar, position| {
+                    .when_some(position.filter(|_| operation.is_none()), |bar, position| {
                         bar.child(
                             div()
                                 .flex_none()
@@ -362,7 +364,7 @@ impl Workspace {
                         )
                     })
             };
-        Some(footer.into_any_element())
+        Some(footer.children(operation).into_any_element())
     }
 }
 

@@ -414,11 +414,16 @@ pub enum GuiEvent {
     TransferProgress(ApplyProgress<TransferOp>),
     /// キャンセル要求を受理済みとして進捗ダイアログの操作を無効化する。
     ApplyCancelRequested,
-    ShowReport(CommitReport),
+    ShowReport {
+        report: CommitReport,
+        /// A host or reconcile warning requires review even if each item succeeded.
+        review: Option<String>,
+    },
     /// undo結果ダイアログを表示する。行はapp層で整形済み。
     ShowUndoReport {
         lines: Vec<String>,
         any_failed: bool,
+        review: Option<String>,
     },
     ShowTransferReport(CommitReport<TransferOp>),
     /// clipboard・inbound drop取り込みplanと実行前に確認すべき上書き警告を表示する。
@@ -455,6 +460,7 @@ pub enum GuiEvent {
         title: String,
         lines: Vec<String>,
         any_failed: bool,
+        review: Option<String>,
     },
     /// OLE drag-out完了後、Move報告でsourceが残存している場合の後始末
     /// (ごみ箱退避)確認ダイアログを表示する。
@@ -1356,16 +1362,19 @@ impl FylerApp {
                         *cancel_requested = true;
                     }
                 }
-                GuiEvent::ShowReport(report) => {
+                GuiEvent::ShowReport { report, .. } => {
                     self.dialog = Some(DialogState::Report(report));
                 }
-                GuiEvent::ShowUndoReport { lines, any_failed } => {
+                GuiEvent::ShowUndoReport {
+                    lines, any_failed, ..
+                } => {
                     self.dialog = Some(DialogState::UndoReport { lines, any_failed });
                 }
                 GuiEvent::ShowActionReport {
                     title,
                     lines,
                     any_failed,
+                    ..
                 } => {
                     self.dialog = Some(DialogState::ActionReport {
                         title,

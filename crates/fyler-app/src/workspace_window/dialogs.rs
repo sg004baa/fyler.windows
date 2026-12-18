@@ -52,15 +52,6 @@ enum Dialog {
         overwrites: Vec<String>,
         waiting: bool,
     },
-    Progress {
-        title: String,
-        save: bool,
-        completed: usize,
-        total: usize,
-        current: Option<String>,
-        cancel_requested: bool,
-        waiting: bool,
-    },
     Loader {
         title: String,
         path: PathBuf,
@@ -131,14 +122,25 @@ impl Dialog {
             Self::Plan {
                 review: Some(_),
                 ..
-            } | Self::Progress { save: true, .. }
-                | Self::Report { save: true, .. }
+            } | Self::Report { save: true, .. }
         )
     }
 }
 
+struct RunningOperation {
+    title: &'static str,
+    completed: usize,
+    total: usize,
+    cancelling: bool,
+}
+
+pub(super) const OPERATION_NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(4);
+
 pub struct Dialogs {
     dialog: Option<Dialog>,
+    running: Option<RunningOperation>,
+    operation_notice: Option<(String, Instant)>,
+    pending_results: std::collections::VecDeque<Dialog>,
     picker_history: std::collections::BTreeMap<PaneId, PickerHistory>,
 }
 
@@ -146,6 +148,9 @@ impl Dialogs {
     pub fn new() -> Self {
         Self {
             dialog: None,
+            running: None,
+            operation_notice: None,
+            pending_results: Default::default(),
             picker_history: Default::default(),
         }
     }
@@ -273,10 +278,13 @@ impl Dialogs {
         }
     }
 
-    pub fn recycle_state(&mut self, query: u64) -> Option<&mut super::recycle_bin::State> {
-        match self.dialog.as_mut() {
-            Some(Dialog::RecycleBin(view)) if view.query == query => Some(&mut view.state),
-            _ => None,
+    pub(super) fn take_recycle_view(&mut self) -> Option<Box<super::recycle_bin::View>> {
+        if !matches!(&self.dialog, Some(Dialog::RecycleBin(_))) {
+            return None;
+        }
+        match self.dialog.take() {
+            Some(Dialog::RecycleBin(view)) => Some(view),
+            _ => unreachable!("checked Recycle Bin ownership"),
         }
     }
 
@@ -405,15 +413,14 @@ impl Dialogs {
                 ))
             }
             GuiEvent::ShowApplyProgress { total } => {
-                self.dialog = Some(Dialog::Progress {
-                    title: "Applying changes".into(),
-                    save: true,
+                self.dismiss_submitted_plan();
+                self.operation_notice = None;
+                self.running = Some(RunningOperation {
+                    title: "Working",
                     completed: 0,
                     total,
-                    current: None,
-                    cancel_requested: false,
-                    waiting: false,
-                })
+                    cancelling: false,
+                });
             }
             GuiEvent::ShowLoaderProgress { title, path } => {
                 self.dialog = Some(Dialog::Loader {
@@ -443,51 +450,90 @@ impl Dialogs {
                     *waiting = false;
                 }
             }
-            GuiEvent::ApplyProgress(p) => self.apply_progress("Applying changes", true, p),
-            GuiEvent::UndoProgress(p) => self.apply_progress("Undoing changes", false, p),
-            GuiEvent::TransferProgress(p) => self.apply_progress("Transferring files", false, p),
-            GuiEvent::ImportProgress(p) => self.apply_progress("Importing files", false, p),
-            GuiEvent::ExtractProgress(p) => self.apply_progress("Extracting archive", false, p),
-            GuiEvent::CompressProgress(p) => self.apply_progress("Compressing ZIP", false, p),
+            GuiEvent::ApplyProgress(p) => self.apply_progress("Applying changes", p),
+            GuiEvent::UndoProgress(p) => self.apply_progress("Undoing changes", p),
+            GuiEvent::TransferProgress(p) => self.apply_progress("Transferring files", p),
+            GuiEvent::ImportProgress(p) => self.apply_progress("Importing files", p),
+            GuiEvent::ExtractProgress(p) => self.apply_progress("Extracting archive", p),
+            GuiEvent::CompressProgress(p) => self.apply_progress("Compressing ZIP", p),
             GuiEvent::ApplyCancelRequested => {
-                if let Some(Dialog::Progress {
-                    cancel_requested,
-                    waiting,
-                    ..
-                }) = &mut self.dialog
-                {
-                    *cancel_requested = true;
-                    *waiting = false;
+                if let Some(running) = &mut self.running {
+                    running.cancelling = true;
                 }
             }
-            GuiEvent::ShowReport(report) => {
-                self.dialog = Some(report_dialog("Changes applied", report, true))
+            GuiEvent::ShowReport { report, review } => {
+                let count = report.results.len();
+                let success =
+                    report.all_succeeded() && !report.permission_denied && review.is_none();
+                self.finish_operation(
+                    success,
+                    format!("Changes applied · {count}"),
+                    count > 0,
+                    || report_dialog("Changes result", report, true, review),
+                );
             }
             GuiEvent::ShowTransferReport(report) => {
-                self.dialog = Some(report_dialog("Transfer result", report, false))
+                let count = report.results.len();
+                let success = report.all_succeeded() && !report.permission_denied;
+                self.finish_operation(
+                    success,
+                    format!("Transfer complete · {count}"),
+                    count > 0,
+                    || report_dialog("Transfer result", report, false, None),
+                );
             }
             GuiEvent::ShowImportReport { report, effect } => {
-                self.dialog = Some(import_report(report, effect))
+                let count = report.results.len();
+                let success = report.all_succeeded() && !report.permission_denied;
+                self.finish_operation(
+                    success,
+                    format!("Import complete · {count}"),
+                    count > 0,
+                    || import_report(report, effect),
+                );
             }
-            GuiEvent::ShowUndoReport { lines, any_failed } => {
-                self.dialog = Some(lines_report(
-                    "Undo result",
-                    lines,
-                    any_failed,
-                    "Some undo steps did not run.",
-                ))
+            GuiEvent::ShowUndoReport {
+                lines,
+                any_failed,
+                review,
+            } => {
+                let nonempty = !lines.is_empty();
+                self.finish_operation(
+                    !any_failed && review.is_none(),
+                    "Undo complete".into(),
+                    nonempty,
+                    || {
+                        lines_report(
+                            "Undo result",
+                            lines,
+                            review.or_else(|| {
+                                any_failed.then(|| "Some undo steps did not complete.".into())
+                            }),
+                        )
+                    },
+                );
             }
             GuiEvent::ShowActionReport {
                 title,
                 lines,
                 any_failed,
+                review,
             } => {
-                self.dialog = Some(lines_report(
-                    &title,
-                    lines,
-                    any_failed,
-                    "Some operations did not run.",
-                ))
+                let nonempty = !lines.is_empty();
+                self.finish_operation(
+                    !any_failed && review.is_none(),
+                    "Operation complete".into(),
+                    nonempty,
+                    || {
+                        lines_report(
+                            &title,
+                            lines,
+                            review.or_else(|| {
+                                any_failed.then(|| "Some operations did not complete.".into())
+                            }),
+                        )
+                    },
+                );
             }
             GuiEvent::ShowUndoRecovery { descriptions } => {
                 self.dialog = Some(Dialog::UndoRecovery {
@@ -548,7 +594,21 @@ impl Dialogs {
                     *submitting = false;
                 }
             }
-            GuiEvent::CloseDialog => self.dialog = None,
+            GuiEvent::CloseDialog => {
+                // Backend close events retire its plan or scanner, not Help,
+                // an unrelated picker, a deferred result, or a running job.
+                if matches!(
+                    self.dialog,
+                    Some(
+                        Dialog::Plan { .. }
+                            | Dialog::Loader { .. }
+                            | Dialog::UndoRecovery { .. }
+                            | Dialog::Feedback { .. }
+                    )
+                ) {
+                    self.dialog = None;
+                }
+            }
             GuiEvent::CloseAfterSave | GuiEvent::CloseAfterDiscard | GuiEvent::FatalError(_) => {
                 return Some(event);
             }
@@ -557,29 +617,124 @@ impl Dialogs {
         None
     }
 
-    fn apply_progress<T: ProgressLabel>(
+    fn dismiss_submitted_plan(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Plan { waiting: true, .. })) {
+            self.dialog = None;
+        }
+    }
+
+    fn apply_progress<T>(&mut self, title: &'static str, progress: ApplyProgress<T>) {
+        // The backend sends startup before any worker event. An orphan/late
+        // progress notice must not resurrect a job or take a modal's focus.
+        if let Some(running) = &mut self.running {
+            running.title = title;
+            running.completed = progress.completed;
+            running.total = progress.total;
+        }
+    }
+
+    fn finish_operation(
         &mut self,
-        title: &str,
-        save: bool,
-        progress: ApplyProgress<T>,
+        success: bool,
+        label: String,
+        has_outcomes: bool,
+        report: impl FnOnce() -> Dialog,
     ) {
-        let (cancel_requested, waiting) = match self.dialog {
-            Some(Dialog::Progress {
-                cancel_requested,
-                waiting,
-                ..
-            }) => (cancel_requested, waiting),
-            _ => (false, false),
-        };
-        self.dialog = Some(Dialog::Progress {
-            title: title.into(),
-            save,
-            completed: progress.completed,
-            total: progress.total,
-            current: progress.current.as_ref().map(ProgressLabel::label),
-            cancel_requested,
-            waiting,
+        let expected_outcomes = self.running.take().is_some_and(|job| job.total > 0);
+        self.dismiss_submitted_plan();
+        self.operation_notice = None;
+        if !has_outcomes && expected_outcomes {
+            self.queue_operation_issue(
+                "Operation result unavailable".into(),
+                vec!["No item outcomes were reported for this operation.".into()],
+            );
+        } else if success {
+            if has_outcomes {
+                self.note_operation_success(label);
+            }
+        } else {
+            self.pending_results.push_back(report());
+        }
+    }
+
+    pub(super) fn note_operation_success(&mut self, label: String) {
+        self.operation_notice = Some((label, Instant::now() + OPERATION_NOTICE_DURATION));
+    }
+
+    pub(super) fn queue_operation_issue(&mut self, title: String, lines: Vec<String>) {
+        self.operation_notice = None;
+        self.pending_results.push_back(Dialog::Report {
+            title,
+            save: false,
+            lines: lines.into_iter().map(Line::normal).collect(),
+            warning: Some(
+                "At least one operation needs attention. Review the details before retrying."
+                    .into(),
+            ),
         });
+    }
+
+    pub(super) fn present_pending_result(&mut self) {
+        if self.dialog.is_none() {
+            self.dialog = self.pending_results.pop_front();
+        }
+    }
+
+    pub(super) fn review_pending(&self) -> bool {
+        !self.pending_results.is_empty()
+    }
+
+    pub(super) fn file_plan_open(&self) -> bool {
+        matches!(self.dialog, Some(Dialog::Plan { .. }))
+    }
+
+    pub(super) fn operation_approval_open(&self) -> bool {
+        matches!(
+            self.dialog,
+            Some(
+                Dialog::Plan { .. }
+                    | Dialog::UndoRecovery { .. }
+                    | Dialog::ReviewTabs { .. }
+                    | Dialog::CloseUnsaved { .. }
+                    | Dialog::RecycleBin(_)
+            )
+        )
+    }
+
+    pub(super) fn has_running_operation(&self) -> bool {
+        self.running.is_some()
+    }
+
+    pub(super) fn cancel_running(&mut self) -> Option<GuiAction> {
+        let running = self.running.as_mut()?;
+        if running.cancelling {
+            return None;
+        }
+        running.cancelling = true;
+        Some(GuiAction::Confirm(ConfirmChoice::Cancel))
+    }
+
+    pub(super) fn operation_status(&self, now: Instant) -> Option<(String, Tone, bool)> {
+        if let Some(running) = &self.running {
+            let label = if running.cancelling {
+                "Stopping after current item"
+            } else {
+                running.title
+            };
+            return Some((
+                format!("{label} · {}/{}", running.completed, running.total),
+                Tone::Info,
+                !running.cancelling,
+            ));
+        }
+        self.operation_notice
+            .as_ref()
+            .filter(|(_, expires)| now < *expires)
+            .map(|(label, _)| (label.clone(), Tone::Success, false))
+    }
+
+    pub(super) fn operation_notice_deadline(&self) -> Option<Instant> {
+        self.operation_notice.as_ref().map(|(_, expires)| *expires)
     }
 
     pub fn key(&mut self, stroke: &Keystroke) -> Option<GuiAction> {
@@ -655,21 +810,6 @@ impl Dialogs {
                 }
             }
             Dialog::CloseUnsaved { .. } => None,
-            Dialog::Progress {
-                waiting,
-                cancel_requested,
-                ..
-            } => {
-                if !*waiting
-                    && !*cancel_requested
-                    && (key == "escape" || character.eq_ignore_ascii_case("n"))
-                {
-                    *waiting = true;
-                    Some(GuiAction::Confirm(ConfirmChoice::Cancel))
-                } else {
-                    None
-                }
-            }
             Dialog::Loader {
                 waiting,
                 cancel_requested,
@@ -1197,7 +1337,7 @@ fn operation_modal(
 ) -> Option<gpui::Stateful<gpui::Div>> {
     let body = ui::dialog_body_for(match dialog {
         Dialog::Plan { .. } => "operation-review-content",
-        Dialog::Progress { .. } | Dialog::Loader { .. } => "operation-progress-content",
+        Dialog::Loader { .. } => "operation-loader-content",
         Dialog::Report { .. } | Dialog::Validation(_) => "operation-result-content",
         _ => return None,
     });
@@ -1278,45 +1418,6 @@ fn operation_modal(
                     cx,
                 ));
             (title.as_str(), body, footer, Some(close))
-        }
-        Dialog::Progress {
-            title,
-            completed,
-            total,
-            current,
-            cancel_requested,
-            waiting,
-            ..
-        } => {
-            let queued = total
-                .saturating_sub(*completed)
-                .saturating_sub(usize::from(current.is_some()));
-            let body = body
-                .child(format!("{completed} / {total} · {queued} queued"))
-                .children(
-                    current
-                        .iter()
-                        .map(|current| render_line(&Line::normal(current))),
-                )
-                .when(*cancel_requested, |body| {
-                    body.child(ui::status_text(
-                        Tone::Warning,
-                        "Cancel requested; stopping after the current operation finishes.",
-                    ))
-                });
-            (
-                title.as_str(),
-                body,
-                footer.child(modal_action(
-                    "dialog-stop",
-                    "Cancel remaining (Esc)",
-                    ButtonKind::Secondary,
-                    confirm(ConfirmChoice::Cancel),
-                    *cancel_requested || *waiting,
-                    cx,
-                )),
-                None,
-            )
         }
         Dialog::Loader {
             title,
@@ -1415,34 +1516,6 @@ fn plan_dialog(
         warnings: vec![],
         overwrites: vec![],
         waiting: false,
-    }
-}
-
-trait ProgressLabel {
-    fn label(&self) -> String;
-}
-impl ProgressLabel for FsOperation {
-    fn label(&self) -> String {
-        fs_label(self)
-    }
-}
-impl ProgressLabel for String {
-    fn label(&self) -> String {
-        self.clone()
-    }
-}
-impl ProgressLabel for TransferOp {
-    fn label(&self) -> String {
-        transfer_label(self)
-    }
-}
-impl ProgressLabel for ImportOp {
-    fn label(&self) -> String {
-        format!(
-            "IMPORT {} → {}",
-            self.source.display(),
-            self.target.display()
-        )
     }
 }
 
@@ -1580,7 +1653,9 @@ fn report_dialog<O: fmt::Debug + ReportOperation>(
     title: &str,
     report: CommitReport<O>,
     save: bool,
+    review: Option<String>,
 ) -> Dialog {
+    let denied = report.permission_denied;
     let incomplete = report
         .results
         .iter()
@@ -1603,14 +1678,11 @@ fn report_dialog<O: fmt::Debug + ReportOperation>(
         })
         .collect();
     Dialog::Report {
-        title: if save && incomplete {
-            "Changes result".into()
-        } else {
-            title.into()
-        },
+        title: title.into(),
         save,
         lines,
-        warning: incomplete.then(|| "Some operations did not complete.".into()),
+        warning: review
+            .or_else(|| (incomplete || denied).then(|| "Some operations did not complete.".into())),
     }
 }
 
@@ -1629,10 +1701,7 @@ impl ReportOperation for TransferOp {
 }
 
 fn import_report(report: CommitReport<ImportOp>, effect: DropEffect) -> Dialog {
-    let failed = report
-        .results
-        .iter()
-        .any(|result| matches!(result.outcome, OpOutcome::Failed { .. }));
+    let failed = report.any_failed() || report.permission_denied;
     let lines = report
         .results
         .into_iter()
@@ -1658,7 +1727,7 @@ fn import_report(report: CommitReport<ImportOp>, effect: DropEffect) -> Dialog {
     }
 }
 
-fn lines_report(title: &str, lines: Vec<String>, any_failed: bool, warning: &str) -> Dialog {
+fn lines_report(title: &str, lines: Vec<String>, warning: Option<String>) -> Dialog {
     Dialog::Report {
         title: title.into(),
         save: false,
@@ -1672,7 +1741,7 @@ fn lines_report(title: &str, lines: Vec<String>, any_failed: bool, warning: &str
                 }
             })
             .collect(),
-        warning: any_failed.then(|| warning.into()),
+        warning,
     }
 }
 
@@ -1780,122 +1849,173 @@ mod tests {
         assert!(ui::modal_scrim(true).style().background.is_none());
     }
 
-    #[test]
-    fn save_events_keep_the_shared_modal_scrim_and_preserve_outcomes_and_close_keys() {
+    fn sample_report(outcomes: Vec<OpOutcome>) -> CommitReport {
         use fyler_core::{path::TreePath, report::OpResult, tree::EntryKind};
+        CommitReport {
+            results: outcomes
+                .into_iter()
+                .enumerate()
+                .map(|(i, outcome)| OpResult {
+                    op: FsOperation::Create {
+                        path: TreePath::parse(&format!("file-{i}.txt")),
+                        kind: EntryKind::File,
+                    },
+                    outcome,
+                })
+                .collect(),
+            permission_denied: false,
+        }
+    }
 
-        let op = |name| FsOperation::Create {
-            path: TreePath::parse(name),
-            kind: EntryKind::File,
-        };
-        let created = op("created.txt");
-        let blocked = FsOperation::Move {
-            id: fyler_core::EntryId(7),
-            from: TreePath::parse("blocked.txt"),
-            to: TreePath::parse("dest/blocked.txt"),
-        };
-        let skipped = op("skipped.txt");
+    #[test]
+    fn clean_save_progress_and_completion_do_not_open_or_reopen_a_modal() {
         let mut dialogs = Dialogs::new();
-        let enter = Keystroke::parse("enter").unwrap();
-        let escape = Keystroke::parse("escape").unwrap();
+        let report = sample_report(vec![OpOutcome::Success]);
         dialogs.event(GuiEvent::ShowPlan {
             plan: OperationPlan {
-                ops: vec![created.clone(), blocked.clone(), skipped.clone()],
+                ops: report.results.iter().map(|item| item.op.clone()).collect(),
             },
-            warnings: vec!["A review warning".into()],
+            warnings: vec![],
             overwrites: vec![],
         });
         assert!(dialogs.dialog.as_ref().unwrap().clear_scrim());
+        let enter = Keystroke::parse("enter").unwrap();
         assert!(matches!(
             dialogs.key(&enter),
             Some(GuiAction::Confirm(ConfirmChoice::Approve))
         ));
-        assert!(dialogs.key(&enter).is_none(), "do not approve twice");
+        assert!(dialogs.key(&enter).is_none());
+        dialogs.event(GuiEvent::ShowApplyProgress { total: 1 });
+        assert!(!dialogs.is_open() && dialogs.has_running_operation());
+        assert!(dialogs.operation_status(Instant::now()).unwrap().2);
+        dialogs.event(GuiEvent::ApplyProgress(ApplyProgress {
+            completed: 1,
+            total: 1,
+            current: None,
+        }));
+        assert_eq!(
+            dialogs.operation_status(Instant::now()).unwrap().0,
+            "Applying changes · 1/1"
+        );
+        dialogs.event(GuiEvent::ShowReport {
+            report,
+            review: None,
+        });
+        dialogs.present_pending_result();
+        assert!(!dialogs.is_open() && !dialogs.has_running_operation());
+        assert!(matches!(
+            dialogs.operation_status(Instant::now()),
+            Some((_, Tone::Success, false))
+        ));
+        assert!(
+            dialogs
+                .operation_status(Instant::now() + OPERATION_NOTICE_DURATION)
+                .is_none()
+        );
+        dialogs.event(GuiEvent::ApplyProgress(ApplyProgress {
+            completed: 1,
+            total: 1,
+            current: None,
+        }));
+        assert!(!dialogs.has_running_operation());
+    }
+
+    #[test]
+    fn cancellation_is_one_shot_and_does_not_replace_open_help_with_progress_or_result() {
+        let mut dialogs = Dialogs::new();
         dialogs.event(GuiEvent::ShowApplyProgress { total: 3 });
-        assert!(dialogs.dialog.as_ref().unwrap().clear_scrim());
+        assert!(matches!(
+            dialogs.cancel_running(),
+            Some(GuiAction::Confirm(ConfirmChoice::Cancel))
+        ));
+        assert!(dialogs.cancel_running().is_none());
+        dialogs.show_help(vec![]);
+        dialogs.event(GuiEvent::ApplyCancelRequested);
         dialogs.event(GuiEvent::ApplyProgress(ApplyProgress {
             completed: 1,
             total: 3,
-            current: Some(blocked.clone()),
+            current: None,
         }));
-        assert!(
-            matches!(dialogs.dialog.as_ref(), Some(Dialog::Progress { save: true, completed: 1, current: Some(path), .. }) if path.contains("blocked.txt"))
-        );
+        assert!(matches!(dialogs.dialog, Some(Dialog::Help { .. })));
         assert!(matches!(
-            dialogs.key(&escape),
-            Some(GuiAction::Confirm(ConfirmChoice::Cancel))
+            dialogs.operation_status(Instant::now()),
+            Some((_, Tone::Info, false))
         ));
-        assert!(
-            dialogs.key(&escape).is_none(),
-            "do not request cancellation twice"
-        );
-
-        dialogs.event(GuiEvent::ShowReport(CommitReport {
-            results: vec![
-                OpResult {
-                    op: created.clone(),
-                    outcome: OpOutcome::Success,
+        dialogs.event(GuiEvent::CloseDialog);
+        dialogs.event(GuiEvent::ShowReport {
+            report: sample_report(vec![
+                OpOutcome::Success,
+                OpOutcome::Failed {
+                    error: "access denied".into(),
+                    progress: Some("left unchanged".into()),
                 },
-                OpResult {
-                    op: blocked,
-                    outcome: OpOutcome::Failed {
-                        error: "access denied".into(),
-                        progress: Some("left unchanged".into()),
-                    },
+                OpOutcome::Skipped {
+                    reason: "cancel requested".into(),
                 },
-                OpResult {
-                    op: skipped,
-                    outcome: OpOutcome::Skipped {
-                        reason: "cancel requested".into(),
-                    },
-                },
-            ],
-            permission_denied: true,
-        }));
+            ]),
+            review: None,
+        });
+        dialogs.present_pending_result();
+        assert!(matches!(dialogs.dialog, Some(Dialog::Help { .. })));
+        assert!(dialogs.review_pending() && !dialogs.has_running_operation());
+        let escape = Keystroke::parse("escape").unwrap();
+        assert!(dialogs.key(&escape).is_none() && !dialogs.is_open());
+        dialogs.present_pending_result();
         let dialog = dialogs.dialog.as_ref().unwrap();
         assert!(dialog.clear_scrim());
-        let Dialog::Report {
-            title,
-            lines,
-            warning,
-            ..
-        } = dialog
-        else {
+        let Dialog::Report { lines, warning, .. } = dialog else {
             panic!("expected report");
         };
-        assert_eq!(title, "Changes result");
         assert!(warning.is_some());
-        assert!(matches!(lines[0].tone, Tone::Success) && lines[0].text.contains("created.txt"));
+        assert!(matches!(lines[0].tone, Tone::Success) && lines[0].text.contains("file-0.txt"));
         assert!(
             matches!(lines[1].tone, Tone::Error)
-                && lines[1]
-                    .text
-                    .contains("MOVE blocked.txt → dest/blocked.txt")
                 && lines[1].text.contains("access denied")
                 && lines[1].text.contains("left unchanged")
         );
         assert!(
             matches!(lines[2].tone, Tone::Warning) && lines[2].text.contains("cancel requested")
         );
-        assert!(dialogs.key(&enter).is_none() && !dialogs.is_open());
+    }
 
-        dialogs.event(GuiEvent::ShowReport(CommitReport {
-            results: vec![OpResult {
-                op: created,
-                outcome: OpOutcome::Success,
-            }],
-            permission_denied: false,
-        }));
-        assert!(
-            matches!(dialogs.dialog.as_ref(), Some(Dialog::Report { title, warning: None, save: true, .. }) if title == "Changes applied")
-        );
-        assert!(dialogs.key(&escape).is_none() && !dialogs.is_open());
-        dialogs.event(GuiEvent::ShowActionReport {
-            title: "Other action".into(),
-            lines: vec![],
-            any_failed: false,
+    #[test]
+    fn successful_items_do_not_hide_an_unresolved_recovery_warning() {
+        let mut dialogs = Dialogs::new();
+        dialogs.event(GuiEvent::ShowApplyProgress { total: 1 });
+        dialogs.event(GuiEvent::ShowReport {
+            report: sample_report(vec![OpOutcome::Success]),
+            review: Some("Review recovery".into()),
         });
-        assert!(!dialogs.dialog.as_ref().unwrap().clear_scrim());
+        dialogs.present_pending_result();
+        assert!(
+            matches!(dialogs.dialog, Some(Dialog::Report { warning: Some(ref warning), .. }) if warning == "Review recovery")
+        );
+        assert!(dialogs.operation_status(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn success_keeps_other_modal_open_and_empty_worker_report_is_not_success() {
+        let mut dialogs = Dialogs::new();
+        dialogs.event(GuiEvent::ShowApplyProgress { total: 1 });
+        dialogs.show_help(vec![]);
+        dialogs.event(GuiEvent::ShowReport {
+            report: sample_report(vec![OpOutcome::Success]),
+            review: None,
+        });
+        assert!(matches!(dialogs.dialog, Some(Dialog::Help { .. })));
+        assert!(!dialogs.review_pending());
+        assert!(matches!(
+            dialogs.operation_status(Instant::now()),
+            Some((_, Tone::Success, false))
+        ));
+
+        dialogs.event(GuiEvent::ShowApplyProgress { total: 1 });
+        dialogs.event(GuiEvent::ShowReport {
+            report: CommitReport::default(),
+            review: None,
+        });
+        assert!(dialogs.review_pending());
+        assert!(dialogs.operation_status(Instant::now()).is_none());
     }
 
     #[test]
