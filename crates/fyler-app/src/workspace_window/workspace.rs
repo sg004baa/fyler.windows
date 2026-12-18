@@ -500,7 +500,13 @@ impl Workspace {
             });
         let chrome = self.chrome_palette();
         let trail_visibility = self.trail.visibility(content_width);
-        let toolbar = self.studio_toolbar(chrome, trail_visibility, cx);
+        let split = self
+            .active
+            .zip(self.layout.as_ref())
+            .is_some_and(|(active, layout)| {
+                crate::workspace_studio::breadcrumbs_in_panes(layout, active)
+            });
+        let toolbar = self.studio_toolbar(chrome, trail_visibility, split, cx);
         let trail = if trail_visibility == TrailVisibility::On {
             self.studio_trail(chrome, cx)
         } else {
@@ -513,7 +519,7 @@ impl Workspace {
         let body = self
             .layout
             .as_ref()
-            .map(|layout| self.render_layout(layout, window, cx));
+            .map(|layout| self.render_layout(layout, false, window, cx));
         let menu = self.shell_ui.render(cx);
         let view = cx.entity().downgrade();
         let drag_observer = canvas(
@@ -702,6 +708,7 @@ impl Workspace {
     fn render_layout(
         &self,
         layout: &PaneLayout,
+        within_split: bool,
         window: &Window,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> AnyElement {
@@ -709,9 +716,9 @@ impl Workspace {
             PaneLayout::Tabs(tabs) => self
                 .active
                 .and_then(|active| tabs.iter().find(|tab| tab.layout.contains(active)))
-                .map(|tab| self.render_layout(&tab.layout, window, cx))
+                .map(|tab| self.render_layout(&tab.layout, within_split, window, cx))
                 .unwrap_or_else(|| div().into_any_element()),
-            PaneLayout::Leaf(id) => self.render_pane(*id, window, cx),
+            PaneLayout::Leaf(id) => self.render_pane(*id, within_split, window, cx),
             PaneLayout::Split {
                 direction,
                 ratio,
@@ -736,8 +743,8 @@ impl Workspace {
                     .flex()
                     .when(vertical, |parent| parent.flex_col())
                     .children([
-                        child(self.render_layout(first, window, cx), *ratio),
-                        child(self.render_layout(second, window, cx), 1. - ratio),
+                        child(self.render_layout(first, true, window, cx), *ratio),
+                        child(self.render_layout(second, true, window, cx), 1. - ratio),
                     ])
                     .into_any_element()
             }
@@ -747,6 +754,7 @@ impl Workspace {
     fn render_pane(
         &self,
         id: PaneId,
+        split: bool,
         window: &Window,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> AnyElement {
@@ -917,50 +925,86 @@ impl Workspace {
             .filter(|_| !pane.offline && !command)
             .map(|grid| ListingMarks::for_grid(grid, &snapshot))
             .unwrap_or_default();
-        let split = self
-            .layout
-            .as_ref()
-            .is_some_and(|layout| matches!(layout.visible(id), PaneLayout::Split { .. }));
         let show_header = split
             || self.font.warning
             || pane.filtered
             || pane.offline
             || listing_marks.summary_count().is_some();
         let show_status = !self.compact_chrome();
-        let header_title = format!(
-            "{}{}{}{}{}",
+        let header = if split {
+            let mut details = Vec::new();
             if self.font.warning {
-                "[Font fallback] "
-            } else {
-                ""
-            },
-            if pane.filtered { "[Filter] " } else { "" },
-            root,
-            pane.branch
-                .as_ref()
-                .map(|branch| format!(" · {branch}"))
-                .unwrap_or_default(),
-            if pane.offline {
-                format!(" · Offline · {} unreadable", pane.unreadable)
-            } else {
-                String::new()
+                details.push("Font fallback".into());
             }
-        );
-        let header = ui::pane_header(palette, focused);
-        let header = if let Some(count) = listing_marks.summary_count() {
-            header
+            if pane.filtered {
+                details.push("Filter".into());
+            }
+            if let Some(branch) = &pane.branch {
+                details.push(branch.clone());
+            }
+            if pane.offline {
+                details.push(format!("Offline · {} unreadable", pane.unreadable));
+            }
+            ui::pane_header(palette, focused)
                 .flex()
+                .items_center()
+                .min_w_0()
                 .gap_2()
                 .overflow_hidden()
-                .child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .child(format!("{count} marked")),
-                )
-                .child(div().min_w_0().truncate().child(header_title))
+                .when_some(listing_marks.summary_count(), |header, count| {
+                    header.child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .child(format!("{count} marked")),
+                    )
+                })
+                .child(self.breadcrumbs(id, palette, true, cx))
+                .when(!details.is_empty(), |header| {
+                    header.child(
+                        div()
+                            .min_w_0()
+                            .max_w(relative(0.34))
+                            .truncate()
+                            .child(details.join(" · ")),
+                    )
+                })
         } else {
-            header.child(header_title)
+            let header_title = format!(
+                "{}{}{}{}{}",
+                if self.font.warning {
+                    "[Font fallback] "
+                } else {
+                    ""
+                },
+                if pane.filtered { "[Filter] " } else { "" },
+                root,
+                pane.branch
+                    .as_ref()
+                    .map(|branch| format!(" · {branch}"))
+                    .unwrap_or_default(),
+                if pane.offline {
+                    format!(" · Offline · {} unreadable", pane.unreadable)
+                } else {
+                    String::new()
+                }
+            );
+            let header = ui::pane_header(palette, focused);
+            if let Some(count) = listing_marks.summary_count() {
+                header
+                    .flex()
+                    .gap_2()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .child(format!("{count} marked")),
+                    )
+                    .child(div().min_w_0().truncate().child(header_title))
+            } else {
+                header.child(header_title)
+            }
         };
         ui::pane_shell(id.get(), &focus, palette, split)
             .on_mouse_down(

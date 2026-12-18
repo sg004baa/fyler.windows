@@ -2,7 +2,7 @@
 //! line and registers the pane's existing input handler; it is not an input.
 use super::super::components::workspace as ui;
 use fyler_core::{
-    EditorEvent,
+    EditorEvent, PaneId,
     editor::{CmdlineState, Mode, TrailTarget},
     options::StatusItem,
 };
@@ -28,6 +28,7 @@ impl Workspace {
         &self,
         chrome: Palette,
         trail_visibility: TrailVisibility,
+        split: bool,
         cx: &mut Context<WorkspaceWindow>,
     ) -> AnyElement {
         let trail_label = match trail_visibility {
@@ -36,7 +37,13 @@ impl Workspace {
             TrailVisibility::Paused => "Trail paused",
         };
         ui::breadcrumb_toolbar(chrome)
-            .child(self.breadcrumbs(chrome, cx))
+            .child(if split {
+                div().flex_1().min_w_0().into_any_element()
+            } else {
+                self.active
+                    .map(|id| self.breadcrumbs(id, chrome, false, cx))
+                    .unwrap_or_else(|| ui::breadcrumb_path().into_any_element())
+            })
             .child(
                 ui::trail_toggle(chrome, self.trail.enabled)
                     .child(trail_label)
@@ -52,9 +59,15 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn breadcrumbs(&self, chrome: Palette, cx: &mut Context<WorkspaceWindow>) -> AnyElement {
-        let mut bar = ui::breadcrumb_path();
-        let Some((id, pane)) = self.active.and_then(|id| Some((id, self.panes.get(&id)?))) else {
+    pub(super) fn breadcrumbs(
+        &self,
+        id: PaneId,
+        chrome: Palette,
+        within_pane: bool,
+        cx: &mut Context<WorkspaceWindow>,
+    ) -> AnyElement {
+        let mut bar = ui::breadcrumb_path().when(within_pane, |bar| bar.gap_1());
+        let Some(pane) = self.panes.get(&id) else {
             return bar.into_any_element();
         };
         let from = pane.root.clone();
@@ -65,51 +78,73 @@ impl Workspace {
         let Some(current) = rows.pop() else {
             return bar.into_any_element();
         };
-        // At depth, retain the nearest ancestors; share a bounded amount of
-        // space so long folder names never hide the actual current folder.
+        // Keep the nearest ancestors at depth. In a split, each separator
+        // shrinks with its segment so narrow panes retain the current folder.
         let first = rows.len().saturating_sub(4);
         let available = self.trail_available(pane);
         if shortened || first > 0 {
-            bar = bar
-                .child(div().flex_none().child("…"))
-                .child(ui::breadcrumb_separator(chrome));
+            let ellipsis = div().flex_none().child("…");
+            if within_pane {
+                bar = bar.child(ui::compact_breadcrumb_segment(ellipsis, chrome));
+            } else {
+                bar = bar.child(ellipsis).child(ui::breadcrumb_separator(chrome));
+            }
         }
         for (index, row) in rows.into_iter().enumerate().skip(first) {
             let from = from.clone();
             let actionable = available && trail_destination(&from, &from, &row.path).is_some();
             let target = row.path;
-            bar = bar
-                .child(ui::breadcrumb_ancestor(chrome, index, row.label).when(
-                    actionable,
-                    |crumb| {
-                        crumb
-                            .cursor_pointer()
-                            .hover(|crumb| crumb.text_color(rgb(chrome.focus)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let allowed = !this.blocks_workspace_action()
-                                    && this.workspace.active == Some(id)
-                                    && this.workspace.panes.get(&id).is_some_and(|pane| {
-                                        this.workspace.trail_available(pane)
-                                            && trail_destination(&pane.root, &from, &target)
-                                                .is_some()
-                                    });
-                                if allowed {
-                                    this.send(GuiAction::Editor {
-                                        pane_id: id,
-                                        event: EditorEvent::NavigateTrail {
-                                            from: from.clone(),
-                                            target: TrailTarget::Ancestor(target.clone()),
-                                        },
-                                    });
+            let crumb =
+                ui::breadcrumb_ancestor(chrome, index, row.label).when(actionable, |crumb| {
+                    crumb
+                        .cursor_pointer()
+                        .hover(|crumb| crumb.text_color(rgb(chrome.focus)))
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                            let workspace = &this.workspace;
+                            let visible =
+                                workspace.active.zip(workspace.layout.as_ref()).is_some_and(
+                                    |(active, layout)| layout.visible(active).contains(id),
+                                );
+                            let allowed = !event.is_right_click()
+                                && !this.blocks_workspace_action()
+                                && visible
+                                && (within_pane || workspace.active == Some(id))
+                                && workspace.panes.get(&id).is_some_and(|pane| {
+                                    workspace.trail_available(pane)
+                                        && trail_destination(&pane.root, &from, &target).is_some()
+                                });
+                            if allowed {
+                                // Deliver focus before navigation on the same channel.
+                                // The runtime independently rechecks active pane, current
+                                // root and unmodified buffer when it receives the action.
+                                if workspace.active != Some(id) {
+                                    this.send(GuiAction::RequestPaneFocus { pane_id: id });
                                 }
-                                cx.stop_propagation();
-                            }))
-                    },
-                ))
-                .child(ui::breadcrumb_separator(chrome));
+                                this.send(GuiAction::Editor {
+                                    pane_id: id,
+                                    event: EditorEvent::NavigateTrail {
+                                        from: from.clone(),
+                                        target: TrailTarget::Ancestor(target.clone()),
+                                    },
+                                });
+                            }
+                            cx.stop_propagation();
+                        }))
+                });
+            if within_pane {
+                bar = bar.child(ui::compact_breadcrumb_segment(
+                    crumb.max_w(relative(1.0)),
+                    chrome,
+                ));
+            } else {
+                bar = bar.child(crumb).child(ui::breadcrumb_separator(chrome));
+            }
         }
-        bar.child(ui::breadcrumb_current(chrome, current.label))
-            .into_any_element()
+        bar.child(
+            ui::breadcrumb_current(chrome, current.label)
+                .when(within_pane, |item| item.min_w(px(38.))),
+        )
+        .into_any_element()
     }
 
     fn trail_available(&self, pane: &Pane) -> bool {

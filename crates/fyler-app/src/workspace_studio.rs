@@ -2,11 +2,17 @@
 use std::path::{Component, Path, PathBuf};
 
 use fyler_core::{
-    EntryId, EntryKind,
+    EntryId, EntryKind, PaneId, PaneLayout,
     editor::{EditorSnapshot, Mode, TrailTarget},
     grammar::{PrefixParse, split_dir_suffix, split_id_prefix, split_indent},
     tree::BaselineTree,
 };
+
+/// A visible tab with split panes has one breadcrumb per leaf; hidden tabs
+/// must not affect where the active tab displays its path.
+pub(crate) fn breadcrumbs_in_panes(layout: &PaneLayout, active: PaneId) -> bool {
+    matches!(layout.visible(active), PaneLayout::Split { .. })
+}
 
 /// A displayed breadcrumb is actionable only while its original pane root is
 /// still current. Resolve a lexical ancestor, not a string or a filesystem probe.
@@ -311,6 +317,50 @@ mod tests {
         assert_eq!(trail_destination(&root, &root, &root), None);
         assert_eq!(trail_destination(&root, &root, &changed), None);
         assert_eq!(trail_destination(&root, &root, Path::new("..")), None);
+    }
+
+    #[test]
+    fn nested_visible_split_uses_each_panes_path_and_not_the_other_panes_ancestor() {
+        use fyler_core::SplitDirection;
+
+        let left = PaneId::new(1);
+        let right = PaneId::new(2);
+        let below = PaneId::new(3);
+        let other_tab = PaneId::new(4);
+        let layout = PaneLayout::Leaf(left)
+            .split(left, SplitDirection::Vertical, right)
+            .unwrap()
+            .split(right, SplitDirection::Horizontal, below)
+            .unwrap()
+            .with_tab(left, other_tab)
+            .unwrap();
+        for pane in [left, right, below] {
+            assert!(breadcrumbs_in_panes(&layout, pane));
+        }
+        assert!(!breadcrumbs_in_panes(&layout, other_tab));
+
+        let base = std::env::temp_dir().join("fyler-generated");
+        let path_left = base.join("fyler");
+        let path_right = path_left.join("docs");
+        let path_below = path_left.join("src");
+        for (path, folder) in [
+            (&path_left, "fyler"),
+            (&path_right, "docs"),
+            (&path_below, "src"),
+        ] {
+            let crumbs = Trail::for_root(path);
+            assert_eq!(crumbs.rows.last().unwrap().label, folder);
+            assert_eq!(crumbs.rows.last().unwrap().path, *path);
+        }
+        assert_eq!(
+            trail_destination(&path_right, &path_right, &path_left),
+            Some(path_left.as_path())
+        );
+        assert_eq!(trail_destination(&path_left, &path_right, &path_left), None);
+        assert_eq!(
+            trail_destination(&path_below, &path_right, &path_left),
+            None
+        );
     }
 
     #[test]

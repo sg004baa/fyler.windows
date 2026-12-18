@@ -284,6 +284,22 @@ pub(in crate::workspace_window) fn breadcrumb_ancestor(
         .child(label)
 }
 
+/// An ancestor and separator share one shrinkable slot. The current
+/// folder therefore cannot disappear behind separators in a narrow split.
+pub(in crate::workspace_window) fn compact_breadcrumb_segment(
+    segment: impl IntoElement,
+    chrome: Palette,
+) -> Div {
+    div()
+        .flex()
+        .min_w_0()
+        .max_w(relative(0.22))
+        .gap_1()
+        .overflow_hidden()
+        .child(segment)
+        .child(breadcrumb_separator(chrome))
+}
+
 pub(in crate::workspace_window) fn breadcrumb_current(chrome: Palette, label: String) -> Div {
     div()
         .min_w_0()
