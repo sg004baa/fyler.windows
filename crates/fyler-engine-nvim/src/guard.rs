@@ -676,9 +676,17 @@ end, { nargs = "?" })
 vim.o.wildcharm = 26
 local command_aliases = { Filter = "FylerFilter", workspace = "FylerWorkspace", preview = "FylerPreview", b = "FylerBookmark", cd = "FylerCd", feedback = "FylerFeedback", RecycleBin = "FylerRecycleBin", recyclebin = "FylerRecycleBin", sort = "FylerSort", terminal = "FylerTerminal", back = "FylerBack", forward = "FylerForward", config = "FylerConfig", refresh = "FylerRefresh", reload = "FylerReload", q = "FylerQuit", max = "FylerMax", min = "FylerMin", admin = "FylerAdmin", shortcut = "FylerShortcut", extract = "FylerExtract", compress = "FylerCompress" }
 -- nvim_paste経由ではcnoreabbrevが展開されないため、実行/補完直前に先頭語を正式コマンドへ書き換える。
-local function rewrite_command_alias()
+local function rewrite_command_alias(executing)
   if vim.fn.getcmdtype() ~= ":" then return end
   local line = vim.fn.getcmdline()
+  -- This is an application-owned acwrite listing, not a file to re-read.
+  -- Use the same dirty/operation guards as the other Fyler refresh routes.
+  -- Never reinterpret :edit! or :edit {path} as a normal refresh.
+  local bare = vim.trim(line)
+  if executing and (bare == "e" or bare == "edit") then
+    vim.fn.setcmdline("FylerRefresh")
+    return
+  end
   local address, head, bang, rest = line:match("^('<,'>%s*)(%a+)(!?)(.*)$")
   if not address then
     address, head, bang, rest = line:match("^(%d+[,;]%d+%s*)(%a+)(!?)(.*)$")
@@ -694,11 +702,11 @@ local function rewrite_command_alias()
   end
 end
 vim.keymap.set("c", "<Tab>", function()
-  rewrite_command_alias()
+  rewrite_command_alias(false)
   return "<C-Z>"
 end, { buffer = buffer, expr = true })
 vim.keymap.set("c", "<CR>", function()
-  rewrite_command_alias()
+  rewrite_command_alias(true)
   return "<CR>"
 end, { buffer = buffer, expr = true })
 

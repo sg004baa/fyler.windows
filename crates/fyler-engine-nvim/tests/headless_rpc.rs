@@ -18,6 +18,45 @@ static NVIM_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
+async fn edit_command_requests_refresh_without_reloading_the_virtual_buffer() -> anyhow::Result<()>
+{
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start_with_grid(NvimConfig::new(exe, std::env::current_dir()?), 38, 8).await?;
+    engine.set_initial_lines(vec![EditorLine::new("/001 a.txt")])?;
+    wait_for(&engine, |line| line == "/001 a.txt").await?;
+
+    for (command, expected, dirty) in [("e", "/001 a.txt", false), ("edit  ", "/001 a.txtx", true)]
+    {
+        if dirty {
+            for key in [Key::Char('A'), Key::Char('x'), Key::Esc] {
+                engine.send(key_command(key))?;
+            }
+            wait_for(&engine, |line| line == expected).await?;
+        }
+        engine.send(key_command(Key::Char(':')))?;
+        engine.send(EditorCommand::Text(command.to_owned()))?;
+        engine.send(key_command(Key::Enter))?;
+        wait_for_event(&mut events, |event| {
+            matches!(event, EditorEvent::RefreshRequested)
+        })
+        .await
+        .with_context(|| {
+            format!(":{command} did not leave the command line via the Refresh route")
+        })?;
+        assert_eq!(engine.snapshot().lines[0].text.as_ref(), expected);
+        assert_eq!(engine.snapshot().dirty, dirty);
+    }
+    engine.send(key_command(Key::Char('u')))?;
+    wait_for(&engine, |line| line == "/001 a.txt").await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
 async fn undo_after_partial_save_keeps_successes_and_reverts_only_pending_edits()
 -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;
