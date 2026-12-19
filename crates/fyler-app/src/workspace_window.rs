@@ -1019,7 +1019,7 @@ impl Render for WorkspaceWindow {
 }
 
 fn native_hwnd(window: &Window) -> Option<isize> {
-    match window.window_handle().ok()?.as_raw() {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
         _ => None,
     }
