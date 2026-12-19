@@ -10,7 +10,9 @@ use fyler_gui::tree_view::INDENT_UNIT_PX;
 
 // Shared by the native listing and the independent GPUI pickers and dialogs.
 pub(crate) const NATIVE_TEXT: u32 = 0xeeeef2;
+#[cfg(all(windows, target_env = "msvc"))]
 pub(crate) const NATIVE_SELECTION: u32 = 0x492575;
+#[cfg(all(windows, target_env = "msvc"))]
 pub(crate) const NATIVE_SELECTION_OUTLINE: u32 = 0x703c9e;
 
 const STOCK_FOREGROUND: u32 = 0xe0e2ea;
@@ -495,6 +497,7 @@ mod tests {
         assert_eq!((p.focus, p.mark), (0xc39ce9, 0xe8b17b));
         assert_eq!(p.chrome_text(false), 0xbcb7c4);
         assert_eq!(p.tab, 0x252429);
+        assert!(contrast(p.tab_text(), p.tab) >= 4.5);
         assert_ne!(p.canvas_text(true), p.canvas_text(false));
         for active in [true, false] {
             assert!(contrast(p.canvas_text(active), p.canvas) >= 4.5);

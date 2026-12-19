@@ -360,6 +360,14 @@ mod tests {
         let mut cache = Cache::<u32>::default();
         let now = Instant::now();
         let ext = |n: usize| ShellIcon::FileType(format!("ext{n}"));
+        assert_eq!(cache.cached(&ext(0), now), None);
+        assert!(cache.requests().is_empty());
+        assert_eq!(cache.lookup(ext(0), now), None);
+        cache.receive(&ext(0), || Some(17), now);
+        assert_eq!(cache.requests(), vec![ext(0)]);
+        assert_eq!(cache.cached(&ext(0), now), Some(17));
+        assert!(cache.requests().is_empty());
+        let mut cache = Cache::<u32>::default();
         for i in 0..200 {
             cache.lookup(ext(i), now);
         }
