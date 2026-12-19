@@ -18,15 +18,15 @@ pub(in crate::workspace_window) fn workspace_content() -> Div {
     div().flex().flex_1().min_h_0().min_w_0()
 }
 
-pub(in crate::workspace_window) fn tab_strip() -> Stateful<Div> {
+pub(in crate::workspace_window) fn tab_strip(budget: f32) -> Stateful<Div> {
     div()
         .id("workspace-tabs")
         .flex()
         .items_center()
         .gap_1()
-        .py_1()
+        .h_full()
         .min_w_0()
-        .max_w(relative(1.0))
+        .max_w(px(budget))
         .overflow_x_scroll()
 }
 
@@ -36,8 +36,8 @@ pub(in crate::workspace_window) fn tab_item(chrome: Palette, selected: bool) -> 
         .flex()
         .items_center()
         .w(px(148.))
-        .h(px(42.))
-        .pl_4()
+        .h_full()
+        .pl_2()
         .pr_2()
         .gap_2()
         .text_color(rgb(chrome.canvas_text(selected)))
@@ -79,13 +79,16 @@ pub(in crate::workspace_window) fn tab_close(chrome: Palette, pane: u64) -> Stat
 
 pub(in crate::workspace_window) fn tab_toolbar(chrome: Palette) -> Div {
     div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .w_full()
+        .h(px(crate::titlebar_layout::HEIGHT))
+        .occlude()
         .flex()
         .flex_none()
         .items_center()
         .min_w_0()
-        .gap_2()
-        .px_3()
-        .py_1()
         .bg(rgb(chrome.canvas))
         .border_b_1()
         .border_color(rgb(chrome.border))
@@ -93,7 +96,13 @@ pub(in crate::workspace_window) fn tab_toolbar(chrome: Palette) -> Div {
 }
 
 pub(in crate::workspace_window) fn tab_add(chrome: Palette) -> Stateful<Div> {
-    tab_glyph(chrome, "workspace-tab-new", "+", 33., 23.)
+    tab_glyph(
+        chrome,
+        "workspace-tab-new",
+        "+",
+        crate::titlebar_layout::ADD_WIDTH,
+        20.,
+    )
 }
 
 fn tab_glyph(
@@ -207,25 +216,38 @@ pub(in crate::workspace_window) fn breadcrumb_toolbar(
         })
 }
 
-pub(in crate::workspace_window) fn trail_toggle(chrome: Palette, enabled: bool) -> Stateful<Div> {
+pub(in crate::workspace_window) fn trail_toggle(
+    chrome: Palette,
+    enabled: bool,
+    paused: bool,
+) -> Stateful<Div> {
+    let tone = rgb(chrome.canvas_text(enabled && !paused));
     div()
         .id("studio-trail-toggle")
-        .max_w(relative(0.34))
+        .w(px(crate::titlebar_layout::TRAIL_WIDTH))
+        .h_full()
         .flex_none()
-        .px_2()
-        .py_1()
-        .rounded_full()
-        .border_1()
-        .border_color(rgb(chrome.border))
-        .bg(rgb(if enabled { chrome.tab } else { chrome.header }))
-        .text_color(rgb(if enabled {
-            chrome.tab_text()
-        } else {
-            chrome.chrome_text(true)
-        }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(|button| button.bg(rgb(chrome.tab)))
         .cursor_pointer()
-        .text_size(px(12.))
-        .truncate()
+        .child(
+            div()
+                .w(px(15.))
+                .h(px(12.))
+                .flex()
+                .border_1()
+                .border_color(tone)
+                .child(
+                    div()
+                        .w(px(5.))
+                        .h_full()
+                        .border_r_1()
+                        .border_color(tone)
+                        .when(enabled && !paused, |rail| rail.bg(tone)),
+                ),
+        )
 }
 
 pub(in crate::workspace_window) fn breadcrumb_path() -> Div {

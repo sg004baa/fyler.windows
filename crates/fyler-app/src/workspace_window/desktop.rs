@@ -49,9 +49,14 @@ impl Desktop {
             display_id,
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("fyler · Workspace 2".into()),
+                appears_transparent: true,
                 ..Default::default()
             }),
             window_bounds: Some(bounds),
+            window_min_size: Some(gpui::size(
+                gpui::px(crate::titlebar_layout::MIN_WIDTH),
+                gpui::px(96.),
+            )),
             ..Default::default()
         };
         let actions = main.action_tx.clone();

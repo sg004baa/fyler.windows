@@ -1,5 +1,6 @@
 //! GPUI host for the production workspace on Windows MSVC.
 
+mod caption;
 mod components;
 mod desktop;
 mod dialogs;
@@ -930,9 +931,12 @@ impl Render for WorkspaceWindow {
         let workspace =
             self.workspace
                 .render(window, width - self.preview.dock_width_at(width), cx);
-        let tabs = self
-            .workspace
-            .render_tabs(width - self.preview.dock_width_at(width), cx);
+        let titlebar = self.workspace.render_titlebar(
+            width,
+            width - self.preview.dock_width_at(width),
+            window.is_maximized(),
+            cx,
+        );
         let terminal = self.workspace.render_terminal(
             window,
             !self.blocks_workspace_action() && !self.preview.focused,
@@ -1049,7 +1053,7 @@ impl Render for WorkspaceWindow {
             .relative()
             .flex()
             .flex_col()
-            .children(tabs)
+            .child(div().h(px(crate::titlebar_layout::HEIGHT)).flex_none())
             .child(
                 div()
                     .flex()
@@ -1063,6 +1067,8 @@ impl Render for WorkspaceWindow {
             .children(popup)
             .children(dialog)
             .children(global)
+            // The caption stays above client overlays, like the former native bar.
+            .child(titlebar)
     }
 }
 
@@ -1154,8 +1160,10 @@ pub(super) fn run(
         let options = WindowOptions {
             display_id,
             window_bounds: Some(bounds),
+            window_min_size: Some(size(px(crate::titlebar_layout::MIN_WIDTH), px(96.))),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("fyler".into()),
+                appears_transparent: true,
                 ..Default::default()
             }),
             ..Default::default()

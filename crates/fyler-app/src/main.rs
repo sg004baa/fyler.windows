@@ -60,6 +60,8 @@ mod shell_history;
 mod shell_host;
 #[cfg(any(test, all(windows, target_env = "msvc")))]
 mod shell_icons;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod titlebar_layout;
 mod transfer_approval;
 mod transfer_flow;
 mod undo_format;

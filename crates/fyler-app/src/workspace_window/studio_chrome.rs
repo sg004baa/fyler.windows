@@ -23,6 +23,21 @@ use crate::{
 
 use super::{super::WorkspaceWindow, Pane, Workspace};
 
+struct TrailTooltip(&'static str);
+
+impl gpui::Render for TrailTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(4.))
+            .bg(rgb(0x252429))
+            .text_color(rgb(0xf0edf3))
+            .text_size(px(12.))
+            .child(self.0)
+    }
+}
+
 impl Workspace {
     pub(super) fn render_trail_toggle(
         &self,
@@ -35,17 +50,21 @@ impl Workspace {
             TrailVisibility::On => "Trail on",
             TrailVisibility::Paused => "Trail paused",
         };
-        ui::trail_toggle(chrome, self.trail.enabled)
-            .child(trail_label)
-            .on_click(cx.listener(|this, _, _, cx| {
-                if !this.blocks_workspace_action() {
-                    this.workspace.trail.toggle();
-                    this.workspace.close_context();
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }))
-            .into_any_element()
+        ui::trail_toggle(
+            chrome,
+            self.trail.enabled,
+            trail_visibility == TrailVisibility::Paused,
+        )
+        .tooltip(move |_, cx| cx.new(|_| TrailTooltip(trail_label)).into())
+        .on_click(cx.listener(|this, _, _, cx| {
+            if !this.blocks_workspace_action() {
+                this.workspace.trail.toggle();
+                this.workspace.close_context();
+                cx.notify();
+            }
+            cx.stop_propagation();
+        }))
+        .into_any_element()
     }
 
     pub(super) fn breadcrumbs(

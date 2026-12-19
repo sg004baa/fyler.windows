@@ -669,21 +669,27 @@ impl Workspace {
             .into_any_element()
     }
 
-    pub(super) fn render_tabs(
+    pub(super) fn render_titlebar(
         &self,
+        width: f32,
         content_width: f32,
+        maximized: bool,
         cx: &mut Context<super::WorkspaceWindow>,
-    ) -> Option<AnyElement> {
+    ) -> AnyElement {
         use fyler_core::pane::PaneAction;
 
-        let layout = self.layout.as_ref()?;
         let chrome = self.chrome_palette();
-        let mut tabs = ui::tab_strip();
+        let mut tabs = ui::tab_strip(crate::titlebar_layout::tab_width(
+            width,
+            self.active.is_some(),
+        ));
         let mut has_tab = false;
-        let ordinary = self.active.map(|id| (id, layout));
-        let strip: Vec<_> = match layout {
-            PaneLayout::Tabs(tabs) => tabs.iter().map(|tab| (tab.active, &tab.layout)).collect(),
-            _ => ordinary.into_iter().collect(),
+        let strip: Vec<_> = match self.layout.as_ref() {
+            Some(PaneLayout::Tabs(tabs)) => {
+                tabs.iter().map(|tab| (tab.active, &tab.layout)).collect()
+            }
+            Some(layout) => self.active.map(|id| (id, layout)).into_iter().collect(),
+            None => Vec::new(),
         };
         let folder = self.shell_icon(fyler_core::shell_menu::ShellIcon::Folder { expanded: false });
         for (pane_id, tree) in strip {
@@ -746,28 +752,27 @@ impl Workspace {
                     }),
             );
         }
-        Some(
-            ui::tab_toolbar(chrome)
-                .child(tabs)
-                .when_some(self.active, |bar, active| {
-                    bar.child(
-                        ui::tab_add(chrome).on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.blocks_workspace_action()
-                                && this.workspace.tab_chrome_available(active)
-                            {
-                                this.send(GuiAction::Editor {
-                                    pane_id: active,
-                                    event: EditorEvent::PaneAction(PaneAction::TabNew),
-                                });
-                            }
-                            cx.stop_propagation();
-                        })),
-                    )
-                })
-                .child(div().flex_1())
-                .child(self.render_trail_toggle(chrome, self.trail.visibility(content_width), cx))
-                .into_any_element(),
-        )
+        ui::tab_toolbar(chrome)
+            .child(self.render_trail_toggle(chrome, self.trail.visibility(content_width), cx))
+            .child(tabs)
+            .when_some(self.active, |bar, active| {
+                bar.child(
+                    ui::tab_add(chrome).on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.blocks_workspace_action()
+                            && this.workspace.tab_chrome_available(active)
+                        {
+                            this.send(GuiAction::Editor {
+                                pane_id: active,
+                                event: EditorEvent::PaneAction(PaneAction::TabNew),
+                            });
+                        }
+                        cx.stop_propagation();
+                    })),
+                )
+            })
+            .child(super::caption::drag_gap())
+            .child(super::caption::buttons(chrome, maximized))
+            .into_any_element()
     }
 
     // Window-chrome clicks must not hijack an in-progress command or IME edit.
