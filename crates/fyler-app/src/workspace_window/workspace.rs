@@ -5,7 +5,7 @@ mod studio_chrome;
 use super::components::workspace as ui;
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -17,7 +17,7 @@ use fyler_core::{
     gitstatus::GitBadge,
     grid::GridColors,
     pane::SplitDirection,
-    shell_menu::ShellSelection,
+    shell_menu::{ShellIcon, ShellSelection},
 };
 use fyler_gui::app::{GuiAction, GuiEvent, GuiOptions, TreeRowClickKind};
 use gpui::{
@@ -66,6 +66,9 @@ struct Pane {
     branch: Option<String>,
     badges: HashMap<EntryId, GitBadge>,
     infos: HashMap<EntryId, fyler_core::fileinfo::FileInfo>,
+    collapsed: HashSet<EntryId>,
+    clean_icon_tick: Rc<Cell<Option<u64>>>,
+    draft_icon_ids: Rc<RefCell<crate::shell_icons::DraftIds>>,
     grid_size: Rc<Cell<Option<(u16, u16)>>>,
     detail_columns: Rc<Cell<DetailColumns>>,
 }
@@ -187,6 +190,9 @@ impl Workspace {
                         branch: None,
                         badges: HashMap::new(),
                         infos: HashMap::new(),
+                        collapsed: HashSet::new(),
+                        clean_icon_tick: Rc::default(),
+                        draft_icon_ids: Rc::default(),
                         grid_size: Rc::default(),
                         detail_columns: Rc::default(),
                     },
@@ -268,6 +274,11 @@ impl Workspace {
                     pane.infos = infos;
                 }
             }
+            GuiEvent::CollapsedDirs { pane_id, dirs } => {
+                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    pane.collapsed = dirs;
+                }
+            }
             GuiEvent::GitBadges {
                 pane_id,
                 branch,
@@ -287,6 +298,9 @@ impl Workspace {
                         pane.branch = None;
                         pane.badges.clear();
                         pane.infos.clear();
+                        pane.collapsed.clear();
+                        pane.clean_icon_tick.set(None);
+                        pane.draft_icon_ids.borrow_mut().update(None);
                     }
                     pane.root = root;
                     self.drag = None;
@@ -773,6 +787,12 @@ impl Workspace {
         let cell_width = self.font.cell_width;
         let grid = pane.engine.grid();
         let snapshot = pane.engine.snapshot();
+        if !snapshot.dirty && !pane.offline {
+            pane.clean_icon_tick.set(Some(snapshot.changedtick));
+        }
+        pane.draft_icon_ids
+            .borrow_mut()
+            .update(snapshot.dirty.then_some(&snapshot.lines));
         let root = pane.root.display();
         let active = self.active == Some(id);
         let focused = active && window.is_window_active() && pane.focus.is_focused(window);
@@ -1291,11 +1311,36 @@ impl Workspace {
                                     &pane.infos,
                                 )
                             });
+                            let decoration = decoration.or_else(|| {
+                                if !snapshot.dirty || pane.offline {
+                                    return None;
+                                }
+                                crate::shell_icons::draft_key(
+                                    id,
+                                    pane.clean_icon_tick.get(),
+                                    entry?.0,
+                                    &pane.infos,
+                                    &pane.collapsed,
+                                    &pane.draft_icon_ids.borrow(),
+                                )
+                            });
                             let native_icon = decoration.map(|(key, cloud)| {
-                                let folder =
-                                    matches!(key, fyler_core::shell_menu::ShellIcon::Folder { .. });
+                                let folder = matches!(key, ShellIcon::Folder { .. });
+                                let image = if snapshot.dirty
+                                    && let ShellIcon::Individual { extension, .. } = &key
+                                {
+                                    let ready = self
+                                        .icons
+                                        .borrow_mut()
+                                        .cached(&key, std::time::Instant::now());
+                                    ready.or_else(|| {
+                                        self.shell_icon(ShellIcon::FileType(extension.clone()))
+                                    })
+                                } else {
+                                    self.shell_icon(key)
+                                };
                                 ui::ListingIcon {
-                                    image: self.shell_icon(key),
+                                    image,
                                     folder,
                                     cloud,
                                 }

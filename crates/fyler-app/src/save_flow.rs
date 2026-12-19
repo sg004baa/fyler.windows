@@ -885,6 +885,8 @@ impl SaveController {
                     (
                         entry.id,
                         FileInfo {
+                            baseline_name: entry.path.name().unwrap_or_default().to_owned(),
+                            baseline_is_directory: entry.kind == EntryKind::Dir,
                             size: meta.size,
                             modified: meta
                                 .modified

@@ -445,6 +445,8 @@ mod tests {
         use fyler_core::{editor::EditorLine, fileinfo::FileInfo};
         use view::TrailChildren;
         let local = FileInfo {
+            baseline_name: "file".into(),
+            baseline_is_directory: false,
             size: None,
             modified: None,
             is_placeholder: false,

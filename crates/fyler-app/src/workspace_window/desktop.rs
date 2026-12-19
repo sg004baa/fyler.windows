@@ -351,6 +351,7 @@ impl Desktop {
             | GuiEvent::GitBadges { .. }
             | GuiEvent::ShellIcon { .. }
             | GuiEvent::FileInfos { .. }
+            | GuiEvent::CollapsedDirs { .. }
             | GuiEvent::HistoryState { .. }
             | GuiEvent::PaneHealth { .. }
             | GuiEvent::NativeDropFinished { .. }

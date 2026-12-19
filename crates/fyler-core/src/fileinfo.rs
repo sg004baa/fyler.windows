@@ -3,6 +3,9 @@
 /// baselineエントリの表示用メタデータ。fsopsが実FSから収集し、GUIがモードラインに描く。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileInfo {
+    /// Clean baseline name and kind; an editor draft can rename or retype its row.
+    pub baseline_name: String,
+    pub baseline_is_directory: bool,
     /// バイトサイズ。ディレクトリはNone。
     pub size: Option<u64>,
     /// ローカル時刻で整形済みの更新日時 "YYYY-MM-DD HH:MM"。取得失敗はNone。
