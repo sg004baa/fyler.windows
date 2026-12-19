@@ -373,7 +373,7 @@ pub enum GuiEvent {
     TreeShellMenu {
         pane_id: PaneId,
         request: u64,
-        entries: Vec<fyler_core::shell_menu::ShellMenuEntry>,
+        entries: Option<Vec<fyler_core::shell_menu::ShellMenuEntry>>,
     },
     /// 保存planと実行前に確認すべき警告を表示する。
     ShowPlan {
@@ -1191,7 +1191,7 @@ impl FylerApp {
                         && *active == pane_id
                         && *current == request
                     {
-                        *windows = entries;
+                        *windows = entries.unwrap_or_default();
                     }
                 }
                 GuiEvent::ShowPlan {

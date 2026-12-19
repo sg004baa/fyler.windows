@@ -72,6 +72,7 @@ impl WorkspaceWindow {
             .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.workspace.close_context();
                 this.cancel_global_preview(window);
                 this.workspace.ime.interrupt();
                 if let Some(state) = this.dialogs.recycle_view() {
@@ -875,6 +876,9 @@ impl Render for WorkspaceWindow {
         {
             self.workspace.ime.interrupt();
         }
+        if self.blocks_workspace_action() {
+            self.workspace.close_context();
+        }
         let chrome = self.workspace.chrome_palette();
         let colors = (chrome.canvas, chrome.canvas_text(window.is_window_active()));
         if self.caption_colors != Some(colors)
@@ -905,6 +909,7 @@ impl Render for WorkspaceWindow {
             self.render_operation_status(cx),
             cx,
         );
+        let context_menu = self.workspace.render_context_menu(window, cx);
         let dialog = self.dialogs.render(
             self.workspace.input_focus(),
             &self.workspace.ime,
@@ -919,6 +924,10 @@ impl Render for WorkspaceWindow {
             .size_full()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
+                if !this.blocks_workspace_action() && Workspace::context_key(this, key, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if !this.has_modal()
                     && (this.dialogs.has_running_operation() || this.recycle_job.is_some())
                     && key.key == "escape"
@@ -1014,6 +1023,7 @@ impl Render for WorkspaceWindow {
                     .children(preview),
             )
             .children(terminal)
+            .children(context_menu)
             .children(popup)
             .children(dialog)
             .children(global)

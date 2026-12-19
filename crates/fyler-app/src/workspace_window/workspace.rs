@@ -239,10 +239,14 @@ impl Workspace {
                         }
                     }
                 }
+                // The right-click itself requests focus before querying its
+                // own pane. Do not cancel that menu when focus acknowledges it.
+                if self.active == Some(active) || self.shell_ui.owner() != Some(active) {
+                    self.shell_ui.close();
+                }
                 self.layout = Some(layout);
                 self.active = Some(active);
                 self.drag = None;
-                self.shell_ui.close();
                 self.bounds.borrow_mut().clear();
                 if let Some(pane) = self.panes.get(&active) {
                     window.focus(&pane.focus, cx);
@@ -334,7 +338,9 @@ impl Workspace {
                 pane_id,
                 request,
                 entries,
-            } => self.shell_ui.receive(pane_id, request, entries),
+            } => {
+                self.shell_ui.receive(pane_id, request, entries);
+            }
             GuiEvent::Editor { pane_id, event } => self.editor_event(pane_id, event),
             GuiEvent::FatalError(message) => {
                 if let Some(pane) = self.active.and_then(|id| self.panes.get_mut(&id)) {
@@ -379,6 +385,46 @@ impl Workspace {
 
     pub(super) fn close_context(&mut self) {
         self.shell_ui.close();
+    }
+
+    pub(super) fn context_key(
+        this: &mut super::WorkspaceWindow,
+        key: &gpui::Keystroke,
+        cx: &mut Context<super::WorkspaceWindow>,
+    ) -> bool {
+        shell_ui::ShellUi::handle_key(this, key, cx)
+    }
+
+    pub(super) fn render_context_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<super::WorkspaceWindow>,
+    ) -> Option<AnyElement> {
+        if let Some(request) = self.shell_ui.pending() {
+            let view = cx.entity().downgrade();
+            // A pending menu paints no hitbox. Observe later presses anywhere
+            // (including Win32 nonclient events) without consuming the click.
+            return Some(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, cx| {
+                            if phase == gpui::DispatchPhase::Capture {
+                                let _ = view.update(cx, |this, cx| {
+                                    if this.workspace.shell_ui.close_request(request) {
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full()
+                .into_any_element(),
+            );
+        }
+        self.shell_ui.render(window, cx)
     }
 
     pub(super) fn locations(&self) -> Vec<(String, String)> {
@@ -520,7 +566,6 @@ impl Workspace {
             .layout
             .as_ref()
             .map(|layout| self.render_layout(layout, window, cx));
-        let menu = self.shell_ui.render(cx);
         let view = cx.entity().downgrade();
         let drag_observer = canvas(
             |_, _, _| (),
@@ -599,7 +644,6 @@ impl Workspace {
                         .child(div().flex_1().min_w_0().h_full().children(body)),
                 ),
             )
-            .children(menu)
             .into_any_element()
     }
 
@@ -735,7 +779,8 @@ impl Workspace {
                 second,
             } => {
                 let vertical = *direction == SplitDirection::Horizontal;
-                let child = |element, fraction: f32| {
+                let divider = self.chrome_palette().border;
+                let child = |element, fraction: f32, second: bool| {
                     div()
                         .flex()
                         .flex_col()
@@ -743,6 +788,12 @@ impl Workspace {
                         .min_h_0()
                         .flex_shrink_0()
                         .flex_basis(relative(fraction))
+                        .when(second, |child| {
+                            child
+                                .border_color(rgb(divider))
+                                .when(vertical, |child| child.border_t_1())
+                                .when(!vertical, |child| child.border_l_1())
+                        })
                         .child(element)
                 };
                 div()
@@ -752,8 +803,8 @@ impl Workspace {
                     .flex()
                     .when(vertical, |parent| parent.flex_col())
                     .children([
-                        child(self.render_layout(first, window, cx), *ratio),
-                        child(self.render_layout(second, window, cx), 1. - ratio),
+                        child(self.render_layout(first, window, cx), *ratio, false),
+                        child(self.render_layout(second, window, cx), 1. - ratio, true),
                     ])
                     .into_any_element()
             }
@@ -1003,8 +1054,8 @@ impl Workspace {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                    if this.blocks_workspace_action() {
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if this.blocks_workspace_action() || this.workspace.ime.composing() {
                         return;
                     }
                     let Some((pane, line, snapshot)) =
@@ -1039,7 +1090,7 @@ impl Workspace {
                         ShellSelection::Background
                     };
                     this.send(GuiAction::RequestPaneFocus { pane_id: pane });
-                    let query = this.workspace.shell_ui.open(
+                    let (request, query) = this.workspace.shell_ui.open(
                         pane,
                         selection,
                         snapshot.changedtick,
@@ -1047,6 +1098,7 @@ impl Workspace {
                         event.position,
                     );
                     this.send(query);
+                    shell_ui::ShellUi::schedule_fallback(pane, request, window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }),

@@ -111,6 +111,11 @@ fn available_for_navigation(pane: &PaneSession) -> bool {
         && snapshot.mode == fyler_core::editor::Mode::Normal
 }
 
+struct PendingShellQuery {
+    running: u64,
+    latest: Option<(u64, ShellSelection)>,
+}
+
 /// 1 paneが独立所有する実行状態。
 struct PaneSession {
     tab: fyler_core::pane::TabDetails,
@@ -1472,7 +1477,7 @@ fn run_session(
             #[cfg(windows)]
             let mut indexed_placement_pending = false;
             let mut shell_dialogs = BTreeSet::new();
-            let mut shell_queries = HashMap::new();
+            let mut shell_queries: HashMap<PaneId, PendingShellQuery> = HashMap::new();
             let mut shell_menus = HashMap::new();
             let mut pending_shortcut: Option<(PaneId, PathBuf, PathBuf)> = None;
 
@@ -4399,24 +4404,48 @@ fn run_session(
                     }
                     AppEvent::TreeShellQuery { pane_id, selection, request } => {
                         shell_menus.remove(&pane_id);
-                        if shell_queries.contains_key(&pane_id) {
+                        if let Some(query) = shell_queries.get_mut(&pane_id) {
+                            // Keep the already-bounded Host work running. Revalidate only the
+                            // newest selection once the worker slot becomes available.
+                            query.latest = Some((request, selection));
                             continue;
                         }
-                        let Some(pane) = panes.get(&pane_id) else { continue; };
-                        let Ok(paths) = shell_dialog_targets(pane, Dialog::Properties, selection) else { continue; };
+                        let paths = panes.get(&pane_id).and_then(|pane| {
+                            shell_dialog_targets(pane, Dialog::Properties, selection).ok()
+                        });
+                        let Some(paths) = paths else {
+                            if gui_event_tx.send(GuiEvent::TreeShellMenu {
+                                pane_id, request, entries: None,
+                            }).is_err() {
+                                return;
+                            }
+                            continue;
+                        };
                         let events = event_tx.clone();
                         if thread::Builder::new().name("fyler-shell-menu".into()).spawn(move || {
                             let snapshot = shell_host::list_menu(&paths, selection == ShellSelection::Background).ok();
                             let _ = events.send(AppEvent::TreeShellLoaded { pane_id, request, paths, snapshot });
                         }).is_ok() {
-                            shell_queries.insert(pane_id, request);
+                            shell_queries.insert(pane_id, PendingShellQuery { running: request, latest: None });
+                        } else if gui_event_tx.send(GuiEvent::TreeShellMenu {
+                            pane_id, request, entries: None,
+                        }).is_err() {
+                            return;
                         }
                     }
                     AppEvent::TreeShellLoaded { pane_id, request, paths, snapshot } => {
-                        if shell_queries.remove(&pane_id) != Some(request) || !panes.contains_key(&pane_id) {
+                        if shell_queries.get(&pane_id).is_none_or(|query| query.running != request) {
                             continue;
                         }
-                        let entries = snapshot.as_ref().map(|menu| menu.entries.clone()).unwrap_or_default();
+                        let query = shell_queries.remove(&pane_id).expect("running query was checked");
+                        if let Some((request, selection)) = query.latest {
+                            pending_events.push_front(AppEvent::TreeShellQuery { pane_id, selection, request });
+                            continue;
+                        }
+                        if !panes.contains_key(&pane_id) {
+                            continue;
+                        }
+                        let entries = snapshot.as_ref().map(|menu| menu.entries.clone());
                         if let Some(snapshot) = snapshot {
                             shell_menus.insert(pane_id, (request, paths, snapshot));
                         }
@@ -4425,6 +4454,10 @@ fn run_session(
                         }
                     }
                     AppEvent::TreeShellInvoke { pane_id, selection, request, index } => {
+                        // An obsolete context-menu click must never consume a newer snapshot.
+                        if shell_menus.get(&pane_id).is_none_or(|(owner, _, _)| *owner != request) {
+                            continue;
+                        }
                         let Some((owner, paths, menu)) = shell_menus.remove(&pane_id) else { continue; };
                         let Some(pane) = panes.get(&pane_id) else { continue; };
                         let Some(item) = menu.entries.get(index).cloned().filter(|item| item.enabled) else {

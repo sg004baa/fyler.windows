@@ -211,26 +211,38 @@ impl GridIndent {
         if line.depth == 0 || line.display.is_empty() {
             return Self::default();
         }
-        let editor_cells = line.depth.saturating_mul(NATIVE_TAB);
-        let Some((indent, drawn_name)) = row.split_at_checked(editor_cells) else {
-            return Self::default();
-        };
-        if !indent.iter().all(|cell| cell.text.as_ref() == " ")
-            || !shows_name_prefix(drawn_name, line.display)
-        {
-            return Self::default();
-        }
-        Self {
-            depth: line.depth,
-            editor_cells,
-        }
+        // Neovim's tabs still expand from the raw virtual column, including
+        // the concealed ID. Every complete tab stop in that prefix adds a
+        // visible block of spaces before the first real glyph.
+        let id_cells = fyler_core::grammar::id_prefix_len(raw);
+        let editor_cells = (id_cells / NATIVE_TAB)
+            .saturating_add(line.depth)
+            .saturating_mul(NATIVE_TAB);
+        // Also recognize the physical width with the concealed prefix
+        // subtracted. Some redraws retain only the remainder of the first
+        // tab stop. In either form the actual name must begin exactly
+        // after the expected blank cells, including any leading name spaces.
+        [editor_cells, editor_cells.saturating_sub(id_cells)]
+            .into_iter()
+            .filter(|&width| width > 0)
+            .find(|&width| {
+                row.split_at_checked(width)
+                    .is_some_and(|(indent, drawn_name)| {
+                        indent.iter().all(|cell| cell.text.as_ref() == " ")
+                            && shows_name_prefix(drawn_name, line.display)
+                    })
+            })
+            .map_or_else(Self::default, |editor_cells| Self {
+                depth: line.depth,
+                editor_cells,
+            })
     }
 
     pub(crate) fn indent_cell_width(self) -> f32 {
         if self.editor_cells == 0 {
             0.
         } else {
-            INDENT_UNIT_PX / NATIVE_TAB as f32
+            self.depth as f32 * INDENT_UNIT_PX / self.editor_cells as f32
         }
     }
 
@@ -597,6 +609,35 @@ mod tests {
                 GridIndent::default()
             );
         }
+        let concealed_long_id = "/123456789 \t\tthird.txt";
+        let wide_indent = cells(&format!("{}third.txt", " ".repeat(24)));
+        let mapped = GridIndent::for_row(&wide_indent, concealed_long_id);
+        assert_eq!(
+            mapped,
+            GridIndent {
+                depth: 2,
+                editor_cells: 24
+            }
+        );
+        assert!((mapped.indent_cell_width() * 24. - 40.).abs() < 0.001);
+        assert!(displayed_entry(&wide_indent, concealed_long_id, mapped).is_some());
+        assert_eq!(
+            GridIndent::for_row(
+                &cells("                        wrong.txt"),
+                concealed_long_id
+            ),
+            GridIndent::default()
+        );
+        for (raw, width) in [("/77 \tchild/", 4), ("/77 \t\t test.yaml", 12)] {
+            let row = cells(&format!(
+                "{}{}",
+                " ".repeat(width),
+                fyler_gui::conceal::conceal_line(raw).display
+            ));
+            let mapped = GridIndent::for_row(&row, raw);
+            assert_eq!(mapped.editor_cells, width);
+            assert!(displayed_entry(&row, raw, mapped).is_some());
+        }
         let ordinary = GridIndent::for_row(&cells("ordinary.txt"), "/1 ordinary.txt");
         assert_eq!(ordinary, GridIndent::default());
         assert_eq!(ordinary.caret_x(2, 9., 22.), 40.);
@@ -817,6 +858,72 @@ mod tests {
         assert_eq!(expanded.summary_count(), None);
         assert_eq!(engine.snapshot().changedtick, tick);
         assert!(!engine.snapshot().dirty);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires compatible Neovim"]
+    async fn real_neovim_keeps_expanded_rows_attested_after_pane_resize() -> anyhow::Result<()> {
+        use anyhow::Context;
+        use fyler_core::{EditorCommand, EditorEngine, EditorLine};
+        use fyler_engine_nvim::{NvimConfig, NvimEngine};
+        use std::time::Duration;
+        let exe = std::env::var_os("FYLER_NVIM_EXE").context("FYLER_NVIM_EXE")?;
+        let (engine, _) = NvimEngine::start_with_grid(
+            NvimConfig::new(exe.into(), std::env::current_dir()?),
+            70,
+            8,
+        )
+        .await?;
+        let listing = [
+            "/5 expanded/",
+            "/4 \tshort/",
+            "/71 \t leading/",
+            "/728 \tchild/",
+            "/9821 \t\t日本語.txt",
+            "/53245 \t\tfile.txt",
+            "/717001 \t\tsix_digits.txt",
+            "/123456789 \t\tthird.txt",
+            "/39 end",
+        ];
+        engine.set_initial_lines(listing.into_iter().map(EditorLine::new).collect())?;
+        for columns in [70u16, 36, 70] {
+            engine.send(EditorCommand::ResizeGrid { columns, rows: 12 })?;
+            let grid = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let snapshot = engine.snapshot();
+                    if let Some(grid) = engine.grid()
+                        && grid
+                            .rows
+                            .first()
+                            .is_some_and(|r| r.len() == usize::from(columns))
+                        && snapshot.lines.len() == listing.len()
+                        && grid
+                            .visible_lines
+                            .as_ref()
+                            .is_some_and(|lines| lines.start == 0 && lines.end >= listing.len())
+                    {
+                        break grid;
+                    }
+                    engine.acknowledge_grid_update();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .context("listing viewport")?;
+            for (raw, row) in listing.into_iter().zip(&grid.rows) {
+                let indent = GridIndent::for_row(row, raw);
+                let drawn = row
+                    .iter()
+                    .map(|cell| cell.text.as_ref())
+                    .collect::<String>();
+                assert!(
+                    displayed_entry(row, raw, indent).is_some(),
+                    "{columns}: {raw:?} as {drawn:?}, {indent:?}"
+                );
+            }
+            engine.acknowledge_grid_update();
+        }
         Ok(())
     }
 

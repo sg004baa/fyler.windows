@@ -13,6 +13,8 @@
 #[cfg(windows)]
 mod compress_flow;
 mod config;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod context_menu_model;
 mod dirty_checkpoint;
 mod drag_flow;
 #[cfg(any(windows, test))]
