@@ -24,11 +24,10 @@ use crate::{
 use super::{super::WorkspaceWindow, Pane, Workspace};
 
 impl Workspace {
-    pub(super) fn studio_toolbar(
+    pub(super) fn render_trail_toggle(
         &self,
         chrome: Palette,
         trail_visibility: TrailVisibility,
-        split: bool,
         cx: &mut Context<WorkspaceWindow>,
     ) -> AnyElement {
         let trail_label = match trail_visibility {
@@ -36,26 +35,16 @@ impl Workspace {
             TrailVisibility::On => "Trail on",
             TrailVisibility::Paused => "Trail paused",
         };
-        ui::breadcrumb_toolbar(chrome)
-            .child(if split {
-                div().flex_1().min_w_0().into_any_element()
-            } else {
-                self.active
-                    .map(|id| self.breadcrumbs(id, chrome, false, cx))
-                    .unwrap_or_else(|| ui::breadcrumb_path().into_any_element())
-            })
-            .child(
-                ui::trail_toggle(chrome, self.trail.enabled)
-                    .child(trail_label)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.blocks_workspace_action() {
-                            this.workspace.trail.toggle();
-                            this.workspace.close_context();
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                    })),
-            )
+        ui::trail_toggle(chrome, self.trail.enabled)
+            .child(trail_label)
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.blocks_workspace_action() {
+                    this.workspace.trail.toggle();
+                    this.workspace.close_context();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
             .into_any_element()
     }
 
@@ -63,10 +52,9 @@ impl Workspace {
         &self,
         id: PaneId,
         chrome: Palette,
-        within_pane: bool,
         cx: &mut Context<WorkspaceWindow>,
     ) -> AnyElement {
-        let mut bar = ui::breadcrumb_path().when(within_pane, |bar| bar.gap_1());
+        let mut bar = ui::breadcrumb_path().gap_1();
         let Some(pane) = self.panes.get(&id) else {
             return bar.into_any_element();
         };
@@ -84,11 +72,7 @@ impl Workspace {
         let available = self.trail_available(pane);
         if shortened || first > 0 {
             let ellipsis = div().flex_none().child("…");
-            if within_pane {
-                bar = bar.child(ui::compact_breadcrumb_segment(ellipsis, chrome));
-            } else {
-                bar = bar.child(ellipsis).child(ui::breadcrumb_separator(chrome));
-            }
+            bar = bar.child(ui::compact_breadcrumb_segment(ellipsis, chrome));
         }
         for (index, row) in rows.into_iter().enumerate().skip(first) {
             let from = from.clone();
@@ -108,7 +92,6 @@ impl Workspace {
                             let allowed = !event.is_right_click()
                                 && !this.blocks_workspace_action()
                                 && visible
-                                && (within_pane || workspace.active == Some(id))
                                 && workspace.panes.get(&id).is_some_and(|pane| {
                                     workspace.trail_available(pane)
                                         && trail_destination(&pane.root, &from, &target).is_some()
@@ -131,20 +114,13 @@ impl Workspace {
                             cx.stop_propagation();
                         }))
                 });
-            if within_pane {
-                bar = bar.child(ui::compact_breadcrumb_segment(
-                    crumb.max_w(relative(1.0)),
-                    chrome,
-                ));
-            } else {
-                bar = bar.child(crumb).child(ui::breadcrumb_separator(chrome));
-            }
+            bar = bar.child(ui::compact_breadcrumb_segment(
+                crumb.max_w(relative(1.0)),
+                chrome,
+            ));
         }
-        bar.child(
-            ui::breadcrumb_current(chrome, current.label)
-                .when(within_pane, |item| item.min_w(px(38.))),
-        )
-        .into_any_element()
+        bar.child(ui::breadcrumb_current(chrome, current.label).min_w(px(38.)))
+            .into_any_element()
     }
 
     fn trail_available(&self, pane: &Pane) -> bool {

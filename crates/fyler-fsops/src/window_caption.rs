@@ -4,7 +4,7 @@ use std::{
     ffi::c_void,
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context, anyhow, bail};
@@ -223,25 +223,27 @@ fn set_caption_color(hwnd: HWND, rgb: [u8; 3]) -> windows::core::Result<bool> {
     }
 }
 
-/// Suppress the native caption glyph without replacing either window icon.
-/// The system menu, native buttons, and separate taskbar icon remain enabled.
+/// Override the class icon only in the native title-bar slot. GPUI registers
+/// a class icon and Windows can fall back to it if this slot is left empty.
 pub fn hide_native_caption_icon(hwnd: isize) -> anyhow::Result<()> {
+    static BLANK_SMALL_ICON: OnceLock<usize> = OnceLock::new();
+    let icon = *BLANK_SMALL_ICON.get_or_init(|| {
+        // A monochrome 16×16 icon with AND=1 and XOR=0 preserves every pixel.
+        // The shared handle intentionally lives until process exit.
+        unsafe { CreateIcon(None, 16, 16, 1, 1, [0xff; 32].as_ptr(), [0; 32].as_ptr()) }
+            .map_or(0, |icon| icon.0 as usize)
+    });
+    if icon == 0 {
+        bail!("could not create transparent caption icon");
+    }
     let hwnd = HWND(hwnd as *mut c_void);
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-    if style & WS_EX_DLGMODALFRAME.0 as isize == 0 {
-        unsafe {
-            // Keep the GPUI Window's existing non-client and taskbar flags.
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_DLGMODALFRAME.0 as isize);
-            SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            )?;
-        }
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(icon as isize)),
+        );
     }
     Ok(())
 }

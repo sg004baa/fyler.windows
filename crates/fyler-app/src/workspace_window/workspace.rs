@@ -494,10 +494,7 @@ impl Workspace {
     }
 
     fn compact_chrome(&self) -> bool {
-        self.active
-            .zip(self.layout.as_ref())
-            .is_some_and(|(active, layout)| matches!(layout.visible(active), PaneLayout::Leaf(_)))
-            && self.options.statusline_left == fyler_core::options::default_statusline_left()
+        self.options.statusline_left == fyler_core::options::default_statusline_left()
             && self.options.statusline_right == fyler_core::options::default_statusline_right()
     }
 
@@ -514,13 +511,6 @@ impl Workspace {
             });
         let chrome = self.chrome_palette();
         let trail_visibility = self.trail.visibility(content_width);
-        let split = self
-            .active
-            .zip(self.layout.as_ref())
-            .is_some_and(|(active, layout)| {
-                crate::workspace_studio::breadcrumbs_in_panes(layout, active)
-            });
-        let toolbar = self.studio_toolbar(chrome, trail_visibility, split, cx);
         let trail = if trail_visibility == TrailVisibility::On {
             self.studio_trail(chrome, cx)
         } else {
@@ -529,7 +519,7 @@ impl Workspace {
         let body = self
             .layout
             .as_ref()
-            .map(|layout| self.render_layout(layout, false, window, cx));
+            .map(|layout| self.render_layout(layout, window, cx));
         let menu = self.shell_ui.render(cx);
         let view = cx.entity().downgrade();
         let drag_observer = canvas(
@@ -603,17 +593,11 @@ impl Workspace {
             .flex_col()
             .child(drag_observer)
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .child(toolbar)
-                    .child(
-                        ui::workspace_content()
-                            .children(trail)
-                            .child(div().flex_1().min_w_0().h_full().children(body)),
-                    ),
+                div().flex().flex_col().flex_1().min_h_0().child(
+                    ui::workspace_content()
+                        .children(trail)
+                        .child(div().flex_1().min_w_0().h_full().children(body)),
+                ),
             )
             .children(menu)
             .into_any_element()
@@ -621,6 +605,7 @@ impl Workspace {
 
     pub(super) fn render_tabs(
         &self,
+        content_width: f32,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> Option<AnyElement> {
         use fyler_core::pane::PaneAction;
@@ -713,6 +698,8 @@ impl Workspace {
                         })),
                     )
                 })
+                .child(div().flex_1())
+                .child(self.render_trail_toggle(chrome, self.trail.visibility(content_width), cx))
                 .into_any_element(),
         )
     }
@@ -731,7 +718,6 @@ impl Workspace {
     fn render_layout(
         &self,
         layout: &PaneLayout,
-        within_split: bool,
         window: &Window,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> AnyElement {
@@ -739,9 +725,9 @@ impl Workspace {
             PaneLayout::Tabs(tabs) => self
                 .active
                 .and_then(|active| tabs.iter().find(|tab| tab.layout.contains(active)))
-                .map(|tab| self.render_layout(&tab.layout, within_split, window, cx))
+                .map(|tab| self.render_layout(&tab.layout, window, cx))
                 .unwrap_or_else(|| div().into_any_element()),
-            PaneLayout::Leaf(id) => self.render_pane(*id, within_split, window, cx),
+            PaneLayout::Leaf(id) => self.render_pane(*id, window, cx),
             PaneLayout::Split {
                 direction,
                 ratio,
@@ -766,8 +752,8 @@ impl Workspace {
                     .flex()
                     .when(vertical, |parent| parent.flex_col())
                     .children([
-                        child(self.render_layout(first, true, window, cx), *ratio),
-                        child(self.render_layout(second, true, window, cx), 1. - ratio),
+                        child(self.render_layout(first, window, cx), *ratio),
+                        child(self.render_layout(second, window, cx), 1. - ratio),
                     ])
                     .into_any_element()
             }
@@ -777,7 +763,6 @@ impl Workspace {
     fn render_pane(
         &self,
         id: PaneId,
-        split: bool,
         window: &Window,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> AnyElement {
@@ -793,7 +778,6 @@ impl Workspace {
         pane.draft_icon_ids
             .borrow_mut()
             .update(snapshot.dirty.then_some(&snapshot.lines));
-        let root = pane.root.display();
         let active = self.active == Some(id);
         let focused = active && window.is_window_active() && pane.focus.is_focused(window);
         let palette = Palette::for_grid(
@@ -954,87 +938,40 @@ impl Workspace {
             .filter(|_| !pane.offline && !command)
             .map(|grid| ListingMarks::for_grid(grid, &snapshot))
             .unwrap_or_default();
-        let show_header = split
-            || self.font.warning
-            || pane.filtered
-            || pane.offline
-            || listing_marks.summary_count().is_some();
         let show_status = !self.compact_chrome();
-        let header = if split {
-            let mut details = Vec::new();
-            if self.font.warning {
-                details.push("Font fallback".into());
-            }
-            if pane.filtered {
-                details.push("Filter".into());
-            }
-            if let Some(branch) = &pane.branch {
-                details.push(branch.clone());
-            }
-            if pane.offline {
-                details.push(format!("Offline · {} unreadable", pane.unreadable));
-            }
-            ui::pane_header(palette, focused)
-                .flex()
-                .items_center()
-                .min_w_0()
-                .gap_2()
-                .overflow_hidden()
-                .when_some(listing_marks.summary_count(), |header, count| {
-                    header.child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .child(format!("{count} marked")),
-                    )
-                })
-                .child(self.breadcrumbs(id, palette, true, cx))
-                .when(!details.is_empty(), |header| {
-                    header.child(
-                        div()
-                            .min_w_0()
-                            .max_w(relative(0.34))
-                            .truncate()
-                            .child(details.join(" · ")),
-                    )
-                })
-        } else {
-            let header_title = format!(
-                "{}{}{}{}{}",
-                if self.font.warning {
-                    "[Font fallback] "
-                } else {
-                    ""
-                },
-                if pane.filtered { "[Filter] " } else { "" },
-                root,
-                pane.branch
-                    .as_ref()
-                    .map(|branch| format!(" · {branch}"))
-                    .unwrap_or_default(),
-                if pane.offline {
-                    format!(" · Offline · {} unreadable", pane.unreadable)
-                } else {
-                    String::new()
-                }
-            );
-            let header = ui::pane_header(palette, focused);
-            if let Some(count) = listing_marks.summary_count() {
-                header
-                    .flex()
-                    .gap_2()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .child(format!("{count} marked")),
-                    )
-                    .child(div().min_w_0().truncate().child(header_title))
-            } else {
-                header.child(header_title)
-            }
-        };
+        let split_visible =
+            self.active
+                .zip(self.layout.as_ref())
+                .is_some_and(|(active, layout)| {
+                    matches!(layout.visible(active), PaneLayout::Split { .. })
+                });
+        let mut header_details = Vec::new();
+        if self.font.warning {
+            header_details.push("Font fallback".into());
+        }
+        if pane.filtered {
+            header_details.push("Filter".into());
+        }
+        if split_visible && let Some(branch) = &pane.branch {
+            header_details.push(branch.clone());
+        }
+        if pane.offline {
+            header_details.push(format!("Offline · {} unreadable", pane.unreadable));
+        }
+        if let Some(count) = listing_marks.summary_count() {
+            header_details.push(format!("{count} marked"));
+        }
+        let header = ui::breadcrumb_toolbar(palette, focused, split_visible && focused)
+            .child(self.breadcrumbs(id, palette, cx))
+            .when(!header_details.is_empty(), |header| {
+                header.child(
+                    div()
+                        .min_w_0()
+                        .max_w(relative(0.34))
+                        .truncate()
+                        .child(header_details.join(" · ")),
+                )
+            });
         ui::pane_shell(id.get(), &focus)
             .on_mouse_down(
                 MouseButton::Left,
@@ -1206,7 +1143,7 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }))
-            .when(show_header, |p| p.child(header))
+            .child(header)
             .child(
                 ui::pane_listing(palette, self.font.family.clone())
                     .child(hitbox)

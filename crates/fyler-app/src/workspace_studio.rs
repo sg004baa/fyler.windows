@@ -2,17 +2,11 @@
 use std::path::{Component, Path, PathBuf};
 
 use fyler_core::{
-    EntryId, EntryKind, PaneId, PaneLayout,
+    EntryId, EntryKind,
     editor::{EditorSnapshot, Mode, TrailTarget},
     grammar::{PrefixParse, split_dir_suffix, split_id_prefix, split_indent},
     tree::BaselineTree,
 };
-
-/// A visible tab with split panes has one breadcrumb per leaf; hidden tabs
-/// must not affect where the active tab displays its path.
-pub(crate) fn breadcrumbs_in_panes(layout: &PaneLayout, active: PaneId) -> bool {
-    matches!(layout.visible(active), PaneLayout::Split { .. })
-}
 
 /// A displayed breadcrumb is actionable only while its original pane root is
 /// still current. Resolve a lexical ancestor, not a string or a filesystem probe.
@@ -321,7 +315,7 @@ mod tests {
 
     #[test]
     fn nested_visible_split_uses_each_panes_path_and_not_the_other_panes_ancestor() {
-        use fyler_core::SplitDirection;
+        use fyler_core::{PaneId, PaneLayout, SplitDirection};
 
         let left = PaneId::new(1);
         let right = PaneId::new(2);
@@ -335,9 +329,9 @@ mod tests {
             .with_tab(left, other_tab)
             .unwrap();
         for pane in [left, right, below] {
-            assert!(breadcrumbs_in_panes(&layout, pane));
+            assert_eq!(layout.visible(pane).leaves(), [left, right, below]);
         }
-        assert!(!breadcrumbs_in_panes(&layout, other_tab));
+        assert_eq!(layout.visible(other_tab).leaves(), [other_tab]);
 
         let base = std::env::temp_dir().join("fyler-generated");
         let path_left = base.join("fyler");

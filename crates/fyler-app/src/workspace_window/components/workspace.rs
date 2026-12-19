@@ -117,26 +117,6 @@ fn tab_glyph(
         .child(glyph)
 }
 
-pub(in crate::workspace_window) fn pane_header(palette: Palette, focused: bool) -> Div {
-    div()
-        .relative()
-        .px_2()
-        .py_1()
-        .bg(rgb(palette.header))
-        .text_color(rgb(palette.chrome_text(focused)))
-        .when(focused, |header| {
-            header.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(px(8.))
-                    .w(px(28.))
-                    .h(px(2.))
-                    .bg(rgb(palette.focus)),
-            )
-        })
-}
-
 pub(in crate::workspace_window) fn pane_status(
     palette: Palette,
     focused: bool,
@@ -196,17 +176,35 @@ pub(in crate::workspace_window) fn listing_number(
         .children(number)
 }
 
-pub(in crate::workspace_window) fn breadcrumb_toolbar(chrome: Palette) -> Div {
+pub(in crate::workspace_window) fn breadcrumb_toolbar(
+    chrome: Palette,
+    focused: bool,
+    show_focus_stripe: bool,
+) -> Div {
     div()
         .flex()
         .flex_none()
         .min_w_0()
         .items_center()
         .gap_3()
+        .relative()
         .px_3()
-        .py_2()
+        .h(px(42.))
+        .overflow_hidden()
         .bg(rgb(chrome.canvas))
+        .text_color(rgb(chrome.chrome_text(focused)))
         .text_size(px(15.))
+        .when(show_focus_stripe, |header| {
+            header.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(12.))
+                    .w(px(28.))
+                    .h(px(2.))
+                    .bg(rgb(chrome.focus)),
+            )
+        })
 }
 
 pub(in crate::workspace_window) fn trail_toggle(chrome: Palette, enabled: bool) -> Stateful<Div> {
