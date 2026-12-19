@@ -49,16 +49,11 @@ pub(crate) struct Palette {
     pub workspace: u32,
     pub header: u32,
     pub tab: u32,
-    pub active_tab: u32,
-    pub active_tab_border: u32,
-    pub cursor_border: u32,
-    mode_bg: u32,
     pub border: u32,
     pub text: u32,
     pub muted: u32,
     pub focus: u32,
     pub mark: u32,
-    cursor_row: u32,
     marked_row: u32,
 }
 
@@ -68,16 +63,11 @@ impl Palette {
         workspace: 0x100f13,
         header: 0x100f13,
         tab: 0x252429,
-        active_tab: 0x57258c,
-        active_tab_border: 0xa654dc,
-        cursor_border: NATIVE_SELECTION_OUTLINE,
-        mode_bg: 0x7831c8,
         border: 0x39353e,
         text: NATIVE_TEXT,
         muted: 0xbcb7c4,
         focus: 0xc39ce9,
         mark: 0xe8b17b,
-        cursor_row: NATIVE_SELECTION,
         marked_row: 0x2b2824,
     };
 
@@ -86,16 +76,11 @@ impl Palette {
         workspace: 0xfbf9f5,
         header: 0xeeece7,
         tab: 0xe4e2dc,
-        active_tab: 0xe3d2f2,
-        active_tab_border: 0x784d9b,
-        cursor_border: 0xa278bf,
-        mode_bg: 0x653496,
         border: 0xcecbc5,
         text: 0x24272a,
         muted: 0x5a6064,
         focus: 0x653496,
         mark: 0x87491f,
-        cursor_row: 0xeadcf8,
         marked_row: 0xf5ece1,
     };
 
@@ -131,15 +116,10 @@ impl Palette {
             header,
             tab: mix(bg, base.tab, 0.72),
             border: mix(bg, base.border, 0.72),
-            active_tab: mix(bg, base.active_tab, 0.84),
-            active_tab_border: role_contrast(base.active_tab_border, header, focus),
-            cursor_border: mix(bg, focus, 0.55),
-            mode_bg: base.mode_bg,
             text,
             muted: readable_muted(text, bg),
             focus,
             mark,
-            cursor_row: mix(bg, focus, 0.16),
             marked_row: mix(bg, mark, 0.09),
         }
     }
@@ -161,27 +141,19 @@ impl Palette {
         }
     }
 
-    pub(crate) fn active_tab_text(self) -> u32 {
-        if contrast(self.text, self.active_tab) >= 4.5 {
-            self.text
+    pub(crate) fn canvas_text(self, active: bool) -> u32 {
+        let preferred = if active { self.focus } else { self.muted };
+        if contrast(preferred, self.canvas) >= 4.5 {
+            preferred
         } else {
-            contrasting_gray(self.active_tab)
-        }
-    }
-
-    pub(crate) fn terminal_mode(self, focused: bool) -> (u32, u32) {
-        if focused {
-            (contrasting_gray(self.mode_bg), self.mode_bg)
-        } else {
-            (self.tab_text(), self.tab)
+            contrasting_gray(self.canvas)
         }
     }
 
     pub(crate) fn row(self, signal: RowSignal) -> u32 {
         match signal {
-            RowSignal::Plain => self.workspace,
-            RowSignal::Cursor | RowSignal::CursorAndMark => self.cursor_row,
-            RowSignal::Mark => self.marked_row,
+            RowSignal::Plain | RowSignal::Cursor => self.workspace,
+            RowSignal::Mark | RowSignal::CursorAndMark => self.marked_row,
         }
     }
 
@@ -523,15 +495,9 @@ mod tests {
         assert_eq!((p.focus, p.mark), (0xc39ce9, 0xe8b17b));
         assert_eq!(p.chrome_text(false), 0xbcb7c4);
         assert_eq!(p.tab, 0x252429);
-        assert_eq!(
-            (p.active_tab, p.active_tab_border, p.cursor_border),
-            (0x57258c, 0xa654dc, 0x703c9e)
-        );
-        assert_eq!(p.terminal_mode(true).1, 0x7831c8);
-        assert!(contrast(p.active_tab_text(), p.active_tab) >= 4.5);
-        for focused in [true, false] {
-            let (fg, bg) = p.terminal_mode(focused);
-            assert!(contrast(fg, bg) >= 4.5);
+        assert_ne!(p.canvas_text(true), p.canvas_text(false));
+        for active in [true, false] {
+            assert!(contrast(p.canvas_text(active), p.canvas) >= 4.5);
         }
         let cursor = RowSignal::new(true, false);
         let mark = RowSignal::new(false, true);
@@ -540,7 +506,8 @@ mod tests {
             p.cell(GridColors::default(), cursor, true, false),
             p.cell(GridColors::default(), mark, true, false)
         );
-        assert_eq!(p.row(cursor), p.row(both));
+        assert_eq!(p.row(cursor), p.row(RowSignal::Plain));
+        assert_eq!(p.row(mark), p.row(both));
         assert_eq!(p.cell(GridColors::default(), both, true, true).1, p.focus);
         assert!(!cursor.has_mark() && !mark.has_cursor() && both.has_cursor() && both.has_mark());
         assert!(contrast(p.focus, p.header) >= 3.0);
@@ -877,9 +844,8 @@ mod tests {
             (0xedc645, 0x101020)
         );
         assert!(contrast(p.chrome_text(true), p.header) >= 4.5);
-        for focused in [true, false] {
-            let (fg, bg) = p.terminal_mode(focused);
-            assert!(contrast(fg, bg) >= 4.5);
+        for active in [true, false] {
+            assert!(contrast(p.canvas_text(active), p.canvas) >= 4.5);
         }
         assert!(contrast(p.focus, p.header) >= 3.0);
         assert!(contrast(p.mark, p.workspace) >= 3.0);

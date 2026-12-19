@@ -318,7 +318,7 @@ impl Workspace {
         let snapshot = pane.engine.snapshot();
         let chrome = self.chrome_palette();
         let focused = input_allowed && window.is_window_active() && pane.focus.is_focused(window);
-        let (mode_fg, mode_bg) = chrome.terminal_mode(focused);
+        let mode_fg = chrome.canvas_text(focused);
         let mode = StatusContext::mode_label(&snapshot.mode).to_owned();
         let message = pane
             .message
@@ -332,7 +332,7 @@ impl Workspace {
             && operation.is_none()
             && !self.terminal_hints.is_empty();
         let mut footer = ui::terminal_strip(chrome, self.font.family.clone())
-            .child(ui::terminal_mode(chrome, focused, mode_bg, mode_fg, mode));
+            .child(ui::terminal_mode(mode_fg, mode));
         footer =
             if let Some(command) = &pane.command {
                 let marked = if focused && self.ime.owns(id) {

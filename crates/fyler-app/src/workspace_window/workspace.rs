@@ -25,7 +25,7 @@ use gpui::{
     rgb,
 };
 
-const ROW_HEIGHT: f32 = 38.;
+const ROW_HEIGHT: f32 = 36.;
 const TEXT_HEIGHT: f32 = 22.;
 use crate::grid_font::{Fonts, GridFont};
 use crate::{
@@ -512,10 +512,6 @@ impl Workspace {
         } else {
             None
         };
-        let tabs = self
-            .layout
-            .as_ref()
-            .map(|layout| self.render_tabs(layout, chrome, cx));
         let body = self
             .layout
             .as_ref()
@@ -592,26 +588,33 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(drag_observer)
-            .children(tabs)
-            .child(toolbar)
             .child(
-                ui::workspace_content(content_width)
-                    .children(trail)
-                    .child(div().flex_1().min_w_0().h_full().children(body)),
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(toolbar)
+                    .child(
+                        ui::workspace_content()
+                            .children(trail)
+                            .child(div().flex_1().min_w_0().h_full().children(body)),
+                    ),
             )
             .children(menu)
             .into_any_element()
     }
 
-    fn render_tabs(
+    pub(super) fn render_tabs(
         &self,
-        layout: &PaneLayout,
-        chrome: Palette,
         cx: &mut Context<super::WorkspaceWindow>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         use fyler_core::pane::PaneAction;
 
+        let layout = self.layout.as_ref()?;
+        let chrome = self.chrome_palette();
         let mut tabs = ui::tab_strip();
+        let mut has_tab = false;
         let ordinary = self.active.map(|id| (id, layout));
         let strip: Vec<_> = match layout {
             PaneLayout::Tabs(tabs) => tabs.iter().map(|tab| (tab.active, &tab.layout)).collect(),
@@ -643,6 +646,10 @@ impl Workspace {
                 },
                 if dirty { " •" } else { "" }
             );
+            if has_tab {
+                tabs = tabs.child(ui::tab_separator(chrome));
+            }
+            has_tab = true;
             tabs = tabs.child(
                 ui::tab_item(chrome, selected)
                     .child(
@@ -674,24 +681,26 @@ impl Workspace {
                     }),
             );
         }
-        ui::tab_toolbar(chrome)
-            .child(tabs)
-            .when_some(self.active, |bar, active| {
-                bar.child(
-                    ui::tab_add(chrome).on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.blocks_workspace_action()
-                            && this.workspace.tab_chrome_available(active)
-                        {
-                            this.send(GuiAction::Editor {
-                                pane_id: active,
-                                event: EditorEvent::PaneAction(PaneAction::TabNew),
-                            });
-                        }
-                        cx.stop_propagation();
-                    })),
-                )
-            })
-            .into_any_element()
+        Some(
+            ui::tab_toolbar(chrome)
+                .child(tabs)
+                .when_some(self.active, |bar, active| {
+                    bar.child(
+                        ui::tab_add(chrome).on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.blocks_workspace_action()
+                                && this.workspace.tab_chrome_available(active)
+                            {
+                                this.send(GuiAction::Editor {
+                                    pane_id: active,
+                                    event: EditorEvent::PaneAction(PaneAction::TabNew),
+                                });
+                            }
+                            cx.stop_propagation();
+                        })),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     // Window-chrome clicks must not hijack an in-progress command or IME edit.
@@ -1006,7 +1015,7 @@ impl Workspace {
                 header.child(header_title)
             }
         };
-        ui::pane_shell(id.get(), &focus, palette, split)
+        ui::pane_shell(id.get(), &focus)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -1353,10 +1362,7 @@ impl Workspace {
                                                 .right(px(END_PAD)),
                                             )
                                         },
-                                    )
-                                    .when(signal.has_cursor(), |row| {
-                                        row.child(ui::listing_cursor_outline(palette))
-                                    }),
+                                    ),
                             );
                         }
                         rendered

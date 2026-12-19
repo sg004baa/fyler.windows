@@ -14,15 +14,8 @@ pub(in crate::workspace_window) fn workspace_shell(chrome: Palette) -> Div {
         .text_color(rgb(chrome.chrome_text(true)))
 }
 
-pub(in crate::workspace_window) fn workspace_content(content_width: f32) -> Div {
-    div()
-        .flex()
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .px(px(if content_width >= 780. { 28. } else { 8. }))
-        .py_2()
-        .gap_2()
+pub(in crate::workspace_window) fn workspace_content() -> Div {
+    div().flex().flex_1().min_h_0().min_w_0()
 }
 
 pub(in crate::workspace_window) fn tab_strip() -> Stateful<Div> {
@@ -47,23 +40,14 @@ pub(in crate::workspace_window) fn tab_item(chrome: Palette, selected: bool) -> 
         .pl_4()
         .pr_2()
         .gap_2()
-        .rounded_full()
-        .border_1()
-        .border_color(rgb(if selected {
-            chrome.active_tab_border
-        } else {
-            chrome.tab
-        }))
-        .bg(rgb(if selected {
-            chrome.active_tab
-        } else {
-            chrome.tab
-        }))
-        .text_color(rgb(if selected {
-            chrome.active_tab_text()
-        } else {
-            chrome.tab_text()
-        }))
+        .text_color(rgb(chrome.canvas_text(selected)))
+}
+
+pub(in crate::workspace_window) fn tab_separator(chrome: Palette) -> Div {
+    div()
+        .flex_none()
+        .text_color(rgb(chrome.canvas_text(false)))
+        .child("/")
 }
 
 pub(in crate::workspace_window) fn tab_select_target(
@@ -103,6 +87,8 @@ pub(in crate::workspace_window) fn tab_toolbar(chrome: Palette) -> Div {
         .px_3()
         .py_1()
         .bg(rgb(chrome.canvas))
+        .border_b_1()
+        .border_color(rgb(chrome.border))
         .text_size(px(14.))
 }
 
@@ -208,15 +194,6 @@ pub(in crate::workspace_window) fn listing_number(
         }))
         .truncate()
         .children(number)
-}
-
-pub(in crate::workspace_window) fn listing_cursor_outline(palette: Palette) -> Div {
-    div()
-        .absolute()
-        .inset_0()
-        .rounded(px(9.))
-        .border_1()
-        .border_color(rgb(palette.cursor_border))
 }
 
 pub(in crate::workspace_window) fn breadcrumb_toolbar(chrome: Palette) -> Div {
@@ -325,32 +302,18 @@ pub(in crate::workspace_window) fn terminal_strip(
         .items_center()
         .overflow_hidden()
         .bg(rgb(chrome.canvas))
+        .border_t_1()
+        .border_color(rgb(chrome.border))
         .text_color(rgb(chrome.chrome_text(true)))
         .font_family(family)
         .text_size(px(13.))
 }
 
-pub(in crate::workspace_window) fn terminal_mode(
-    chrome: Palette,
-    focused: bool,
-    mode_bg: u32,
-    mode_fg: u32,
-    mode: String,
-) -> Div {
+pub(in crate::workspace_window) fn terminal_mode(mode_fg: u32, mode: String) -> Div {
     div()
         .max_w(relative(0.36))
         .flex_none()
         .truncate()
-        .px_4()
-        .py_2()
-        .rounded_full()
-        .border_1()
-        .border_color(rgb(if focused {
-            chrome.active_tab_border
-        } else {
-            chrome.border
-        }))
-        .bg(rgb(mode_bg))
         .text_color(rgb(mode_fg))
         .child(mode)
 }
@@ -482,12 +445,7 @@ pub(in crate::workspace_window) fn grid_text_runs(
     })
 }
 
-pub(in crate::workspace_window) fn pane_shell(
-    id: u64,
-    focus: &gpui::FocusHandle,
-    palette: Palette,
-    split: bool,
-) -> Stateful<Div> {
+pub(in crate::workspace_window) fn pane_shell(id: u64, focus: &gpui::FocusHandle) -> Stateful<Div> {
     div()
         .id(("workspace-pane", id))
         .track_focus(focus)
@@ -495,7 +453,6 @@ pub(in crate::workspace_window) fn pane_shell(
         .min_h_0()
         .flex()
         .flex_col()
-        .when(split, |p| p.border_1().border_color(rgb(palette.border)))
 }
 
 pub(in crate::workspace_window) fn pane_listing(

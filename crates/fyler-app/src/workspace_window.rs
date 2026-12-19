@@ -884,6 +884,7 @@ impl Render for WorkspaceWindow {
         let workspace =
             self.workspace
                 .render(window, width - self.preview.dock_width_at(width), cx);
+        let tabs = self.workspace.render_tabs(cx);
         let terminal = self.workspace.render_terminal(
             window,
             !self.blocks_workspace_action() && !self.preview.focused,
@@ -989,6 +990,7 @@ impl Render for WorkspaceWindow {
             .relative()
             .flex()
             .flex_col()
+            .children(tabs)
             .child(
                 div()
                     .flex()
