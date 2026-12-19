@@ -38,7 +38,8 @@ enum BridgeMessage {
 
 pub struct WorkspaceWindow {
     workspace: Workspace,
-    caption_colors: Option<(u32, u32)>,
+    hidden_caption_canvas: Option<u32>,
+    insert_blink_task: Option<gpui::Task<()>>,
     events: async_channel::Sender<BridgeMessage>,
     paired: bool,
     preview: preview::View,
@@ -424,6 +425,33 @@ impl WorkspaceWindow {
                 })
                 .into_any_element(),
         )
+    }
+
+    fn update_insert_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match self.input_target(window) {
+            Some(crate::ime::Target::Pane(pane)) => self.workspace.insert_caret_target(pane),
+            _ => None,
+        };
+        if self.workspace.insert_blink.update(target) {
+            self.insert_blink_task = None;
+        }
+        if target.is_none() || self.insert_blink_task.is_some() {
+            return;
+        }
+        let view = cx.entity().downgrade();
+        self.insert_blink_task = Some(window.spawn(cx, async move |cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            let _ = cx.update(|_, cx| {
+                view.update(cx, |this, cx| {
+                    this.insert_blink_task = None;
+                    if this.workspace.insert_blink.tick() {
+                        cx.notify();
+                    }
+                })
+            });
+        }));
     }
 
     fn schedule_operation_feedback(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -879,13 +907,14 @@ impl Render for WorkspaceWindow {
         if self.blocks_workspace_action() {
             self.workspace.close_context();
         }
-        let chrome = self.workspace.chrome_palette();
-        let colors = (chrome.canvas, chrome.canvas_text(window.is_window_active()));
-        if self.caption_colors != Some(colors)
+        let canvas = self.workspace.chrome_palette().canvas;
+        if self.hidden_caption_canvas != Some(canvas)
             && let Some(hwnd) = native_hwnd(window)
         {
-            fyler_fsops::window_caption::set_native_caption_palette(hwnd, colors.0, colors.1);
-            self.caption_colors = Some(colors);
+            // Keep the actual HWND title for Alt-Tab, accessibility and
+            // workspace enumeration. Only the Windows 11 DWM text is hidden.
+            fyler_fsops::window_caption::set_native_caption_palette(hwnd, canvas, canvas);
+            self.hidden_caption_canvas = Some(canvas);
         }
         self.maybe_start_global(window, cx);
         self.record_geometry(window);
@@ -896,6 +925,7 @@ impl Render for WorkspaceWindow {
         } else {
             (preview, None)
         };
+        self.update_insert_caret(window, cx);
         let width = window.viewport_size().width.as_f32();
         let workspace =
             self.workspace
@@ -924,6 +954,12 @@ impl Render for WorkspaceWindow {
             .size_full()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
+                if matches!(this.input_target(window), Some(crate::ime::Target::Pane(_)))
+                    && this.workspace.insert_blink.restart()
+                {
+                    this.insert_blink_task = None;
+                    cx.notify();
+                }
                 if !this.blocks_workspace_action() && Workspace::context_key(this, key, cx) {
                     cx.stop_propagation();
                     return;
@@ -1178,7 +1214,8 @@ pub(super) fn run(
                     events: wake_tx,
                     paired: false,
                     workspace: Workspace::new(gui_options, cx),
-                    caption_colors: None,
+                    hidden_caption_canvas: None,
+                    insert_blink_task: None,
                     preview: Default::default(),
                     dialogs: Dialogs::new(),
                     action_tx,

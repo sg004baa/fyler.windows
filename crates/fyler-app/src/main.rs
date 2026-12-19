@@ -35,6 +35,8 @@ mod grid_font;
 #[cfg(any(test, all(windows, target_env = "msvc")))]
 mod ime;
 mod import_flow;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod insert_caret;
 mod launch;
 #[cfg(windows)]
 mod launch_broker;

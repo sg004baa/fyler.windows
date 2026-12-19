@@ -75,6 +75,7 @@ struct Pane {
 
 pub(super) struct Workspace {
     pub(super) ime: crate::ime::Composition,
+    pub(super) insert_blink: crate::insert_caret::Blink,
     panes: BTreeMap<PaneId, Pane>,
     layout: Option<PaneLayout>,
     active: Option<PaneId>,
@@ -119,6 +120,26 @@ impl Workspace {
             && (crate::ime::accepts(&pane.engine.snapshot().mode) || pane.command.is_some()))
         .then_some(id)
     }
+    pub(super) fn insert_caret_target(&self, id: PaneId) -> Option<crate::insert_caret::Target> {
+        let pane = self.panes.get(&id)?;
+        let snapshot = pane.engine.snapshot();
+        if pane.offline
+            || pane.command.is_some()
+            || self.ime.owns(id)
+            || snapshot.mode != fyler_core::editor::Mode::Insert
+        {
+            return None;
+        }
+        let grid = pane.engine.grid()?;
+        let (row, col) = grid.cursor;
+        grid.rows.get(row)?.get(col)?;
+        Some(crate::insert_caret::Target {
+            pane: id,
+            revision: snapshot.revision,
+            cell: grid.cursor,
+        })
+    }
+
     pub(super) fn commit_ime(&self, id: PaneId, text: &str) {
         if let Some(pane) = self.panes.get(&id) {
             let _ = pane.engine.send(EditorCommand::ImeCommit(text.into()));
@@ -148,6 +169,7 @@ impl Workspace {
             fonts,
             font,
             ime: Default::default(),
+            insert_blink: Default::default(),
             panes: BTreeMap::new(),
             layout: None,
             active: None,
@@ -951,6 +973,7 @@ impl Workspace {
         .size_full();
         let focus = pane.focus.clone();
         let command = pane.command.is_some();
+        let insert = snapshot.mode == fyler_core::editor::Mode::Insert;
         let caret = (active && !command).then(|| {
             let handle = focus.clone();
             let input = cx.entity();
@@ -960,6 +983,20 @@ impl Workspace {
                 .absolute()
                 .left(px(number_width + indent.caret_x(col, cell_width, gutter)))
                 .top(px(row as f32 * ROW_HEIGHT + (ROW_HEIGHT - TEXT_HEIGHT) / 2.))
+                .when(
+                    insert && focused && self.insert_blink.visible_in(id),
+                    |layer| {
+                        layer.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w(px(1.5))
+                                .h(px(TEXT_HEIGHT))
+                                .bg(rgb(palette.focus)),
+                        )
+                    },
+                )
                 .when(self.ime.owns(id), |layer| {
                     layer
                         .bg(rgb(0xb8dfff))
@@ -1247,7 +1284,7 @@ impl Workspace {
                             );
                             let default_paint =
                                 palette.cell(GridColors::default(), signal, focused, false);
-                            let default_caret = if active && grid.cursor.0 == y {
+                            let default_caret = if !insert && active && grid.cursor.0 == y {
                                 Some(palette.cell(GridColors::default(), signal, focused, true))
                             } else {
                                 None
@@ -1260,7 +1297,7 @@ impl Workspace {
                                     .get(&cell.highlight)
                                     .copied()
                                     .unwrap_or_default();
-                                let caret = active && grid.cursor == (y, x);
+                                let caret = !insert && active && grid.cursor == (y, x);
                                 let (fg, bg) = if attributes == GridColors::default() {
                                     if caret {
                                         default_caret.unwrap_or(default_paint)
