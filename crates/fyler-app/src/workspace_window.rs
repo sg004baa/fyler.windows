@@ -38,6 +38,7 @@ enum BridgeMessage {
 
 pub struct WorkspaceWindow {
     workspace: Workspace,
+    caption_colors: Option<(u32, u32)>,
     events: async_channel::Sender<BridgeMessage>,
     paired: bool,
     preview: preview::View,
@@ -64,6 +65,9 @@ struct RecycleJob {
 
 impl WorkspaceWindow {
     fn observe_focus(window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(hwnd) = native_hwnd(window) {
+            let _ = fyler_fsops::window_caption::hide_native_caption_icon(hwnd);
+        }
         cx.observe_window_bounds(window, |this, window, _| this.record_geometry(window))
             .detach();
         cx.observe_window_activation(window, |this, window, cx| {
@@ -871,6 +875,14 @@ impl Render for WorkspaceWindow {
         {
             self.workspace.ime.interrupt();
         }
+        let chrome = self.workspace.chrome_palette();
+        let colors = (chrome.canvas, chrome.canvas_text(window.is_window_active()));
+        if self.caption_colors != Some(colors)
+            && let Some(hwnd) = native_hwnd(window)
+        {
+            fyler_fsops::window_caption::set_native_caption_palette(hwnd, colors.0, colors.1);
+            self.caption_colors = Some(colors);
+        }
         self.maybe_start_global(window, cx);
         self.record_geometry(window);
         let global = self.render_global(cx);
@@ -1003,6 +1015,13 @@ impl Render for WorkspaceWindow {
             .children(popup)
             .children(dialog)
             .children(global)
+    }
+}
+
+fn native_hwnd(window: &Window) -> Option<isize> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
     }
 }
 
@@ -1147,6 +1166,7 @@ pub(super) fn run(
                     events: wake_tx,
                     paired: false,
                     workspace: Workspace::new(gui_options, cx),
+                    caption_colors: None,
                     preview: Default::default(),
                     dialogs: Dialogs::new(),
                     action_tx,

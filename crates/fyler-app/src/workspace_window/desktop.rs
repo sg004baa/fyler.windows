@@ -67,6 +67,7 @@ impl Desktop {
                 WorkspaceWindow::observe_focus(window, cx);
                 WorkspaceWindow {
                     workspace: main.workspace.mirror(cx),
+                    caption_colors: None,
                     preview: Default::default(),
                     dialogs: Dialogs::new(),
                     events: tx,

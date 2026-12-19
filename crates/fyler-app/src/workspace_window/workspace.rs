@@ -470,7 +470,7 @@ impl Workspace {
         self.icons.borrow_mut().requests()
     }
 
-    fn chrome_palette(&self) -> Palette {
+    pub(super) fn chrome_palette(&self) -> Palette {
         Palette::for_grid(
             self.active
                 .and_then(|id| self.panes.get(&id))

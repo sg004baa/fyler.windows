@@ -13,7 +13,7 @@ use windows::Win32::{
     Foundation::{E_INVALIDARG, E_NOTIMPL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
         Dwm::{
-            DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_CAPTION_COLOR, DwmDefWindowProc,
+            DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DwmDefWindowProc,
             DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute,
         },
         Gdi::{BLACK_BRUSH, FillRect, GetStockObject, HBRUSH, InvalidateRect, ScreenToClient},
@@ -220,6 +220,46 @@ fn set_caption_color(hwnd: HWND, rgb: [u8; 3]) -> windows::core::Result<bool> {
         Ok(()) => Ok(true),
         Err(error) if error.code() == E_INVALIDARG || error.code() == E_NOTIMPL => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+/// Suppress the native caption glyph without replacing either window icon.
+/// The system menu, native buttons, and separate taskbar icon remain enabled.
+pub fn hide_native_caption_icon(hwnd: isize) -> anyhow::Result<()> {
+    let hwnd = HWND(hwnd as *mut c_void);
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    if style & WS_EX_DLGMODALFRAME.0 as isize == 0 {
+        unsafe {
+            // Keep the GPUI Window's existing non-client and taskbar flags.
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_DLGMODALFRAME.0 as isize);
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort on pre-Windows 11 versions without caption color attributes.
+pub fn set_native_caption_palette(hwnd: isize, background: u32, text: u32) {
+    let hwnd = HWND(hwnd as *mut c_void);
+    let color = |rgb: u32| [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8];
+    if matches!(set_caption_color(hwnd, color(background)), Ok(true)) {
+        let text = caption_color_ref(color(text));
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TEXT_COLOR,
+                (&text as *const u32).cast(),
+                std::mem::size_of_val(&text) as u32,
+            )
+        };
     }
 }
 
