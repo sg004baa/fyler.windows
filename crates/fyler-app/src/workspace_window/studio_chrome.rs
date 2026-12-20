@@ -23,6 +23,19 @@ use crate::{
 
 use super::{super::WorkspaceWindow, Pane, Workspace};
 
+fn anchor_label(location: AnchorLocation) -> &'static str {
+    if location != AnchorLocation::Profile {
+        return location.label();
+    }
+    static USERNAME: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+        std::env::var("USERNAME")
+            .ok()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+    });
+    USERNAME.as_deref().unwrap_or_else(|| location.label())
+}
+
 struct AnchorTooltip(&'static str);
 
 impl gpui::Render for AnchorTooltip {
@@ -271,16 +284,17 @@ impl Workspace {
                 let icon = stock.or_else(|| {
                     self.shell_icon(fyler_core::shell_menu::ShellIcon::Folder { expanded: false })
                 });
-                ui::anchor_link(chrome, i, location.label(), icon, selected, focused).on_click(
-                    cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                        if !event.is_right_click() && !this.blocks_workspace_action() {
-                            this.workspace.anchor_selected = i;
-                            this.workspace.anchor_keys.clear();
-                            Self::visit_anchor(this, location, window, cx);
-                        }
-                        cx.stop_propagation();
-                    }),
-                )
+                ui::anchor_link(chrome, i, anchor_label(location), icon, selected, focused)
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            if !event.is_right_click() && !this.blocks_workspace_action() {
+                                this.workspace.anchor_selected = i;
+                                this.workspace.anchor_keys.clear();
+                                Self::visit_anchor(this, location, window, cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
             })
             .collect::<Vec<_>>();
         ui::anchor_sidebar(chrome, width)

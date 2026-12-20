@@ -36,6 +36,8 @@ pub mod gitstatus;
 #[cfg(windows)]
 pub mod host_pipe;
 pub mod identity;
+#[cfg(any(windows, test))]
+mod index_acl;
 #[cfg(windows)]
 pub mod index_cache;
 pub mod index_io;
