@@ -10,6 +10,8 @@
 //! 「起動」「イベントの受け渡し」「ユーザー操作の各レイヤーへの配線」
 //! 「保存状態機械の副作用(SaveEffect)の実行」のみ。
 
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod anchor_keys;
 #[cfg(windows)]
 mod compress_flow;
 mod config;

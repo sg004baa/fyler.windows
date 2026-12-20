@@ -511,12 +511,59 @@ pub struct IndexedLocation {
     pub permit: IndexedPermit,
 }
 
+/// Stable destinations in the Anchor sidebar; not listing rows or raw shell commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorLocation {
+    System,
+    Profile,
+    Desktop,
+    Downloads,
+    Documents,
+    Pictures,
+    OneDrive,
+    Wsl,
+    RecycleBin,
+}
+
+impl AnchorLocation {
+    pub const ALL: [Self; 9] = [
+        Self::System,
+        Self::Profile,
+        Self::Desktop,
+        Self::Downloads,
+        Self::Documents,
+        Self::Pictures,
+        Self::OneDrive,
+        Self::Wsl,
+        Self::RecycleBin,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System drive",
+            Self::Profile => "User",
+            Self::Desktop => "Desktop",
+            Self::Downloads => "Downloads",
+            Self::Documents => "Documents",
+            Self::Pictures => "Pictures",
+            Self::OneDrive => "OneDrive",
+            Self::Wsl => "WSL",
+            Self::RecycleBin => "Recycle Bin",
+        }
+    }
+}
+
 /// エンジンからGUI/アプリ層へ届くイベント(エンジン非依存の語彙)。
 ///
 /// NvimEngineでは BufWriteCmd / ext_cmdline / ext_messages / プロセス監視から
 /// 生成されるが、その対応関係はエンジン実装の内部事情であり、ここには書かない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorEvent {
+    ToggleAnchor,
+    NavigateAnchor {
+        from: std::path::PathBuf,
+        location: AnchorLocation,
+    },
     /// スナップショットが更新された(GUIは再描画すればよい)。
     SnapshotUpdated,
     /// The immutable renderer grid was published.

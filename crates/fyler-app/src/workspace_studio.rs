@@ -100,45 +100,21 @@ pub(crate) mod view {
     };
 
     use fyler_core::{
-        editor::{CmdlineState, EditorSnapshot, TrailTarget},
-        fileinfo::FileInfo,
+        editor::CmdlineState,
         keymap::{EditorAction, HelpEntry},
     };
 
+    #[cfg(test)]
+    use fyler_core::{
+        editor::{EditorSnapshot, TrailTarget},
+        fileinfo::FileInfo,
+    };
+
     const MAX_TRAIL_DEPTH: usize = 24;
+    #[cfg(test)]
     const MAX_CHILD_SOURCE_ROWS: usize = 768;
+    #[cfg(test)]
     const MAX_TRAIL_CHILDREN: usize = 16;
-    const MIN_TRAIL_WORKSPACE: f32 = 600.;
-
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(crate) enum TrailVisibility {
-        #[default]
-        Off,
-        On,
-        Paused,
-    }
-
-    #[derive(Default)]
-    pub(crate) struct TrailState {
-        pub enabled: bool,
-    }
-
-    impl TrailState {
-        pub(crate) fn toggle(&mut self) {
-            self.enabled = !self.enabled;
-        }
-
-        pub(crate) fn visibility(&self, workspace_width: f32) -> TrailVisibility {
-            if !self.enabled {
-                TrailVisibility::Off
-            } else if workspace_width >= MIN_TRAIL_WORKSPACE {
-                TrailVisibility::On
-            } else {
-                TrailVisibility::Paused
-            }
-        }
-    }
-
     pub(crate) struct Trail {
         pub rows: Vec<TrailRow>,
         pub shortened: bool,
@@ -147,6 +123,7 @@ pub(crate) mod view {
     pub(crate) struct TrailRow {
         pub label: String,
         pub path: PathBuf,
+        #[cfg(test)]
         pub indent: usize,
     }
 
@@ -165,11 +142,13 @@ pub(crate) mod view {
                         .to_string_lossy()
                         .into_owned(),
                     path: path.to_path_buf(),
+                    #[cfg(test)]
                     indent: 0,
                 })
                 .collect::<Vec<_>>();
             let shortened = ancestors.next().is_some();
             rows.reverse();
+            #[cfg(test)]
             for (depth, row) in rows.iter_mut().enumerate() {
                 row.indent = depth.min(4);
             }
@@ -177,11 +156,13 @@ pub(crate) mod view {
         }
     }
 
+    #[cfg(test)]
     pub(crate) struct TrailChildren {
         pub rows: Vec<(String, TrailTarget)>,
         pub shortened: bool,
     }
 
+    #[cfg(test)]
     impl TrailChildren {
         pub(crate) fn for_listing(
             snapshot: &EditorSnapshot,
@@ -499,18 +480,6 @@ mod tests {
             ..large
         };
         assert!(TrailChildren::for_listing(&dirty, &infos).rows.is_empty());
-    }
-
-    #[test]
-    fn trail_is_off_by_default_and_only_pauses_in_a_narrow_workspace() {
-        use view::{TrailState, TrailVisibility};
-        let mut trail = TrailState::default();
-        assert_eq!(trail.visibility(1200.), TrailVisibility::Off);
-        trail.toggle();
-        assert_eq!(trail.visibility(599.), TrailVisibility::Paused);
-        assert_eq!(trail.visibility(600.), TrailVisibility::On);
-        trail.toggle();
-        assert_eq!(trail.visibility(1200.), TrailVisibility::Off);
     }
 
     #[test]

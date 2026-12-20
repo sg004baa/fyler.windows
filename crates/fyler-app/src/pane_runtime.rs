@@ -732,6 +732,12 @@ fn make_gui_options(config: &super::config::Config) -> GuiOptions {
             })
             .map(|binding| KeySequence(binding.sequence.0.clone()))
             .collect(),
+        anchor_bindings: config
+            .bindings
+            .iter()
+            .filter(|binding| binding.target == BindingTarget::Action(EditorAction::ToggleAnchor))
+            .map(|binding| binding.sequence.clone())
+            .collect(),
         bookmarks: config.bookmarks.clone(),
         recent_roots: super::config::load_recent_roots(),
         drives: fyler_fsops::drives::list_drives(),
@@ -1032,23 +1038,7 @@ fn run_session(
     // config由来のソート既定。Downloads自動既定を適用しないpane/rootで使う基準値。
     let mut config_sort = (config.sort_key, config.sort_reverse);
     let mut bindings = config.bindings.clone();
-    let gui_options = GuiOptions {
-        confirm_detail: config.confirm_detail,
-        font_path: config.font,
-        help_entries: help_entries(&bindings),
-        dock_focus_bindings: bindings
-            .iter()
-            .filter(|binding| {
-                binding.target == BindingTarget::Action(EditorAction::ToggleDockFocus)
-            })
-            .map(|binding| KeySequence(binding.sequence.0.clone()))
-            .collect(),
-        bookmarks: config.bookmarks.clone(),
-        recent_roots: super::config::load_recent_roots(),
-        drives: fyler_fsops::drives::list_drives(),
-        statusline_left: config.statusline_left,
-        statusline_right: config.statusline_right,
-    };
+    let gui_options = make_gui_options(&config);
     let mut bookmarks = config.bookmarks.clone();
     let resolved_nvim = nvim_locate::resolve();
     let nvim_exe = resolved_nvim.path.clone();
@@ -3646,6 +3636,42 @@ fn run_session(
                                         || transfer.is_running() || import.is_awaiting() || extract.is_awaiting()
                                         || import.is_running() || extract.is_running() || drag_out.is_busy(),
                                 ).is_err() {return}
+                            }
+                            EditorEvent::NavigateAnchor { from, location } => {
+                                #[cfg(all(windows, target_env = "msvc"))]
+                                {
+                                    use fyler_core::editor::{AnchorLocation, Mode};
+                                    let snapshot = session.engine.snapshot();
+                                    if active != pane_id || session.root != from
+                                        || snapshot.dirty || snapshot.mode != Mode::Normal
+                                        || !available_for_navigation(session) {
+                                        continue;
+                                    }
+                                    let busy = feedback_open || apply_owner.is_some() || transfer.is_awaiting()
+                                        || transfer.is_running() || import.is_awaiting() || extract.is_awaiting()
+                                        || import.is_running() || extract.is_running() || drag_out.is_busy();
+                                    if location == AnchorLocation::RecycleBin {
+                                        if !busy && loader_owner.is_none() && dialog_owner.is_none()
+                                            && gui_event_tx.send(GuiEvent::ShowRecycleBin { drive: None }).is_err()
+                                        {
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                    let Some(target) = fyler_fsops::known_folders::anchor_path(location) else {
+                                        if send_gui_message(&gui_event_tx, pane_id, MessageKind::Info,
+                                            format!("{} is not available on this PC.", location.label()),
+                                        ).is_err() { return; }
+                                        continue;
+                                    };
+                                    if target != session.root && request_session_root_change(
+                                        pane_id, target, None, RootChangeIntent::Normal, session,
+                                        &shared_ids, &event_tx, &gui_event_tx, &mut loader_owner,
+                                        &mut dialog_owner, busy,
+                                    ).is_err() { return; }
+                                }
+                                #[cfg(not(all(windows, target_env = "msvc")))]
+                                let _ = (from, location);
                             }
                             EditorEvent::NavigateTrail { from, target } => {
                                 if active != pane_id {

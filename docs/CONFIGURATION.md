@@ -394,6 +394,7 @@ Rules and limitations:
 | `clipboard_cut` | Cut selected entries to the Windows clipboard | `<C-x>` |
 | `clipboard_paste` | Paste files from the Windows clipboard | `<C-v>` |
 | `toggle_dock_focus` | Open the GPUI location picker | `<leader>e` |
+| `toggle_anchor` | Toggle the Anchor sidebar and focus it when opened | `<leader>a` |
 | `help` | Show help | `?` |
 | `preview` | Toggle the side panel without moving focus | `<A-p>` |
 | `preview_popup` | Open a focused popup | `<Space>`, `<leader>p` |

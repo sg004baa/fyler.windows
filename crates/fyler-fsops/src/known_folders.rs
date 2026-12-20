@@ -36,15 +36,23 @@ pub fn local_app_data() -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn resolve_known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    resolve_known_folder_with(id, windows::Win32::UI::Shell::KF_FLAG_DEFAULT)
+}
+
+#[cfg(windows)]
+fn resolve_known_folder_with(
+    id: &windows::core::GUID,
+    flags: windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG,
+) -> Option<PathBuf> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStringExt;
 
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    use windows::Win32::UI::Shell::SHGetKnownFolderPath;
 
     // SAFETY: `SHGetKnownFolderPath`はCoTaskMemで確保したNUL終端UTF-16文字列を`PWSTR`で返す。
     // `htoken = None`は現在のユーザーを意味する。
-    let pwstr = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
+    let pwstr = unsafe { SHGetKnownFolderPath(id, flags, None) }.ok()?;
     if pwstr.0.is_null() {
         return None;
     }
@@ -70,4 +78,82 @@ fn resolve_known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
 #[cfg(not(windows))]
 fn resolve_downloads_dir() -> Option<PathBuf> {
     None
+}
+
+/// Resolve only the selected target. Do not reach out to a redirected folder,
+/// launch WSL or touch a drive while merely drawing the sidebar.
+#[cfg(all(windows, target_env = "msvc"))]
+pub fn anchor_path(location: fyler_core::editor::AnchorLocation) -> Option<PathBuf> {
+    use fyler_core::editor::AnchorLocation::*;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures,
+        FOLDERID_Profile, FOLDERID_SkyDrive, FOLDERID_Windows, KF_FLAG_DONT_VERIFY,
+    };
+    let folder = |id| resolve_known_folder_with(id, KF_FLAG_DONT_VERIFY);
+    let path = match location {
+        System => {
+            let windows = folder(&FOLDERID_Windows)?;
+            windows
+                .ancestors()
+                .take_while(|path| path.is_absolute())
+                .last()?
+                .to_path_buf()
+        }
+        Profile => folder(&FOLDERID_Profile)?,
+        Desktop => folder(&FOLDERID_Desktop)?,
+        Downloads => folder(&FOLDERID_Downloads)?,
+        Documents => folder(&FOLDERID_Documents)?,
+        Pictures => folder(&FOLDERID_Pictures)?,
+        OneDrive => ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .find(|path| path.is_absolute())
+            .or_else(|| folder(&FOLDERID_SkyDrive))?,
+        Wsl => default_wsl_root()?,
+        RecycleBin => return None,
+    };
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(all(windows, target_env = "msvc"))]
+fn default_wsl_root() -> Option<PathBuf> {
+    const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
+    fn string_value(key: &str, name: &str) -> Option<String> {
+        let (kind, bytes) = crate::explorer_registry::read(key, name).ok()??;
+        if kind != windows::Win32::System::Registry::REG_SZ.0 || !bytes.len().is_multiple_of(2) {
+            return None;
+        }
+        let units = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|unit| *unit != 0)
+            .collect::<Vec<_>>();
+        String::from_utf16(&units).ok()
+    }
+    let distribution = string_value(LXSS, "DefaultDistribution")?;
+    // Parse the GUID before treating it as one registry-key segment.
+    let id = distribution.strip_prefix('{')?.strip_suffix('}')?;
+    if id.len() != 36
+        || id.bytes().enumerate().any(|(index, byte)| {
+            if [8, 13, 18, 23].contains(&index) {
+                byte != b'-'
+            } else {
+                !byte.is_ascii_hexdigit()
+            }
+        })
+    {
+        return None;
+    }
+    let name = string_value(&format!(r"{LXSS}\{distribution}"), "DistributionName")?;
+    // Never let a registry value insert another path component in the UNC root.
+    if name.is_empty()
+        || matches!(name.as_str(), "." | "..")
+        || name
+            .chars()
+            .any(|ch| ch.is_control() || "\\/:*?\"<>|".contains(ch))
+    {
+        return None;
+    }
+    Some(PathBuf::from(format!("\\\\wsl.localhost\\{name}\\")))
 }

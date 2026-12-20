@@ -538,6 +538,10 @@ impl WorkspaceWindow {
                     cx.notify();
                     return;
                 }
+                EditorEvent::ToggleAnchor if self.workspace.active() == Some(*pane_id) => {
+                    Workspace::toggle_anchor(self, window, cx);
+                    return;
+                }
                 EditorEvent::ToggleDockFocus
                     if !self.has_modal() && self.workspace.active() == Some(*pane_id) =>
                 {
@@ -929,15 +933,11 @@ impl Render for WorkspaceWindow {
         };
         self.update_insert_caret(window, cx);
         let width = window.viewport_size().width.as_f32();
-        let workspace =
-            self.workspace
-                .render(window, width - self.preview.dock_width_at(width), cx);
-        let titlebar = self.workspace.render_titlebar(
-            width,
-            width - self.preview.dock_width_at(width),
-            window.is_maximized(),
-            cx,
-        );
+        let anchor_width = (width * 0.20).min((width - self.preview.dock_width_at(width)) * 0.35);
+        let workspace = self.workspace.render(window, anchor_width, cx);
+        let titlebar = self
+            .workspace
+            .render_titlebar(width, window.is_maximized(), cx);
         let terminal = self.workspace.render_terminal(
             window,
             !self.blocks_workspace_action() && !self.preview.focused,

@@ -32,7 +32,7 @@ use crate::{
         DetailColumns, GridIndent, ListingMarks, Palette, RowSignal, displayed_entry,
         listing_number,
     },
-    workspace_studio::view::{TrailState, TrailVisibility, terminal_hints},
+    workspace_studio::view::terminal_hints,
 };
 
 struct RowDrag {
@@ -84,7 +84,11 @@ pub(super) struct Workspace {
     options: GuiOptions,
     fonts: Rc<RefCell<Fonts>>,
     font: GridFont,
-    trail: TrailState,
+    anchor_open: bool,
+    anchor_focus: gpui::FocusHandle,
+    anchor_selected: usize,
+    anchor_scroll: gpui::ScrollHandle,
+    anchor_keys: crate::anchor_keys::Chord,
     terminal_hints: String,
     bounds: Rc<RefCell<BTreeMap<PaneId, PaintedPane>>>,
     shell_ui: shell_ui::ShellUi,
@@ -94,8 +98,12 @@ pub(super) struct Workspace {
 
 impl Workspace {
     pub(super) fn mirror(&self, cx: &mut Context<super::WorkspaceWindow>) -> Self {
-        let mut copy =
-            Self::with_fonts(self.options.clone(), self.fonts.clone(), self.font.clone());
+        let mut copy = Self::with_fonts(
+            self.options.clone(),
+            self.fonts.clone(),
+            self.font.clone(),
+            cx.focus_handle(),
+        );
         for (&id, pane) in &self.panes {
             copy.panes.insert(
                 id,
@@ -165,10 +173,20 @@ impl Workspace {
     pub(super) fn new(options: GuiOptions, cx: &mut Context<super::WorkspaceWindow>) -> Self {
         let mut fonts = Fonts::default();
         let font = fonts.select(options.font_path.as_deref(), cx.text_system());
-        Self::with_fonts(options, Rc::new(RefCell::new(fonts)), font)
+        Self::with_fonts(
+            options,
+            Rc::new(RefCell::new(fonts)),
+            font,
+            cx.focus_handle(),
+        )
     }
 
-    fn with_fonts(options: GuiOptions, fonts: Rc<RefCell<Fonts>>, font: GridFont) -> Self {
+    fn with_fonts(
+        options: GuiOptions,
+        fonts: Rc<RefCell<Fonts>>,
+        font: GridFont,
+        anchor_focus: gpui::FocusHandle,
+    ) -> Self {
         Self {
             fonts,
             font,
@@ -177,7 +195,11 @@ impl Workspace {
             panes: BTreeMap::new(),
             layout: None,
             active: None,
-            trail: TrailState::default(),
+            anchor_open: false,
+            anchor_focus,
+            anchor_selected: 0,
+            anchor_scroll: Default::default(),
+            anchor_keys: Default::default(),
             terminal_hints: terminal_hints(&options.help_entries),
             options,
             bounds: Rc::default(),
@@ -637,7 +659,7 @@ impl Workspace {
     pub(super) fn render(
         &mut self,
         window: &mut Window,
-        content_width: f32,
+        anchor_width: f32,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> AnyElement {
         self.icons
@@ -646,12 +668,9 @@ impl Workspace {
                 let _ = window.drop_image(image);
             });
         let chrome = self.chrome_palette();
-        let trail_visibility = self.trail.visibility(content_width);
-        let trail = if trail_visibility == TrailVisibility::On {
-            self.studio_trail(chrome, cx)
-        } else {
-            None
-        };
+        let anchor = self
+            .anchor_open
+            .then(|| self.studio_anchor(chrome, anchor_width, window, cx));
         let body = self
             .layout
             .as_ref()
@@ -730,7 +749,7 @@ impl Workspace {
             .child(
                 div().flex().flex_col().flex_1().min_h_0().child(
                     ui::workspace_content()
-                        .children(trail)
+                        .children(anchor)
                         .child(div().flex_1().min_w_0().h_full().children(body)),
                 ),
             )
@@ -740,7 +759,6 @@ impl Workspace {
     pub(super) fn render_titlebar(
         &self,
         width: f32,
-        content_width: f32,
         maximized: bool,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> AnyElement {
@@ -821,7 +839,7 @@ impl Workspace {
             );
         }
         ui::tab_toolbar(chrome)
-            .child(self.render_trail_toggle(chrome, self.trail.visibility(content_width), cx))
+            .child(self.render_anchor_toggle(chrome, cx))
             .child(tabs)
             .when_some(self.active, |bar, active| {
                 bar.child(
@@ -1669,7 +1687,7 @@ fn tab_shortcut(stroke: &gpui::Keystroke) -> Option<fyler_core::pane::PaneAction
     )
 }
 
-fn editor_key(stroke: &gpui::Keystroke) -> Option<EditorCommand> {
+pub(super) fn editor_key(stroke: &gpui::Keystroke) -> Option<EditorCommand> {
     let mods = Modifiers {
         ctrl: stroke.modifiers.control,
         alt: stroke.modifiers.alt,

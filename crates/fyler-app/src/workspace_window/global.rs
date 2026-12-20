@@ -35,6 +35,7 @@ pub(super) struct Global {
 struct View {
     session: u64,
     interaction: u64,
+    help_open: bool,
     query: String,
     selected: usize,
     shown: RefCell<Vec<Hit>>,
@@ -165,6 +166,7 @@ impl WorkspaceWindow {
         global.view = Some(View {
             session,
             interaction: 0,
+            help_open: false,
             query: String::new(),
             selected: 0,
             shown: RefCell::default(),
@@ -177,6 +179,9 @@ impl WorkspaceWindow {
         });
         global.handle.query("");
         self.workspace.ime.interrupt();
+        if let Some(focus) = self.workspace.input_focus() {
+            window.focus(&focus, cx);
+        }
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -245,6 +250,16 @@ impl WorkspaceWindow {
             return true;
         }
         let code = key.key.as_str();
+        if key.modifiers.number_of_modifiers() == 0 && code == "f1" {
+            view.help_open = !view.help_open;
+            cx.notify();
+            return true;
+        }
+        if code == "escape" && view.help_open {
+            view.help_open = false;
+            cx.notify();
+            return true;
+        }
         view.interaction = view.interaction.wrapping_add(1);
         if code == "escape" {
             let in_preview =
@@ -832,6 +847,7 @@ impl WorkspaceWindow {
                 .child(div().text_color(rgb(Tone::Muted.color()))
                     .child(format!("Scopes ready: {}/{} · Page {}", snapshot.roots_ready, snapshot.roots_total, snapshot.page.saturating_add(1)))))
             .when(snapshot.more, |d| d.child("Page Down: retrieve next verified results"))
+            .when(view.help_open, |d| d.child(surface().flex().flex_col().gap_1().p_2()
             .child("Enter: reveal · Ctrl+P: preview (PDF ←/→) · Ctrl+X: pause · Ctrl+D: disable · Ctrl+R: resume")
             .child("Ctrl+O: open file · Ctrl+I: file properties · Ctrl+M: Windows Shell menu")
             .child("Ctrl+N: rename · Ctrl+Delete: mark for deletion (opens reviewed edit in pane; :w to review)")
@@ -841,13 +857,16 @@ impl WorkspaceWindow {
             .child(r#"Scopes: scope:pc · scope:registered · drive:D · in:"C:\folder" · under:"C:\folder""#)
             .child("Add attributes before the pattern (e.g. ext:pdf size:>1MB) · Ctrl+Enter: remember · Ctrl+↑/↓: history · Ctrl+H: clear")
             .child("Ctrl+L/U: register/remove scope · Ctrl+E: exclude · Ctrl+Shift+E: remove exclusion")
-            .child(format!("Ctrl+Space: mark · Ctrl+Backspace: clear marks · Ctrl+C: copy paths · Ctrl+Shift+C: copy files · {} marked", view.marked.len()))
+            .child("Ctrl+Space: mark · Ctrl+Backspace: clear marks · Ctrl+C: copy paths · Ctrl+Shift+C: copy files")
+            ))
+            .when(!view.marked.is_empty(), |d| d.child(format!("{} marked", view.marked.len())))
             .when(view.enrollment.as_ref().is_some_and(|(mode,_)|matches!(mode,PathEdit::Include)),|d|
                 d.children(snapshot.exclusions.iter().map(|path|div().truncate().child(path.display().to_string()))))
             .child(view.note)
             .child(snapshot.action_note)
             .child(snapshot.query_note)
-            .when(view.enrollment.is_none() && rows.is_empty() && !view.query.is_empty(),|d|d.child(
+            .when(view.enrollment.is_none() && rows.is_empty() && !view.query.is_empty() &&
+                !matches!(snapshot.status, Status::Unavailable | Status::Disabled | Status::Paused),|d|d.child(
                 if snapshot.status==Status::Available && snapshot.query==view.query &&
                     snapshot.query_note.is_empty() && snapshot.results.is_empty() && !shown {
                     "No verified candidates in the current pass"
@@ -904,11 +923,35 @@ impl WorkspaceWindow {
             .child(query)
             .child(body)
             .child(
-                dialog_footer().child(
-                    div()
-                        .text_color(rgb(Tone::Muted.color()))
-                        .child("Esc: back / close · ↑/↓: select · Enter: reveal"),
-                ),
+                dialog_footer()
+                    .child(
+                        div()
+                            .id("global-search-help")
+                            .px_2()
+                            .cursor_pointer()
+                            .child(if view.help_open {
+                                "Hide help (F1)"
+                            } else {
+                                "Help (F1)"
+                            })
+                            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                                if event.is_right_click() || this.workspace.ime.composing() {
+                                    return;
+                                }
+                                if let Some(view) =
+                                    this.global.as_mut().and_then(|g| g.view.as_mut())
+                                {
+                                    view.help_open = !view.help_open;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(Tone::Muted.color()))
+                            .child("Esc: back / close · ↑/↓: select · Enter: reveal"),
+                    ),
             );
         Some(modal_scrim(false).child(panel).into_any_element())
     }

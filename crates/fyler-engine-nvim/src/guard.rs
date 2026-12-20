@@ -47,6 +47,7 @@ fn binding_payload(action: EditorAction) -> BindingPayload {
         ClipboardCut => ("clipboard", Some("cut"), &["n", "x"]),
         ClipboardPaste => ("clipboard", Some("paste"), &["n", "x"]),
         ToggleDockFocus => ("dock_focus", None, &["n"]),
+        ToggleAnchor => ("anchor", None, &["n"]),
         MoveTabWindow => ("move_tab_window", None, &["n"]),
         Help => ("help", None, &["n"]),
         Preview => ("preview", Some("side"), &["n"]),
@@ -465,6 +466,8 @@ local function dispatch(binding)
     request_transfer(binding.arg, vim.fn.mode():sub(1, 1) ~= "n")
   elseif binding.kind == "clipboard" then
     request_clipboard(binding.arg, vim.fn.mode():sub(1, 1) ~= "n")
+  elseif binding.kind == "anchor" then
+    vim.rpcnotify(channel, "fyler_anchor")
   elseif binding.kind == "dock_focus" then
     vim.rpcnotify(channel, "fyler_dock_focus")
   elseif binding.kind == "preview" then
@@ -870,6 +873,7 @@ mod tests {
             (ClipboardCut, "clipboard", Some("cut"), &["n", "x"][..]),
             (ClipboardPaste, "clipboard", Some("paste"), &["n", "x"][..]),
             (ToggleDockFocus, "dock_focus", None, &["n"][..]),
+            (ToggleAnchor, "anchor", None, &["n"][..]),
             (MoveTabWindow, "move_tab_window", None, &["n"][..]),
             (Help, "help", None, &["n"][..]),
             (Preview, "preview", Some("side"), &["n"][..]),

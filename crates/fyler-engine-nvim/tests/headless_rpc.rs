@@ -412,7 +412,7 @@ async fn recycle_bin_command_emits_request_for_optional_drive() -> anyhow::Resul
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
-async fn dock_focus_keymap_emits_toggle_request() -> anyhow::Result<()> {
+async fn dock_focus_and_anchor_keymaps_emit_distinct_requests() -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;
     let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
         .map(PathBuf::from)
@@ -427,6 +427,14 @@ async fn dock_focus_keymap_emits_toggle_request() -> anyhow::Result<()> {
     })
     .await
     .context("<leader>e did not emit ToggleDockFocus")?;
+
+    engine.send(key_command(Key::Char(',')))?;
+    engine.send(key_command(Key::Char('a')))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::ToggleAnchor)
+    })
+    .await
+    .context("<leader>a did not emit ToggleAnchor")?;
 
     Ok(())
 }

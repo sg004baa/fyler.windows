@@ -247,7 +247,8 @@ struct Enrollment {
 
 pub(super) struct Handle {
     shared: Arc<Shared>,
-    started: bool,
+    #[cfg(all(windows, target_env = "msvc"))]
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 struct Shared {
     snapshot: Mutex<Snapshot>,
@@ -262,7 +263,8 @@ struct Shared {
 impl Handle {
     pub(super) fn new() -> Self {
         Self {
-            started: false,
+            #[cfg(all(windows, target_env = "msvc"))]
+            worker: None,
             shared: Arc::new(Shared {
                 snapshot: Mutex::new(Snapshot::default()),
                 desired: Mutex::new(Control::Auto),
@@ -306,6 +308,10 @@ impl Handle {
         true
     }
     pub(super) fn enroll(&self, path: &str, remove: bool) -> bool {
+        #[cfg(all(windows, target_env = "msvc"))]
+        if self.worker_stopped() {
+            return false;
+        }
         if index_io::explicit_path(path).is_none() {
             return false;
         }
@@ -326,6 +332,10 @@ impl Handle {
         true
     }
     pub(super) fn exclude(&self, path: &str, remove: bool) -> bool {
+        #[cfg(all(windows, target_env = "msvc"))]
+        if self.worker_stopped() {
+            return false;
+        }
         if index_io::explicit_path(path).is_none() {
             return false;
         }
@@ -347,7 +357,11 @@ impl Handle {
         });
         true
     }
-    pub(super) fn control(&self, control: Control) {
+    pub(super) fn control(&mut self, control: Control) {
+        #[cfg(all(windows, target_env = "msvc"))]
+        if control != Control::Resume && self.worker_stopped() {
+            return;
+        }
         *self.shared.desired.lock().expect("index control") = control;
         self.shared.policy.invalidate();
         self.shared.requests.fetch_add(1, Ordering::AcqRel);
@@ -361,31 +375,65 @@ impl Handle {
             Control::Disable => Status::Disabled,
             _ => Status::Building,
         };
+        drop(view);
+        #[cfg(all(windows, target_env = "msvc"))]
+        if control == Control::Resume {
+            self.start_after_display();
+        }
     }
+
+    #[cfg(all(windows, target_env = "msvc"))]
+    fn worker_stopped(&self) -> bool {
+        self.shared.snapshot.lock().expect("index snapshot").status == Status::Unavailable
+            && self
+                .worker
+                .as_ref()
+                .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
     #[cfg(all(windows, target_env = "msvc"))]
     pub(super) fn start_after_display(&mut self) {
-        if self.started {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
             return;
         }
-        self.started = true;
+        self.shared.update(|view| {
+            view.status = Status::Waiting;
+            view.action_note = "";
+            view.query_note = "";
+        });
         let weak = Arc::downgrade(&self.shared);
-        if std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("fyler-filename-index".into())
             .spawn(move || {
-                let result = run_windows(&weak);
-                if result.is_err()
+                if let Err(error) = run_windows(&weak)
                     && let Some(shared) = weak.upgrade()
                 {
+                    // Never carry a failed or unacknowledged policy edit over a retry.
+                    shared.enrollment.lock().expect("index enrollment").take();
+                    shared.exclusion.lock().expect("index exclusion").take();
+                    shared.policy.invalidate();
                     shared.update(|view| {
                         view.status = Status::Unavailable;
-                        view.query_note = "Check local index storage and permissions, then restart";
+                        view.action_note = error
+                            .downcast_ref::<IndexStartup>()
+                            .map_or("Filename index stopped.", |stage| stage.0);
+                        view.query_note = "Ctrl+R: retry indexing";
+                        view.more = false;
+                        view.roots_ready = 0;
                         view.results.clear();
                     });
                 }
-            })
-            .is_err()
-        {
-            self.shared.update(|view| view.status = Status::Unavailable);
+            }) {
+            Ok(worker) => self.worker = Some(worker),
+            Err(_) => self.shared.update(|view| {
+                view.status = Status::Unavailable;
+                view.action_note = "Could not start the filename indexing worker.";
+                view.query_note = "Ctrl+R: retry indexing";
+            }),
         }
     }
 }
@@ -863,12 +911,30 @@ impl QueryFeed {
 }
 
 #[cfg(all(windows, target_env = "msvc"))]
+#[derive(Debug)]
+struct IndexStartup(&'static str);
+
+#[cfg(all(windows, target_env = "msvc"))]
+impl std::fmt::Display for IndexStartup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+#[cfg(all(windows, target_env = "msvc"))]
 fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
-    let _background = index_io::Background::begin()?;
-    let _power = index_io::PowerNotifications::register()?;
+    let _background = index_io::Background::begin()
+        .context(IndexStartup("Could not set background indexing priority."))?;
+    let _power = index_io::PowerNotifications::register().context(IndexStartup(
+        "Could not register sleep/resume notifications for the filename index.",
+    ))?;
     let mut revision = index_io::revision();
-    let base = fyler_fsops::known_folders::local_app_data().context("No local profile storage")?;
-    let cache = fyler_fsops::index_cache::prepare(&base)?;
+    let base = fyler_fsops::known_folders::local_app_data().context(IndexStartup(
+        "Could not locate local profile storage for the filename index.",
+    ))?;
+    let cache = fyler_fsops::index_cache::prepare(&base).context(IndexStartup(
+        "Could not verify private local storage for the filename index.",
+    ))?;
     let disabled = cache.join("disabled");
     // Until an isolated Windows run establishes disk budgets, this is only
     // an emergency reserve that protects the volume from being filled.
@@ -880,18 +946,30 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
         );
         Ok(())
     };
-    capacity()?;
-    let mut store = Store::open(&cache)?;
+    capacity().context(IndexStartup(
+        "Could not verify free disk space for the filename index (256 MiB minimum).",
+    ))?;
+    let mut store = Store::open(&cache).context(IndexStartup(
+        "Could not open the filename index database or its privacy settings.",
+    ))?;
     // Temporary safety ceiling while the Windows measurement is pending.
     // Retained pages may be reused, but do not spend a large share of free disk.
-    let free = index_io::local_cache_available(&cache)?;
-    store.limit_growth((free / 100).clamp(8 * 1024 * 1024, 512 * 1024 * 1024))?;
+    let free = index_io::local_cache_available(&cache).context(IndexStartup(
+        "Could not check available space for the filename index.",
+    ))?;
+    store
+        .limit_growth((free / 100).clamp(8 * 1024 * 1024, 512 * 1024 * 1024))
+        .context(IndexStartup(
+            "Could not set the filename index database size limit.",
+        ))?;
 
     let mut scopes = Vec::<Live>::new();
     let mut control = None;
     let mut feed = QueryFeed::new();
     let mut next_source_poll = Instant::now();
-    let mut rules = store.exclusions()?;
+    let mut rules = store.exclusions().context(IndexStartup(
+        "Could not load the filename index exclusion settings.",
+    ))?;
     if let Some(shared) = weak.upgrade() {
         shared.update(|view| view.exclusions = rules.iter().map(|r| r.path.clone()).collect());
     }
@@ -1562,7 +1640,7 @@ mod tests {
         assert!(!hits[0].fresh());
         search_step(&store, &[live], "exact:資料.txt", &mut state, || true)?;
         assert!(state.hits.is_empty());
-        let handle = Handle::new();
+        let mut handle = Handle::new();
         assert_eq!(handle.snapshot().status, Status::Waiting);
         handle.query("name");
         handle.control(Control::Pause);

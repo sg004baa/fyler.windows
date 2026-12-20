@@ -678,6 +678,9 @@ impl NvimEngine {
                                     ),
                                 }
                             }
+                            "fyler_anchor" => {
+                                let _ = event_tx.send(EditorEvent::ToggleAnchor);
+                            }
                             "fyler_dock_focus" => {
                                 let _ = event_tx.send(EditorEvent::ToggleDockFocus);
                             }

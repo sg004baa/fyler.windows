@@ -3,7 +3,7 @@
 use super::super::components::workspace as ui;
 use fyler_core::{
     EditorEvent, PaneId,
-    editor::{CmdlineState, Mode, TrailTarget},
+    editor::{AnchorLocation, CmdlineState, Mode, TrailTarget},
     options::StatusItem,
 };
 use fyler_gui::{app::GuiAction, modeline::StatusContext};
@@ -16,16 +16,16 @@ use crate::{
     grid_font::GridFont,
     workspace_palette::Palette,
     workspace_studio::{
-        trail_child_is_current, trail_destination,
-        view::{CommandLine, Trail, TrailChildren, TrailVisibility},
+        trail_destination,
+        view::{CommandLine, Trail},
     },
 };
 
 use super::{super::WorkspaceWindow, Pane, Workspace};
 
-struct TrailTooltip(&'static str);
+struct AnchorTooltip(&'static str);
 
-impl gpui::Render for TrailTooltip {
+impl gpui::Render for AnchorTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
         div()
             .px_2()
@@ -39,32 +39,56 @@ impl gpui::Render for TrailTooltip {
 }
 
 impl Workspace {
-    pub(super) fn render_trail_toggle(
+    pub(super) fn render_anchor_toggle(
         &self,
         chrome: Palette,
-        trail_visibility: TrailVisibility,
         cx: &mut Context<WorkspaceWindow>,
     ) -> AnyElement {
-        let trail_label = match trail_visibility {
-            TrailVisibility::Off => "Trail off",
-            TrailVisibility::On => "Trail on",
-            TrailVisibility::Paused => "Trail paused",
+        let label = if self.anchor_open {
+            "Hide Anchor"
+        } else {
+            "Show Anchor"
         };
-        ui::trail_toggle(
-            chrome,
-            self.trail.enabled,
-            trail_visibility == TrailVisibility::Paused,
-        )
-        .tooltip(move |_, cx| cx.new(|_| TrailTooltip(trail_label)).into())
-        .on_click(cx.listener(|this, _, _, cx| {
-            if !this.blocks_workspace_action() {
-                this.workspace.trail.toggle();
-                this.workspace.close_context();
-                cx.notify();
-            }
-            cx.stop_propagation();
-        }))
-        .into_any_element()
+        ui::anchor_toggle(chrome, self.anchor_open)
+            .tooltip(move |_, cx| cx.new(|_| AnchorTooltip(label)).into())
+            .on_click(cx.listener(|this, _, window, cx| {
+                Self::toggle_anchor(this, window, cx);
+                cx.stop_propagation();
+            }))
+            .into_any_element()
+    }
+
+    pub(in crate::workspace_window) fn toggle_anchor(
+        this: &mut WorkspaceWindow,
+        window: &mut Window,
+        cx: &mut Context<WorkspaceWindow>,
+    ) {
+        if this.blocks_workspace_action() || this.workspace.ime.composing() {
+            return;
+        }
+        let ws = &mut this.workspace;
+        if !ws.anchor_open
+            && !ws
+                .active
+                .and_then(|id| ws.panes.get(&id))
+                .is_some_and(|pane| {
+                    pane.command.is_none() && pane.engine.snapshot().mode == Mode::Normal
+                })
+        {
+            return;
+        }
+        ws.anchor_open = !ws.anchor_open;
+        ws.anchor_keys.clear();
+        ws.close_context();
+        if ws.anchor_open {
+            this.preview.focused = false;
+            window.focus(&ws.anchor_focus, cx);
+        } else if ws.anchor_focus.is_focused(window)
+            && let Some(focus) = ws.input_focus()
+        {
+            window.focus(&focus, cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn breadcrumbs(
@@ -149,156 +173,133 @@ impl Workspace {
         }
     }
 
-    pub(super) fn studio_trail(
+    fn visit_anchor(
+        this: &mut WorkspaceWindow,
+        location: AnchorLocation,
+        window: &mut Window,
+        cx: &mut Context<WorkspaceWindow>,
+    ) {
+        let workspace = &this.workspace;
+        let Some(id) = workspace.active else {
+            return;
+        };
+        let Some(pane) = workspace.panes.get(&id) else {
+            return;
+        };
+        if this.blocks_workspace_action()
+            || !workspace.anchor_open
+            || !workspace.trail_available(pane)
+            || pane.filtered
+        {
+            return;
+        }
+        let from = pane.root.clone();
+        window.focus(&pane.focus, cx);
+        this.send(GuiAction::Editor {
+            pane_id: id,
+            event: EditorEvent::NavigateAnchor { from, location },
+        });
+        cx.notify();
+    }
+
+    fn anchor_key(
+        this: &mut WorkspaceWindow,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<WorkspaceWindow>,
+    ) {
+        if this.blocks_workspace_action() || this.workspace.ime.composing() {
+            return;
+        }
+        let key = &event.keystroke;
+        let nav = key.modifiers.number_of_modifiers() == 0;
+        let ws = &mut this.workspace;
+        let matched = match super::editor_key(key) {
+            Some(fyler_core::EditorCommand::Key(input)) if !key.modifiers.platform => {
+                ws.anchor_keys.push(
+                    input,
+                    &ws.options.anchor_bindings,
+                    std::time::Instant::now(),
+                )
+            }
+            _ => {
+                ws.anchor_keys.clear();
+                crate::anchor_keys::Match::None
+            }
+        };
+        let last = AnchorLocation::ALL.len() - 1;
+        let before = ws.anchor_selected;
+        let scroll = ws.anchor_scroll.clone();
+        match (matched, key.key.as_str(), nav) {
+            (crate::anchor_keys::Match::Full, _, _) | (_, "escape", true) => {
+                Self::toggle_anchor(this, window, cx);
+            }
+            (crate::anchor_keys::Match::Prefix, _, _) => {}
+            (_, "j" | "down", true) => ws.anchor_selected = (ws.anchor_selected + 1).min(last),
+            (_, "k" | "up", true) => ws.anchor_selected = ws.anchor_selected.saturating_sub(1),
+            (_, "home", true) => ws.anchor_selected = 0,
+            (_, "end", true) => ws.anchor_selected = last,
+            (_, "enter", true) => {
+                let location = AnchorLocation::ALL[ws.anchor_selected];
+                Self::visit_anchor(this, location, window, cx);
+            }
+            _ => {}
+        }
+        if before != this.workspace.anchor_selected {
+            scroll.scroll_to_item(this.workspace.anchor_selected);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(super) fn studio_anchor(
         &self,
         chrome: Palette,
+        width: f32,
+        window: &Window,
         cx: &mut Context<WorkspaceWindow>,
-    ) -> Option<AnyElement> {
-        let id = self.active?;
-        let pane = self.panes.get(&id)?;
-        let from = pane.root.clone();
-        let Trail {
-            mut rows,
-            shortened,
-        } = Trail::for_root(&from);
-        let current = rows.pop()?;
-        let available = self.trail_available(pane);
-        let snapshot = pane.engine.snapshot();
-        let link = |key: (&'static str, usize), label, indent: usize, target: TrailTarget| {
-            let actionable = available
-                && match &target {
-                    TrailTarget::Ancestor(path) => trail_destination(&from, &from, path).is_some(),
-                    TrailTarget::Child { .. } => true,
-                };
-            let from = from.clone();
-            ui::trail_link(chrome, key, label, indent, actionable).when(actionable, |item| {
-                item.cursor_pointer()
-                    .hover(|item| item.bg(rgb(chrome.tab)).text_color(rgb(chrome.tab_text())))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let allowed = this.workspace.trail.enabled
-                            && !this.blocks_workspace_action()
-                            && this.workspace.active == Some(id)
-                            && this.workspace.panes.get(&id).is_some_and(|pane| {
-                                this.workspace.trail_available(pane)
-                                    && pane.root == from
-                                    && match &target {
-                                        TrailTarget::Ancestor(path) => {
-                                            trail_destination(&pane.root, &from, path).is_some()
-                                        }
-                                        &TrailTarget::Child {
-                                            line,
-                                            entry,
-                                            changedtick,
-                                        } => {
-                                            pane.infos
-                                                .get(&entry)
-                                                .is_some_and(|info| !info.is_placeholder)
-                                                && trail_child_is_current(
-                                                    &pane.engine.snapshot(),
-                                                    line,
-                                                    entry,
-                                                    changedtick,
-                                                )
-                                                .is_some()
-                                        }
-                                    }
-                            });
-                        if allowed {
-                            this.send(GuiAction::Editor {
-                                pane_id: id,
-                                event: EditorEvent::NavigateTrail {
-                                    from: from.clone(),
-                                    target: target.clone(),
-                                },
-                            });
+    ) -> AnyElement {
+        let focused = self.anchor_focus.is_focused(window);
+        let rows = AnchorLocation::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, location)| {
+                let selected = i == self.anchor_selected;
+                ui::anchor_link(chrome, i, location.label(), selected, focused).on_click(
+                    cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                        if !event.is_right_click() && !this.blocks_workspace_action() {
+                            this.workspace.anchor_selected = i;
+                            this.workspace.anchor_keys.clear();
+                            Self::visit_anchor(this, location, window, cx);
                         }
                         cx.stop_propagation();
-                    }))
+                    }),
+                )
             })
-        };
-        let mut ancestors = div()
-            .id("studio-trail-ancestors")
-            .min_h_0()
-            .max_h(relative(0.5))
-            .overflow_y_scroll()
-            .when(shortened, |panel| {
-                panel.child(div().px_2().child("… earlier folders"))
-            });
-        for (i, row) in rows.into_iter().enumerate() {
-            ancestors = ancestors.child(link(
-                ("studio-trail-ancestor", i),
-                row.label,
-                row.indent,
-                TrailTarget::Ancestor(row.path),
-            ));
-        }
-        let children = if !pane.offline {
-            let TrailChildren { rows, shortened } =
-                TrailChildren::for_listing(&snapshot, &pane.infos);
-            let child_indent = current.indent + 1;
-            let mut panel = div()
-                .id("studio-trail-children")
-                .min_h_0()
-                .flex_1()
-                .overflow_y_scroll();
-            for (i, (label, target)) in rows.into_iter().enumerate() {
-                panel = panel.child(link(("studio-trail-child", i), label, child_indent, target));
-            }
-            Some(panel.when(shortened, |panel| {
-                panel.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .text_color(rgb(chrome.chrome_text(false)))
-                        .child("More in Index"),
-                )
-            }))
-        } else {
-            None
-        };
-        Some(
-            ui::trail_sidebar(chrome)
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .flex_none()
-                        .text_size(px(11.))
-                        .text_color(rgb(chrome.chrome_text(false)))
-                        .child("TRAIL"),
-                )
-                .child(ancestors)
-                .child(
-                    div()
-                        .flex_none()
-                        .pl(px(8. + 8. * current.indent as f32))
-                        .pr_2()
-                        .py_1()
-                        .bg(rgb(chrome.tab))
-                        .text_color(rgb(chrome.tab_text()))
-                        .truncate()
-                        .child(current.label),
-                )
-                .children(children)
-                .when(!available && pane.command.is_none(), |trail| {
-                    trail.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .flex_none()
-                            .truncate()
-                            .text_color(rgb(chrome.chrome_text(false)))
-                            .child(if pane.offline {
-                                "Offline"
-                            } else if snapshot.dirty {
-                                "Save edits to navigate"
-                            } else {
-                                "Finish input to navigate"
-                            }),
-                    )
-                })
-                .into_any_element(),
-        )
+            .collect::<Vec<_>>();
+        ui::anchor_sidebar(chrome, width)
+            .id("workspace-anchor")
+            .track_focus(&self.anchor_focus)
+            .on_key_down(cx.listener(Self::anchor_key))
+            .child(
+                div()
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(11.))
+                    .text_color(rgb(chrome.chrome_text(focused)))
+                    .child("ANCHOR"),
+            )
+            .child(
+                div()
+                    .id("anchor-locations")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.anchor_scroll)
+                    .children(rows),
+            )
+            .into_any_element()
     }
 
     pub(in crate::workspace_window) fn render_terminal(

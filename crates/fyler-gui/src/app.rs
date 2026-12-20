@@ -216,6 +216,7 @@ pub struct GuiOptions {
     pub help_entries: Vec<HelpEntry>,
     /// ドックfocus操作へ割り当てられた解決済みキーシーケンス。
     pub dock_focus_bindings: Vec<KeySequence>,
+    pub anchor_bindings: Vec<KeySequence>,
     /// 左ドックへ表示する設定済みブックマーク。
     pub bookmarks: Vec<(String, PathBuf)>,
     /// 左ドックへ表示する最近使ったルート。
@@ -912,6 +913,7 @@ impl FylerApp {
                         font_path,
                         help_entries,
                         dock_focus_bindings,
+                        anchor_bindings: _,
                         bookmarks,
                         recent_roots: _,
                         drives,
@@ -969,7 +971,10 @@ impl FylerApp {
                     | EditorEvent::StageIndexedCut(_) => {}
                     EditorEvent::ChangeSort { .. } => {}
                     EditorEvent::ToggleHidden | EditorEvent::Filter(_) => {}
-                    EditorEvent::ToggleDockFocus => self.navigation_dock.toggle_focus(),
+                    EditorEvent::ToggleDockFocus | EditorEvent::ToggleAnchor => {
+                        self.navigation_dock.toggle_focus()
+                    }
+                    EditorEvent::NavigateAnchor { .. } => {}
                     EditorEvent::Fold { .. } => {}
                     EditorEvent::JumpBookmark { .. } => {}
                     EditorEvent::OpenFilePicker | EditorEvent::OpenRecycleBin { .. } => {}
@@ -3797,6 +3802,7 @@ pub fn run(
                 font_path,
                 help_entries,
                 dock_focus_bindings,
+                anchor_bindings: _,
                 bookmarks,
                 recent_roots,
                 drives,
@@ -5194,6 +5200,7 @@ mod tests {
             font_path: Some(font_path.clone()),
             help_entries: vec![help.clone()],
             dock_focus_bindings: Vec::new(),
+            anchor_bindings: Vec::new(),
             bookmarks: vec![("bookmark".to_owned(), PathBuf::from("bookmarked"))],
             recent_roots: vec![PathBuf::from("stale-config-root")],
             drives: vec![PathBuf::from("drive")],

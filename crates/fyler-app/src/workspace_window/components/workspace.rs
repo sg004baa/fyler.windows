@@ -35,7 +35,7 @@ pub(in crate::workspace_window) fn tab_item(chrome: Palette, selected: bool) -> 
         .flex_none()
         .flex()
         .items_center()
-        .w(px(148.))
+        .max_w(px(240.))
         .h_full()
         .pl_2()
         .pr_2()
@@ -58,7 +58,6 @@ pub(in crate::workspace_window) fn tab_select_target(
     div()
         .id(("workspace-tab", pane))
         .min_w_0()
-        .flex_1()
         .truncate()
         .cursor_pointer()
         .flex()
@@ -216,15 +215,11 @@ pub(in crate::workspace_window) fn breadcrumb_toolbar(
         })
 }
 
-pub(in crate::workspace_window) fn trail_toggle(
-    chrome: Palette,
-    enabled: bool,
-    paused: bool,
-) -> Stateful<Div> {
-    let tone = rgb(chrome.canvas_text(enabled && !paused));
+pub(in crate::workspace_window) fn anchor_toggle(chrome: Palette, enabled: bool) -> Stateful<Div> {
+    let tone = rgb(chrome.canvas_text(enabled));
     div()
-        .id("studio-trail-toggle")
-        .w(px(crate::titlebar_layout::TRAIL_WIDTH))
+        .id("studio-anchor-toggle")
+        .w(px(crate::titlebar_layout::ANCHOR_WIDTH))
         .h_full()
         .flex_none()
         .flex()
@@ -245,7 +240,7 @@ pub(in crate::workspace_window) fn trail_toggle(
                         .h_full()
                         .border_r_1()
                         .border_color(tone)
-                        .when(enabled && !paused, |rail| rail.bg(tone)),
+                        .when(enabled, |rail| rail.bg(tone)),
                 ),
         )
 }
@@ -489,10 +484,10 @@ pub(in crate::workspace_window) fn pane_listing(
         .text_size(px(15.))
 }
 
-pub(in crate::workspace_window) fn trail_sidebar(chrome: Palette) -> Div {
+pub(in crate::workspace_window) fn anchor_sidebar(chrome: Palette, width: f32) -> Div {
     div()
-        .w(px(176.))
-        .max_w(relative(0.22))
+        .w(px(width))
+        .max_w(relative(0.35))
         .h_full()
         .min_h_0()
         .flex_none()
@@ -505,19 +500,23 @@ pub(in crate::workspace_window) fn trail_sidebar(chrome: Palette) -> Div {
         .text_size(px(13.))
 }
 
-pub(in crate::workspace_window) fn trail_link(
+pub(in crate::workspace_window) fn anchor_link(
     chrome: Palette,
-    key: (&'static str, usize),
-    label: String,
-    indent: usize,
-    actionable: bool,
+    index: usize,
+    label: &'static str,
+    selected: bool,
+    focused: bool,
 ) -> Stateful<Div> {
     div()
-        .id(key)
-        .pl(px(8. + 8. * indent as f32))
-        .pr_2()
+        .id(("anchor-location", index))
+        .px_2()
         .py_1()
         .truncate()
-        .text_color(rgb(chrome.chrome_text(actionable)))
+        .cursor_pointer()
+        .text_color(rgb(chrome.chrome_text(selected && focused)))
+        .when(selected && focused, |row| {
+            row.bg(rgb(chrome.tab)).text_color(rgb(chrome.focus))
+        })
+        .hover(|row| row.bg(rgb(chrome.tab)).text_color(rgb(chrome.tab_text())))
         .child(label)
 }

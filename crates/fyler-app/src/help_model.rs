@@ -87,8 +87,8 @@ mod tests {
     #[test]
     fn help_leaves_room_for_the_caption_and_margins_in_short_windows() {
         assert_eq!(panel_height(861.), 640.);
-        assert_eq!(panel_height(240.), 176.);
-        assert_eq!(panel_height(60.), 0.);
+        assert_eq!(panel_height(240.), 182.);
+        assert_eq!(panel_height(58.), 0.);
     }
 
     #[test]
