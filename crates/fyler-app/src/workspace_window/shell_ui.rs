@@ -138,6 +138,10 @@ impl ShellUi {
             && self.close()
     }
 
+    pub(super) fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     pub(super) fn handle_key(
         this: &mut WorkspaceWindow,
         key: &Keystroke,

@@ -33,6 +33,8 @@ mod global_index;
 #[cfg(any(test, all(windows, target_env = "msvc")))]
 mod grid_font;
 #[cfg(any(test, all(windows, target_env = "msvc")))]
+mod help_model;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
 mod ime;
 mod import_flow;
 #[cfg(any(test, all(windows, target_env = "msvc")))]
@@ -40,6 +42,8 @@ mod insert_caret;
 mod launch;
 #[cfg(windows)]
 mod launch_broker;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod listing_viewport;
 mod nvim_locate;
 #[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
 mod operation_host;
@@ -69,6 +73,8 @@ mod undo_journal;
 mod window_layout;
 #[cfg(any(test, all(windows, target_env = "msvc")))]
 mod workspace_palette;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod workspace_shortcuts;
 mod workspace_studio;
 #[cfg(all(windows, target_env = "msvc"))]
 mod workspace_window;

@@ -11,6 +11,8 @@ pub(crate) fn accepts(mode: &Mode) -> bool {
 pub(crate) enum Target {
     Pane(PaneId),
     Picker(u64),
+    #[cfg(any(test, all(windows, target_env = "msvc")))]
+    Help(u64),
     #[cfg(all(windows, target_env = "msvc"))]
     Global(u64),
 }
@@ -108,6 +110,16 @@ mod tests {
         state.update(Target::Picker(4), "作業🌸", None);
         assert_eq!(state.selection, 4..4);
         assert!(state.commit(Target::Picker(4), "作業🌸"));
+    }
+
+    #[test]
+    fn help_preedit_cannot_commit_into_a_pane_or_reopened_search() {
+        let mut state = Composition::default();
+        state.update(Target::Help(1), "操作", Some(2..2));
+        assert!(state.owns(Target::Help(1)));
+        assert!(!state.commit(Target::Pane(PaneId::new(1)), "操作"));
+        state.update(Target::Help(1), "操作", None);
+        assert!(!state.commit(Target::Help(2), "操作"));
     }
 
     #[test]

@@ -275,7 +275,7 @@ pub(crate) mod view {
                 .iter()
                 .any(|entry| entry.command == ":w")
                 .then_some(":w Review".into()),
-            binding(EditorAction::PaneFocusNext.description()).map(|key| format!("{key} Pane")),
+            Some("Ctrl+Tab Tab".to_owned()),
         ]
         .into_iter()
         .flatten()
@@ -726,10 +726,12 @@ mod tests {
             terminal_hints(&[
                 entry("ff / g/", EditorAction::FilePicker.description()),
                 entry(":w", "Save changes"),
-                entry("<C-l>", EditorAction::PaneFocusNext.description()),
             ]),
-            "ff Find · :w Review · <C-l> Pane"
+            "ff Find · :w Review · Ctrl+Tab Tab"
         );
-        assert_eq!(terminal_hints(&[entry(":w", "Save changes")]), ":w Review");
+        assert_eq!(
+            terminal_hints(&[entry(":w", "Save changes")]),
+            ":w Review · Ctrl+Tab Tab"
+        );
     }
 }

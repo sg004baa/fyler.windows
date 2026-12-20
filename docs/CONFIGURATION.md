@@ -91,7 +91,7 @@ projects = 'D:\projects'
 "<leader>f" = "file_picker"
 "<leader>h" = "toggle_hidden"
 "g/" = "none"
-"<C-w>x" = "pane_focus_next"
+"gW" = "pane_focus_next"
 ";" = ":"
 ```
 
@@ -333,7 +333,7 @@ special key, a modified key, or `<leader>`:
 ```toml
 [keymap.normal]
 "gd" = "navigate_into"
-"<C-w>v" = "pane_split_vertical"
+"gV" = "pane_split_vertical"
 "<C-A-F5>" = "file_picker"
 "<leader>f" = "file_picker"
 ```
@@ -359,11 +359,11 @@ Rules and limitations:
 - `leader` itself must be one unmodified vim-notation key (or the special-case literal single
   space `" "`, matching the vimrc convention of `let mapleader = " "`).
 - An invalid `leader` falls back to `<Space>` when expanding `<leader>` bindings.
-- A standalone `<C-w>` cannot be bound.
-- Two `<C-w>`-prefixed action sequences cannot be configured when either is a true prefix of the
-  other.
-- A key-to-key binding (rule 3 above) cannot start with `<C-w>`; that prefix is reserved for the
-  pane-command dispatcher, which only understands actions.
+- In the GPUI listing, Ctrl+W closes the entire current tab and is reserved along with Ctrl+Tab
+  and Ctrl+Shift+Tab. Move GPUI remaps starting with `<C-w>` to another prefix, such as `gW`.
+- In other hosts that still forward Ctrl+W to Neovim, explicit `<C-w>`-prefixed action remaps
+  remain supported. A bare `<C-w>` remap, overlapping prefixes, and key-to-key mappings starting
+  with `<C-w>` are not supported.
 - Invalid keys, unknown actions or key sequences, duplicates, and `none` entries with no binding
   to remove produce warnings.
 - Use `:reload` to reload runtime settings from the configuration file across panes; restart fyler
@@ -396,27 +396,31 @@ Rules and limitations:
 | `toggle_dock_focus` | Open the GPUI location picker | `<leader>e` |
 | `help` | Show help | `?` |
 | `preview` | Toggle the side panel without moving focus | `<A-p>` |
-| `preview_popup` | Open a focused popup | `<leader>p` |
+| `preview_popup` | Open a focused popup | `<Space>`, `<leader>p` |
 | `preview_focus` | Open and focus the side panel | `<leader>P` |
 | `move_tab_window` | Move the current tab to the other window | `<leader>w` |
 | `tab_new` | New tab at the current directory | `<C-t>` |
-| `tab_next` | Select the next tab | `gt` |
-| `tab_previous` | Select the previous tab | `gT` |
+| `tab_next` | Select the next tab | `gt`, Ctrl+Tab (GPUI) |
+| `tab_previous` | Select the previous tab | `gT`, Ctrl+Shift+Tab (GPUI) |
 | `tab_move_left` | Move the tab left | `<leader>H` |
 | `tab_move_right` | Move the tab right | `<leader>L` |
-| `tab_close` | Close the current tab | `<leader>q` |
-| `pane_split_horizontal` | Split the pane horizontally | `<C-w>s`, `<C-w>S` |
-| `pane_split_vertical` | Split the pane vertically | `<C-w>v` |
-| `pane_focus_left` | Focus the pane to the left | `<C-w>h` |
-| `pane_focus_down` | Focus the pane below | `<C-w>j` |
-| `pane_focus_up` | Focus the pane above | `<C-w>k` |
-| `pane_focus_right` | Focus the pane to the right | `<C-w>l` |
-| `pane_focus_next` | Focus the next pane | `<C-w>w`, `<C-w><C-w>` |
-| `pane_focus_previous` | Focus the previous pane | `<C-w>p` |
-| `pane_close` | Close the current pane | `<C-w>q`, `<C-w>c` |
+| `tab_close` | Close the current tab | `<leader>q`, Ctrl+W (GPUI) |
+| `pane_split_horizontal` | Split the pane horizontally | `:FylerPaneSplit` |
+| `pane_split_vertical` | Split the pane vertically | `:FylerPaneVSplit` |
+| `pane_focus_left` | Focus the pane to the left | `:FylerPaneLeft` |
+| `pane_focus_down` | Focus the pane below | `:FylerPaneDown` |
+| `pane_focus_up` | Focus the pane above | `:FylerPaneUp` |
+| `pane_focus_right` | Focus the pane to the right | `:FylerPaneRight` |
+| `pane_focus_next` | Focus the next pane | `:FylerPaneNext` |
+| `pane_focus_previous` | Focus the previous pane | `:FylerPanePrevious` |
+| `pane_close` | Close the current pane | `:FylerPaneClose` |
 | `history_back` | Go back in navigation history | `<C-p>` |
 | `history_forward` | Go forward in navigation history | `<C-n>` |
 | `refresh` | Re-scan the current root from disk | `<C-r>` |
+
+Bare Space opens the popup only in Normal mode. If Space also starts a longer mapping (such as
+Space+p or Space+w with the default leader), Neovim waits for its usual mapping timeout before
+running the bare-Space fallback. This does not change Insert or command-line Space.
 
 `none` is not an action. It is a special value that removes the binding for the specified key
 sequence.

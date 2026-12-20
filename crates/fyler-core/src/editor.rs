@@ -40,6 +40,9 @@ pub trait EditorEngine: Send + Sync {
     fn acknowledge_grid_update(&self) {}
 }
 
+/// A single viewport event must stay within bounded, fixed editor work.
+pub const MAX_VIEWPORT_SCROLL_LINES: i16 = 48;
+
 /// エンジンへ送るコマンド(DESIGN.mdの `EditorCommand` そのまま)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorCommand {
@@ -47,6 +50,11 @@ pub enum EditorCommand {
     ResizeGrid {
         columns: u16,
         rows: u16,
+    },
+    /// Scroll one editor viewport without executing user mappings.
+    /// Positive lines move toward the end of the listing.
+    ScrollViewport {
+        lines: i16,
     },
     /// 通常のキー入力。
     Key(KeyInput),

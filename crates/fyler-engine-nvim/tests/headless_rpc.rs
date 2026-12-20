@@ -520,6 +520,92 @@ async fn custom_ctrl_w_trie_dispatches_and_blocks_unknown_keys() -> anyhow::Resu
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
+async fn space_preview_preserves_leader_chords_and_insert_text() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![EditorLine::new("/1 日本語.txt")])?;
+    wait_for(&engine, |line| line == "/1 日本語.txt").await?;
+    let preview = |event: &EditorEvent| {
+        matches!(
+            event,
+            EditorEvent::Preview {
+                popup: true,
+                line: None
+            }
+        )
+    };
+
+    engine.send(key_command(Key::Char(' ')))?;
+    wait_for_event(&mut events, preview)
+        .await
+        .context("plain Space did not open popup preview")?;
+    for key in [' ', 'p'] {
+        engine.send(key_command(Key::Char(key)))?;
+    }
+    wait_for_event(&mut events, preview)
+        .await
+        .context("Space+p preview chord stopped working")?;
+    for key in [' ', 'w'] {
+        engine.send(key_command(Key::Char(key)))?;
+    }
+    let accidental_preview = std::cell::Cell::new(false);
+    wait_for_event(&mut events, |event| {
+        accidental_preview.set(accidental_preview.get() || preview(event));
+        matches!(event, EditorEvent::MoveTabWindow)
+    })
+    .await
+    .context("Space+w lost its leader behavior")?;
+    assert!(!accidental_preview.get());
+
+    for key in [Key::Char('A'), Key::Char(' '), Key::Char('X'), Key::Esc] {
+        engine.send(key_command(key))?;
+    }
+    wait_for(&engine, |line| line == "/1 日本語.txt X").await?;
+    assert_no_event(&mut events, preview).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn pane_commands_use_the_existing_lifecycle_actions_without_native_windows()
+-> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+
+    for (name, expected) in [
+        ("FylerPaneSplit", PaneAction::SplitHorizontal),
+        ("FylerPaneVSplit", PaneAction::SplitVertical),
+        ("FylerPaneClose", PaneAction::Close),
+        ("FylerPaneNext", PaneAction::FocusNext),
+        ("FylerPanePrevious", PaneAction::FocusPrevious),
+        ("FylerPaneLeft", PaneAction::FocusLeft),
+        ("FylerPaneRight", PaneAction::FocusRight),
+        ("FylerPaneUp", PaneAction::FocusUp),
+        ("FylerPaneDown", PaneAction::FocusDown),
+    ] {
+        engine.send(key_command(Key::Char(':')))?;
+        engine.send(EditorCommand::Text(name.into()))?;
+        engine.send(key_command(Key::Enter))?;
+        wait_for_event(
+            &mut events,
+            |event| matches!(event, EditorEvent::PaneAction(action) if *action == expected),
+        )
+        .await
+        .with_context(|| format!(":{name} did not emit {expected:?}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
 async fn keys_target_binding_feeds_keys_without_remap() -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;
     let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
@@ -3276,5 +3362,132 @@ async fn grid_fold_draws_saved_child_indent_without_changing_buffer_tabs() -> an
     }
     assert_eq!(engine.snapshot().lines.as_ref(), expected);
     assert!(!engine.snapshot().dirty);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn listing_wheel_scrolls_only_its_pane_and_keeps_edit_context() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let fixture = std::env::temp_dir().join("fyler-listing-wheel-fixture");
+    let (left, _left_events) =
+        NvimEngine::start_with_grid(NvimConfig::new(exe.clone(), fixture.clone()), 40, 8).await?;
+    let (right, _right_events) =
+        NvimEngine::start_with_grid(NvimConfig::new(exe, fixture), 40, 8).await?;
+    let entries = (1..=40)
+        .map(|i| EditorLine::new(format!("/{i:03} 行-{i:02}.txt")))
+        .collect::<Vec<_>>();
+    for pane in [&left, &right] {
+        // A deliberate remapping of Neovim's native keys must not fire.
+        for command in ["nnoremap <C-e> x", "nnoremap <C-y> dd"] {
+            pane.send(key_command(Key::Char(':')))?;
+            pane.send(EditorCommand::Text(command.into()))?;
+            pane.send(key_command(Key::Enter))?;
+        }
+        pane.set_initial_lines(entries.clone())?;
+        wait_for_lines(pane, |lines| lines == entries).await?;
+    }
+
+    async fn wait_top(pane: &NvimEngine, expected: usize) -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(grid) = pane.grid()
+                    && grid.changedtick == Some(pane.snapshot().changedtick)
+                    && grid
+                        .visible_lines
+                        .as_ref()
+                        .is_some_and(|view| view.start == expected)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "wanted top row {expected}, got {:?}",
+                pane.grid().and_then(|grid| grid.visible_lines.clone())
+            )
+        })
+    }
+
+    wait_top(&left, 0).await?;
+    wait_top(&right, 0).await?;
+    let baseline = left.snapshot();
+    let other = right.snapshot();
+    let other_view = right.grid().unwrap().visible_lines.clone();
+    left.send(EditorCommand::ScrollViewport { lines: 3 })?;
+    wait_top(&left, 3).await?;
+    left.send(EditorCommand::ScrollViewport { lines: -2 })?;
+    wait_top(&left, 1).await?;
+    assert_eq!(right.snapshot().cursor, other.cursor);
+    assert_eq!(right.grid().unwrap().visible_lines, other_view);
+
+    left.send(EditorCommand::SetCursorLine(6))?;
+    wait_for_cursor(&left, |line, _| line == 6).await?;
+    left.send(key_command(Key::Char('i')))?;
+    wait_for_mode(&left, Mode::Insert).await?;
+    let inserted = left.snapshot();
+    left.send(EditorCommand::ScrollViewport { lines: 2 })?;
+    wait_top(&left, 3).await?;
+    assert_eq!(left.snapshot().mode, Mode::Insert);
+    assert_eq!(left.snapshot().cursor, inserted.cursor);
+    left.send(key_command(Key::Esc))?;
+    wait_for_mode(&left, Mode::Normal).await?;
+    left.send(key_command(Key::Char('V')))?;
+    left.send(key_command(Key::Char('j')))?;
+    wait_for_mode(&left, Mode::VisualLine).await?;
+    wait_for_cursor(&left, |line, _| line == 7).await?;
+    let selected = left.snapshot();
+    left.send(EditorCommand::ScrollViewport { lines: -2 })?;
+    wait_top(&left, 1).await?;
+    assert_eq!(left.snapshot().mode, Mode::VisualLine);
+    assert_eq!(left.snapshot().cursor, selected.cursor);
+    assert_eq!(left.snapshot().visual_start, selected.visual_start);
+    left.send(key_command(Key::Esc))?;
+    wait_for_mode(&left, Mode::Normal).await?;
+
+    left.send(key_command(Key::Char(':')))?;
+    wait_for_mode(&left, Mode::Cmdline).await?;
+    left.send(EditorCommand::ScrollViewport { lines: 20 })?;
+    left.send(key_command(Key::Esc))?;
+    wait_for_mode(&left, Mode::Normal).await?;
+    wait_top(&left, 1).await?;
+
+    // ext_messages/cmdline leave the entire measured grid to the listing.
+    // An unusually short split can request fewer than the old 4-row minimum.
+    left.send(EditorCommand::ResizeGrid {
+        columns: 40,
+        rows: 2,
+    })?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(grid) = left.grid()
+                && grid.rows.len() == 2
+                && grid
+                    .visible_lines
+                    .as_ref()
+                    .is_some_and(|view| view.len() >= 2)
+                && grid
+                    .rows
+                    .iter()
+                    .all(|row| row.first().is_some_and(|cell| cell.text.as_ref() == "行"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("a resized short split uses both rows for files")?;
+    assert_eq!(right.grid().unwrap().rows.len(), 8);
+    let after = left.snapshot();
+    assert_eq!(after.lines, baseline.lines);
+    assert_eq!(after.changedtick, baseline.changedtick);
+    assert!(!after.dirty);
     Ok(())
 }

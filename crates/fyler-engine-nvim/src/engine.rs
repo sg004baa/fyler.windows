@@ -1036,12 +1036,46 @@ async fn handle_command(
     match command {
         EngineCommand::Editor(EditorCommand::ResizeGrid { columns, rows }) => {
             anyhow::ensure!(
-                (12..=512).contains(&columns) && (4..=256).contains(&rows),
+                (12..=512).contains(&columns) && (1..=256).contains(&rows),
                 "unsupported Neovim grid size"
             );
             nvim.ui_try_resize(i64::from(columns), i64::from(rows))
                 .await
                 .map_err(|error| anyhow::anyhow!("Grid resize RPC failed: {error}"))?;
+        }
+        EngineCommand::Editor(EditorCommand::ScrollViewport { lines }) => {
+            let max = fyler_core::editor::MAX_VIEWPORT_SCROLL_LINES;
+            if lines != 0 && (-max..=max).contains(&lines) {
+                let expected = buffer
+                    .get_number()
+                    .await
+                    .map_err(|error| anyhow::anyhow!("Read scroll buffer identity: {error}"))?;
+                nvim.exec_lua(
+                    r#"local buffer, lines = ...
+                    local mode = vim.api.nvim_get_mode()
+                    if mode.blocking or vim.fn.pumvisible() ~= 0
+                        or vim.api.nvim_get_current_buf() ~= buffer then return end
+                    if mode.mode == 'n' then
+                        local key = lines > 0 and '<C-e>' or '<C-y>'
+                        local keys = vim.api.nvim_replace_termcodes(key, true, false, true)
+                        vim.cmd.normal({args={tostring(math.abs(lines))..keys}, bang=true})
+                    elseif not vim.wo.wrap and (mode.mode == 'i' or mode.mode == 'R'
+                        or mode.mode == 'v' or mode.mode == 'V' or mode.mode == string.char(22)) then
+                        -- Do not leave Insert/Visual or change the edit location/anchor.
+                        -- Scroll only as far as the current cursor can remain on screen.
+                        local view = vim.fn.winsaveview()
+                        local first = math.max(1, view.lnum - vim.api.nvim_win_get_height(0) + 1)
+                        local top = math.max(first, math.min(view.lnum, view.topline + lines))
+                        if top ~= view.topline then
+                            view.topline, view.topfill, view.skipcol = top, 0, 0
+                            vim.fn.winrestview(view)
+                        end
+                    end"#,
+                    vec![Value::from(expected), Value::from(i64::from(lines))],
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("Scroll editor viewport: {error}"))?;
+            }
         }
         EngineCommand::Editor(EditorCommand::ConfigureBindings(bindings)) => {
             guard::install_guards(nvim, buffer, channel_id, &bindings).await?;

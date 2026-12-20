@@ -5,6 +5,7 @@ mod components;
 mod desktop;
 mod dialogs;
 mod global;
+mod help;
 mod input;
 mod preview;
 mod recycle_bin;
@@ -519,7 +520,9 @@ impl WorkspaceWindow {
                     return;
                 }
                 EditorEvent::Preview { popup, line }
-                    if !self.has_modal() && self.workspace.active() == Some(*pane_id) =>
+                    if !self.blocks_workspace_action()
+                        && !self.workspace.ime.composing()
+                        && self.workspace.active() == Some(*pane_id) =>
                 {
                     if *popup {
                         let fixed = self.workspace.preview_target(*line);
@@ -998,6 +1001,45 @@ impl Render for WorkspaceWindow {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if !this.has_modal() {
+                    return;
+                }
+                if this.dialogs.help_open() {
+                    let stroke = &event.keystroke;
+                    let search = this.dialogs.help_session();
+                    if search.is_some_and(|session| {
+                        this.workspace.ime.owns(crate::ime::Target::Help(session))
+                    }) {
+                        // The IME, not the modal, gets the first Escape/Enter
+                        // while there is marked text to cancel or commit.
+                        return;
+                    }
+                    let paste_requested = search.is_some()
+                        && ((stroke.modifiers.control
+                            && stroke.modifiers.number_of_modifiers() == 1
+                            && stroke.key.eq_ignore_ascii_case("v"))
+                            || (stroke.modifiers.shift
+                                && stroke.modifiers.number_of_modifiers() == 1
+                                && stroke.key == "insert"));
+                    if search.is_some()
+                        && !paste_requested
+                        && stroke.key_char.is_none()
+                        && !stroke.modifiers.control
+                        && !stroke.modifiers.alt
+                        && !stroke.modifiers.platform
+                        && !matches!(stroke.key.as_str(), "escape" | "enter" | "backspace")
+                    {
+                        // Don't suppress Windows' TranslateMessage for IME
+                        // and packet input that has no printable key event.
+                        return;
+                    }
+                    let clipboard = if paste_requested {
+                        cx.read_from_clipboard().and_then(|item| item.text())
+                    } else {
+                        None
+                    };
+                    this.dialogs.help_key(stroke, clipboard.as_deref());
+                    cx.notify();
+                    cx.stop_propagation();
                     return;
                 }
                 if this.operation_in_flight() && this.dialogs.operation_approval_open() {

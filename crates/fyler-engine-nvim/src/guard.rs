@@ -496,7 +496,10 @@ for _, key in ipairs({ "n", "N" }) do
   vim.keymap.set("n", key, function() repeat_search(key) end, { buffer = buffer, silent = true })
 end
 for _, binding in ipairs(bindings) do
-  vim.keymap.set(binding.modes, binding.lhs, make_callback(binding), { buffer = buffer, silent = true, nowait = true })
+  -- The standalone normal Space action is a fallback after the existing
+  -- Space-leader prefix, not a greedy map that steals Space+p/Space+w.
+  vim.keymap.set(binding.modes, binding.lhs, make_callback(binding),
+    { buffer = buffer, silent = true, nowait = binding.lhs ~= "<Space>" })
   for _, mode in ipairs(binding.modes) do table.insert(installed[buffer], { mode = mode, lhs = binding.lhs }) end
 end
 
@@ -510,6 +513,10 @@ end
 
 vim.keymap.set("n", "<C-w>", function()
   local node = ctrlw_trie
+  if next(node) == nil then
+    vim.rpcnotify(channel, "fyler_action_blocked", "<C-w>")
+    return
+  end
   while true do
     local key = vim.fn.getcharstr()
     local next_node = nil
@@ -534,6 +541,22 @@ end, { buffer = buffer, silent = true, nowait = true })
 vim.api.nvim_buf_create_user_command(buffer, "FylerBookmark", function(opts)
   vim.rpcnotify(channel, "fyler_bookmark", opts.args)
 end, { nargs = "?" })
+
+for name, action in pairs({
+  FylerPaneSplit = "split_horizontal",
+  FylerPaneVSplit = "split_vertical",
+  FylerPaneClose = "close",
+  FylerPaneNext = "focus_next",
+  FylerPanePrevious = "focus_previous",
+  FylerPaneLeft = "focus_left",
+  FylerPaneRight = "focus_right",
+  FylerPaneUp = "focus_up",
+  FylerPaneDown = "focus_down",
+}) do
+  vim.api.nvim_buf_create_user_command(buffer, name, function()
+    vim.rpcnotify(channel, "fyler_pane", action)
+  end, { force = true })
+end
 
 vim.api.nvim_buf_create_user_command(buffer, "FylerUndo", function()
   vim.rpcnotify(channel, "fyler_undo")
@@ -889,13 +912,11 @@ mod tests {
     }
 
     #[test]
-    fn defaults_split_into_normal_maps_and_ctrl_w_trie() {
+    fn defaults_keep_only_normal_maps_until_ctrl_w_is_customized() {
         let bindings = fyler_core::keymap::default_bindings(fyler_core::keymap::default_leader());
         let (normal, _keys, trie) = binding_values(&bindings);
-        assert_eq!(normal.as_array().unwrap().len(), 36);
-        let trie = trie.as_map().unwrap();
-        assert_eq!(trie.len(), 12);
-        assert!(trie.iter().any(|(key, _)| key.as_str() == Some("<C-w>")));
+        assert_eq!(normal.as_array().unwrap().len(), 37);
+        assert!(trie.as_map().unwrap().is_empty());
     }
 
     #[test]

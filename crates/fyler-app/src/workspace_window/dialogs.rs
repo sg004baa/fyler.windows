@@ -81,8 +81,7 @@ enum Dialog {
         submitting: bool,
     },
     Help {
-        entries: Vec<fyler_core::keymap::HelpEntry>,
-        query: String,
+        view: super::help::Help,
     },
     Validation(Vec<String>),
     RecycleBin(Box<super::recycle_bin::View>),
@@ -235,10 +234,46 @@ impl Dialogs {
 
     pub fn show_help(&mut self, entries: Vec<fyler_core::keymap::HelpEntry>) {
         self.dialog = Some(Dialog::Help {
-            entries,
-            query: String::new(),
+            view: super::help::Help::new(entries),
         });
     }
+
+    pub(super) fn help_open(&self) -> bool {
+        matches!(self.dialog, Some(Dialog::Help { .. }))
+    }
+
+    pub(super) fn help_session(&self) -> Option<u64> {
+        match self.dialog.as_ref()? {
+            Dialog::Help { view } => view.session(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn commit_help(&mut self, session: u64, text: &str) {
+        if let Some(Dialog::Help { view }) = self.dialog.as_mut() {
+            view.commit(session, text);
+        }
+    }
+
+    pub(super) fn close_help(&mut self) -> bool {
+        if self.help_open() {
+            self.dialog = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn help_key(&mut self, stroke: &Keystroke, paste: Option<&str>) -> bool {
+        let Some(Dialog::Help { view }) = self.dialog.as_mut() else {
+            return false;
+        };
+        if view.key(stroke, paste) {
+            self.dialog = None;
+        }
+        true
+    }
+
     pub fn show_recycle_bin(&mut self, drive: Option<char>, query: u64) {
         self.dialog = Some(Dialog::RecycleBin(Box::new(super::recycle_bin::View::new(
             drive, query,
@@ -738,13 +773,15 @@ impl Dialogs {
     }
 
     pub fn key(&mut self, stroke: &Keystroke) -> Option<GuiAction> {
+        if self.help_key(stroke, None) {
+            return None;
+        }
         let key = stroke.key.as_str();
         let character = stroke.key_char.as_deref().unwrap_or(key);
         if key == "escape" {
             match self.dialog.as_ref()? {
                 Dialog::CloseUnsaved { .. }
                 | Dialog::Choices { .. }
-                | Dialog::Help { .. }
                 | Dialog::Report { .. }
                 | Dialog::Validation(_) => {
                     self.dialog = None;
@@ -764,7 +801,7 @@ impl Dialogs {
         }
         if key == "enter" {
             match self.dialog.as_ref()? {
-                Dialog::Help { .. } | Dialog::Report { .. } | Dialog::Validation(_) => {
+                Dialog::Report { .. } | Dialog::Validation(_) => {
                     self.dialog = None;
                     return None;
                 }
@@ -888,10 +925,7 @@ impl Dialogs {
                     },
                 })
             }
-            Dialog::Help { query, .. } => {
-                edit_text(query, stroke);
-                None
-            }
+            Dialog::Help { .. } => None,
             Dialog::Report { .. }
             | Dialog::Validation(_)
             | Dialog::RecycleBin(_)
@@ -1021,6 +1055,9 @@ impl Dialogs {
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> Option<AnyElement> {
         let dialog = self.dialog.as_ref()?;
+        if let Dialog::Help { view } = dialog {
+            return Some(view.render(focus, ime, cx));
+        }
         if let Dialog::RecycleBin(view) = dialog {
             return Some(
                 ui::modal_scrim(false)
@@ -1048,7 +1085,6 @@ impl Dialogs {
                 locations: true, ..
             } => "Bookmarks · drives · recent · Recycle Bin",
             Dialog::Choices { .. } => "Workspaces",
-            Dialog::Help { .. } => "Keyboard shortcuts",
             _ => return None,
         };
         let panel = ui::dialog_body();
@@ -1290,29 +1326,6 @@ impl Dialogs {
                         .on_click(cx.listener(move |window, _, _, cx| window.dialog_action(action.clone(), cx))));
                 }
                 view
-            }
-            Dialog::Help { entries, query } => {
-                let needle = query.to_lowercase();
-                let mut view = panel
-                    .child(format!("Search: {query} · type to filter · Esc close"));
-                for entry in entries.iter().filter(|e| {
-                    e.command.to_lowercase().contains(&needle)
-                        || e.description.to_lowercase().contains(&needle)
-                }) {
-                    view = view.child(
-                        div()
-                            .flex()
-                            .py_1()
-                            .child(
-                                div()
-                                    .w(px(205.))
-                                    .text_color(rgb(Tone::Info.color()))
-                                    .child(entry.command.clone()),
-                            )
-                            .child(entry.description.clone()),
-                    );
-                }
-                view.child(local_close_button("Close (Enter / Esc)", cx))
             }
             _ => return None,
         };

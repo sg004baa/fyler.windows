@@ -13,7 +13,7 @@ use std::{
 
 use fyler_core::{
     EditorCommand, EditorEngine, EditorEvent, EntryId, PaneId, PaneLayout,
-    editor::{CmdlineState, EditorSnapshot, Key, KeyInput, Modifiers},
+    editor::{CmdlineState, EditorSnapshot, Key, KeyInput, Mode, Modifiers},
     gitstatus::GitBadge,
     grid::GridColors,
     pane::SplitDirection,
@@ -25,10 +25,9 @@ use gpui::{
     rgb,
 };
 
-const ROW_HEIGHT: f32 = 36.;
-const TEXT_HEIGHT: f32 = 22.;
 use crate::grid_font::{Fonts, GridFont};
 use crate::{
+    listing_viewport::{ListingViewport, ROW_HEIGHT, TEXT_HEIGHT, WheelRemainder},
     workspace_palette::{
         DetailColumns, GridIndent, ListingMarks, Palette, RowSignal, displayed_entry,
         listing_number,
@@ -49,6 +48,7 @@ struct PaintedPane {
     revision: u64,
     first_line: usize,
     row_count: usize,
+    viewport: ListingViewport,
 }
 #[derive(Clone)]
 struct Pane {
@@ -70,6 +70,8 @@ struct Pane {
     clean_icon_tick: Rc<Cell<Option<u64>>>,
     draft_icon_ids: Rc<RefCell<crate::shell_icons::DraftIds>>,
     grid_size: Rc<Cell<Option<(u16, u16)>>>,
+    viewport: Rc<Cell<Option<ListingViewport>>>,
+    wheel: WheelRemainder,
     detail_columns: Rc<Cell<DetailColumns>>,
 }
 
@@ -100,6 +102,8 @@ impl Workspace {
                 Pane {
                     focus: cx.focus_handle(),
                     grid_size: Rc::default(),
+                    viewport: Rc::default(),
+                    wheel: WheelRemainder::default(),
                     detail_columns: Rc::default(),
                     ..pane.clone()
                 },
@@ -216,6 +220,8 @@ impl Workspace {
                         clean_icon_tick: Rc::default(),
                         draft_icon_ids: Rc::default(),
                         grid_size: Rc::default(),
+                        viewport: Rc::default(),
+                        wheel: WheelRemainder::default(),
                         detail_columns: Rc::default(),
                     },
                 );
@@ -414,7 +420,11 @@ impl Workspace {
         key: &gpui::Keystroke,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> bool {
-        shell_ui::ShellUi::handle_key(this, key, cx)
+        let was_open = this.workspace.shell_ui.is_open();
+        let handled = shell_ui::ShellUi::handle_key(this, key, cx);
+        // Dismiss on these keys as before, but do not also open a preview or
+        // change a tab on the same key that dismissed the Shell menu.
+        handled || (was_open && (plain_space(key) || tab_shortcut(key).is_some()))
     }
 
     pub(super) fn render_context_menu(
@@ -527,10 +537,47 @@ impl Workspace {
                 if snapshot.revision != painted.revision {
                     return None;
                 }
-                let row = ((point.y - bounds.top()) / px(ROW_HEIGHT)) as usize;
-                let line = (row < painted.row_count).then(|| painted.first_line + row);
+                let line = painted
+                    .viewport
+                    .row_at((point.y - bounds.top()).as_f32())
+                    .filter(|&row| row < painted.row_count)
+                    .map(|row| painted.first_line + row);
                 Some((*id, line, snapshot))
             })
+    }
+
+    fn scroll_listing(&mut self, id: PaneId, logical_pixels: f32) {
+        if self.drag.is_some()
+            || self.shell_ui.owner().is_some()
+            || self.ime.composing()
+            || !self
+                .layout
+                .as_ref()
+                .zip(self.active)
+                .is_some_and(|(layout, active)| layout.visible(active).contains(id))
+        {
+            return;
+        }
+        let Some(pane) = self.panes.get_mut(&id) else {
+            return;
+        };
+        if pane.command.is_some()
+            || !matches!(
+                pane.engine.snapshot().mode,
+                Mode::Normal
+                    | Mode::Insert
+                    | Mode::Replace
+                    | Mode::Visual
+                    | Mode::VisualLine
+                    | Mode::VisualBlock
+            )
+        {
+            return;
+        }
+        let lines = pane.wheel.push(logical_pixels);
+        if lines != 0 {
+            let _ = pane.engine.send(EditorCommand::ScrollViewport { lines });
+        }
     }
 
     fn drag_source_current(&self, drag: &RowDrag) -> bool {
@@ -887,6 +934,8 @@ impl Workspace {
         let right = status.cluster(&self.options.statusline_right);
         let bounds_map = Rc::clone(&self.bounds);
         let last_size = Rc::clone(&pane.grid_size);
+        let viewport_state = pane.viewport.clone();
+        let viewport = viewport_state.get();
         let engine = Arc::clone(&pane.engine);
         // The decoration column never enters the editable buffer or the IME range.
         const ICON_WIDTH: f32 = 38.;
@@ -948,14 +997,24 @@ impl Workspace {
                     // Only schedule a frame on a tier transition (not each paint).
                     window.request_animation_frame();
                 }
+                let measured_viewport = ListingViewport::for_height(bounds.size.height.as_f32());
+                if viewport_state.replace(Some(measured_viewport)) != Some(measured_viewport) {
+                    window.request_animation_frame();
+                }
                 if let Some((revision, first_line, row_count)) = painted {
+                    let drawn_viewport = viewport.unwrap_or(measured_viewport);
                     bounds_map.borrow_mut().insert(
                         id,
                         PaintedPane {
                             bounds,
                             revision,
                             first_line,
-                            row_count,
+                            // When flex layout has just changed, only rows from
+                            // both this paint and the measured clip are addressable.
+                            row_count: row_count
+                                .min(usize::from(drawn_viewport.visible_rows()))
+                                .min(usize::from(measured_viewport.visible_rows())),
+                            viewport: drawn_viewport,
                         },
                     );
                 } else {
@@ -963,7 +1022,7 @@ impl Workspace {
                 }
                 let columns =
                     (((bounds.size.width - px(row_extras)) / px(cell_width)) as u16).clamp(12, 512);
-                let rows = ((bounds.size.height / px(ROW_HEIGHT)) as u16).clamp(4, 256);
+                let rows = measured_viewport.grid_rows();
                 if last_size.get() != Some((columns, rows))
                     && engine
                         .send(EditorCommand::ResizeGrid { columns, rows })
@@ -979,15 +1038,19 @@ impl Workspace {
         let focus = pane.focus.clone();
         let command = pane.command.is_some();
         let insert = snapshot.mode == fyler_core::editor::Mode::Insert;
-        let caret = (active && !command).then(|| {
+        let cursor_row = grid.as_ref().map_or(0, |grid| grid.cursor.0);
+        let caret_visible =
+            viewport.is_none_or(|list| cursor_row < usize::from(list.visible_rows()));
+        let caret = (active && !command && caret_visible).then(|| {
             let handle = focus.clone();
             let input = cx.entity();
             let (row, col) = grid.as_ref().map(|g| g.cursor).unwrap_or_default();
             let indent = row_indents.get(row).copied().unwrap_or_default();
+            let row_height = viewport.map_or(ROW_HEIGHT, |list| list.row_height(row));
             div()
                 .absolute()
                 .left(px(number_width + indent.caret_x(col, cell_width, gutter)))
-                .top(px(row as f32 * ROW_HEIGHT + (ROW_HEIGHT - TEXT_HEIGHT) / 2.))
+                .top(px(row as f32 * ROW_HEIGHT + (row_height - TEXT_HEIGHT) / 2.))
                 .when(
                     insert && focused && self.insert_blink.visible_in(id),
                     |layer| {
@@ -1228,6 +1291,36 @@ impl Workspace {
                     cx.stop_propagation();
                     return;
                 }
+                let stroke = &event.keystroke;
+                let tab_action = if event.prefer_character_input {
+                    None
+                } else {
+                    tab_shortcut(stroke)
+                };
+                if (this.preview.focused || this.dialogs.review_pending())
+                    && (plain_space(stroke) || tab_action.is_some())
+                {
+                    cx.stop_propagation();
+                    return;
+                }
+                if !this.blocks_workspace_action()
+                    && let Some(action) = tab_action
+                    && let Some(pane) = this.workspace.panes.get(&id)
+                    && crate::workspace_shortcuts::allows_tab_action(
+                        &pane.engine.snapshot().mode,
+                        pane.command.is_some(),
+                    )
+                {
+                    // Don't close a succession of tabs when Ctrl+W is held.
+                    if action != fyler_core::pane::PaneAction::TabClose || !event.is_held {
+                        this.send(GuiAction::Editor {
+                            pane_id: id,
+                            event: EditorEvent::PaneAction(action),
+                        });
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 // Consumed GPUI Windows accelerators skip TranslateMessage.
                 // Leave unhandled IME/packet keys for EntityInputHandler.
                 if let Some(command) = editor_key(&event.keystroke) {
@@ -1240,11 +1333,23 @@ impl Workspace {
             .child(header)
             .child(
                 ui::pane_listing(palette, self.font.family.clone())
+                    .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, cx| {
+                        let vertical = event.delta.pixel_delta(px(ROW_HEIGHT)).y.as_f32();
+                        if vertical != 0. && event.modifiers.number_of_modifiers() == 0 {
+                            if !this.blocks_workspace_action() {
+                                this.workspace.scroll_listing(id, vertical);
+                            }
+                            cx.stop_propagation();
+                        }
+                    }))
                     .child(hitbox)
                     .children(grid.into_iter().flat_map(|grid| {
-                        let row_count = grid.rows.len();
+                        let row_count = viewport.map_or(grid.rows.len(), |list| {
+                            grid.rows.len().min(usize::from(list.visible_rows()))
+                        });
                         let mut rendered = Vec::with_capacity(row_count);
-                        for (y, row) in grid.rows.iter().enumerate() {
+                        for (y, row) in grid.rows.iter().take(row_count).enumerate() {
+                            let row_height = viewport.map_or(ROW_HEIGHT, |list| list.row_height(y));
                             let indent = row_indents.get(y).copied().unwrap_or_default();
                             let line_index = painted
                                 .filter(|&(_, _, count)| y < count)
@@ -1275,7 +1380,7 @@ impl Workspace {
                             {
                                 // Keep the slot (including mouse coordinates), omit the
                                 // read-only Neovim end-of-buffer decoration on the canvas.
-                                rendered.push(div().h(px(ROW_HEIGHT)).flex_none());
+                                rendered.push(div().h(px(row_height)).flex_none());
                                 continue;
                             }
                             let signal = RowSignal::new(
@@ -1380,7 +1485,7 @@ impl Workspace {
                                 palette,
                                 signal,
                                 ICON_WIDTH,
-                                ROW_HEIGHT,
+                                row_height,
                                 native_icon,
                             );
                             let color = match badge {
@@ -1390,7 +1495,7 @@ impl Workspace {
                                 _ => 0x95adbd,
                             };
                             rendered.push(
-                                ui::listing_row(palette, signal, ROW_HEIGHT)
+                                ui::listing_row(palette, signal, row_height)
                                     .child(ui::listing_number(
                                         palette,
                                         signal,
@@ -1408,7 +1513,7 @@ impl Workspace {
                                             .top_0()
                                             .left(px(number_width + GridIndent::guide_x(level)))
                                             .w(px(1.))
-                                            .h(px(ROW_HEIGHT))
+                                            .h(px(row_height))
                                             .bg(rgb(palette.border))
                                     }))
                                     .child(icon)
@@ -1465,6 +1570,19 @@ impl RowDrag {
             .max((point.y - self.start.y).abs())
             >= px(6.)
     }
+}
+
+fn plain_space(stroke: &gpui::Keystroke) -> bool {
+    stroke.key == "space" && stroke.modifiers.number_of_modifiers() == 0
+}
+
+fn tab_shortcut(stroke: &gpui::Keystroke) -> Option<fyler_core::pane::PaneAction> {
+    crate::workspace_shortcuts::tab_action(
+        &stroke.key,
+        stroke.modifiers.control,
+        stroke.modifiers.shift,
+        usize::from(stroke.modifiers.number_of_modifiers()),
+    )
 }
 
 fn editor_key(stroke: &gpui::Keystroke) -> Option<EditorCommand> {

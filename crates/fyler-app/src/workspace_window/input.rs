@@ -28,6 +28,13 @@ impl WorkspaceWindow {
                 && self.workspace.input_focus()?.is_focused(window))
             .then_some(Target::Picker(session));
         }
+        if let Some(session) = self.dialogs.help_session() {
+            return self
+                .workspace
+                .input_focus()?
+                .is_focused(window)
+                .then_some(Target::Help(session));
+        }
         if self.blocks_workspace_action() || self.preview.focused {
             return None;
         }
@@ -88,6 +95,7 @@ impl EntityInputHandler for WorkspaceWindow {
             if self.workspace.ime.commit(target, text) {
                 match target {
                     Target::Global(session) => self.commit_global(session, text, window),
+                    Target::Help(session) => self.dialogs.commit_help(session, text),
                     Target::Pane(pane) => self.workspace.commit_ime(pane, text),
                     Target::Picker(session) => {
                         if let Some(action) = self.dialogs.commit_picker(session, text) {
