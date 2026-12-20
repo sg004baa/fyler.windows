@@ -71,11 +71,33 @@ impl Freshness {
         now < self.until
     }
     pub fn refresh_after(self, now: std::time::Instant) -> std::time::Duration {
-        (self.until - std::time::Duration::from_millis(500)).saturating_duration_since(now)
+        self.refresh_with_lead(now, 500)
+    }
+    pub fn refresh_bitmap_after(self, now: std::time::Instant) -> std::time::Duration {
+        // Give raster decoding time to finish before the old texture expires.
+        // The authorization deadline itself is unchanged.
+        self.refresh_with_lead(now, 1500)
+    }
+    fn refresh_with_lead(self, now: std::time::Instant, lead_ms: u64) -> std::time::Duration {
+        (self.until - std::time::Duration::from_millis(lead_ms)).saturating_duration_since(now)
     }
     pub fn expires_after(self, now: std::time::Instant) -> std::time::Duration {
         self.until.saturating_duration_since(now)
     }
+}
+
+/// At base zoom, contain the whole image without upscaling. Zoomed images use a scroll viewport.
+pub fn bitmap_popup_image_size(
+    width: u32,
+    height: u32,
+    available: (f32, f32),
+    zoom: i8,
+) -> (f32, f32) {
+    let width = width.max(1) as f32;
+    let height = height.max(1) as f32;
+    let fit = (available.0 / width).min(available.1 / height).min(1.);
+    let scale = fit * 1.25_f32.powi(i32::from(zoom));
+    (width * scale, height * scale)
 }
 
 // The viewport is virtual: these coordinates describe all page slots,
@@ -116,6 +138,36 @@ mod tests {
             lease.expires_after(at + Duration::from_millis(2900)),
             Duration::from_millis(100)
         );
+    }
+
+    #[test]
+    fn bitmap_popups_fit_both_axes_and_do_not_enlarge_small_images() {
+        assert_eq!(
+            bitmap_popup_image_size(800, 1200, (900., 600.), 0),
+            (400., 600.)
+        );
+        assert_eq!(
+            bitmap_popup_image_size(1200, 800, (600., 700.), 0),
+            (600., 400.)
+        );
+        assert_eq!(
+            bitmap_popup_image_size(100, 80, (600., 700.), 0),
+            (100., 80.)
+        );
+        assert_eq!(
+            bitmap_popup_image_size(800, 1200, (900., 600.), 1),
+            (500., 750.)
+        );
+    }
+
+    #[test]
+    fn bitmaps_refresh_earlier_without_extending_authorization() {
+        use std::time::{Duration, Instant};
+        let at = Instant::now();
+        let lease = Freshness::new(20, at);
+        assert_eq!(lease.refresh_bitmap_after(at), Duration::from_millis(1500));
+        assert_eq!(lease.refresh_after(at), Duration::from_millis(2500));
+        assert!(!lease.valid(at + Duration::from_secs(3)));
     }
 
     #[test]

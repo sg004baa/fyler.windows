@@ -67,6 +67,27 @@ enum Content {
     Unavailable,
 }
 impl Content {
+    fn matches_bitmap(&self, doc: &Document) -> bool {
+        let Self::Bitmap {
+            image,
+            width,
+            height,
+        } = self
+        else {
+            return false;
+        };
+        let Header::Bitmap {
+            width: next_width,
+            height: next_height,
+        } = doc.header
+        else {
+            return false;
+        };
+        *width == next_width
+            && *height == next_height
+            && image.as_bytes(0) == Some(doc.data.as_slice())
+    }
+
     fn from_doc(doc: Document) -> Option<Self> {
         doc.validate().ok()?;
         match doc.header {
@@ -345,13 +366,26 @@ impl View {
         }
     }
 
-    fn render(&self, cx: &mut Context<WorkspaceWindow>) -> AnyElement {
+    fn render(&self, window: &Window, cx: &mut Context<WorkspaceWindow>) -> AnyElement {
         let mut title = if self.focused {
             "Preview · Esc back"
         } else {
             "Preview · click or :FylerPreview focus"
         }
         .to_owned();
+        let viewport = window.viewport_size();
+        let caption = crate::titlebar_layout::HEIGHT;
+        // 12 px scrim padding plus a one pixel border on each side.
+        let available = (
+            (viewport.width.as_f32() - 26.).max(1.),
+            (viewport.height.as_f32() - caption - 26.).max(1.),
+        );
+        let bitmap_popup = match &self.content {
+            Some(Content::Bitmap { width, height, .. }) if self.popup => Some(
+                crate::preview::bitmap_popup_image_size(*width, *height, available, self.zoom),
+            ),
+            _ => None,
+        };
         let mut body = div()
             .id("preview-content")
             .flex_1()
@@ -390,17 +424,12 @@ impl View {
                 width,
                 height,
             }) => {
-                let factor = 1.25_f32.powi(i32::from(self.zoom));
-                let w = (if self.popup {
-                    740.
-                } else {
-                    320. + f32::from(self.width) * 32.
-                }) * factor;
-                body = body.child(
-                    img(image.clone())
-                        .w(px(w))
-                        .h(px(w * *height as f32 / *width as f32)),
-                );
+                let (w, h) = bitmap_popup.unwrap_or_else(|| {
+                    let factor = 1.25_f32.powi(i32::from(self.zoom));
+                    let w = (320. + f32::from(self.width) * 32.) * factor;
+                    (w, w * *height as f32 / *width as f32)
+                });
+                body = body.child(img(image.clone()).flex_none().w(px(w)).h(px(h)));
             }
             Some(Content::Text { label, lines }) => {
                 title.push_str(&format!(" · {label}"));
@@ -439,19 +468,33 @@ impl View {
             cx.notify();
             cx.stop_propagation();
         }))
-        .child(components::dialog_header(title))
-        .child(body.mx_3())
-        .child(
-            components::dialog_footer().child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(Tone::Muted.color()))
-                    .child("hjkl pan · +/- zoom · r rotate · PDF n/p or # Enter"),
-            ),
-        );
+        .when(bitmap_popup.is_none(), |panel| {
+            panel.child(components::dialog_header(title))
+        })
+        .child(body.when(bitmap_popup.is_none(), |body| body.mx_3()))
+        .when(bitmap_popup.is_none(), |panel| {
+            panel.child(
+                components::dialog_footer().child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(Tone::Muted.color()))
+                        .child("hjkl pan · +/- zoom · r rotate · PDF n/p or # Enter"),
+                ),
+            )
+        });
         if self.popup {
+            let panel = if let Some((w, h)) = bitmap_popup {
+                panel
+                    .flex_none()
+                    .w(px(w.min(available.0) + 2.))
+                    .h(px(h.min(available.1) + 2.))
+            } else {
+                panel.w(relative(0.8)).h(relative(0.85))
+            };
             components::modal_scrim(true)
-                .child(panel.w(relative(0.8)).h(relative(0.85)))
+                .top(px(caption))
+                .py_3()
+                .child(panel)
                 .into_any_element()
         } else {
             panel
@@ -538,7 +581,7 @@ impl WorkspaceWindow {
                     .detach();
             }
         }
-        visible.then(|| view.render(cx))
+        visible.then(|| view.render(window, cx))
     }
 
     pub(super) fn preview_source(
@@ -577,25 +620,43 @@ impl WorkspaceWindow {
                 let received = cx.update(|window, cx| {
                     weak.update(cx, |this, cx| {
                         if !this.preview.lease.current(request) {
-                            return false;
+                            return None;
                         }
-                        this.preview.clear(window);
+                        let doc =
+                            doc.filter(|doc| proof.valid(Instant::now()) && doc.validate().is_ok());
+                        // Renew in place when the reauthorized pixel buffer is identical.
+                        // Avoid evicting and uploading the same GPU texture each refresh.
+                        let keep_bitmap = doc.as_ref().is_some_and(|doc| {
+                            this.preview
+                                .content
+                                .as_ref()
+                                .is_some_and(|visible| visible.matches_bitmap(doc))
+                        }) && proof.valid(Instant::now());
+                        if keep_bitmap {
+                            this.preview.displayed = Some(proof);
+                            return Some(true);
+                        }
                         let result = doc
-                            .filter(|_| proof.valid(Instant::now()))
                             .and_then(Content::from_doc)
                             .filter(|_| proof.valid(Instant::now()));
                         let ok = result.is_some();
+                        let bitmap = matches!(result, Some(Content::Bitmap { .. }));
+                        this.preview.clear(window);
                         this.preview.displayed = ok.then_some(proof);
                         this.preview.content = Some(result.unwrap_or(Content::Unavailable));
                         cx.notify();
-                        ok
+                        ok.then_some(bitmap)
                     })
                 });
-                if matches!(received, Ok(Ok(true))) {
+                if let Ok(Ok(Some(bitmap))) = received {
                     // Refresh before expiry. Clear if the fresh worker is delayed,
                     // even if a watcher missed a permission/content change.
                     cx.background_executor()
-                        .timer(proof.refresh_after(Instant::now()))
+                        .timer(if bitmap {
+                            proof.refresh_bitmap_after(Instant::now())
+                        } else {
+                            proof.refresh_after(Instant::now())
+                        })
                         .await;
                     let _ = cx.update(|_, cx| {
                         weak.update(cx, |this, _| {
@@ -635,4 +696,26 @@ impl WorkspaceWindow {
             })
             .detach();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn bitmap_refresh_reuses_only_identical_dimensions_and_pixels() {
+    let doc = |data| Document {
+        header: Header::Bitmap {
+            width: 1,
+            height: 1,
+        },
+        data,
+    };
+    let content = Content::from_doc(doc(vec![10, 20, 30, 255])).unwrap();
+    assert!(content.matches_bitmap(&doc(vec![10, 20, 30, 255])));
+    assert!(!content.matches_bitmap(&doc(vec![11, 20, 30, 255])));
+    assert!(!content.matches_bitmap(&Document {
+        header: Header::Bitmap {
+            width: 1,
+            height: 2
+        },
+        data: vec![10, 20, 30, 255, 10, 20, 30, 255],
+    }));
 }

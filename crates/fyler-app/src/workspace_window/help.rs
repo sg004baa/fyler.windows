@@ -9,7 +9,7 @@ use gpui::{
 
 use super::{WorkspaceWindow, components as ui};
 use crate::{
-    help_model::Search,
+    help_model::{PANEL_MARGIN, Search, panel_height},
     ime::{Composition, Target},
 };
 
@@ -147,26 +147,22 @@ impl Help {
 
     pub(super) fn render(
         &self,
+        viewport_height: f32,
         focus: Option<FocusHandle>,
         ime: &Composition,
         cx: &mut Context<WorkspaceWindow>,
     ) -> AnyElement {
-        let close =
-            |id: &'static str, label: &'static str, style, cx: &mut Context<WorkspaceWindow>| {
-                ui::button(id, label, style, false).on_click(cx.listener(|this, _, _, cx| {
+        let heading = ui::dialog_header("Keyboard shortcuts").child(
+            ui::button("help-close-icon", "×", ui::ButtonKind::Icon, false).on_click(cx.listener(
+                |this, _, _, cx| {
                     if this.dialogs.close_help() {
                         this.workspace.ime.interrupt();
                         cx.notify();
                         cx.stop_propagation();
                     }
-                }))
-            };
-        let heading = ui::dialog_header("Keyboard shortcuts").child(close(
-            "help-close-icon",
-            "×",
-            ui::ButtonKind::Icon,
-            cx,
-        ));
+                },
+            )),
+        );
         let query = self.search.query();
         let session = self.search.session();
         let caret = session.and_then(|session| {
@@ -194,11 +190,6 @@ impl Help {
                 .h(px(20.)),
             )
         });
-        let hint = if session.is_some() {
-            "Enter keep filter · Esc cancel search · Ctrl+V paste"
-        } else {
-            "j/k or wheel scroll · / search · Esc close"
-        };
         let filter = (!query.is_empty() || session.is_some()).then(|| {
             div()
                 .flex()
@@ -239,6 +230,7 @@ impl Help {
             .filter(|entry| Search::matches(entry, &needle))
             .peekable();
         let body = ui::dialog_body_for("help-shortcuts")
+            .flex_1()
             .track_scroll(&self.scroll)
             .when(results.peek().is_none(), |body| {
                 body.child(ui::status_text(ui::Tone::Muted, "No matching shortcuts"))
@@ -258,17 +250,20 @@ impl Help {
                     )
                     .child(div().flex_1().min_w_0().child(entry.description.clone()))
             }));
+        let height = px(panel_height(viewport_height));
         ui::modal_scrim(false)
+            // The integrated titlebar is drawn above client overlays. Centre
+            // Help below it, not in the full window behind the caption.
+            .top(px(crate::titlebar_layout::HEIGHT))
+            .py(px(PANEL_MARGIN))
             .child(
                 ui::modal_panel("workspace-help", 680.)
+                    .h(height)
+                    .max_h(height)
+                    .overflow_hidden()
                     .child(heading)
                     .children(filter)
-                    .child(body)
-                    .child(
-                        ui::dialog_footer()
-                            .child(ui::status_text(ui::Tone::Muted, hint).flex_1())
-                            .child(close("help-close", "Close", ui::ButtonKind::Primary, cx)),
-                    ),
+                    .child(body),
             )
             .into_any_element()
     }

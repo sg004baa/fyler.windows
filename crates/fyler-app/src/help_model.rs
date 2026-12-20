@@ -3,6 +3,12 @@ use fyler_core::keymap::HelpEntry;
 
 const QUERY_LIMIT: usize = 512;
 
+pub(crate) const PANEL_MARGIN: f32 = 12.;
+
+pub(crate) fn panel_height(viewport_height: f32) -> f32 {
+    (viewport_height - crate::titlebar_layout::HEIGHT - 2. * PANEL_MARGIN).clamp(0., 640.)
+}
+
 #[derive(Default)]
 pub(crate) struct Search {
     committed_filter: String,
@@ -77,6 +83,13 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_leaves_room_for_the_caption_and_margins_in_short_windows() {
+        assert_eq!(panel_height(861.), 640.);
+        assert_eq!(panel_height(240.), 176.);
+        assert_eq!(panel_height(60.), 0.);
+    }
 
     #[test]
     fn only_explicit_search_accepts_input_and_stale_sessions_do_not_commit() {

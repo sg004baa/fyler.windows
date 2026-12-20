@@ -948,6 +948,7 @@ impl Render for WorkspaceWindow {
         );
         let context_menu = self.workspace.render_context_menu(window, cx);
         let dialog = self.dialogs.render(
+            window.viewport_size().height.as_f32(),
             self.workspace.input_focus(),
             &self.workspace.ime,
             self.workspace.confirm_detail(),

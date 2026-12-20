@@ -1046,6 +1046,7 @@ impl Dialogs {
 
     pub fn render(
         &self,
+        viewport_height: f32,
         focus: Option<gpui::FocusHandle>,
         ime: &crate::ime::Composition,
         confirm_detail: ConfirmDetail,
@@ -1056,7 +1057,7 @@ impl Dialogs {
     ) -> Option<AnyElement> {
         let dialog = self.dialog.as_ref()?;
         if let Dialog::Help { view } = dialog {
-            return Some(view.render(focus, ime, cx));
+            return Some(view.render(viewport_height, focus, ime, cx));
         }
         if let Dialog::RecycleBin(view) = dialog {
             return Some(

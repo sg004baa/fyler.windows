@@ -238,6 +238,30 @@ impl GridIndent {
             })
     }
 
+    pub(crate) fn for_insert_row(
+        row: &[fyler_core::grid::GridCell],
+        raw: &str,
+        byte_col: usize,
+        grid_col: usize,
+    ) -> Self {
+        // A tab-only draft has no name glyph yet to attest its indent:
+        // require the raw Insert cursor and the expanded grid end to agree.
+        if !raw.is_empty()
+            && raw.bytes().all(|byte| byte == b'\t')
+            && byte_col == raw.len()
+            && grid_col == raw.len().saturating_mul(NATIVE_TAB)
+            && grid_col < row.len()
+            && row.iter().all(|cell| cell.text.as_ref() == " ")
+        {
+            Self {
+                depth: raw.len(),
+                editor_cells: grid_col,
+            }
+        } else {
+            Self::for_row(row, raw)
+        }
+    }
+
     pub(crate) fn indent_cell_width(self) -> f32 {
         if self.editor_cells == 0 {
             0.
@@ -924,6 +948,116 @@ mod tests {
             }
             engine.acknowledge_grid_update();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn insert_indent_requires_matching_raw_and_painted_cursor_columns() {
+        let blank = fyler_core::grid::GridCell {
+            text: " ".into(),
+            highlight: 0,
+        };
+        let mut row = vec![blank; 24];
+        let first_name_x = GridIndent::for_insert_row(&row, "\t\t", 2, 16);
+        assert_eq!(
+            first_name_x,
+            GridIndent {
+                depth: 2,
+                editor_cells: 16
+            }
+        );
+        assert_eq!(first_name_x.caret_x(16, 9., 38.), 78.);
+        assert_eq!(
+            GridIndent::for_insert_row(&row, "\t\t", 1, 16),
+            GridIndent::default()
+        );
+        assert_eq!(
+            GridIndent::for_insert_row(&row, "\t\t", 2, 8),
+            GridIndent::default()
+        );
+        row[17].text = "x".into();
+        assert_eq!(
+            GridIndent::for_insert_row(&row, "\t\t", 2, 16),
+            GridIndent::default()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires compatible Neovim"]
+    async fn real_insert_caret_starts_at_the_nested_name_column_before_typing() -> anyhow::Result<()>
+    {
+        use anyhow::Context;
+        use fyler_core::editor::{Key, KeyInput, Mode};
+        use fyler_core::{EditorCommand, EditorEngine, EditorLine};
+        use fyler_engine_nvim::{NvimConfig, NvimEngine};
+        use std::time::Duration;
+
+        let exe = std::env::var_os("FYLER_NVIM_EXE").context("FYLER_NVIM_EXE")?;
+        let (engine, _) = NvimEngine::start_with_grid(
+            NvimConfig::new(exe.into(), std::env::current_dir()?),
+            70,
+            8,
+        )
+        .await?;
+        let initial = ["/1 top/", "/2 \tnested/", "/3 \t\texisting.txt"]
+            .into_iter()
+            .map(EditorLine::new)
+            .collect::<Vec<_>>();
+        engine.set_initial_lines(initial.clone())?;
+        let key = |key| {
+            engine.send(EditorCommand::Key(KeyInput {
+                key,
+                mods: Default::default(),
+            }))
+        };
+        let wait = Duration::from_secs(3);
+        tokio::time::timeout(wait, async {
+            while engine.snapshot().lines.as_ref() != initial {
+                engine.acknowledge_grid_update();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        key(Key::Char('j'))?;
+        key(Key::Char('o'))?;
+        let (snap, grid) = tokio::time::timeout(wait, async {
+            loop {
+                let snap = engine.snapshot();
+                if snap.mode == Mode::Insert
+                    && snap.cursor.line == 2
+                    && snap
+                        .lines
+                        .get(2)
+                        .is_some_and(|line| line.text.as_ref() == "\t\t")
+                    && let Some(grid) = engine.grid()
+                    && grid.changedtick == Some(snap.changedtick)
+                    && grid.cursor.0 == 2
+                    && grid
+                        .visible_lines
+                        .as_ref()
+                        .is_some_and(|area| area.start == 0)
+                {
+                    break (snap, grid);
+                }
+                engine.acknowledge_grid_update();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("tab-only draft in the visible grid")?;
+        let indent =
+            GridIndent::for_insert_row(&grid.rows[2], "\t\t", snap.cursor.col, grid.cursor.1);
+        assert_eq!(
+            indent,
+            GridIndent {
+                depth: 2,
+                editor_cells: 16
+            },
+            "raw cursor: {:?}; grid cursor: {:?}",
+            snap.cursor,
+            grid.cursor
+        );
+        assert_eq!(indent.caret_x(grid.cursor.1, 9., 38.), 78.);
         Ok(())
     }
 

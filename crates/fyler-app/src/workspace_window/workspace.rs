@@ -972,6 +972,7 @@ impl Workspace {
                     .min(visible.end.saturating_sub(visible.start)),
             ))
         });
+        let insert = snapshot.mode == fyler_core::editor::Mode::Insert;
         let row_indents = grid
             .as_ref()
             .map(|grid| {
@@ -981,9 +982,19 @@ impl Workspace {
                     .map(|(y, row)| {
                         painted
                             .filter(|&(_, _, count)| y < count)
-                            .and_then(|(_, first, _)| snapshot.lines.get(first + y))
-                            .map_or_else(GridIndent::default, |raw| {
-                                GridIndent::for_row(row, &raw.text)
+                            .map(|(_, first, _)| first + y)
+                            .and_then(|line| Some((line, snapshot.lines.get(line)?)))
+                            .map_or_else(GridIndent::default, |(line, raw)| {
+                                if insert && grid.cursor.0 == y && snapshot.cursor.line == line {
+                                    GridIndent::for_insert_row(
+                                        row,
+                                        &raw.text,
+                                        snapshot.cursor.col,
+                                        grid.cursor.1,
+                                    )
+                                } else {
+                                    GridIndent::for_row(row, &raw.text)
+                                }
                             })
                     })
                     .collect::<Vec<_>>()
@@ -1037,7 +1048,6 @@ impl Workspace {
         .size_full();
         let focus = pane.focus.clone();
         let command = pane.command.is_some();
-        let insert = snapshot.mode == fyler_core::editor::Mode::Insert;
         let cursor_row = grid.as_ref().map_or(0, |grid| grid.cursor.0);
         let caret_visible =
             viewport.is_none_or(|list| cursor_row < usize::from(list.visible_rows()));
