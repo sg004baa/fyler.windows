@@ -194,7 +194,9 @@ impl Workspace {
             return;
         }
         let from = pane.root.clone();
-        window.focus(&pane.focus, cx);
+        // A location selection changes the active pane's root, not the
+        // owner of keyboard input. This also focuses Anchor on a mouse click.
+        window.focus(&workspace.anchor_focus, cx);
         this.send(GuiAction::Editor {
             pane_id: id,
             event: EditorEvent::NavigateAnchor { from, location },
@@ -265,7 +267,11 @@ impl Workspace {
             .enumerate()
             .map(|(i, location)| {
                 let selected = i == self.anchor_selected;
-                ui::anchor_link(chrome, i, location.label(), selected, focused).on_click(
+                let stock = self.shell_icon(fyler_core::shell_menu::ShellIcon::Anchor(location));
+                let icon = stock.or_else(|| {
+                    self.shell_icon(fyler_core::shell_menu::ShellIcon::Folder { expanded: false })
+                });
+                ui::anchor_link(chrome, i, location.label(), icon, selected, focused).on_click(
                     cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                         if !event.is_right_click() && !this.blocks_workspace_action() {
                             this.workspace.anchor_selected = i;

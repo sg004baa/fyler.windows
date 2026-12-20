@@ -277,6 +277,9 @@ impl Workspace {
             }
             GuiEvent::LayoutChanged { layout, active }
             | GuiEvent::LayoutChangedAlongside { layout, active, .. } => {
+                let anchor_keeps_focus = self.active == Some(active)
+                    && self.anchor_open
+                    && self.anchor_focus.is_focused(window);
                 if self.active != Some(active) {
                     self.ime.interrupt();
                 }
@@ -298,7 +301,7 @@ impl Workspace {
                 self.active = Some(active);
                 self.drag = None;
                 self.bounds.borrow_mut().clear();
-                if let Some(pane) = self.panes.get(&active) {
+                if !anchor_keeps_focus && let Some(pane) = self.panes.get(&active) {
                     window.focus(&pane.focus, cx);
                 }
             }

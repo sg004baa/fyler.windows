@@ -1,6 +1,6 @@
 //! Logical-pixel geometry and wheel quantization for the GPUI file list.
 
-pub(crate) const ROW_HEIGHT: f32 = 32.;
+pub(crate) const ROW_HEIGHT: f32 = 28.;
 pub(crate) const TEXT_HEIGHT: f32 = 22.;
 const MAX_ROWS: u16 = 256;
 
@@ -86,29 +86,29 @@ mod tests {
 
     #[test]
     fn measured_tail_only_adds_a_complete_file_and_stays_above_command_line() {
-        let list = ListingViewport::for_height(282.); // 8 * 32 + 26
+        let list = ListingViewport::for_height(250.); // 8 * 28 + 26
         assert_eq!(list.visible_rows(), 9);
         assert_eq!(list.grid_rows(), 9);
         assert_eq!(list.row_height(7), ROW_HEIGHT);
         assert_eq!(list.row_height(8), 26.);
-        assert_eq!(list.row_at(256.), Some(8));
-        assert_eq!(list.row_at(281.99), Some(8));
-        assert_eq!(list.row_at(282.), None);
+        assert_eq!(list.row_at(224.), Some(8));
+        assert_eq!(list.row_at(249.99), Some(8));
+        assert_eq!(list.row_at(250.), None);
 
-        let list = ListingViewport::for_height(276.); // text does not fit in the remaining 20px
+        let list = ListingViewport::for_height(244.); // text does not fit in the remaining 20px
         assert_eq!(list.visible_rows(), 8);
-        assert_eq!(list.row_at(256.), None);
-        assert_eq!(ListingViewport::for_height(256.).grid_rows(), 8);
+        assert_eq!(list.row_at(224.), None);
+        assert_eq!(ListingViewport::for_height(224.).grid_rows(), 8);
     }
 
     #[test]
     fn split_panes_fit_each_independent_listing_without_synthetic_rows() {
-        let upper = ListingViewport::for_height(119.);
-        let lower = ListingViewport::for_height(81.);
+        let upper = ListingViewport::for_height(107.);
+        let lower = ListingViewport::for_height(76.);
         assert_eq!((upper.grid_rows(), lower.grid_rows()), (4, 2));
         assert_eq!(upper.row_height(3), 23.);
-        assert_eq!(upper.row_at(118.9), Some(3));
-        assert_eq!(lower.row_at(80.), None);
+        assert_eq!(upper.row_at(106.9), Some(3));
+        assert_eq!(lower.row_at(76.), None);
         assert_eq!(ListingViewport::for_height(21.).visible_rows(), 0);
         assert_eq!(ListingViewport::for_height(21.).grid_rows(), 1);
         assert_eq!(ListingViewport::for_height(22.).grid_rows(), 1);

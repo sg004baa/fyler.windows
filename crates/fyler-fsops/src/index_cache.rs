@@ -38,11 +38,62 @@ const INDEX_CHILDREN: &[&str] = &[
     "disabled",
 ];
 
+#[derive(Clone, Copy, Debug)]
+pub enum PrepareStep {
+    ProfileVolume,
+    ProcessToken,
+    LocateDirectory,
+    CreateDirectory,
+    CacheVolume,
+    CachePermissions,
+    CacheEntry,
+}
+
+impl std::fmt::Display for PrepareStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ProfileVolume => {
+                "Could not verify the profile's local fixed disk or folder hierarchy."
+            }
+            Self::ProcessToken => "Could not identify the Windows user for the filename index.",
+            Self::LocateDirectory => "Could not inspect the filename index folder.",
+            Self::CreateDirectory => "Could not create the private filename index folder.",
+            Self::CacheVolume => {
+                "Could not verify the filename index folder's local disk or hierarchy."
+            }
+            Self::CachePermissions => {
+                "The filename index folder's ownership or permissions could not be verified."
+            }
+            Self::CacheEntry => "A filename index cache entry could not be verified.",
+        })
+    }
+}
+
 pub fn prepare(base: &Path) -> Result<PathBuf> {
-    crate::index_io::local_cache_available(base)?;
-    let current = crate::host_pipe::Identity::process()?;
-    let sid = current.user_sid();
+    crate::index_io::local_cache_available(base).context(PrepareStep::ProfileVolume)?;
+    let sid = crate::host_pipe::process_user_sid().context(PrepareStep::ProcessToken)?;
     let cache = base.join(NAME);
+    match std::fs::symlink_metadata(crate::long_path::to_fs(&cache)) {
+        Ok(_) => (), // An existing folder is not recreated or modified.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            create_private(&cache, &sid).context(PrepareStep::CreateDirectory)?
+        }
+        Err(error) => return Err(error).context(PrepareStep::LocateDirectory),
+    }
+    crate::index_io::local_cache_available(&cache).context(PrepareStep::CacheVolume)?;
+    verify_security(&cache, &sid, true).context(PrepareStep::CachePermissions)?;
+    for leaf in INDEX_CHILDREN {
+        let path = cache.join(leaf);
+        match std::fs::symlink_metadata(crate::long_path::to_fs(&path)) {
+            Ok(_) => verify_security(&path, &sid, false).context(PrepareStep::CacheEntry)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err).context(PrepareStep::CacheEntry),
+        }
+    }
+    Ok(cache)
+}
+
+fn create_private(cache: &Path, sid: &str) -> Result<()> {
     let descriptor = format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)");
     let utf16: Vec<_> = descriptor.encode_utf16().chain([0]).collect();
     let mut address: PSECURITY_DESCRIPTOR = null_mut();
@@ -61,7 +112,7 @@ pub fn prepare(base: &Path) -> Result<PathBuf> {
         lpSecurityDescriptor: owned.0,
         bInheritHandle: 0,
     };
-    let name = wide(&cache);
+    let name = wide(cache);
     // This only constructs the one reserved leaf beneath the verified local
     // profile. Do not repair, take ownership of, or replace an existing path.
     if unsafe { CreateDirectoryW(name.as_ptr(), &security) } == 0 {
@@ -70,18 +121,8 @@ pub fn prepare(base: &Path) -> Result<PathBuf> {
             return Err(err.into());
         }
     }
-    crate::index_io::local_cache_available(&cache)?;
-    verify_security(&cache, sid, true)?;
-    for leaf in INDEX_CHILDREN {
-        let path = cache.join(leaf);
-        match std::fs::symlink_metadata(crate::long_path::to_fs(&path)) {
-            Ok(_) => verify_security(&path, sid, false)?,
-
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(cache)
+    // Even if another instance won creation, the caller verifies the directory.
+    Ok(())
 }
 
 fn verify_security(path: &Path, sid: &str, directory: bool) -> Result<()> {
@@ -238,7 +279,11 @@ mod tests {
         let base = tempfile::tempdir()?;
         let foreign = base.path().join(NAME);
         std::fs::create_dir(&foreign)?;
-        assert!(prepare(base.path()).is_err());
+        let rejection = prepare(base.path()).expect_err("an inherited DACL is not an index cache");
+        assert!(matches!(
+            rejection.downcast_ref::<PrepareStep>(),
+            Some(PrepareStep::CachePermissions)
+        ));
         assert!(foreign.is_dir());
         std::fs::remove_dir(&foreign)?;
         let cache = prepare(base.path())?;

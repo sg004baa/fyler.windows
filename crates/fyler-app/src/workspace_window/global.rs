@@ -250,7 +250,17 @@ impl WorkspaceWindow {
             return true;
         }
         let code = key.key.as_str();
-        if key.modifiers.number_of_modifiers() == 0 && code == "f1" {
+        let f1 = key.modifiers.number_of_modifiers() == 0 && code == "f1";
+        let question = !key.modifiers.control
+            && !key.modifiers.alt
+            && !key.modifiers.platform
+            && (key.key_char.as_deref() == Some("?")
+                || code == "?"
+                || (code == "/" && key.modifiers.shift));
+        let help_shortcut = question
+            && view.enrollment.is_none()
+            && (view.help_open || !crate::global_index::query_uses_question_mark(&view.query));
+        if f1 || help_shortcut {
             view.help_open = !view.help_open;
             cx.notify();
             return true;
@@ -864,6 +874,7 @@ impl WorkspaceWindow {
                 d.children(snapshot.exclusions.iter().map(|path|div().truncate().child(path.display().to_string()))))
             .child(view.note)
             .child(snapshot.action_note)
+            .when_some(snapshot.startup_detail, |d, detail| d.child(detail))
             .child(snapshot.query_note)
             .when(view.enrollment.is_none() && rows.is_empty() && !view.query.is_empty() &&
                 !matches!(snapshot.status, Status::Unavailable | Status::Disabled | Status::Paused),|d|d.child(
@@ -930,9 +941,9 @@ impl WorkspaceWindow {
                             .px_2()
                             .cursor_pointer()
                             .child(if view.help_open {
-                                "Hide help (F1)"
+                                "Hide help (?)"
                             } else {
-                                "Help (F1)"
+                                "Help (?)"
                             })
                             .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
                                 if event.is_right_click() || this.workspace.ime.composing() {

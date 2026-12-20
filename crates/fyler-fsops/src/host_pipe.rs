@@ -49,10 +49,6 @@ impl Identity {
         process_identity(unsafe { GetCurrentProcess() })
     }
 
-    pub(crate) fn user_sid(&self) -> &str {
-        &self.user
-    }
-
     pub fn pipe_name(&self) -> String {
         self.scoped_pipe_name("fixture-v1")
     }
@@ -212,27 +208,46 @@ fn thread_identity() -> io::Result<Identity> {
     identity(token.as_raw_handle())
 }
 
-fn process_identity(process: HANDLE) -> io::Result<Identity> {
+fn process_token(process: HANDLE) -> io::Result<OwnedHandle> {
     let mut token = null_mut();
+    // TOKEN_QUERY is sufficient and the returned handle belongs to the caller.
     check(unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) })?;
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+fn process_identity(process: HANDLE) -> io::Result<Identity> {
+    let token = process_token(process)?;
     identity(token.as_raw_handle())
 }
 
+/// Disk cache ownership is account-scoped, not a credential for a pipe peer.
+/// It does not need a logon group or authentication ID.
+pub(crate) fn process_user_sid() -> io::Result<String> {
+    let token = process_token(unsafe { GetCurrentProcess() })?;
+    token_user_sid(token.as_raw_handle())
+}
+
+fn token_user_sid(token: HANDLE) -> io::Result<String> {
+    let buffer = token_info(token, TokenUser)?;
+    // GetTokenInformation populates this aligned buffer. Its SID pointer stays
+    // inside the buffer for the duration of conversion.
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    sid_string(user.User.Sid)
+}
+
 fn identity(token: HANDLE) -> io::Result<Identity> {
-    let user = token_info(token, TokenUser)?;
+    let user = token_user_sid(token)?;
     let groups = token_info(token, TokenLogonSid)?;
     let stats = token_info(token, TokenStatistics)?;
     // Each buffer is pointer-aligned and populated by GetTokenInformation. SID
     // pointers are used while the buffers returned by that call are still alive.
-    let user = unsafe { &*user.as_ptr().cast::<TOKEN_USER>() };
     let groups = unsafe { &*groups.as_ptr().cast::<TOKEN_GROUPS>() };
     let stats = unsafe { &*stats.as_ptr().cast::<TOKEN_STATISTICS>() };
     if groups.GroupCount != 1 {
         return Err(io::Error::other("expected one logon SID"));
     }
     Ok(Identity {
-        user: sid_string(user.User.Sid)?,
+        user,
         logon: sid_string(groups.Groups[0].Sid)?,
         auth_low: stats.AuthenticationId.LowPart,
         auth_high: stats.AuthenticationId.HighPart,

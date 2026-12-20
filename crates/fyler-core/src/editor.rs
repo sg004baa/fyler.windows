@@ -512,7 +512,7 @@ pub struct IndexedLocation {
 }
 
 /// Stable destinations in the Anchor sidebar; not listing rows or raw shell commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AnchorLocation {
     System,
     Profile,

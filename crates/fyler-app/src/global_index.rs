@@ -20,6 +20,19 @@ use fyler_core::{tree::EntryKind, undo::FileIdentity};
 use fyler_fsops::index_io::{self, IndexLease, IndexRoot, IndexWatch};
 use store::{CHUNK, Leaf, Scope, Stamp, Store};
 
+/// Regex and glob queries need to be able to type a literal question-mark
+/// keystroke as pattern syntax even though it opens Help in ordinary search.
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+pub(super) fn query_uses_question_mark(text: &str) -> bool {
+    let Some((first, _)) = text.split_once(':') else {
+        return false;
+    };
+    text.split_whitespace().any(|part| {
+        let part = part.strip_prefix("path:").unwrap_or(part);
+        part.starts_with("re:") || part.starts_with("glob:")
+    }) || matches!(first, "re" | "glob")
+}
+
 const READ_LEASE: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(15);
 const MAX_RESULTS: usize = 60;
@@ -60,6 +73,7 @@ pub(super) struct Snapshot {
     pub(super) page: u64,
     pub(super) query_note: &'static str,
     pub(super) action_note: &'static str,
+    pub(super) startup_detail: Option<String>,
     pub(super) exclusions: Arc<[PathBuf]>,
 }
 impl Default for Snapshot {
@@ -75,6 +89,7 @@ impl Default for Snapshot {
             page: 0,
             query_note: "",
             action_note: "",
+            startup_detail: None,
             exclusions: Arc::from([]),
         }
     }
@@ -404,6 +419,7 @@ impl Handle {
             view.status = Status::Waiting;
             view.action_note = "";
             view.query_note = "";
+            view.startup_detail = None;
         });
         let weak = Arc::downgrade(&self.shared);
         match std::thread::Builder::new()
@@ -421,6 +437,21 @@ impl Handle {
                         view.action_note = error
                             .downcast_ref::<IndexStartup>()
                             .map_or("Filename index stopped.", |stage| stage.0);
+                        let storage_stage =
+                            error.downcast_ref::<fyler_fsops::index_cache::PrepareStep>();
+                        view.startup_detail = storage_stage.map(|stage| {
+                            if let Some(code) = error
+                                .downcast_ref::<std::io::Error>()
+                                .and_then(std::io::Error::raw_os_error)
+                            {
+                                format!("{stage} (Windows error {code})")
+                            } else {
+                                stage.to_string()
+                            }
+                        });
+                        if view.startup_detail.is_some() {
+                            view.action_note = "";
+                        }
                         view.query_note = "Ctrl+R: retry indexing";
                         view.more = false;
                         view.roots_ready = 0;
@@ -1265,6 +1296,17 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn help_shortcut_leaves_glob_and_regex_question_marks_alone() {
+        assert!(!query_uses_question_mark(""));
+        assert!(!query_uses_question_mark("quarterly report"));
+        assert!(query_uses_question_mark("re:"));
+        assert!(query_uses_question_mark("scope:pc glob:*.txt"));
+        assert!(query_uses_question_mark(
+            r#"in:"C:\Files and folders" path:re:x"#
+        ));
+    }
+
     #[test]
     fn watched_file_changes_advance_a_persistent_store_without_replaying_uncertain_events()
     -> Result<()> {

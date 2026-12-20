@@ -20,9 +20,13 @@ pub fn render(key: &ShellIcon, individual: Option<&Path>) -> anyhow::Result<Vec<
     use windows::core::PCWSTR;
 
     let _apartment = crate::openwith::Apartment::new()?;
+    if let ShellIcon::Anchor(location) = key {
+        return anchor(*location);
+    }
     let mut flags = SHGFI_ICON | SHGFI_USEFILEATTRIBUTES;
     let path;
     let (filename, attributes) = match key {
+        ShellIcon::Anchor(_) => unreachable!("stock icons use their own Windows API"),
         ShellIcon::Folder { expanded } => {
             if *expanded {
                 flags |= SHGFI_OPENICON;
@@ -89,6 +93,35 @@ pub fn render(key: &ShellIcon, individual: Option<&Path>) -> anyhow::Result<Vec<
         status != 0 && !icon.0.is_invalid(),
         "Windows returned no type icon"
     );
+    raster::render(&icon)
+}
+
+// Stock Shell icons need no access to the actual OneDrive/WSL/known-folder path.
+#[cfg(windows)]
+fn anchor(location: fyler_core::editor::AnchorLocation) -> anyhow::Result<Vec<u8>> {
+    use fyler_core::editor::AnchorLocation::*;
+    use windows::Win32::UI::Shell::{
+        SHGSI_ICON, SHGetStockIconInfo, SHSTOCKICONINFO, SIID_DESKTOPPC, SIID_DOCNOASSOC,
+        SIID_DRIVEFIXED, SIID_DRIVENET, SIID_FOLDER, SIID_IMAGEFILES, SIID_RECYCLER, SIID_USERS,
+    };
+    let id = match location {
+        System => SIID_DRIVEFIXED,
+        Profile => SIID_USERS,
+        Desktop => SIID_DESKTOPPC,
+        Documents => SIID_DOCNOASSOC,
+        Pictures => SIID_IMAGEFILES,
+        OneDrive | Wsl => SIID_DRIVENET,
+        Downloads => SIID_FOLDER,
+        RecycleBin => SIID_RECYCLER,
+    };
+    let mut info = SHSTOCKICONINFO {
+        cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+        ..Default::default()
+    };
+    // Valid stock ID and initialized output; when successful Windows gives us the HICON.
+    unsafe { SHGetStockIconInfo(id, SHGSI_ICON, &mut info) }?;
+    let icon = raster::Icon(info.hIcon);
+    anyhow::ensure!(!icon.0.is_invalid(), "Windows returned no Anchor icon");
     raster::render(&icon)
 }
 

@@ -504,6 +504,7 @@ pub(in crate::workspace_window) fn anchor_link(
     chrome: Palette,
     index: usize,
     label: &'static str,
+    icon: Option<Arc<RenderImage>>,
     selected: bool,
     focused: bool,
 ) -> Stateful<Div> {
@@ -511,12 +512,21 @@ pub(in crate::workspace_window) fn anchor_link(
         .id(("anchor-location", index))
         .px_2()
         .py_1()
-        .truncate()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2()
         .cursor_pointer()
         .text_color(rgb(chrome.chrome_text(selected && focused)))
         .when(selected && focused, |row| {
             row.bg(rgb(chrome.tab)).text_color(rgb(chrome.focus))
         })
         .hover(|row| row.bg(rgb(chrome.tab)).text_color(rgb(chrome.tab_text())))
-        .child(label)
+        .child(
+            div()
+                .flex_none()
+                .size(px(16.))
+                .children(icon.map(|image| gpui::img(image).size_full())),
+        )
+        .child(div().min_w_0().truncate().child(label))
 }

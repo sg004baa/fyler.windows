@@ -21,6 +21,7 @@ pub enum ShellIcon {
         entry: crate::id::EntryId,
         extension: String,
     },
+    Anchor(crate::editor::AnchorLocation),
 }
 
 pub const SHELL_ICON_EDGE: usize = 32;
