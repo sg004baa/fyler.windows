@@ -4,7 +4,7 @@ use super::{
     components::{self, Tone},
 };
 use crate::preview::syntax::Style;
-use crate::preview::{Freshness, Lease, Target};
+use crate::preview::{BrowseCursor, BrowseDirection, Freshness, Lease, Target};
 use fyler_fsops::preview::{Document, Header};
 use fyler_gui::app::{GuiAction, PreviewAddress};
 use gpui::{
@@ -213,7 +213,8 @@ pub(super) struct View {
     pub side: bool,
     pub popup: bool,
     pub focused: bool,
-    pub fixed: Option<Target>,
+    fixed: Option<Target>,
+    browse_cursor: Option<BrowseCursor>,
     lease: Lease,
     content: Option<Content>,
     page: u32,
@@ -227,6 +228,13 @@ pub(super) struct View {
     scroll: ScrollHandle,
 }
 impl View {
+    pub(super) fn open_popup(&mut self, fixed: Option<Target>) {
+        self.fixed = fixed;
+        self.browse_cursor = None;
+        self.popup = true;
+        self.focused = true;
+    }
+
     fn clear(&mut self, window: &mut Window) {
         self.displayed = None;
         match self.content.take() {
@@ -319,9 +327,12 @@ impl View {
                 self.popup = false;
                 self.focused = false;
                 self.fixed = None;
+                self.browse_cursor = None;
             }
-            "j" | "down" => pos.y -= px(60.),
-            "k" | "up" => pos.y += px(60.),
+            "j" if !self.popup => pos.y -= px(60.),
+            "k" if !self.popup => pos.y += px(60.),
+            "down" => pos.y -= px(60.),
+            "up" => pos.y += px(60.),
             "h" | "left" => pos.x += px(60.),
             "l" | "right" => pos.x -= px(60.),
             "+" | "=" => self.zoom = (self.zoom + 1).min(8),
@@ -478,7 +489,11 @@ impl View {
                     div()
                         .text_size(px(12.))
                         .text_color(rgb(Tone::Muted.color()))
-                        .child("hjkl pan · +/- zoom · r rotate · PDF n/p or # Enter"),
+                        .child(if self.popup {
+                        "j/k next/previous file · arrows pan · +/- zoom · r rotate · PDF n/p or # Enter"
+                    } else {
+                        "hjkl pan · +/- zoom · r rotate · PDF n/p or # Enter"
+                    }),
                 ),
             )
         });
@@ -507,6 +522,40 @@ impl View {
     }
 }
 impl WorkspaceWindow {
+    pub(super) fn preview_browse_key(&mut self, stroke: &Keystroke) -> bool {
+        if !self.preview.popup
+            || !self.preview.focused
+            || self.dialogs.is_open()
+            || self.dialogs.review_pending()
+            || self.operation_in_flight()
+            || self.workspace.ime.composing()
+            || self
+                .global
+                .as_ref()
+                .and_then(super::global::Global::session)
+                .is_some()
+            || stroke.modifiers.number_of_modifiers() != 0
+        {
+            return false;
+        }
+        let direction = match stroke.key.as_str() {
+            "j" => BrowseDirection::Next,
+            "k" => BrowseDirection::Previous,
+            _ => return false,
+        };
+        if let Some(row) = self.workspace.browse_preview(
+            self.preview.browse_cursor.as_ref(),
+            self.preview.fixed.as_ref(),
+            direction,
+        ) {
+            // After the first step even a context-menu preview follows the
+            // real listing cursor. The normal lease discards older reads.
+            self.preview.fixed = None;
+            self.preview.browse_cursor = Some(row);
+        }
+        true
+    }
+
     pub(super) fn draw_preview(
         &mut self,
         window: &mut Window,

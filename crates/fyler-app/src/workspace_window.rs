@@ -529,9 +529,7 @@ impl WorkspaceWindow {
                         if line.is_some() && fixed.is_none() {
                             return;
                         }
-                        self.preview.fixed = line.and(fixed);
-                        self.preview.popup = true;
-                        self.preview.focused = true;
+                        self.preview.open_popup(line.and(fixed));
                     } else {
                         self.preview.side = !self.preview.side;
                         self.remember_preview();
@@ -962,6 +960,11 @@ impl Render for WorkspaceWindow {
             .size_full()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
+                if window.is_window_active() && this.preview_browse_key(key) {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if matches!(this.input_target(window), Some(crate::ime::Target::Pane(_)))
                     && this.workspace.insert_blink.restart()
                 {

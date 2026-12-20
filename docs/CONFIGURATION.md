@@ -467,6 +467,10 @@ predicate. Hidden items still require showing hidden files first. The picker
 checks live metadata before publishing and selecting; `:Filter` works on
 scanned rows, not on unread subtrees.
 
+In a popup preview, `j` / `k` move the listing cursor to the next / previous file
+without closing the popup. Directories are skipped and the list does not wrap.
+Arrow keys still pan or scroll the preview, and `n` / `p` still turn PDF pages.
+
 The side preview keeps the editor active until you click the panel or issue
 `:FylerPreview focus`. Use `<Esc>` to return to the list.
 

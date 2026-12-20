@@ -1,9 +1,13 @@
 //! A lease ties a read-only request to the active pane and baseline.
 //! Every change, including A -> B -> A, invalidates prior responses.
-use fyler_core::PaneId;
+use fyler_core::{
+    EditorCommand, EditorEngine, EditorLine, PaneId,
+    editor::Mode,
+    grammar::{DIR_SUFFIX, PrefixParse, split_id_prefix, split_indent},
+};
 pub(super) mod syntax;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -16,6 +20,77 @@ pub struct Target {
     pub revision: u64,
     pub line: usize,
 }
+#[derive(Clone, Copy)]
+pub(crate) enum BrowseDirection {
+    Previous,
+    Next,
+}
+
+/// Last queued row for this exact listing, since repeated keys may arrive
+/// faster than Neovim publishes its next cursor snapshot.
+pub(crate) struct BrowseCursor {
+    pane: PaneId,
+    root: PathBuf,
+    changedtick: u64,
+    line: usize,
+}
+
+fn adjacent_file(lines: &[EditorLine], start: usize, direction: BrowseDirection) -> Option<usize> {
+    fn file(line: &EditorLine) -> bool {
+        let PrefixParse::WithId { rest, .. } = split_id_prefix(&line.text) else {
+            return false;
+        };
+        let (_, name) = split_indent(rest);
+        !name.is_empty() && !name.ends_with(DIR_SUFFIX)
+    }
+    match direction {
+        BrowseDirection::Previous => lines.get(..start)?.iter().rposition(file),
+        BrowseDirection::Next => {
+            let next = start.checked_add(1)?;
+            lines
+                .get(next..)?
+                .iter()
+                .position(file)
+                .map(|offset| next + offset)
+        }
+    }
+}
+
+pub(crate) fn browse_file(
+    engine: &dyn EditorEngine,
+    pane: PaneId,
+    root: &Path,
+    queued: Option<&BrowseCursor>,
+    fixed: Option<&Target>,
+    direction: BrowseDirection,
+) -> Option<BrowseCursor> {
+    let snapshot = engine.snapshot();
+    if snapshot.dirty || snapshot.mode != Mode::Normal {
+        return None;
+    }
+    let start = if let Some(queued) = queued.filter(|queued| {
+        queued.pane == pane && queued.root == root && queued.changedtick == snapshot.changedtick
+    }) {
+        queued.line
+    } else if let Some(fixed) = fixed {
+        if fixed.pane != pane || fixed.root != root || fixed.revision != snapshot.revision {
+            return None;
+        }
+        fixed.line
+    } else {
+        snapshot.cursor.line
+    };
+    let line = adjacent_file(&snapshot.lines, start, direction)?;
+    // Move only the cursor: a user remap for j or k must never execute.
+    engine.send(EditorCommand::SetCursorLine(line)).ok()?;
+    Some(BrowseCursor {
+        pane,
+        root: root.to_path_buf(),
+        changedtick: snapshot.changedtick,
+        line,
+    })
+}
+
 pub struct Lease {
     pub target: Option<Target>,
     pub serial: u64,
@@ -118,6 +193,89 @@ pub fn jump(text: &str, pages: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_navigation_skips_fold_headers_and_does_not_wrap() {
+        use BrowseDirection::{Next, Previous};
+        let listing = [
+            "/1 root.png",
+            "/2 folder/",
+            "/3 \tinside.jpg",
+            "",
+            "unbound",
+            "/4 closed/",
+            "/5 final.pdf",
+        ]
+        .map(EditorLine::new);
+        assert_eq!(adjacent_file(&listing, 0, Next), Some(2));
+        assert_eq!(adjacent_file(&listing, 2, Next), Some(6));
+        assert_eq!(adjacent_file(&listing, 6, Previous), Some(2));
+        assert_eq!(adjacent_file(&listing, 2, Previous), Some(0));
+        assert_eq!(adjacent_file(&listing, 0, Previous), None);
+        assert_eq!(adjacent_file(&listing, 6, Next), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Neovim; uses real cursor movement even with j and k remapped"]
+    async fn preview_browse_coalesces_keys_and_moves_only_the_real_cursor() -> anyhow::Result<()> {
+        use BrowseDirection::{Next, Previous};
+        use anyhow::Context;
+        use fyler_core::keymap::{default_leader, resolve_bindings};
+        use fyler_engine_nvim::{NvimConfig, NvimEngine};
+        use std::time::Duration;
+
+        let exe = std::env::var_os("FYLER_NVIM_EXE").context("FYLER_NVIM_EXE")?;
+        let root = std::env::current_dir()?;
+        let mut config = NvimConfig::new(exe.into(), root.clone());
+        let (bindings, warnings) = resolve_bindings(
+            default_leader(),
+            &[("j".into(), "undo".into()), ("k".into(), "refresh".into())],
+        );
+        assert!(warnings.is_empty());
+        config.bindings = bindings;
+        let (engine, _events) = NvimEngine::start(config).await?;
+        let lines = [
+            "/1 first.txt",
+            "/2 directory/",
+            "/3 \tsecond.txt",
+            "/4 third.png",
+        ]
+        .map(EditorLine::new)
+        .to_vec();
+        engine.set_initial_lines(lines.clone())?;
+        let wait = Duration::from_secs(3);
+        tokio::time::timeout(wait, async {
+            while engine.snapshot().lines.as_ref() != lines {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let pane = PaneId::new(1);
+        let first = browse_file(engine.as_ref(), pane, &root, None, None, Next)
+            .context("first preview destination")?;
+        let second = browse_file(engine.as_ref(), pane, &root, Some(&first), None, Next)
+            .context("second preview destination without waiting for redraw")?;
+        assert_eq!((first.line, second.line), (2, 3));
+        assert!(browse_file(engine.as_ref(), pane, &root, Some(&second), None, Next).is_none());
+        tokio::time::timeout(wait, async {
+            while engine.snapshot().cursor.line != 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let previous = browse_file(engine.as_ref(), pane, &root, Some(&second), None, Previous)
+            .context("previous preview destination")?;
+        assert_eq!(previous.line, 2);
+        tokio::time::timeout(wait, async {
+            while engine.snapshot().cursor.line != 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(engine.snapshot().lines.as_ref(), lines);
+        assert!(!engine.snapshot().dirty);
+        Ok(())
+    }
+
     #[test]
     fn slow_delivery_cannot_renew_the_content_lease() {
         use std::time::{Duration, Instant};

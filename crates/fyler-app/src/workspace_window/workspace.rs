@@ -504,6 +504,27 @@ impl Workspace {
             line: line.unwrap_or(snapshot.cursor.line),
         })
     }
+    pub(super) fn browse_preview(
+        &self,
+        queued: Option<&crate::preview::BrowseCursor>,
+        fixed: Option<&crate::preview::Target>,
+        direction: crate::preview::BrowseDirection,
+    ) -> Option<crate::preview::BrowseCursor> {
+        let pane = self.active?;
+        let state = self.panes.get(&pane)?;
+        if state.offline || state.command.is_some() {
+            return None;
+        }
+        crate::preview::browse_file(
+            state.engine.as_ref(),
+            pane,
+            &state.root,
+            queued,
+            fixed,
+            direction,
+        )
+    }
+
     pub(super) fn active(&self) -> Option<PaneId> {
         self.active
     }
