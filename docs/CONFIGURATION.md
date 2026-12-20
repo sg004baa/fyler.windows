@@ -80,8 +80,8 @@ confirm_detail = "full"
 # TOML literal strings are convenient for Windows paths because backslashes need no escaping
 font = 'C:\Windows\Fonts\meiryo.ttc'
 
-# Leader must be a single vim-notation key. The default is <Space>.
-leader = "<Space>"
+# Leader must be a single vim-notation key. The default is a comma.
+leader = ","
 
 [bookmarks]
 home = 'C:\Users\me'
@@ -109,7 +109,7 @@ projects = 'D:\projects'
 | `terminal` | string | `"auto"` | `"auto"`, `"windows_terminal"`, `"powershell"`, or `"cmd"` |
 | `confirm_detail` | string | `"full"` | `"full"` or `"summary"` |
 | `font` | string | unset | Absolute path to a text font that overrides the built-in default; icons are unaffected |
-| `leader` | string | `"<Space>"` | One unmodified vim-notation key used to expand `<leader>` bindings |
+| `leader` | string | `","` | One unmodified vim-notation key used to expand `<leader>` bindings |
 | `[bookmarks]` | table | empty | Bookmark names mapped to absolute paths |
 | `[keymap.normal]` | table | built-in keymap | Key sequences mapped to actions or other key sequences |
 | `[statusline]` | table | see below | `left`/`right` arrays of status item names |
@@ -302,10 +302,10 @@ in this order:
    An entry that fails both interpretations produces a warning and is ignored.
 
 ```toml
-leader = "<Space>"
+leader = ","
 
 [keymap.normal]
-"<leader>f" = "file_picker" # Expands to <Space>f
+"<leader>f" = "file_picker" # Expands to ,f
 "gd" = "help"               # Reassign an existing sequence
 "g." = "none"                # Remove an existing binding
 ";" = ":"                    # Feed ":" whenever ";" is pressed — bind to any key, not just an action
@@ -358,7 +358,7 @@ Rules and limitations:
 - Do not apply `<S-...>` to a printable character. Write `V`, not `<S-v>`.
 - `leader` itself must be one unmodified vim-notation key (or the special-case literal single
   space `" "`, matching the vimrc convention of `let mapleader = " "`).
-- An invalid `leader` falls back to `<Space>` when expanding `<leader>` bindings.
+- An invalid `leader` falls back to `,` when expanding `<leader>` bindings.
 - In the GPUI listing, Ctrl+W closes the entire current tab and is reserved along with Ctrl+Tab
   and Ctrl+Shift+Tab. Move GPUI remaps starting with `<C-w>` to another prefix, such as `gW`.
 - In other hosts that still forward Ctrl+W to Neovim, explicit `<C-w>`-prefixed action remaps
@@ -418,9 +418,10 @@ Rules and limitations:
 | `history_forward` | Go forward in navigation history | `<C-n>` |
 | `refresh` | Re-scan the current root from disk | `<C-r>` |
 
-Bare Space opens the popup only in Normal mode. If Space also starts a longer mapping (such as
-Space+p or Space+w with the default leader), Neovim waits for its usual mapping timeout before
-running the bare-Space fallback. This does not change Insert or command-line Space.
+In Normal mode, bare Space opens the popup without a leader-key delay with the default comma
+leader. If you explicitly use Space as your leader or prefix for a longer mapping, Neovim waits
+for its usual mapping timeout before running the bare-Space fallback. This does not change
+Insert or command-line Space.
 
 `none` is not an action. It is a special value that removes the binding for the specified key
 sequence.

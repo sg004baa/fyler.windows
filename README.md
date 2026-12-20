@@ -93,7 +93,7 @@ Windows の「インストールされているアプリ」からアンインス
 
 ## プレビュー
 
-`Alt+P` / `:FylerPreview` でサイド表示、`<leader>p` / `:FylerPreview!` でポップアップを開きます。サイド表示をクリックするか、`<leader>P` / `:FylerPreview focus` でフォーカスし、矢印キーで移動、PDF は連続スクロール、PageUp / PageDown でページ送り、数字の後に Enter で指定ページへ移動、Esc で一覧に戻ります。テキストは先頭部分、画像は最初のフレームを上限付きで表示します。編集中の一覧、未取得のクラウド項目、再解析ポイント、ダウンロード元の印があるファイルなどは対象外です。
+`Alt+P` / `:FylerPreview` でサイド表示、`Space` / `<leader>p` / `:FylerPreview!` でポップアップを開きます。サイド表示をクリックするか、`<leader>P` / `:FylerPreview focus` でフォーカスし、矢印キーで移動、PDF は連続スクロール、PageUp / PageDown でページ送り、数字の後に Enter で指定ページへ移動、Esc で一覧に戻ります。テキストは先頭部分、画像は最初のフレームを上限付きで表示します。編集中の一覧、未取得のクラウド項目、再解析ポイント、ダウンロード元の印があるファイルなどは対象外です。
 
 [Windows 開発版の受入手順と未検証の範囲](docs/enhancement/review/issue-104-windows.md)
 
@@ -108,7 +108,7 @@ Windows の「インストールされているアプリ」からアンインス
 
 ## 設定
 
-`config.toml`、キーマップ、leader key、ブックマークなどの設定は [設定リファレンス](docs/CONFIGURATION.md) を参照してください。
+既定の leader key は `,` です。`config.toml`、キーマップ、leader key、ブックマークなどの設定は [設定リファレンス](docs/CONFIGURATION.md) を参照してください。
 
 ## フィードバック
 

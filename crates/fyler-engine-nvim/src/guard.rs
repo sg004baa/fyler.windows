@@ -496,8 +496,8 @@ for _, key in ipairs({ "n", "N" }) do
   vim.keymap.set("n", key, function() repeat_search(key) end, { buffer = buffer, silent = true })
 end
 for _, binding in ipairs(bindings) do
-  -- The standalone normal Space action is a fallback after the existing
-  -- Space-leader prefix, not a greedy map that steals Space+p/Space+w.
+  -- If Space is a custom leader or prefix, let longer mappings win over
+  -- the standalone normal Space action.
   vim.keymap.set(binding.modes, binding.lhs, make_callback(binding),
     { buffer = buffer, silent = true, nowait = binding.lhs ~= "<Space>" })
   for _, mode in ipairs(binding.modes) do table.insert(installed[buffer], { mode = mode, lhs = binding.lhs }) end

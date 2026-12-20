@@ -516,7 +516,7 @@ fn write_stroke(formatter: &mut fmt::Formatter<'_>, stroke: &KeyInput) -> fmt::R
 /// 組み込みkeymapで使う既定leader。
 pub fn default_leader() -> KeyInput {
     KeyInput {
-        key: Key::Char(' '),
+        key: Key::Char(','),
         mods: Modifiers::default(),
     }
 }
@@ -760,6 +760,22 @@ mod tests {
                 Ok(sequence)
             );
         }
+    }
+
+    #[test]
+    fn default_comma_leader_leaves_space_as_a_standalone_preview() {
+        assert_eq!(parse_leader(","), Ok(default_leader()));
+        let bindings = default_bindings(default_leader());
+        let space_bindings: Vec<_> = bindings
+            .iter()
+            .filter(|binding| binding.sequence.0.starts_with(&[space()]))
+            .collect();
+        assert_eq!(space_bindings.len(), 1);
+        assert_eq!(space_bindings[0].sequence.0, [space()]);
+        assert_eq!(
+            space_bindings[0].target,
+            BindingTarget::Action(EditorAction::PreviewPopup)
+        );
     }
 
     #[test]

@@ -330,21 +330,22 @@ async fn spawn_attach_and_edit_updates_snapshot() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
-async fn pane_keymap_emits_split_action() -> anyhow::Result<()> {
+async fn custom_leader_pane_keymap_emits_split_action() -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;
     let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("nvim"));
     let root = std::env::current_dir()?;
-    let (engine, mut events) = NvimEngine::start(NvimConfig::new(nvim_exe, root)).await?;
+    let (bindings, warnings) = resolve_bindings(
+        default_leader(),
+        &[("<leader>s".into(), "pane_split_horizontal".into())],
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut config = NvimConfig::new(nvim_exe, root);
+    config.bindings = bindings;
+    let (engine, mut events) = NvimEngine::start(config).await?;
 
-    engine.send(EditorCommand::Key(KeyInput {
-        key: Key::Char('w'),
-        mods: Modifiers {
-            ctrl: true,
-            ..Modifiers::default()
-        },
-    }))?;
+    engine.send(key_command(Key::Char(',')))?;
     engine.send(key_command(Key::Char('s')))?;
     wait_for_event(&mut events, |event| {
         matches!(event, EditorEvent::PaneAction(PaneAction::SplitHorizontal))
@@ -419,7 +420,7 @@ async fn dock_focus_keymap_emits_toggle_request() -> anyhow::Result<()> {
     let root = std::env::current_dir()?;
     let (engine, mut events) = NvimEngine::start(NvimConfig::new(nvim_exe, root)).await?;
 
-    engine.send(key_command(Key::Char(' ')))?;
+    engine.send(key_command(Key::Char(',')))?;
     engine.send(key_command(Key::Char('e')))?;
     wait_for_event(&mut events, |event| {
         matches!(event, EditorEvent::ToggleDockFocus)
@@ -543,13 +544,13 @@ async fn space_preview_preserves_leader_chords_and_insert_text() -> anyhow::Resu
     wait_for_event(&mut events, preview)
         .await
         .context("plain Space did not open popup preview")?;
-    for key in [' ', 'p'] {
+    for key in [',', 'p'] {
         engine.send(key_command(Key::Char(key)))?;
     }
     wait_for_event(&mut events, preview)
         .await
-        .context("Space+p preview chord stopped working")?;
-    for key in [' ', 'w'] {
+        .context(",p preview chord did not fire")?;
+    for key in [',', 'w'] {
         engine.send(key_command(Key::Char(key)))?;
     }
     let accidental_preview = std::cell::Cell::new(false);
@@ -558,7 +559,7 @@ async fn space_preview_preserves_leader_chords_and_insert_text() -> anyhow::Resu
         matches!(event, EditorEvent::MoveTabWindow)
     })
     .await
-    .context("Space+w lost its leader behavior")?;
+    .context(",w did not move the tab")?;
     assert!(!accidental_preview.get());
 
     for key in [Key::Char('A'), Key::Char(' '), Key::Char('X'), Key::Esc] {
@@ -1249,7 +1250,7 @@ async fn reconfiguring_bindings_removes_stale_maps_and_preserves_fixed_defaults(
     let mut config = NvimConfig::new(nvim_exe, root);
     config.bindings = first;
     let (engine, mut events) = NvimEngine::start(config).await?;
-    engine.send(key_command(Key::Char(' ')))?;
+    engine.send(key_command(Key::Char(',')))?;
     engine.send(key_command(Key::Char('f')))?;
     wait_for_event(&mut events, |e| matches!(e, EditorEvent::OpenFilePicker)).await?;
 
@@ -1259,12 +1260,12 @@ async fn reconfiguring_bindings_removes_stale_maps_and_preserves_fixed_defaults(
     );
     assert!(warnings.is_empty(), "{warnings:?}");
     engine.send(EditorCommand::ConfigureBindings(second))?;
-    engine.send(key_command(Key::Char(' ')))?;
+    engine.send(key_command(Key::Char(',')))?;
     engine.send(key_command(Key::Char('f')))?;
     assert_no_event(&mut events, |e| matches!(e, EditorEvent::OpenFilePicker)).await?;
     // The unmapped `f` is now native find-character input; cancel that pending command.
     engine.send(key_command(Key::Esc))?;
-    engine.send(key_command(Key::Char(' ')))?;
+    engine.send(key_command(Key::Char(',')))?;
     engine.send(key_command(Key::Char('g')))?;
     wait_for_event(&mut events, |e| matches!(e, EditorEvent::ToggleHidden))
         .await
@@ -2987,7 +2988,7 @@ async fn preview_key_and_popup_command_only_request_read_only_views() -> anyhow:
         )
     })
     .await?;
-    engine.send(key_command(Key::Char(' ')))?;
+    engine.send(key_command(Key::Char(',')))?;
     engine.send(key_command(Key::Char('P')))?;
     wait_for_event(&mut events, |e| matches!(e, EditorEvent::FocusPreview)).await?;
     engine.send(key_command(Key::Char(':')))?;

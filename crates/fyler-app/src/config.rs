@@ -146,12 +146,12 @@ pub(crate) fn load_file(path: &Path) -> (Config, Vec<String>) {
             Some(value) => match keymap::parse_leader(value) {
                 Ok(leader) => leader,
                 Err(error) => {
-                    warnings.push(format!("Invalid leader; using Space: {error}"));
+                    warnings.push(format!("Invalid leader; using the default: {error}"));
                     default_leader
                 }
             },
             None => {
-                warnings.push("leader must be a string; using Space".to_owned());
+                warnings.push("leader must be a string; using the default".to_owned());
                 default_leader
             }
         },
