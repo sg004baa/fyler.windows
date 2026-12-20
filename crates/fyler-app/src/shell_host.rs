@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const ARGUMENT: &str = "--internal-shell-dialog";
 
+// Exact, bodyless response; never expose worker strings or file contents as errors.
+const PREVIEW_INTERNET_BLOCKED: &[u8] = b"{\"unavailable\":\"internet_download\"}\n";
+
 #[derive(Clone, Copy)]
 pub(super) enum Dialog {
     OpenWith,
@@ -169,7 +172,7 @@ fn decode_preview(
     cancel: &std::sync::atomic::AtomicBool,
     extra: impl IntoIterator<Item = OsString>,
 ) -> anyhow::Result<fyler_fsops::preview::Document> {
-    use fyler_fsops::preview::{Document, MAX_RESPONSE};
+    use fyler_fsops::preview::MAX_RESPONSE;
     let args = [
         kind.into(),
         page.to_string().into(),
@@ -183,6 +186,15 @@ fn decode_preview(
         Duration::from_secs(4),
         Some(cancel),
     )?;
+    decode_preview_output(&bytes)
+}
+
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+fn decode_preview_output(bytes: &[u8]) -> anyhow::Result<fyler_fsops::preview::Document> {
+    use fyler_fsops::preview::{Document, InternetDownloadBlocked};
+    if bytes == PREVIEW_INTERNET_BLOCKED {
+        return Err(InternetDownloadBlocked.into());
+    }
     let split = bytes
         .iter()
         .take(256)
@@ -327,9 +339,17 @@ fn identities(paths: &[PathBuf]) -> anyhow::Result<Vec<FileIdentity>> {
     paths.iter().map(|path| capture_identity(path)).collect()
 }
 
-fn write_preview(doc: &fyler_fsops::preview::Document) -> anyhow::Result<()> {
+fn write_preview(result: anyhow::Result<fyler_fsops::preview::Document>) -> anyhow::Result<()> {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
+    let doc = match result {
+        Ok(doc) => doc,
+        Err(error) if error.is::<fyler_fsops::preview::InternetDownloadBlocked>() => {
+            out.write_all(PREVIEW_INTERNET_BLOCKED)?;
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     serde_json::to_writer(&mut out, &doc.header)?;
     out.write_all(b"\n")?;
     out.write_all(&doc.data)?;
@@ -346,7 +366,7 @@ pub(crate) fn run() -> anyhow::Result<()> {
             let rotation = required_text(args.next())?.parse()?;
             let path = PathBuf::from(args.next().context("Missing preview target")?);
             ensure!(args.next().is_none(), "Unexpected preview arguments");
-            return write_preview(&fyler_fsops::preview::read(&path, page, rotation)?);
+            return write_preview(fyler_fsops::preview::read(&path, page, rotation));
         }
         Some("preview-rooted") => {
             let page = required_text(args.next())?.parse()?;
@@ -355,9 +375,9 @@ pub(crate) fn run() -> anyhow::Result<()> {
             let root = PathBuf::from(args.next().context("Missing preview root")?);
             let identity = serde_json::from_str(&required_text(args.next())?)?;
             ensure!(args.next().is_none(), "Unexpected preview binding");
-            return write_preview(&fyler_fsops::preview::read_in_root(
+            return write_preview(fyler_fsops::preview::read_in_root(
                 &root, &identity, &path, page, rotation,
-            )?);
+            ));
         }
         #[cfg(windows)]
         Some("preview-indexed") => {
@@ -369,9 +389,7 @@ pub(crate) fn run() -> anyhow::Result<()> {
                 "Unexpected indexed preview arguments"
             );
             let checked = serde_json::from_str(&payload)?;
-            return write_preview(&fyler_fsops::preview::read_indexed(
-                &checked, page, rotation,
-            )?);
+            return write_preview(fyler_fsops::preview::read_indexed(&checked, page, rotation));
         }
         #[cfg(windows)]
         Some("preview-recycle") => {
@@ -383,9 +401,9 @@ pub(crate) fn run() -> anyhow::Result<()> {
                 "Unexpected Recycle Bin preview arguments"
             );
             let target = serde_json::from_str(&payload)?;
-            return write_preview(&fyler_fsops::recycle::purge::preview_approved(
+            return write_preview(fyler_fsops::recycle::purge::preview_approved(
                 &target, page, rotation,
-            )?);
+            ));
         }
         Some("render-icon") => {
             use std::io::Write;
@@ -461,4 +479,18 @@ pub(crate) fn run() -> anyhow::Result<()> {
         Dialog::OpenWith => fyler_fsops::openwith::open_with_system_dialog(&paths[0]),
         Dialog::Properties => fyler_fsops::openwith::show_properties(&paths),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_download_rejection_is_typed_and_never_a_document() {
+    use fyler_fsops::preview::InternetDownloadBlocked;
+    let error = decode_preview_output(PREVIEW_INTERNET_BLOCKED)
+        .err()
+        .unwrap();
+    assert!(error.is::<InternetDownloadBlocked>());
+    let mut with_body = PREVIEW_INTERNET_BLOCKED.to_vec();
+    with_body.extend_from_slice(b"junk");
+    let error = decode_preview_output(&with_body).err().unwrap();
+    assert!(!error.is::<InternetDownloadBlocked>());
 }

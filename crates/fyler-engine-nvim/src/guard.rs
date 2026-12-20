@@ -256,7 +256,17 @@ end
 local function open_line_with_current_depth(command)
   local row = vim.api.nvim_win_get_cursor(0)[1] - 1
   local line = vim.api.nvim_buf_get_lines(buffer, row, row + 1, false)[1] or ""
-  return command .. string.rep("\t", line_depth(line))
+  local depth = line_depth(line)
+  local name = line:sub(name_start_col(line) + 1)
+  if command == "o" and #name > 1 and name:sub(-1) == "/" then
+    local next_line = vim.fn.nextnonblank(row + 2)
+    if next_line > 0 then
+      local child = vim.api.nvim_buf_get_lines(buffer, next_line - 1, next_line, false)[1] or ""
+      -- Inserting a sibling before visible children would orphan them.
+      if line_depth(child) == depth + 1 then depth = depth + 1 end
+    end
+  end
+  return command .. string.rep("\t", depth)
 end
 
 local function continue_line_with_current_depth()

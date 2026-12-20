@@ -1209,14 +1209,9 @@ impl Workspace {
                 }),
             )
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                if this.blocks_workspace_action() || event.is_right_click() {
-                    return;
-                }
-                if this
-                    .workspace
-                    .drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.moved(event.position()))
+                if event.is_right_click()
+                    || RowDrag::defers_click(&mut this.workspace.drag, event)
+                    || this.blocks_workspace_action()
                 {
                     return;
                 }
@@ -1564,12 +1559,70 @@ impl Workspace {
 }
 
 impl RowDrag {
+    fn defers_click(pending: &mut Option<Self>, event: &gpui::ClickEvent) -> bool {
+        if pending
+            .as_ref()
+            .is_some_and(|drag| drag.moved(event.position()))
+        {
+            return true;
+        }
+        // The pane consumes this mouse-up before the parent's drag handler sees it.
+        if event.mouse_position().is_some() && event.standard_click() {
+            *pending = None;
+        }
+        false
+    }
+
     fn moved(&self, point: Point<Pixels>) -> bool {
         (point.x - self.start.x)
             .abs()
             .max((point.y - self.start.y).abs())
             >= px(6.)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn consumed_double_click_does_not_keep_wheel_blocked_or_drop_a_real_drag() {
+    let start = gpui::point(px(30.), px(30.));
+    let click = |x, click_count| {
+        gpui::ClickEvent::Mouse(gpui::MouseClickEvent {
+            down: gpui::MouseDownEvent {
+                button: MouseButton::Left,
+                position: start,
+                click_count,
+                ..Default::default()
+            },
+            up: gpui::MouseUpEvent {
+                button: MouseButton::Left,
+                position: gpui::point(px(x), start.y),
+                click_count,
+                ..Default::default()
+            },
+        })
+    };
+    let arm = || {
+        Some(RowDrag {
+            pane: PaneId::new(1),
+            line: 0,
+            changedtick: 1,
+            start,
+        })
+    };
+    for count in [1, 2] {
+        let mut pending = arm();
+        assert!(!RowDrag::defers_click(&mut pending, &click(31., count)));
+        assert!(
+            pending.is_none(),
+            "a completed click must not suppress listing wheel events"
+        );
+    }
+    let mut pending = arm();
+    assert!(RowDrag::defers_click(&mut pending, &click(36., 1)));
+    assert!(
+        pending.is_some(),
+        "the parent mouse-up still owns a moved drag"
+    );
 }
 
 fn plain_space(stroke: &gpui::Keystroke) -> bool {

@@ -65,6 +65,7 @@ enum Content {
         height: u32,
     },
     Unavailable,
+    InternetDownloadBlocked,
 }
 impl Content {
     fn from_doc(doc: Document) -> Option<Self> {
@@ -170,6 +171,9 @@ impl Snapshot {
                     .into_any_element()
             }
             Content::Unavailable => div().child("Preview unavailable").into_any_element(),
+            Content::InternetDownloadBlocked => div()
+                .child("Preview blocked · Windows marked this file as an internet download")
+                .into_any_element(),
         }
     }
     pub fn clear(self, window: &mut Window) {
@@ -409,6 +413,10 @@ impl View {
                     .text_size(px(14. + f32::from(self.zoom)))
                     .children(lines.iter().enumerate().map(|(i, line)| line.draw(i)));
             }
+            Some(Content::InternetDownloadBlocked) => {
+                body = body
+                    .child("Preview blocked · Windows marked this file as an internet download");
+            }
             Some(Content::Unavailable) => {
                 body = body.child("Unavailable · access, format, safety or timeout")
             }
@@ -570,7 +578,7 @@ impl WorkspaceWindow {
                         let proof = Freshness::new(request, Instant::now());
                         (
                             proof,
-                            crate::shell_host::preview(*source, page, rotation, &cancel).ok(),
+                            crate::shell_host::preview(*source, page, rotation, &cancel),
                         )
                     })
                     .await;
@@ -580,13 +588,21 @@ impl WorkspaceWindow {
                             return false;
                         }
                         this.preview.clear(window);
+                        let download_blocked = doc.as_ref().is_err_and(|error| {
+                            error.is::<fyler_fsops::preview::InternetDownloadBlocked>()
+                        });
                         let result = doc
+                            .ok()
                             .filter(|_| proof.valid(Instant::now()))
                             .and_then(Content::from_doc)
                             .filter(|_| proof.valid(Instant::now()));
                         let ok = result.is_some();
                         this.preview.displayed = ok.then_some(proof);
-                        this.preview.content = Some(result.unwrap_or(Content::Unavailable));
+                        this.preview.content = Some(result.unwrap_or(if download_blocked {
+                            Content::InternetDownloadBlocked
+                        } else {
+                            Content::Unavailable
+                        }));
                         cx.notify();
                         ok
                     })

@@ -25,6 +25,18 @@ fn pdf_edge(page: u32, focus: u32, pages: u32) -> u32 {
 }
 pub const MAX_RESPONSE: usize = (EDGE * EDGE * 4) as usize + 512 * 1024;
 
+/// A Windows download marker was present; no source data was decoded.
+#[derive(Debug)]
+pub struct InternetDownloadBlocked;
+
+impl std::fmt::Display for InternetDownloadBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Preview blocked: file is marked as downloaded from the internet")
+    }
+}
+
+impl std::error::Error for InternetDownloadBlocked {}
+
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
 pub enum Syntax {
     #[default]
@@ -161,9 +173,17 @@ fn check_path(path: &Path) -> Result<()> {
         // Respect Mark of the Web; a denied stream probe also fails closed.
         let mut zone = crate::long_path::to_fs(path).into_os_string();
         zone.push(":Zone.Identifier");
-        ensure!(
-            matches!(fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_NO_RECALL.0|FILE_FLAG_OPEN_REPARSE_POINT.0).open(zone),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
-        );
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_NO_RECALL.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(zone)
+        {
+            Ok(_) => return Err(InternetDownloadBlocked.into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).context("Could not verify the Windows download marker");
+            }
+        }
     }
     Ok(())
 }
@@ -734,6 +754,22 @@ mod tests {
             }
         ));
         result.validate()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn marked_download_is_blocked_before_image_decoding() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("sample.png");
+        fs::write(&path, b"not a PNG")?;
+        let mut stream = path.as_os_str().to_os_string();
+        stream.push(":Zone.Identifier");
+        fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n")?;
+        let error = read(&path, 0, 0)
+            .err()
+            .context("download was not blocked")?;
+        assert!(error.is::<InternetDownloadBlocked>());
+        Ok(())
     }
 
     #[test]

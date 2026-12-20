@@ -2772,6 +2772,102 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    #[ignore = "requires Neovim; exercises normal o and :w against the real save planner"]
+    async fn open_below_expanded_dir_keeps_children_and_reviews_only_new_file() -> anyhow::Result<()>
+    {
+        use anyhow::Context as _;
+        use fyler_core::editor::{EditorEvent, Key, KeyInput, Mode};
+        use fyler_engine_nvim::{NvimConfig, NvimEngine};
+        use std::time::Duration;
+
+        let fixture = tempdir()?;
+        let root = fixture.path().to_path_buf();
+        fs::create_dir_all(root.join("top/sub"))?;
+        fs::write(root.join("top/sub/existing.txt"), "fixture")?;
+        let exe = std::env::var_os("FYLER_NVIM_EXE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "nvim".into());
+        let mut ids = IdAllocator::new();
+        let baseline = fyler_fsops::scan::scan_baseline(&root, &mut ids)?;
+        let (engine, mut events) =
+            NvimEngine::start_with_grid(NvimConfig::new(exe, root.clone()), 48, 10).await?;
+        let mut save = SaveController::new(root.clone(), ids, baseline, engine.clone());
+        let original = save.visible_lines();
+        let initial = match save.fold(&original, 0, FoldOp::OpenRecursive) {
+            FoldResult::Applied { lines, .. } => lines,
+            FoldResult::NoOp => original,
+            _ => anyhow::bail!("Could not expand fixture directories"),
+        };
+        assert_eq!(initial.len(), 3);
+        assert!(initial[1].text.ends_with("\tsub/"));
+        assert!(initial[2].text.ends_with("\t\texisting.txt"));
+        engine.set_initial_lines(initial.clone())?;
+        let wait = Duration::from_secs(3);
+        tokio::time::timeout(wait, async {
+            while engine.snapshot().lines.as_ref() != initial {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let key = |key| {
+            engine.send(EditorCommand::Key(KeyInput {
+                key,
+                mods: Default::default(),
+            }))
+        };
+        key(Key::Char('j'))?;
+        tokio::time::timeout(wait, async {
+            while engine.snapshot().cursor.line != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        key(Key::Char('o'))?;
+        tokio::time::timeout(wait, async {
+            while engine.snapshot().mode != Mode::Insert {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        engine.send(EditorCommand::Text("new.txt".into()))?;
+        key(Key::Esc)?;
+        key(Key::Char(':'))?;
+        engine.send(EditorCommand::Text("w".into()))?;
+        key(Key::Enter)?;
+        let (tick, lines) = tokio::time::timeout(wait, async {
+            while let Some(event) = events.recv().await {
+                if let EditorEvent::CommitRequested { changedtick, lines } = event {
+                    return Some((changedtick, lines));
+                }
+            }
+            None
+        })
+        .await?
+        .context("Neovim :w commit event")?;
+        assert_eq!(lines[2].text.as_ref(), "\t\tnew.txt");
+        let SaveFlowResult::ShowPlan {
+            plan, overwrites, ..
+        } = save.on_commit(tick, &lines)
+        else {
+            anyhow::bail!("Expected :w to review a valid creation");
+        };
+        assert_eq!(
+            plan.ops,
+            [FsOperation::Create {
+                path: TreePath::parse("top/sub/new.txt"),
+                kind: EntryKind::File,
+            }]
+        );
+        assert!(overwrites.is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join("top/sub/existing.txt"))?,
+            "fixture"
+        );
+        assert!(!root.join("top/sub/new.txt").exists());
+        Ok(())
+    }
+
     #[derive(Default)]
     struct RecordingEngine {
         commands: Mutex<Vec<EditorCommand>>,
