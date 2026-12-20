@@ -25,18 +25,6 @@ fn pdf_edge(page: u32, focus: u32, pages: u32) -> u32 {
 }
 pub const MAX_RESPONSE: usize = (EDGE * EDGE * 4) as usize + 512 * 1024;
 
-/// A Windows download marker was present; no source data was decoded.
-#[derive(Debug)]
-pub struct InternetDownloadBlocked;
-
-impl std::fmt::Display for InternetDownloadBlocked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Preview blocked: file is marked as downloaded from the internet")
-    }
-}
-
-impl std::error::Error for InternetDownloadBlocked {}
-
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
 pub enum Syntax {
     #[default]
@@ -127,9 +115,16 @@ impl Document {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReadPurpose {
+    PreviewBytes,
+    #[cfg(windows)]
+    ShellIcon,
+}
+
 // Attribute probes run parent first. Never follow a junction into a cloud
 // placeholder. A failed/ambiguous probe is not permission to try a data read.
-fn check_path(path: &Path) -> Result<()> {
+fn check_path(path: &Path, _purpose: ReadPurpose) -> Result<()> {
     ensure!(
         path.is_absolute()
             && path
@@ -165,31 +160,31 @@ fn check_path(path: &Path) -> Result<()> {
         ensure!(!fs::symlink_metadata(item)?.is_symlink());
     }
     #[cfg(windows)]
-    {
+    if matches!(_purpose, ReadPurpose::ShellIcon) {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Storage::FileSystem::{
             FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
         };
-        // Respect Mark of the Web; a denied stream probe also fails closed.
+        // Do not hand marked paths to the Shell for individual icons.
+        // A denied stream probe also fails closed for that route.
+        // Preview itself only supplies bounded bytes to its supported decoders
+        // and neither reads nor removes the Windows download marker.
         let mut zone = crate::long_path::to_fs(path).into_os_string();
         zone.push(":Zone.Identifier");
-        match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_NO_RECALL.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(zone)
-        {
-            Ok(_) => return Err(InternetDownloadBlocked.into()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).context("Could not verify the Windows download marker");
-            }
-        }
+        ensure!(
+            matches!(fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_NO_RECALL.0|FILE_FLAG_OPEN_REPARSE_POINT.0).open(zone),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        );
     }
     Ok(())
 }
 
-pub(crate) fn open_checked(path: &Path) -> Result<fs::File> {
-    check_path(path)?;
+#[cfg(windows)]
+pub(crate) fn open_for_shell_icon(path: &Path) -> Result<fs::File> {
+    open_checked(path, ReadPurpose::ShellIcon)
+}
+
+fn open_checked(path: &Path, purpose: ReadPurpose) -> Result<fs::File> {
+    check_path(path, purpose)?;
     let physical = crate::long_path::to_fs(path);
     ensure!(fs::symlink_metadata(&physical)?.is_file());
     let mut options = fs::OpenOptions::new();
@@ -211,7 +206,7 @@ pub(crate) fn open_checked(path: &Path) -> Result<fs::File> {
         use std::os::windows::fs::MetadataExt;
         ensure!(file.metadata()?.file_attributes() & 0x0044_1400 == 0);
     }
-    check_path(path)?;
+    check_path(path, purpose)?;
     ensure!(read_identity(&file, path)? == capture_identity(path)?);
     Ok(file)
 }
@@ -317,7 +312,7 @@ pub fn read_matching(
     rotation: u8,
     expected: Option<&FileIdentity>,
 ) -> Result<Document> {
-    let file = open_checked(path)?;
+    let file = open_checked(path, ReadPurpose::PreviewBytes)?;
     let id = read_identity(&file, path)?;
     ensure!(
         expected.is_none_or(|expected| *expected == id),
@@ -420,7 +415,7 @@ pub fn read_matching(
     doc.validate()?;
     // Re-open after decoding: an ACL revocation during rendering must hide
     // the result even when an old handle can still read it.
-    let again = open_checked(path)?;
+    let again = open_checked(path, ReadPurpose::PreviewBytes)?;
     let after = again.metadata()?;
     ensure!(
         read_identity(&again, path)? == id
@@ -758,17 +753,16 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn marked_download_is_blocked_before_image_decoding() -> Result<()> {
+    fn marking_a_file_still_blocks_individual_shell_icon_reads() -> Result<()> {
         let fixture = tempfile::tempdir()?;
-        let path = fixture.path().join("sample.png");
-        fs::write(&path, b"not a PNG")?;
+        let path = fixture.path().join("sample.ico");
+        fs::write(&path, b"fixture")?;
+        assert!(open_for_shell_icon(&path).is_ok());
         let mut stream = path.as_os_str().to_os_string();
         stream.push(":Zone.Identifier");
-        fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n")?;
-        let error = read(&path, 0, 0)
-            .err()
-            .context("download was not blocked")?;
-        assert!(error.is::<InternetDownloadBlocked>());
+        fs::write(&stream, "[ZoneTransfer]\r\nZoneId=3\r\n")?;
+        assert!(open_for_shell_icon(&path).is_err());
+        assert!(open_checked(&path, ReadPurpose::PreviewBytes).is_ok());
         Ok(())
     }
 

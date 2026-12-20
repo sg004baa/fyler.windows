@@ -1,5 +1,5 @@
 //! Rasterizes a Windows type icon without opening a filesystem entry.
-//! Optional local EXE/ICO overrides require the same safe read as Preview.
+//! Optional local EXE/ICO overrides also reject download-marked files.
 
 use fyler_core::shell_menu::ShellIcon;
 use std::path::Path;
@@ -58,7 +58,7 @@ pub fn render(key: &ShellIcon, individual: Option<&Path>) -> anyhow::Result<Vec<
                     .and_then(|value| value.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case(extension)) =>
         {
-            crate::preview::open_checked(path).ok()
+            crate::preview::open_for_shell_icon(path).ok()
         }
         _ => None,
     };

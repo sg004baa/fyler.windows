@@ -98,16 +98,45 @@ fn preview_protocol_only_labels_supported_source_syntax() -> anyhow::Result<()> 
 
 #[cfg(windows)]
 #[test]
-fn marked_download_is_not_previewed_even_when_decodable() -> anyhow::Result<()> {
+fn marked_downloads_use_the_same_rooted_preview_and_keep_the_download_mark() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("mark.txt");
-    fs::write(&path, "test")?;
-    let mut ads = path.as_os_str().to_owned();
-    ads.push(":Zone.Identifier");
-    fs::write(ads, "[ZoneTransfer]\r\nZoneId=3\r\n")?;
-    let out = preview(&path)?;
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty());
+    let root = dir.path();
+    let text = root.join("marked.txt");
+    let png = root.join("1794094384732.png_image.png");
+    fs::write(&text, "test")?;
+    image::RgbaImage::from_pixel(4, 3, image::Rgba([32, 120, 200, 255])).save(&png)?;
+    let identity = fyler_fsops::catalog::current_root_identity(root).expect("opened root");
+    let encoded = serde_json::to_string(&identity)?;
+    let read = |path: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_fyler"))
+            .args(["--internal-shell-dialog", "preview-rooted", "0", "0"])
+            .arg(path)
+            .arg(root)
+            .arg(&encoded)
+            .output()
+    };
+    let mark = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+    for path in [text, png] {
+        let baseline = read(&path)?;
+        assert!(
+            baseline.status.success(),
+            "{}",
+            String::from_utf8_lossy(&baseline.stderr)
+        );
+        assert!(!baseline.stdout.is_empty());
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        fs::write(&stream, mark)?;
+
+        let marked = read(&path)?;
+        assert!(
+            marked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&marked.stderr)
+        );
+        assert_eq!(marked.stdout, baseline.stdout);
+        assert_eq!(fs::read(&stream)?, mark);
+    }
     Ok(())
 }
 
