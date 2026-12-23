@@ -1,15 +1,11 @@
-//! Shared read-only popup and panel; one worker request and at most three page textures.
-use super::{
-    WorkspaceWindow,
-    components::{self, Tone},
-};
-use crate::preview::syntax::Style;
+//! Read-only popup; one worker request and at most three page textures.
+use super::{WorkspaceWindow, components};
 use crate::preview::{BrowseCursor, BrowseDirection, Freshness, Lease, Target};
 use fyler_fsops::preview::{Document, Header};
 use fyler_gui::app::{GuiAction, PreviewAddress};
 use gpui::{
-    AnyElement, Context, HighlightStyle, Keystroke, RenderImage, ScrollHandle, StyledText, Window,
-    div, img, prelude::*, px, relative, rgb,
+    AnyElement, Context, Keystroke, RenderImage, ScrollHandle, Window, div, img, prelude::*, px,
+    relative,
 };
 use std::{
     sync::Arc,
@@ -22,42 +18,14 @@ struct Page {
     width: u32,
     height: u32,
 }
-struct TextLine {
-    text: String,
-    colors: Vec<(std::ops::Range<usize>, Style)>,
-}
-impl TextLine {
-    fn draw(&self, index: usize) -> AnyElement {
-        let prefix = format!("{:>3}  ", index + 1);
-        let offset = prefix.len();
-        let colors = self.colors.iter().map(|(range, style)| {
-            let color = match style {
-                Style::Comment => 0x89bd92,
-                Style::Keyword => 0x99cffe,
-                Style::String => 0xeac48c,
-                Style::Number => 0xc9a9fa,
-            };
-            (
-                range.start + offset..range.end + offset,
-                HighlightStyle {
-                    color: Some(rgb(color).into()),
-                    ..Default::default()
-                },
-            )
-        });
-        div()
-            .child(StyledText::new(prefix + &self.text).with_highlights(colors))
-            .into_any_element()
-    }
-}
 enum Content {
     Pdf {
         pages: u32,
         strip: Vec<Page>,
     },
     Text {
-        label: String,
-        lines: Vec<TextLine>,
+        partial: bool,
+        lines: Vec<String>,
     },
     Bitmap {
         image: Arc<RenderImage>,
@@ -108,28 +76,18 @@ impl Content {
                 }
                 Some(Self::Pdf { pages, strip })
             }
-            Header::Text {
-                encoding,
-                partial,
-                syntax,
-            } => {
+            Header::Text { partial, .. } => {
                 let body = String::from_utf8(doc.data).ok()?;
                 let lines: Vec<_> = body
                     .lines()
                     .take(400)
-                    .map(|line| {
-                        let text = line.chars().take(500).collect::<String>();
-                        TextLine {
-                            colors: crate::preview::syntax::highlights(&text, syntax),
-                            text,
-                        }
-                    })
+                    .map(|line| line.chars().take(500).collect::<String>())
                     .collect();
                 let truncated = partial
                     || body.lines().count() > lines.len()
                     || body.lines().any(|s| s.chars().count() > 500);
                 Some(Self::Text {
-                    label: format!("{}{}", encoding, if truncated { " · partial" } else { "" }),
+                    partial: truncated,
                     lines,
                 })
             }
@@ -168,10 +126,16 @@ impl Snapshot {
                 .into_any_element()
         };
         match &self.0 {
-            Content::Text { label, lines } => div()
-                .child(label.clone())
+            Content::Text { partial, lines } => div()
+                .when(*partial, |body| body.child("Partial preview"))
                 .font_family("Consolas")
-                .children(lines.iter().enumerate().map(|(i, line)| line.draw(i)))
+                .children(lines.iter().map(|line| {
+                    div().child(if line.is_empty() {
+                        " ".to_owned()
+                    } else {
+                        line.clone()
+                    })
+                }))
                 .into_any_element(),
             Content::Bitmap {
                 image: frame,
@@ -181,7 +145,7 @@ impl Snapshot {
             Content::Pdf { pages, strip } => {
                 let current = self.pdf_position().map_or(1, |(page, _)| page);
                 div()
-                    .child(format!("PDF page {current} of {pages}"))
+                    .child(format!("{current}/{pages}"))
                     .children(
                         strip
                             .iter()
@@ -210,7 +174,6 @@ impl Snapshot {
 
 #[derive(Default)]
 pub(super) struct View {
-    pub side: bool,
     pub popup: bool,
     pub focused: bool,
     fixed: Option<Target>,
@@ -220,7 +183,6 @@ pub(super) struct View {
     page: u32,
     rotation: u8,
     zoom: i8,
-    pub width: i8,
     reload: bool,
     displayed: Option<Freshness>,
     jump: String,
@@ -254,13 +216,7 @@ impl View {
         let bounds = self.scroll.bounds().size;
         let viewport: f32 = bounds.height.into();
         let measured: f32 = bounds.width.into();
-        let base = if measured > 1. {
-            measured
-        } else if self.popup {
-            740.
-        } else {
-            320. + f32::from(self.width) * 32.
-        };
+        let base = if measured > 1. { measured } else { 740. };
         let width = (base - 4.).max(1.) * 1.25_f32.powi(i32::from(self.zoom));
         (width, (width * 1.414 + 10.).max(viewport + 1.), viewport)
     }
@@ -282,7 +238,7 @@ impl View {
         true
     }
     pub fn key(&mut self, stroke: &Keystroke) -> bool {
-        if !self.focused {
+        if !self.popup || !self.focused {
             return false;
         }
         let mut pos = self.scroll.offset();
@@ -318,7 +274,7 @@ impl View {
                     }
                     return true;
                 }
-                "+" | "=" | "-" | "0" | "[" | "]" => self.anchor = true,
+                "+" | "=" | "-" | "0" => self.anchor = true,
                 _ => self.jump.clear(),
             }
         }
@@ -329,8 +285,6 @@ impl View {
                 self.fixed = None;
                 self.browse_cursor = None;
             }
-            "j" if !self.popup => pos.y -= px(60.),
-            "k" if !self.popup => pos.y += px(60.),
             "down" => pos.y -= px(60.),
             "up" => pos.y += px(60.),
             "h" | "left" => pos.x += px(60.),
@@ -341,8 +295,6 @@ impl View {
                 self.zoom = 0;
                 pos = Default::default();
             }
-            "[" => self.width = (self.width - 1).max(-3),
-            "]" => self.width = (self.width + 1).min(4),
             "r" if pages == 0 => {
                 self.rotation = (self.rotation + 1) % 4;
                 self.reload = true;
@@ -365,25 +317,8 @@ impl View {
         true
     }
 
-    fn nominal_dock_width(&self) -> f32 {
-        352. + 32. * f32::from(self.width)
-    }
-
-    pub(super) fn dock_width_at(&self, window_width: f32) -> f32 {
-        if self.side && !self.popup {
-            self.nominal_dock_width().min(window_width * 0.6)
-        } else {
-            0.
-        }
-    }
-
     fn render(&self, window: &Window, cx: &mut Context<WorkspaceWindow>) -> AnyElement {
-        let mut title = if self.focused {
-            "Preview · Esc back"
-        } else {
-            "Preview · click or :FylerPreview focus"
-        }
-        .to_owned();
+        let mut title = None;
         let viewport = window.viewport_size();
         let caption = crate::titlebar_layout::HEIGHT;
         // 12 px scrim padding plus a one pixel border on each side.
@@ -392,7 +327,7 @@ impl View {
             (viewport.height.as_f32() - caption - 26.).max(1.),
         );
         let bitmap_popup = match &self.content {
-            Some(Content::Bitmap { width, height, .. }) if self.popup => Some(
+            Some(Content::Bitmap { width, height, .. }) => Some(
                 crate::preview::bitmap_popup_image_size(*width, *height, available, self.zoom),
             ),
             _ => None,
@@ -405,10 +340,11 @@ impl View {
             .track_scroll(&self.scroll);
         match &self.content {
             Some(Content::Pdf { pages, strip }) => {
-                title.push_str(&format!(" · PDF {}/{}", self.page + 1, pages));
-                if !self.jump.is_empty() {
-                    title.push_str(&format!(" · Go to {} ↵", self.jump));
-                }
+                title = Some(if self.jump.is_empty() {
+                    format!("{}/{}", self.page + 1, pages)
+                } else {
+                    format!("{}/{} · Go to {} ↵", self.page + 1, pages, self.jump)
+                });
                 let (width, slot, _) = self.dimensions();
                 body = body
                     .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
@@ -436,18 +372,22 @@ impl View {
                 height,
             }) => {
                 let (w, h) = bitmap_popup.unwrap_or_else(|| {
-                    let factor = 1.25_f32.powi(i32::from(self.zoom));
-                    let w = (320. + f32::from(self.width) * 32.) * factor;
-                    (w, w * *height as f32 / *width as f32)
+                    crate::preview::bitmap_popup_image_size(*width, *height, available, self.zoom)
                 });
                 body = body.child(img(image.clone()).flex_none().w(px(w)).h(px(h)));
             }
-            Some(Content::Text { label, lines }) => {
-                title.push_str(&format!(" · {label}"));
+            Some(Content::Text { partial, lines }) => {
                 body = body
                     .font_family("Consolas")
                     .text_size(px(14. + f32::from(self.zoom)))
-                    .children(lines.iter().enumerate().map(|(i, line)| line.draw(i)));
+                    .when(*partial, |body| body.child("Partial preview"))
+                    .children(lines.iter().map(|line| {
+                        div().child(if line.is_empty() {
+                            " ".to_owned()
+                        } else {
+                            line.clone()
+                        })
+                    }));
             }
             Some(Content::Unavailable) => {
                 body = body.child("Unavailable · access, format, safety or timeout")
@@ -457,68 +397,36 @@ impl View {
             }
             None => body = body.child("Reading…"),
         }
-        let panel = if self.popup {
-            components::popup_panel()
-        } else {
-            components::surface()
-                .border_l_1()
-                .border_color(rgb(components::OUTLINE))
-        }
-        .id("preview-panel")
-        .occlude()
-        .flex()
-        .flex_col()
-        .min_h_0()
-        .min_w_0()
-        .overflow_hidden()
-        .when(self.focused, |panel| {
-            panel.border_color(rgb(Tone::Accent.color()))
-        })
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.preview.focused = true;
-            cx.notify();
-            cx.stop_propagation();
-        }))
-        .when(bitmap_popup.is_none(), |panel| {
-            panel.child(components::dialog_header(title))
-        })
-        .child(body.when(bitmap_popup.is_none(), |body| body.mx_3()))
-        .when(bitmap_popup.is_none(), |panel| {
-            panel.child(
-                components::dialog_footer().child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(Tone::Muted.color()))
-                        .child(if self.popup {
-                        "j/k next/previous file · arrows pan · +/- zoom · r rotate · PDF n/p or # Enter"
-                    } else {
-                        "hjkl pan · +/- zoom · r rotate · PDF n/p or # Enter"
-                    }),
-                ),
-            )
-        });
-        if self.popup {
-            let panel = if let Some((w, h)) = bitmap_popup {
-                panel
-                    .flex_none()
-                    .w(px(w.min(available.0) + 2.))
-                    .h(px(h.min(available.1) + 2.))
-            } else {
-                panel.w(relative(0.8)).h(relative(0.85))
-            };
-            components::modal_scrim(true)
-                .top(px(caption))
-                .py_3()
-                .child(panel)
-                .into_any_element()
-        } else {
+        let panel = components::popup_panel()
+            .id("preview-panel")
+            .occlude()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.preview.focused = true;
+                cx.notify();
+                cx.stop_propagation();
+            }))
+            .when_some(title, |panel, title| {
+                panel.child(components::dialog_header(title))
+            })
+            .child(body);
+        let panel = if let Some((w, h)) = bitmap_popup {
             panel
-                .w(px(self.nominal_dock_width()))
-                .max_w(relative(0.6))
-                .h_full()
                 .flex_none()
-                .into_any_element()
-        }
+                .w(px(w.min(available.0) + 2.))
+                .h(px(h.min(available.1) + 2.))
+        } else {
+            panel.w(relative(0.8)).h(relative(0.85))
+        };
+        components::modal_scrim(true)
+            .top(px(caption))
+            .py_3()
+            .child(panel)
+            .into_any_element()
     }
 }
 impl WorkspaceWindow {
@@ -561,7 +469,7 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let visible = self.preview.side || self.preview.popup;
+        let visible = self.preview.popup;
         let current = if visible && window.is_window_active() && !self.dialogs.is_open() {
             if let Some(fixed) = &self.preview.fixed {
                 self.workspace

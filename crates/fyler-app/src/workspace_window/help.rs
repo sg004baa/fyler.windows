@@ -30,6 +30,18 @@ impl Help {
             ("Ctrl+Tab", "Next tab"),
             ("Ctrl+Shift+Tab", "Previous tab"),
             ("Ctrl+W", "Close the current tab"),
+            ("Preview: j/k", "Next / previous file"),
+            ("Preview: arrows / +/- / r", "Pan / zoom / rotate"),
+            ("Preview: n/p / # Enter", "PDF next / previous / jump"),
+            (
+                "Find file: Enter / Ctrl+Enter",
+                "Reveal / directly open a match",
+            ),
+            ("Find file: Ctrl+P/N", "Previous / next search"),
+            ("Find file: workspace:", "Search open pane roots"),
+            ("Feedback: Tab / Ctrl+Enter", "Change type / send"),
+            ("Recycle Bin: ? / F1", "Show Recycle Bin shortcuts"),
+            ("Index: ? / F1", "Show index shortcuts"),
             (
                 ":FylerPaneSplit / :FylerPaneVSplit",
                 "Split into panes (horizontal / vertical)",
@@ -152,17 +164,6 @@ impl Help {
         ime: &Composition,
         cx: &mut Context<WorkspaceWindow>,
     ) -> AnyElement {
-        let heading = ui::dialog_header("Keyboard shortcuts").child(
-            ui::button("help-close-icon", "×", ui::ButtonKind::Icon, false).on_click(cx.listener(
-                |this, _, _, cx| {
-                    if this.dialogs.close_help() {
-                        this.workspace.ime.interrupt();
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
-                },
-            )),
-        );
         let query = self.search.query();
         let session = self.search.session();
         let caret = session.and_then(|session| {
@@ -196,12 +197,9 @@ impl Help {
                 .flex_none()
                 .items_center()
                 .gap_2()
-                .px_5()
-                .pb_2()
-                .child(ui::status_text(
-                    ui::Tone::Accent,
-                    if session.is_some() { "/" } else { "Filter:" },
-                ))
+                .px_3()
+                .pt_2()
+                .child(ui::status_text(ui::Tone::Accent, "/"))
                 .child(
                     div()
                         .min_w_0()
@@ -245,7 +243,6 @@ impl Help {
                         div()
                             .w(relative(0.5))
                             .min_w_0()
-                            .text_color(rgb(ui::Tone::Info.color()))
                             .child(entry.command.clone()),
                     )
                     .child(div().flex_1().min_w_0().child(entry.description.clone()))
@@ -261,7 +258,6 @@ impl Help {
                     .h(height)
                     .max_h(height)
                     .overflow_hidden()
-                    .child(heading)
                     .children(filter)
                     .child(body),
             )

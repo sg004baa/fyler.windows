@@ -32,7 +32,6 @@ use crate::{
         DetailColumns, GridIndent, ListingMarks, Palette, RowSignal, displayed_entry,
         listing_number,
     },
-    workspace_studio::view::terminal_hints,
 };
 
 struct RowDrag {
@@ -89,7 +88,6 @@ pub(super) struct Workspace {
     anchor_selected: usize,
     anchor_scroll: gpui::ScrollHandle,
     anchor_keys: crate::anchor_keys::Chord,
-    terminal_hints: String,
     bounds: Rc<RefCell<BTreeMap<PaneId, PaintedPane>>>,
     shell_ui: shell_ui::ShellUi,
     icons: RefCell<crate::shell_icons::Cache<Arc<gpui::RenderImage>>>,
@@ -200,7 +198,6 @@ impl Workspace {
             anchor_selected: 0,
             anchor_scroll: Default::default(),
             anchor_keys: Default::default(),
-            terminal_hints: terminal_hints(&options.help_entries),
             options,
             bounds: Rc::default(),
             shell_ui: shell_ui::ShellUi::default(),
@@ -310,7 +307,6 @@ impl Workspace {
                     .fonts
                     .borrow_mut()
                     .select(options.font_path.as_deref(), cx.text_system());
-                self.terminal_hints = terminal_hints(&options.help_entries);
                 self.options = *options;
             }
             GuiEvent::ShellIcon { key, rgba } => {
@@ -654,11 +650,6 @@ impl Workspace {
         )
     }
 
-    fn compact_chrome(&self) -> bool {
-        self.options.statusline_left == fyler_core::options::default_statusline_left()
-            && self.options.statusline_right == fyler_core::options::default_statusline_right()
-    }
-
     pub(super) fn render(
         &mut self,
         window: &mut Window,
@@ -765,13 +756,8 @@ impl Workspace {
         maximized: bool,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> AnyElement {
-        use fyler_core::pane::PaneAction;
-
         let chrome = self.chrome_palette();
-        let mut tabs = ui::tab_strip(crate::titlebar_layout::tab_width(
-            width,
-            self.active.is_some(),
-        ));
+        let mut tabs = ui::tab_strip(crate::titlebar_layout::tab_width(width));
         let mut has_tab = false;
         let strip: Vec<_> = match self.layout.as_ref() {
             Some(PaneLayout::Tabs(tabs)) => {
@@ -780,7 +766,7 @@ impl Workspace {
             Some(layout) => self.active.map(|id| (id, layout)).into_iter().collect(),
             None => Vec::new(),
         };
-        let folder = self.shell_icon(fyler_core::shell_menu::ShellIcon::Folder { expanded: false });
+        let single = strip.len() == 1;
         for (pane_id, tree) in strip {
             let selected = self.active.is_some_and(|id| tree.contains(id));
             let Some(pane) = self.panes.get(&pane_id) else {
@@ -796,83 +782,42 @@ impl Workspace {
                 .file_name()
                 .unwrap_or(pane.root.as_os_str())
                 .to_string_lossy();
+            // In a single tab the directory is already identified by its pane
+            // breadcrumb. Keep explicit tab names and the pin/dirty states.
+            let name = if pane.tab.title.is_empty() {
+                if single { "" } else { root.as_ref() }
+            } else {
+                &pane.tab.title
+            };
             let title = format!(
                 "{}{}{}",
                 if pane.tab.pinned { "◆ " } else { "" },
-                if pane.tab.title.is_empty() {
-                    root.as_ref()
-                } else {
-                    &pane.tab.title
-                },
+                name,
                 if dirty { " •" } else { "" }
             );
+            if title.is_empty() {
+                continue;
+            }
             if has_tab {
                 tabs = tabs.child(ui::tab_separator(chrome));
             }
             has_tab = true;
-            tabs = tabs.child(
-                ui::tab_item(chrome, selected)
-                    .child(
-                        ui::tab_select_target(pane_id.get(), folder.clone(), title).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                if !this.blocks_workspace_action()
-                                    && !this.workspace.ime.composing()
-                                {
-                                    this.send(GuiAction::RequestPaneFocus { pane_id });
-                                }
-                                cx.stop_propagation();
-                            }),
-                        ),
-                    )
-                    .when_some(self.active.filter(|_| selected), |tab, active| {
-                        tab.child(ui::tab_close(chrome, active.get()).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                if !this.blocks_workspace_action()
-                                    && this.workspace.tab_chrome_available(active)
-                                {
-                                    this.send(GuiAction::Editor {
-                                        pane_id: active,
-                                        event: EditorEvent::PaneAction(PaneAction::TabClose),
-                                    });
-                                }
-                                cx.stop_propagation();
-                            },
-                        )))
-                    }),
-            );
-        }
-        ui::tab_toolbar(chrome)
-            .child(self.render_anchor_toggle(chrome, cx))
-            .child(tabs)
-            .when_some(self.active, |bar, active| {
-                bar.child(
-                    ui::tab_add(chrome).on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.blocks_workspace_action()
-                            && this.workspace.tab_chrome_available(active)
-                        {
-                            this.send(GuiAction::Editor {
-                                pane_id: active,
-                                event: EditorEvent::PaneAction(PaneAction::TabNew),
-                            });
+            tabs = tabs.child(ui::tab_item(chrome, selected).child(
+                ui::tab_select_target(pane_id.get(), title).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if !this.blocks_workspace_action() && !this.workspace.ime.composing() {
+                            this.send(GuiAction::RequestPaneFocus { pane_id });
                         }
                         cx.stop_propagation();
-                    })),
-                )
-            })
+                    },
+                )),
+            ));
+        }
+        ui::tab_toolbar(chrome)
+            .child(tabs)
             .child(super::caption::drag_gap())
             .child(super::caption::buttons(chrome, maximized))
             .into_any_element()
-    }
-
-    // Window-chrome clicks must not hijack an in-progress command or IME edit.
-    // Dirty panes still reach the normal tab guard instead of being discarded.
-    fn tab_chrome_available(&self, active: PaneId) -> bool {
-        self.active == Some(active)
-            && !self.ime.composing()
-            && self
-                .panes
-                .get(&active)
-                .is_some_and(|pane| pane.command.is_none())
     }
 
     fn render_layout(
@@ -951,36 +896,13 @@ impl Workspace {
             grid.as_ref()
                 .map_or(Default::default(), |grid| grid.defaults),
         );
-        let empty = HashMap::new();
-        let status = fyler_gui::modeline::StatusContext::new(
-            &snapshot,
-            &pane.root,
-            pane.branch.as_deref(),
-            if snapshot.dirty || pane.offline {
-                &empty
-            } else {
-                &pane.infos
-            },
-        );
-        let mut left = status.cluster(&self.options.statusline_left);
-        if snapshot.dirty {
-            left.insert_str(0, "Modified · ");
-        }
-        // The active editor's messages live in the common terminal strip,
-        // except while its command is visible. Other panes keep their own.
-        if (!active || pane.command.is_some())
-            && let Some(message) = &pane.message
-        {
-            left = format!("{message} · {left}");
-        }
-        let right = status.cluster(&self.options.statusline_right);
         let bounds_map = Rc::clone(&self.bounds);
         let last_size = Rc::clone(&pane.grid_size);
         let viewport_state = pane.viewport.clone();
         let viewport = viewport_state.get();
         let engine = Arc::clone(&pane.engine);
         // The decoration column never enters the editable buffer or the IME range.
-        const ICON_WIDTH: f32 = 38.;
+        const ICON_WIDTH: f32 = 32.;
         // Keep the grid, click coordinates and IME anchor on exactly the
         // same origin. Layout changes resize the editor, not its contents.
         let columns_state = pane.detail_columns.clone();
@@ -990,8 +912,8 @@ impl Workspace {
             columns_state.get()
         };
         let digits = snapshot.lines.len().max(1).ilog10() as f32 + 1.;
-        let number_width = (digits * cell_width + 16.).max(42.);
-        const END_PAD: f32 = 8.;
+        let number_width = (digits * cell_width + 12.).max(34.);
+        const END_PAD: f32 = 4.;
         let git_width = if pane.branch.is_some() || !pane.badges.is_empty() {
             2. * cell_width
         } else {
@@ -1146,7 +1068,6 @@ impl Workspace {
             .filter(|_| !pane.offline && !command)
             .map(|grid| ListingMarks::for_grid(grid, &snapshot))
             .unwrap_or_default();
-        let show_status = !self.compact_chrome();
         let split_visible =
             self.active
                 .zip(self.layout.as_ref())
@@ -1154,18 +1075,26 @@ impl Workspace {
                     matches!(layout.visible(active), PaneLayout::Split { .. })
                 });
         let mut header_details = Vec::new();
-        if self.font.warning {
-            header_details.push("Font fallback".into());
-        }
         if pane.filtered {
             header_details.push("Filter".into());
         }
-        if split_visible && let Some(branch) = &pane.branch {
+        if let Some(branch) = &pane.branch {
             header_details.push(branch.clone());
+        }
+        // Messages from inactive panes (or an active command line) must
+        // not disappear with the optional per-pane statusline.
+        if !active || pane.command.is_some() {
+            if snapshot.dirty {
+                header_details.push("Modified".into());
+            }
+            if let Some(message) = &pane.message {
+                header_details.push(message.clone());
+            }
         }
         if pane.offline {
             header_details.push(format!("Offline · {} unreadable", pane.unreadable));
         }
+        // Only show a summary when a painted selection cannot represent every marked row.
         if let Some(count) = listing_marks.summary_count() {
             header_details.push(format!("{count} marked"));
         }
@@ -1287,11 +1216,7 @@ impl Workspace {
                 cx.stop_propagation();
             }))
             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-                let before = this.preview.width;
                 if !this.dialogs.is_open() && this.preview.key(&event.keystroke) {
-                    if before != this.preview.width {
-                        this.remember_preview();
-                    }
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -1507,7 +1432,7 @@ impl Workspace {
                                     &pane.draft_icon_ids.borrow(),
                                 )
                             });
-                            let native_icon = decoration.map(|(key, cloud)| {
+                            let native_icon = decoration.map(|(key, _cloud)| {
                                 let folder = matches!(key, ShellIcon::Folder { .. });
                                 let image = if snapshot.dirty
                                     && let ShellIcon::Individual { extension, .. } = &key
@@ -1522,11 +1447,7 @@ impl Workspace {
                                 } else {
                                     self.shell_icon(key)
                                 };
-                                ui::ListingIcon {
-                                    image,
-                                    folder,
-                                    cloud,
-                                }
+                                ui::ListingIcon { image, folder }
                             });
                             let icon = ui::listing_icon(
                                 palette,
@@ -1597,15 +1518,6 @@ impl Workspace {
                     }))
                     .children(caret),
             )
-            .when(show_status, |p| {
-                p.child(ui::pane_status(
-                    palette,
-                    focused,
-                    self.font.family.clone(),
-                    left,
-                    right,
-                ))
-            })
             .into_any_element()
     }
 }

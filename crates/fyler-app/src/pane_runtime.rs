@@ -786,25 +786,6 @@ fn should_restore_session(explicit_root: bool, restore_session: bool) -> bool {
     !explicit_root && restore_session
 }
 
-// Keep the path-only launch and recovery boundaries independent from layout
-// selection. A missing named layout never silently restores a different one.
-fn startup_layout(
-    explicit: bool,
-    config: &crate::config::Config,
-    previous: Option<SessionState>,
-    profile: impl FnOnce() -> anyhow::Result<PathBuf>,
-) -> anyhow::Result<Option<SessionState>> {
-    if explicit {
-        return Ok(None);
-    }
-    if let Some(name) = &config.startup_workspace {
-        return session::named::with_catalog(&profile()?, false, |catalog| catalog.get(name))
-            .map(Some)
-            .with_context(|| format!("Cannot open startup workspace {name}"));
-    }
-    Ok(previous.filter(|_| should_restore_session(explicit, config.restore_session)))
-}
-
 /// window geometryはpane session復元のゲート([`should_restore_session`])から独立
 /// して常に読み込む。pane復元が無効(明示root起動や`restore_session=false`)でも、
 /// 直前に保存されたwindow位置・サイズ・maximizedはそのまま使う。
@@ -994,13 +975,7 @@ fn run_session(
     // pane layout/rootの復元だけ従来どおりゲートする。
     let initial_window = resolve_initial_window(loaded_session.as_ref());
     let restored_session =
-        match startup_layout(explicit, &config, loaded_session, crate::config::config_dir) {
-            Ok(chosen) => chosen,
-            Err(error) => {
-                startup_warnings.push(format!("{error:#}. Starting with one pane."));
-                None
-            }
-        };
+        loaded_session.filter(|_| should_restore_session(explicit, config.restore_session));
     let book = session::WindowBook::default();
     if let Ok(mut current) = book.primary.lock() {
         *current = restored_session
@@ -1352,7 +1327,7 @@ fn run_session(
             engine: Arc::clone(&pane.engine),
             root: pane.root.clone(),
         })?;
-        gui_event_tx.send(workspaces::details(pane, pane.id == initial_active))?;
+        gui_event_tx.send(workspaces::details(pane))?;
         startup_warnings.append(&mut pane.restoration_warnings);
     }
     gui_event_tx.send(GuiEvent::LayoutChanged {
@@ -1651,7 +1626,7 @@ fn run_session(
                         if id==active && layout.visible(id).leaves().len()<panes.len()
                             && layout.visible(id).leaves().iter().any(|p|panes[p].engine.snapshot().dirty) =>
                     {
-                        AppEvent::Editor(id,EditorEvent::Workspace{command:"tab close".into(),confirmed:false})
+                        AppEvent::Editor(id,EditorEvent::TabCommand{command:"tab close".into()})
                     }
                     AppEvent::Editor(id, EditorEvent::SelectedFiles { changedtick, action, lines }) => {
                         let Some(pane) = panes.get(&id) else { continue; };
@@ -1786,26 +1761,19 @@ fn run_session(
                         };
                         let _ = send_gui_message(&gui_event_tx, pane_id, kind, message);
                     }
-                    AppEvent::Editor(pane_id,EditorEvent::PreviewPreferences{side,width})=>{
-                        if panes.contains_key(&pane_id){
-                            for id in layout.visible(pane_id).leaves(){
-                                if let Some(p)=panes.get_mut(&id){p.tab.preview=side;p.tab.preview_width=width.clamp(-3,4);}
-                            }
-                        }
-                    }
-                    AppEvent::Editor(pane_id,EditorEvent::Workspace{command,confirmed})=>{
+                    AppEvent::Editor(pane_id,EditorEvent::TabCommand{command})=>{
                         if removal_busy || !save_before_close.is_empty() || saved_tabs.is_some(){
-                            let _=send_gui_message(&gui_event_tx,pane_id,MessageKind::Warn,"Finish the current job or dialog before changing workspaces");
+                            let _=send_gui_message(&gui_event_tx,pane_id,MessageKind::Warn,"Finish the current job or dialog before changing tabs");
                             continue;
                         }
-                        if let Err(e)=workspaces::run(crate::config::config_dir,&command,confirmed,pane_id,&runtime,&nvim_exe,&bindings,config_sort,&shared_ids,&event_tx,&gui_event_tx,&mut panes,&mut layout,&mut active,&mut last_active,&mut next_pane_id,&mut git,&mut catalogs,&mut closed_tabs,approval,checkpoint_store.as_ref().ok(),&book){
+                        if let Err(e)=workspaces::run(&command,pane_id,&runtime,&nvim_exe,&bindings,config_sort,&shared_ids,&event_tx,&gui_event_tx,&mut panes,&mut layout,&mut active,&mut last_active,&mut next_pane_id,&mut git,&mut catalogs,&mut closed_tabs,approval,checkpoint_store.as_ref().ok(),&book){
                             if let Some(review)=e.downcast_ref::<workspaces::Review>() {
                                 tab_token=tab_token.wrapping_add(1);
                                 if gui_event_tx.send(review.dialog(tab_token)).is_err() {return;}
                                 tab_review=Some(review.clone());
                             } else {
                                 checkpoint_ticks.retain(|id,_|panes.get(id).is_some_and(|p|!p.engine.snapshot().dirty));
-                                let _=send_gui_message(&gui_event_tx,pane_id,MessageKind::Warn,format!("Workspace: {e:#}"));
+                                let _=send_gui_message(&gui_event_tx,pane_id,MessageKind::Warn,format!("Tab: {e:#}"));
                             }
                         } else {
                             checkpoint_ticks.retain(|id,_|panes.contains_key(id));
@@ -6958,7 +6926,7 @@ fn run_session(
                         for session in panes.values_mut() {
                             cancel_dir_size_job(&mut session.dir_size_job);
                         }
-                        // A one-off Shell or command-line selection must not replace a saved workspace.
+                        // A one-off Shell or command-line selection must not replace the previous session.
                         let result = if save_session && !explicit {
                             session::save(&book.capture(capture_session(&panes, layout, active, window),true))
                         } else {
@@ -7193,7 +7161,7 @@ fn finish_indexed_placement(
         engine: pane.engine.clone(),
         root: pane.root.clone(),
     })?;
-    gui.send(workspaces::details(&pane, false))?;
+    gui.send(workspaces::details(&pane))?;
     send_view_state(gui, id, &mut pane.save_controller, &pane.computed_dir_sizes)?;
     git.request(id, pane.root.clone());
     catalogs.register_pane(
@@ -7375,7 +7343,7 @@ fn handle_pane_action(
             if action != PaneAction::TabNew {
                 new_session.tab = panes[&source].tab.clone();
             }
-            gui_event_tx.send(workspaces::details(&new_session, false))?;
+            gui_event_tx.send(workspaces::details(&new_session))?;
             send_view_state(
                 gui_event_tx,
                 new_session.id,
@@ -10442,30 +10410,6 @@ mod tests {
             controller.find_top_level_line(std::ffi::OsStr::new("child")),
             Some(0)
         );
-    }
-
-    #[test]
-    fn explicit_and_default_launch_do_not_probe_workspace_and_missing_named_layout_does_not_restore_previous()
-     {
-        let config = crate::config::Config {
-            startup_workspace: Some("missing".into()),
-            restore_session: true,
-            ..Default::default()
-        };
-        assert!(
-            startup_layout(true, &config, None, || panic!("explicit path must win"))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            startup_layout(false, &Default::default(), None, || panic!(
-                "one pane by default"
-            ))
-            .unwrap()
-            .is_none()
-        );
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(startup_layout(false, &config, None, || Ok(tmp.path().to_owned())).is_err());
     }
 
     #[test]

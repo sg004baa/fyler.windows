@@ -252,7 +252,7 @@ impl ShellUi {
                             .px_3()
                             .py_2()
                             .text_color(rgb(Tone::Muted.color()))
-                            .child("Windows Shell actions unavailable. Reopen the menu to retry."),
+                            .child("Windows Shell unavailable · reopen to retry"),
                     )
                 },
             );
@@ -290,9 +290,9 @@ impl OpenMenu {
             .collect();
         let has_more = !matches!(identity.selection, ShellSelection::Background)
             || match &self.entries {
-                ShellItems::Ready(entries) => entries
-                    .iter()
-                    .any(|entry| !is_local_standard_verb(&entry.verb, identity.selection)),
+                ShellItems::Ready(entries) => entries.iter().any(|entry| {
+                    entry.enabled && !is_local_standard_verb(&entry.verb, identity.selection)
+                }),
                 ShellItems::Unavailable => true,
                 ShellItems::Pending => false,
             };
@@ -306,7 +306,7 @@ impl OpenMenu {
             && let ShellItems::Ready(entries) = &self.entries
         {
             for (index, entry) in entries.iter().enumerate() {
-                if is_local_standard_verb(&entry.verb, identity.selection) {
+                if !entry.enabled || is_local_standard_verb(&entry.verb, identity.selection) {
                     continue;
                 }
                 items.push(Item {
@@ -336,10 +336,7 @@ fn local_items(selection: ShellSelection, changedtick: u64) -> Vec<LocalItem> {
             if first == last {
                 items.push(LocalItem {
                     label: "Preview…",
-                    action: MenuAction::Editor(EditorEvent::Preview {
-                        popup: true,
-                        line: Some(first),
-                    }),
+                    action: MenuAction::Editor(EditorEvent::Preview { line: Some(first) }),
                 });
                 items.push(LocalItem {
                     label: "Open With…",
@@ -538,9 +535,14 @@ mod tests {
                     enabled: true
                 },
                 ShellMenuEntry {
+                    label: "Disabled".into(),
+                    verb: "disabled".into(),
+                    enabled: false
+                },
+                ShellMenuEntry {
                     label: "編集(E)".into(),
                     verb: "edit".into(),
-                    enabled: false
+                    enabled: true
                 }
             ])
         ));
@@ -563,7 +565,8 @@ mod tests {
         assert!(full.iter().any(|item| item.label == "Refresh"));
         let edit = full.last().unwrap();
         assert_eq!(edit.label, "Edit");
-        assert!(!edit.enabled);
-        assert!(matches!(edit.action, MenuAction::Shell(1)));
+        assert!(edit.enabled);
+        assert!(!full.iter().any(|item| !item.enabled));
+        assert!(matches!(edit.action, MenuAction::Shell(2)));
     }
 }

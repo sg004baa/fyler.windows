@@ -5,11 +5,10 @@ use gpui::{
 
 pub(super) mod workspace;
 
-use crate::workspace_palette::{NATIVE_SELECTION, NATIVE_SELECTION_OUTLINE, NATIVE_TEXT};
+use crate::workspace_palette::{NATIVE_SELECTION, NATIVE_TEXT};
 
 const PANEL: u32 = 0x19171d;
 pub(super) const OUTLINE: u32 = 0x65606c;
-const DIVIDER: u32 = 0x312c37;
 const CONTROL: u32 = 0x292530;
 const CONTROL_BORDER: u32 = 0x585260;
 const ACTIVE: u32 = 0x6633a0;
@@ -47,7 +46,6 @@ impl Tone {
 pub(super) enum ButtonKind {
     Primary,
     Secondary,
-    Icon,
 }
 
 pub(super) fn surface() -> Div {
@@ -55,11 +53,7 @@ pub(super) fn surface() -> Div {
 }
 
 pub(super) fn popup_panel() -> Div {
-    surface()
-        .rounded(px(8.))
-        .shadow_xl()
-        .border_1()
-        .border_color(rgb(OUTLINE))
+    surface().border_1().border_color(rgb(OUTLINE))
 }
 
 pub(super) fn modal_panel(id: &'static str, width: f32) -> Stateful<Div> {
@@ -71,8 +65,6 @@ pub(super) fn modal_panel(id: &'static str, width: f32) -> Stateful<Div> {
         .w(px(width))
         .max_w_full()
         .max_h(relative(0.95))
-        .rounded(px(16.))
-        .shadow_xl()
         .bg(rgb(PANEL))
         .text_color(rgb(Tone::Text.color()))
         .border_1()
@@ -86,13 +78,13 @@ pub(super) fn dialog_header(title: impl Into<SharedString>) -> Div {
         .items_center()
         .justify_between()
         .gap_2()
-        .px_5()
-        .pt_4()
-        .pb_2()
+        .px_3()
+        .pt_2()
+        .pb_1()
         .child(
             div()
                 .min_w_0()
-                .text_size(px(19.))
+                .text_size(px(15.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title.into()),
         )
@@ -109,8 +101,8 @@ pub(super) fn dialog_body_for(id: &'static str) -> Stateful<Div> {
         .flex_shrink_1()
         .min_h_0()
         .overflow_y_scroll()
-        .px_5()
-        .pb_5()
+        .px_3()
+        .py_2()
 }
 
 pub(super) fn dialog_footer() -> Div {
@@ -121,14 +113,8 @@ pub(super) fn dialog_footer() -> Div {
         .items_center()
         .justify_end()
         .gap_2()
-        .px_5()
-        .py_4()
-        .border_t_1()
-        .border_color(rgb(DIVIDER))
-}
-
-pub(super) fn divider() -> Div {
-    div().border_t_1().border_color(rgb(DIVIDER))
+        .px_3()
+        .py_2()
 }
 
 /// Only styles a button. The caller must not attach click handlers while disabled.
@@ -138,7 +124,7 @@ pub(super) fn button(
     kind: ButtonKind,
     disabled: bool,
 ) -> Stateful<Div> {
-    let base = div().id(id).rounded(px(8.)).flex_none();
+    let base = div().id(id).flex_none();
     let base = match kind {
         ButtonKind::Primary => base
             .px_3()
@@ -153,10 +139,6 @@ pub(super) fn button(
             .text_size(px(14.))
             .border_1()
             .border_color(rgb(CONTROL_BORDER)),
-        ButtonKind::Icon => base
-            .px_2()
-            .text_size(px(23.))
-            .text_color(rgb(Tone::Muted.color())),
     };
     let base = base.child(label.into());
     if disabled {
@@ -164,7 +146,7 @@ pub(super) fn button(
     } else {
         let hover = match kind {
             ButtonKind::Primary => ACTIVE_HOVER,
-            ButtonKind::Secondary | ButtonKind::Icon => SELECTION_HOVER,
+            ButtonKind::Secondary => SELECTION_HOVER,
         };
         base.cursor_pointer()
             .hover(move |style| style.bg(rgb(hover)))
@@ -190,13 +172,7 @@ pub(super) fn selectable_row(selected: bool) -> Div {
         .min_w_0()
         .px_2()
         .py_1()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgba(0x0000_0000))
-        .when(selected, |row| {
-            row.bg(rgb(NATIVE_SELECTION))
-                .border_color(rgb(NATIVE_SELECTION_OUTLINE))
-        })
+        .when(selected, |row| row.bg(rgb(NATIVE_SELECTION)))
 }
 
 pub(super) fn modal_scrim(clear: bool) -> Div {

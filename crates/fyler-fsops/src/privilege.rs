@@ -122,7 +122,7 @@ fn confirm_elevation(root: &Path) -> anyhow::Result<bool> {
     use windows::core::{PCWSTR, w};
 
     let message = format!(
-        "A file operation was denied permission.\n\nOpen this directory in a separate administrator fyler window?\n{}\n\nThe failed operation will NOT be retried automatically. Some operations may already have succeeded. Review the report before trying again.\n\nThis window and its editor state stay open. Unsaved edits are not transferred. The new window and its Neovim configuration will run with administrator privileges.\n\nChoose OK to continue to Windows UAC, or Cancel to stay here.",
+        "Permission denied. Open a separate administrator window for:\n{}\n\nThe failed operation will not be retried. Some items may already have succeeded; review the result.\n\nThis window and unsaved edits stay here. The new fyler window and its Neovim configuration run as administrator.\n\nOK: continue to Windows UAC. Cancel: stay here.",
         root.display()
     );
     let message = message

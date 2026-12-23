@@ -538,15 +538,7 @@ async fn space_preview_preserves_leader_chords_and_insert_text() -> anyhow::Resu
         NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
     engine.set_initial_lines(vec![EditorLine::new("/1 日本語.txt")])?;
     wait_for(&engine, |line| line == "/1 日本語.txt").await?;
-    let preview = |event: &EditorEvent| {
-        matches!(
-            event,
-            EditorEvent::Preview {
-                popup: true,
-                line: None
-            }
-        )
-    };
+    let preview = |event: &EditorEvent| matches!(event, EditorEvent::Preview { line: None });
 
     engine.send(key_command(Key::Char(' ')))?;
     wait_for_event(&mut events, preview)
@@ -2979,43 +2971,17 @@ async fn preview_key_and_popup_command_only_request_read_only_views() -> anyhow:
         .unwrap_or_else(|| PathBuf::from("nvim"));
     let (engine, mut events) =
         NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
-    engine.send(EditorCommand::Key(KeyInput {
-        key: Key::Char('p'),
-        mods: Modifiers {
-            alt: true,
-            ..Default::default()
-        },
-    }))?;
+    engine.send(key_command(Key::Char(' ')))?;
     wait_for_event(&mut events, |e| {
-        matches!(
-            e,
-            EditorEvent::Preview {
-                popup: false,
-                line: None
-            }
-        )
+        matches!(e, EditorEvent::Preview { line: None })
     })
     .await?;
-    engine.send(key_command(Key::Char(',')))?;
-    engine.send(key_command(Key::Char('P')))?;
-    wait_for_event(&mut events, |e| matches!(e, EditorEvent::FocusPreview)).await?;
     engine.send(key_command(Key::Char(':')))?;
     wait_for_mode(&engine, Mode::Cmdline).await?;
-    engine.send(EditorCommand::Text("FylerPreview focus".into()))?;
-    engine.send(key_command(Key::Enter))?;
-    wait_for_event(&mut events, |e| matches!(e, EditorEvent::FocusPreview)).await?;
-    engine.send(key_command(Key::Char(':')))?;
-    wait_for_mode(&engine, Mode::Cmdline).await?;
-    engine.send(EditorCommand::Text("FylerPreview!".into()))?;
+    engine.send(EditorCommand::Text("FylerPreview".into()))?;
     engine.send(key_command(Key::Enter))?;
     wait_for_event(&mut events, |e| {
-        matches!(
-            e,
-            EditorEvent::Preview {
-                popup: true,
-                line: None
-            }
-        )
+        matches!(e, EditorEvent::Preview { line: None })
     })
     .await?;
     engine.send(key_command(Key::Char(':')))?;
@@ -3069,23 +3035,26 @@ async fn moving_a_tab_requests_the_same_live_dirty_editor() -> anyhow::Result<()
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
-async fn named_workspaces_require_explicit_bang_and_preserve_unicode_names() -> anyhow::Result<()> {
+async fn tab_commands_preserve_unicode_names() -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;
     let exe = std::env::var_os("FYLER_NVIM_EXE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("nvim"));
     let (engine, mut events) =
         NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
-    for (cmd, expected, bang) in [
-        ("FylerWorkspace", "", false),
-        ("FylerWorkspace! save 作業 1", "save 作業 1", true),
-        ("FylerTab pin", "tab pin", false),
+    for (cmd, expected) in [
+        ("FylerTab name 作業 1", "tab name 作業 1"),
+        ("FylerTab pin", "tab pin"),
     ] {
         engine.send(key_command(Key::Char(':')))?;
         wait_for_mode(&engine, Mode::Cmdline).await?;
         engine.send(EditorCommand::Text(cmd.into()))?;
         engine.send(key_command(Key::Enter))?;
-        wait_for_event(&mut events,|e|matches!(e,EditorEvent::Workspace{command,confirmed} if command==expected && *confirmed==bang)).await?;
+        wait_for_event(
+            &mut events,
+            |e| matches!(e,EditorEvent::TabCommand{command} if command==expected),
+        )
+        .await?;
     }
     Ok(())
 }

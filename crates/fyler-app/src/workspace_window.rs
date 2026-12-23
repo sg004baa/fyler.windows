@@ -296,7 +296,7 @@ impl WorkspaceWindow {
                     });
                 }
                 let result = job.await;
-                let _ = cx.update(|window, cx| {
+                let _ = cx.update(|_, cx| {
                     view.update(cx, |this, cx| {
                         if this
                             .recycle_job
@@ -309,9 +309,7 @@ impl WorkspaceWindow {
                             .store(false, std::sync::atomic::Ordering::Relaxed);
                         this.recycle_job = None;
                         match result {
-                            Ok(result) if result.all_succeeded => this
-                                .dialogs
-                                .note_operation_success(format!("Recycle Bin: {total} completed")),
+                            Ok(result) if result.all_succeeded => {}
                             Ok(result) => this
                                 .dialogs
                                 .queue_operation_issue("Recycle Bin result".into(), result.lines),
@@ -323,7 +321,6 @@ impl WorkspaceWindow {
                                 ],
                             ),
                         }
-                        this.schedule_operation_feedback(window, cx);
                         cx.notify();
                     })
                 });
@@ -393,7 +390,7 @@ impl WorkspaceWindow {
         let (label, tone, cancel) = self
             .recycle_job_status()
             .map(|(label, cancel)| (label, Tone::Info, cancel))
-            .or_else(|| self.dialogs.operation_status(std::time::Instant::now()))?;
+            .or_else(|| self.dialogs.operation_status())?;
         Some(
             div()
                 .flex_none()
@@ -403,11 +400,10 @@ impl WorkspaceWindow {
                 .items_center()
                 .gap_1()
                 .child(
-                    ui::pill(tone)
+                    ui::status_text(tone, label)
                         .min_w_0()
                         .flex_shrink_1()
-                        .truncate()
-                        .child(label),
+                        .truncate(),
                 )
                 .when(cancel && !self.has_modal(), |status| {
                     status.child(
@@ -456,33 +452,6 @@ impl WorkspaceWindow {
         }));
     }
 
-    fn schedule_operation_feedback(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(until) = self.dialogs.operation_notice_deadline() else {
-            return;
-        };
-        let view = cx.entity().downgrade();
-        window
-            .spawn(cx, async move |cx| {
-                cx.background_executor()
-                    .timer(until.saturating_duration_since(std::time::Instant::now()))
-                    .await;
-                let _ = cx.update(|_, cx| view.update(cx, |_, cx| cx.notify()));
-            })
-            .detach();
-    }
-
-    fn remember_preview(&self) {
-        if let Some(pane_id) = self.workspace.active() {
-            self.send(GuiAction::Editor {
-                pane_id,
-                event: EditorEvent::PreviewPreferences {
-                    side: self.preview.side,
-                    width: self.preview.width,
-                },
-            });
-        }
-    }
-
     fn dialog_action(&mut self, action: GuiAction, cx: &mut Context<Self>) {
         if !self.permits_action(&action)
             || (self.operation_in_flight() && self.dialogs.operation_approval_open())
@@ -510,31 +479,16 @@ impl WorkspaceWindow {
     fn receive(&mut self, event: GuiEvent, window: &mut Window, cx: &mut Context<Self>) {
         if let GuiEvent::Editor { event, pane_id } = &event {
             match event {
-                EditorEvent::FocusPreview
-                    if !self.has_modal() && self.workspace.active() == Some(*pane_id) =>
-                {
-                    self.preview.side = true;
-                    self.preview.focused = true;
-                    self.remember_preview();
-                    cx.notify();
-                    return;
-                }
-                EditorEvent::Preview { popup, line }
+                EditorEvent::Preview { line }
                     if !self.blocks_workspace_action()
                         && !self.workspace.ime.composing()
                         && self.workspace.active() == Some(*pane_id) =>
                 {
-                    if *popup {
-                        let fixed = self.workspace.preview_target(*line);
-                        if line.is_some() && fixed.is_none() {
-                            return;
-                        }
-                        self.preview.open_popup(line.and(fixed));
-                    } else {
-                        self.preview.side = !self.preview.side;
-                        self.remember_preview();
-                        self.preview.focused = false;
+                    let fixed = self.workspace.preview_target(*line);
+                    if line.is_some() && fixed.is_none() {
+                        return;
                     }
+                    self.preview.open_popup(line.and(fixed));
                     cx.notify();
                     return;
                 }
@@ -579,26 +533,6 @@ impl WorkspaceWindow {
             }
         }
         match event {
-            GuiEvent::TabDetails {
-                pane_id,
-                tab,
-                restore_preview,
-            } => {
-                if restore_preview {
-                    self.preview.side = tab.preview;
-                    self.preview.width = tab.preview_width;
-                    self.preview.focused = false;
-                }
-                self.workspace.event(
-                    GuiEvent::TabDetails {
-                        pane_id,
-                        tab,
-                        restore_preview,
-                    },
-                    window,
-                    cx,
-                );
-            }
             GuiEvent::ShowFilePicker {
                 pane_id,
                 initial_query,
@@ -744,7 +678,6 @@ impl WorkspaceWindow {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(path));
             }
             event => {
-                let prior_notice = self.dialogs.operation_notice_deadline();
                 let prior_running = self.dialogs.has_running_operation();
                 let settles_approval = self.pending_approval
                     && matches!(
@@ -768,9 +701,6 @@ impl WorkspaceWindow {
                         if running != prior_running || settles_approval {
                             self.shared_operation_busy
                                 .store(running, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        if prior_notice != self.dialogs.operation_notice_deadline() {
-                            self.schedule_operation_feedback(window, cx);
                         }
                         cx.notify();
                     }
@@ -925,15 +855,10 @@ impl Render for WorkspaceWindow {
         self.maybe_start_global(window, cx);
         self.record_geometry(window);
         let global = self.render_global(cx);
-        let preview = self.draw_preview(window, cx);
-        let (preview, popup) = if self.preview.popup {
-            (None, preview)
-        } else {
-            (preview, None)
-        };
+        let popup = self.draw_preview(window, cx);
         self.update_insert_caret(window, cx);
         let width = window.viewport_size().width.as_f32();
-        let anchor_width = (width * 0.20).min((width - self.preview.dock_width_at(width)) * 0.35);
+        let anchor_width = width * 0.20;
         let workspace = self.workspace.render(window, anchor_width, cx);
         let titlebar = self
             .workspace
@@ -950,7 +875,6 @@ impl Render for WorkspaceWindow {
             self.workspace.input_focus(),
             &self.workspace.ime,
             self.workspace.confirm_detail(),
-            |key| self.workspace.shell_icon(key),
             cx,
         );
         for key in self.workspace.icon_requests() {
@@ -1105,8 +1029,7 @@ impl Render for WorkspaceWindow {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(div().flex_1().min_w_0().h_full().child(workspace))
-                    .children(preview),
+                    .child(div().flex_1().min_w_0().h_full().child(workspace)),
             )
             .children(terminal)
             .children(context_menu)

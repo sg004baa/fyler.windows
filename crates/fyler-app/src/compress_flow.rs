@@ -42,11 +42,10 @@ impl PreparedCompression {
         &self.target
     }
     pub(super) fn confirm_lines(&self) -> Vec<String> {
-        let bytes = self.plan.total_bytes();
         let mut lines = vec![
             format!("Create ZIP at {}", self.target.display()),
             format!(
-                "{} selected item(s), {} file(s), {bytes} bytes",
+                "{} selected item(s), {} file(s)",
                 self.names.len(),
                 self.plan.total_files()
             ),

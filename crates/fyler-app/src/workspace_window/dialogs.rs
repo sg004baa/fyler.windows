@@ -22,7 +22,6 @@ use gpui::{AnyElement, Context, Keystroke, div, prelude::*, px, rgb};
 
 enum Choice {
     Directory(String),
-    Workspace(String),
     RecycleBin,
 }
 
@@ -37,7 +36,6 @@ enum Dialog {
     Explorer(Explorer),
     Choices {
         pane_id: PaneId,
-        locations: bool,
         items: Vec<(String, Choice)>,
         query: String,
         selected: usize,
@@ -133,12 +131,9 @@ struct RunningOperation {
     cancelling: bool,
 }
 
-pub(super) const OPERATION_NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(4);
-
 pub struct Dialogs {
     dialog: Option<Dialog>,
     running: Option<RunningOperation>,
-    operation_notice: Option<(String, Instant)>,
     pending_results: std::collections::VecDeque<Dialog>,
     picker_history: std::collections::BTreeMap<PaneId, PickerHistory>,
 }
@@ -148,7 +143,6 @@ impl Dialogs {
         Self {
             dialog: None,
             running: None,
-            operation_notice: None,
             pending_results: Default::default(),
             picker_history: Default::default(),
         }
@@ -196,7 +190,6 @@ impl Dialogs {
     pub fn show_locations(&mut self, pane_id: PaneId, items: Vec<(String, String)>) {
         self.dialog = Some(Dialog::Choices {
             pane_id,
-            locations: true,
             items: items
                 .into_iter()
                 .map(|(label, path)| (label, Choice::Directory(path)))
@@ -252,15 +245,6 @@ impl Dialogs {
     pub(super) fn commit_help(&mut self, session: u64, text: &str) {
         if let Some(Dialog::Help { view }) = self.dialog.as_mut() {
             view.commit(session, text);
-        }
-    }
-
-    pub(super) fn close_help(&mut self) -> bool {
-        if self.help_open() {
-            self.dialog = None;
-            true
-        } else {
-            false
         }
     }
 
@@ -449,7 +433,6 @@ impl Dialogs {
             }
             GuiEvent::ShowApplyProgress { total } => {
                 self.dismiss_submitted_plan();
-                self.operation_notice = None;
                 self.running = Some(RunningOperation {
                     title: "Working",
                     completed: 0,
@@ -500,32 +483,21 @@ impl Dialogs {
                 let count = report.results.len();
                 let success =
                     report.all_succeeded() && !report.permission_denied && review.is_none();
-                self.finish_operation(
-                    success,
-                    format!("Changes applied · {count}"),
-                    count > 0,
-                    || report_dialog("Changes result", report, true, review),
-                );
+                self.finish_operation(success, count > 0, || {
+                    report_dialog("Changes result", report, true, review)
+                });
             }
             GuiEvent::ShowTransferReport(report) => {
                 let count = report.results.len();
                 let success = report.all_succeeded() && !report.permission_denied;
-                self.finish_operation(
-                    success,
-                    format!("Transfer complete · {count}"),
-                    count > 0,
-                    || report_dialog("Transfer result", report, false, None),
-                );
+                self.finish_operation(success, count > 0, || {
+                    report_dialog("Transfer result", report, false, None)
+                });
             }
             GuiEvent::ShowImportReport { report, effect } => {
                 let count = report.results.len();
                 let success = report.all_succeeded() && !report.permission_denied;
-                self.finish_operation(
-                    success,
-                    format!("Import complete · {count}"),
-                    count > 0,
-                    || import_report(report, effect),
-                );
+                self.finish_operation(success, count > 0, || import_report(report, effect));
             }
             GuiEvent::ShowUndoReport {
                 lines,
@@ -533,20 +505,15 @@ impl Dialogs {
                 review,
             } => {
                 let nonempty = !lines.is_empty();
-                self.finish_operation(
-                    !any_failed && review.is_none(),
-                    "Undo complete".into(),
-                    nonempty,
-                    || {
-                        lines_report(
-                            "Undo result",
-                            lines,
-                            review.or_else(|| {
-                                any_failed.then(|| "Some undo steps did not complete.".into())
-                            }),
-                        )
-                    },
-                );
+                self.finish_operation(!any_failed && review.is_none(), nonempty, || {
+                    lines_report(
+                        "Undo result",
+                        lines,
+                        review.or_else(|| {
+                            (any_failed && !nonempty).then(|| "Undo incomplete".into())
+                        }),
+                    )
+                });
             }
             GuiEvent::ShowActionReport {
                 title,
@@ -555,20 +522,15 @@ impl Dialogs {
                 review,
             } => {
                 let nonempty = !lines.is_empty();
-                self.finish_operation(
-                    !any_failed && review.is_none(),
-                    "Operation complete".into(),
-                    nonempty,
-                    || {
-                        lines_report(
-                            &title,
-                            lines,
-                            review.or_else(|| {
-                                any_failed.then(|| "Some operations did not complete.".into())
-                            }),
-                        )
-                    },
-                );
+                self.finish_operation(!any_failed && review.is_none(), nonempty, || {
+                    lines_report(
+                        &title,
+                        lines,
+                        review.or_else(|| {
+                            (any_failed && !nonempty).then(|| "Incomplete operation".into())
+                        }),
+                    )
+                });
             }
             GuiEvent::ShowUndoRecovery { descriptions } => {
                 self.dialog = Some(Dialog::UndoRecovery {
@@ -593,18 +555,6 @@ impl Dialogs {
                     operation,
                     modified,
                     discard: false,
-                });
-            }
-            GuiEvent::Workspaces { pane_id, names } => {
-                self.dialog = Some(Dialog::Choices {
-                    pane_id,
-                    locations: false,
-                    items: names
-                        .into_iter()
-                        .map(|name| (name.clone(), Choice::Workspace(name)))
-                        .collect(),
-                    query: String::new(),
-                    selected: 0,
                 });
             }
             event @ GuiEvent::PickerResults { .. } => {
@@ -671,37 +621,26 @@ impl Dialogs {
     fn finish_operation(
         &mut self,
         success: bool,
-        label: String,
         has_outcomes: bool,
         report: impl FnOnce() -> Dialog,
     ) {
         let expected_outcomes = self.running.take().is_some_and(|job| job.total > 0);
         self.dismiss_submitted_plan();
-        self.operation_notice = None;
         if !has_outcomes && expected_outcomes {
             self.queue_operation_issue(
                 "Operation result unavailable".into(),
                 vec!["No item outcomes were reported for this operation.".into()],
             );
-        } else if success {
-            if has_outcomes {
-                self.note_operation_success(label);
-            }
-        } else {
+        } else if !success {
             self.pending_results.push_back(report());
         }
     }
 
-    pub(super) fn note_operation_success(&mut self, label: String) {
-        self.operation_notice = Some((label, Instant::now() + OPERATION_NOTICE_DURATION));
-    }
-
     pub(super) fn queue_operation_issue(&mut self, title: String, lines: Vec<String>) {
-        self.operation_notice = None;
         self.pending_results.push_back(Dialog::Report {
             title,
             save: false,
-            lines: lines.into_iter().map(Line::normal).collect(),
+            lines: summarize_successes(lines.into_iter().map(classify_report_line).collect()),
             warning: Some(
                 "At least one operation needs attention. Review the details before retrying."
                     .into(),
@@ -749,7 +688,7 @@ impl Dialogs {
         Some(GuiAction::Confirm(ConfirmChoice::Cancel))
     }
 
-    pub(super) fn operation_status(&self, now: Instant) -> Option<(String, Tone, bool)> {
+    pub(super) fn operation_status(&self) -> Option<(String, Tone, bool)> {
         if let Some(running) = &self.running {
             let label = if running.cancelling {
                 "Stopping after current item"
@@ -762,14 +701,7 @@ impl Dialogs {
                 !running.cancelling,
             ));
         }
-        self.operation_notice
-            .as_ref()
-            .filter(|(_, expires)| now < *expires)
-            .map(|(label, _)| (label.clone(), Tone::Success, false))
-    }
-
-    pub(super) fn operation_notice_deadline(&self) -> Option<Instant> {
-        self.operation_notice.as_ref().map(|(_, expires)| *expires)
+        None
     }
 
     pub fn key(&mut self, stroke: &Keystroke) -> Option<GuiAction> {
@@ -861,7 +793,6 @@ impl Dialogs {
             }
             Dialog::Choices {
                 pane_id,
-                locations: _,
                 items,
                 query,
                 selected,
@@ -878,14 +809,7 @@ impl Dialogs {
                     }
                     "down" => *selected = (*selected + 1).min(hits.count().saturating_sub(1)),
                     "enter" => {
-                        let verb = if stroke.modifiers.control {
-                            "window"
-                        } else if stroke.modifiers.shift {
-                            "add"
-                        } else {
-                            "open"
-                        };
-                        return Some(choice_action(*pane_id, verb, &hits.nth(*selected)?.1));
+                        return Some(choice_action(*pane_id, &hits.nth(*selected)?.1));
                     }
                     _ => {
                         if edit_text(query, stroke) {
@@ -1014,8 +938,7 @@ impl Dialogs {
                     fyler_core::EditorEvent::ReviewedTabs { .. }
                     | fyler_core::EditorEvent::SaveAndCloseRequested
                     | fyler_core::EditorEvent::ChangeDirectory { .. }
-                    | fyler_core::EditorEvent::OpenRecycleBin { .. }
-                    | fyler_core::EditorEvent::Workspace { .. },
+                    | fyler_core::EditorEvent::OpenRecycleBin { .. },
                 ..
             } => {
                 self.dialog = None;
@@ -1050,9 +973,6 @@ impl Dialogs {
         focus: Option<gpui::FocusHandle>,
         ime: &crate::ime::Composition,
         confirm_detail: ConfirmDetail,
-        recycle_icon: impl FnMut(
-            fyler_core::shell_menu::ShellIcon,
-        ) -> Option<std::sync::Arc<gpui::RenderImage>>,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> Option<AnyElement> {
         let dialog = self.dialog.as_ref()?;
@@ -1062,7 +982,7 @@ impl Dialogs {
         if let Dialog::RecycleBin(view) = dialog {
             return Some(
                 ui::modal_scrim(false)
-                    .child(view.render(recycle_icon))
+                    .child(view.render())
                     .into_any_element(),
             );
         }
@@ -1080,12 +1000,9 @@ impl Dialogs {
             Dialog::Explorer(view) => view.section.display().0,
             Dialog::UndoRecovery { .. } => "Undo recovery",
             Dialog::CloseUnsaved { .. } => "Close with unsaved edits?",
-            Dialog::Picker(_) => "Find file",
+            Dialog::Picker(_) => "",
             Dialog::Feedback { .. } => "Send feedback",
-            Dialog::Choices {
-                locations: true, ..
-            } => "Bookmarks · drives · recent · Recycle Bin",
-            Dialog::Choices { .. } => "Workspaces",
+            Dialog::Choices { .. } => "",
             _ => return None,
         };
         let panel = ui::dialog_body();
@@ -1093,7 +1010,6 @@ impl Dialogs {
             Dialog::ReviewTabs{operation,modified,discard,..}=>{
                 panel
                     .child(format!("Requested: {operation}"))
-                    .child(div().py_2().child("Only these edited panes are affected:"))
                     .children(modified.iter().cloned().map(|path|div().py_1().child(path)))
                     .child(div().py_2().text_color(rgb((if *discard { Tone::Warning } else { Tone::Info }).color()))
                     .child(if *discard {"Discard unsaved edits and their recovery copies in these panes? Ctrl+Y confirm · Esc back"}else{"Ctrl+S review saves · Ctrl+D discard… · Esc cancel"}))
@@ -1101,7 +1017,7 @@ impl Dialogs {
             Dialog::Explorer(view) => {
                 let status = match &view.result {
                     None => "Checking registration…".to_owned(),
-                    Some(Ok(state)) => format!("Status: {state}"),
+                    Some(Ok(state)) => (*state).to_owned(),
                     Some(Err(error)) => format!("Error: {error}"),
                 };
                 let (_, scope, recovery) = view.section.display();
@@ -1129,17 +1045,14 @@ impl Dialogs {
                 panel
                     .child(div().py_2().child(status))
                     .child(scope)
-                    .child(div().py_2().text_color(rgb(Tone::Info.color())).child(hint))
-                    .child("F2 switches integration. Changing tabs does not register anything.")
-                    .child(format!("Emergency recovery without the GUI: fyler.exe {recovery}"))
+                    .child(div().py_1().child(hint))
+                    .child("F2: switch integration")
+                    .when(matches!(&view.result, Some(Err(_)) | Some(Ok("Recovery pending"))), |panel| {
+                        panel.child(format!("Recovery: fyler.exe {recovery}"))
+                    })
             }
             Dialog::UndoRecovery { lines, waiting } => {
-                let mut view = panel.child(
-                    div()
-                        .mt_2()
-                        .text_color(rgb(Tone::Warning.color()))
-                        .child("Review these records before allowing new saves."),
-                );
+                let mut view = panel;
                 for line in lines {
                     view = view.child(render_line(&Line::normal(line)));
                 }
@@ -1149,24 +1062,19 @@ impl Dialogs {
                         .child("Archiving keeps the recovery records and backups."),
                 )
                 .child(action_button(
-                    "Archive and allow saves (y)",
+                    "Archive and allow saves",
                     GuiAction::Confirm(ConfirmChoice::Approve),
                     *waiting,
                     cx,
                 ))
                 .child(action_button(
-                    "Keep and close (n / Esc)",
+                    "Keep and close",
                     GuiAction::Confirm(ConfirmChoice::Cancel),
                     *waiting,
                     cx,
                 ))
             }
             Dialog::CloseUnsaved { active, can_save } => panel
-                .child(
-                    div()
-                        .mt_2()
-                        .child("Save changes, discard edits, or cancel closing."),
-                )
                 .child(action_button(
                     "Save and close",
                     GuiAction::Editor {
@@ -1182,7 +1090,7 @@ impl Dialogs {
                     false,
                     cx,
                 ))
-                .child(local_close_button("Cancel (Esc)", cx)),
+                .child(local_close_button("Cancel", cx)),
             Dialog::Picker(picker) => {
                 let now = Instant::now();
                 let composing=ime.owns(crate::ime::Target::Picker(picker.session));
@@ -1196,26 +1104,16 @@ impl Dialogs {
                     }).absolute().left_0().top_0().w(px(2.)).h(px(22.)))
                 });
                 let mut view = panel
-                    .child(div().mt_2().flex().items_center().child(div().min_w_0().truncate().child(format!("Query: {}", picker.query))).children(caret))
-                    .child(
-                        div()
-                            .mt_1()
-                            .text_color(rgb(Tone::Muted.color()))
-                            .child("Enter: reveal · Ctrl+Enter: open · Ctrl+P/N: recent queries · workspace: open roots"),
-                    );
+                    .child(div().flex().items_center().child(div().min_w_0().truncate().child(format!("/{}", picker.query))).children(caret));
                 let label = match rows {
-                    None if composing => "Composing · confirm text before selecting a result".to_owned(),
-                    None => picker.query_error.clone().unwrap_or_else(||"Checking access · results unavailable".to_owned()),
-                    Some(rows) if !rows.is_empty() && picker.selected >= rows.len() => {
-                        "Selection changed · use arrows to select again".to_owned()
-                    }
-                    Some(rows) => format!(
-                        "{} verified matches shown{}",
-                        rows.len(),
-                        if picker.indexing { " · indexing or incomplete" } else { "" }
-                    ),
+                    None if composing => None,
+                    None => Some(picker.query_error.clone().unwrap_or_else(|| "Checking access…".into())),
+                    Some(rows) if !rows.is_empty() && picker.selected >= rows.len() => Some("Selection changed · reselect".into()),
+                    Some(_) if picker.indexing => Some("Indexing · results incomplete".into()),
+                    Some([]) => Some("No matches".into()),
+                    Some(_) => None,
                 };
-                view = view.child(div().mt_2().text_color(rgb(Tone::Muted.color())).child(label));
+                view = view.children(label.map(|label| ui::status_text(Tone::Muted, label)));
                 for (index, hit) in rows
                     .unwrap_or_default()
                     .iter()
@@ -1253,17 +1151,11 @@ impl Dialogs {
                 submitting,
             } => {
                 let mut view = panel
-                    .child(
-                        div()
-                            .mt_2()
-                            .child(format!("Type: {} (Tab to change)", kind.display_name())),
-                    )
-                    .child(
-                        div()
-                            .mt_2()
-                            .child(format!("{} / 4000 characters", body.chars().count())),
-                    );
-                view = view.child(div().mt_2().child(body.clone()));
+                    .child(div().child(kind.display_name()))
+                    .child(div().py_1().child(body.clone()));
+                if body.chars().count() > 4000 {
+                    view = view.child(ui::status_text(Tone::Error, "Maximum 4000 characters"));
+                }
                 if let Some((outcome, message)) = result {
                     view = view.child(
                         div()
@@ -1279,7 +1171,7 @@ impl Dialogs {
                     view = view.child(div().mt_2().child("Sending feedback…"));
                 }
                 view.child(action_button(
-                    "Send (Ctrl+Enter)",
+                    "Send",
                     GuiAction::FeedbackSubmit {
                         kind: *kind,
                         body: body.clone(),
@@ -1287,32 +1179,15 @@ impl Dialogs {
                     *submitting || result.is_some(),
                     cx,
                 ))
-                .child(action_button(
-                    "Close (Esc)",
-                    GuiAction::FeedbackClosed,
-                    false,
-                    cx,
-                ))
             }
             Dialog::Choices {
                 pane_id,
-                locations,
                 items,
                 query,
                 selected,
             } => {
                 let needle = query.to_lowercase();
-                let mut view = panel
-                    .child(format!("Search: {query}"))
-                    .when(*locations, |view| {
-                        view.child("Enter opens in this pane · Esc returns to the editor")
-                    })
-                    .when(!*locations, |view| {
-                        view.child(
-                            "Enter replaces unpinned tabs · Shift adds · Ctrl opens another window",
-                        )
-                        .child("Save with :FylerWorkspace save NAME · Esc cancels")
-                    });
+                let mut view = panel.child(format!("/{query}"));
                 for (i, (name, target)) in items
                     .iter()
                     .filter(|(n, _)| n.to_lowercase().contains(&needle))
@@ -1320,8 +1195,8 @@ impl Dialogs {
                     .skip(selected.saturating_sub(6))
                     .take(12)
                 {
-                    let label = format!("{} {}", if i == *selected { "›" } else { " " }, name);
-                    let action = choice_action(*pane_id, "open", target);
+                    let label = name.clone();
+                    let action = choice_action(*pane_id, target);
                     view = view.child(ui::selectable_row(i == *selected).id(("location-row", i))
                         .cursor_pointer().hover(ui::row_hover).child(label)
                         .on_click(cx.listener(move |window, _, _, cx| window.dialog_action(action.clone(), cx))));
@@ -1334,7 +1209,9 @@ impl Dialogs {
             ui::modal_scrim(false)
                 .child(
                     ui::modal_panel("workspace-utility", 680.)
-                        .child(ui::dialog_header(title))
+                        .when(!title.is_empty(), |panel| {
+                            panel.child(ui::dialog_header(title))
+                        })
                         .child(element),
                 )
                 .into_any_element(),
@@ -1357,7 +1234,7 @@ fn operation_modal(
     });
     let footer = ui::dialog_footer();
     let confirm = GuiAction::Confirm;
-    let (title, body, footer, close) = match dialog {
+    let (title, body, footer) = match dialog {
         Dialog::Plan {
             title,
             approve_label,
@@ -1391,24 +1268,11 @@ fn operation_modal(
                     .iter()
                     .map(|warning| render_line(&Line::warning(warning))),
             );
-            let close = modal_action(
-                "dialog-cancel-icon",
-                "×",
-                ButtonKind::Icon,
-                confirm(ConfirmChoice::Cancel),
-                *waiting,
-                cx,
-            );
             let footer = footer
-                .child(
-                    ui::status_text(Tone::Muted, "Esc / n Cancel · Enter / y Apply")
-                        .flex_1()
-                        .min_w(px(124.)),
-                )
                 .when_some(*zip_keep_both, |row, pane| {
                     row.child(modal_action(
                         "dialog-keep-both",
-                        "Keep both… (a)",
+                        "Keep both…",
                         ButtonKind::Secondary,
                         GuiAction::ZipKeepBoth(pane),
                         *waiting,
@@ -1425,24 +1289,23 @@ fn operation_modal(
                 ))
                 .child(modal_action(
                     "dialog-apply",
-                    approve_label,
+                    approve_label.strip_suffix(" (y)").unwrap_or(approve_label),
                     ButtonKind::Primary,
                     confirm(ConfirmChoice::Approve),
                     *waiting,
                     cx,
                 ));
-            (title.as_str(), body, footer, Some(close))
+            (title.as_str(), body, footer)
         }
         Dialog::Loader {
             title,
             path,
-            entries,
+            entries: _,
             cancel_requested,
             waiting,
         } => (
             title.as_str(),
             body.child(render_line(&Line::normal(path.display().to_string())))
-                .child(format!("{entries} entries found"))
                 .when(*cancel_requested, |body| {
                     body.child(ui::status_text(
                         Tone::Warning,
@@ -1451,13 +1314,12 @@ fn operation_modal(
                 }),
             footer.child(modal_action(
                 "dialog-stop-loader",
-                "Cancel (Esc)",
+                "Cancel",
                 ButtonKind::Secondary,
                 GuiAction::LoaderCancel,
                 *cancel_requested || *waiting,
                 cx,
             )),
-            None,
         ),
         Dialog::Report {
             title,
@@ -1473,33 +1335,29 @@ fn operation_modal(
             )
             .children(lines.iter().map(render_line)),
             report_footer(footer, cx),
-            Some(close_button("dialog-close-icon", "×", ButtonKind::Icon, cx)),
         ),
         Dialog::Validation(errors) => (
             "Cannot apply changes",
             body.children(errors.iter().map(|error| render_line(&Line::error(error)))),
             report_footer(footer, cx),
-            Some(close_button("dialog-close-icon", "×", ButtonKind::Icon, cx)),
         ),
         _ => return None,
     };
     Some(
         ui::modal_panel("workspace-operation", 680.)
-            .child(ui::dialog_header(title.to_owned()).children(close))
+            .child(ui::dialog_header(title.to_owned()))
             .child(body)
             .child(footer),
     )
 }
 
 fn report_footer(footer: gpui::Div, cx: &mut Context<super::WorkspaceWindow>) -> gpui::Div {
-    footer
-        .child(ui::status_text(Tone::Muted, "Enter / Esc Close").flex_1())
-        .child(close_button(
-            "dialog-close",
-            "Close",
-            ButtonKind::Primary,
-            cx,
-        ))
+    footer.child(close_button(
+        "dialog-close",
+        "Close",
+        ButtonKind::Primary,
+        cx,
+    ))
 }
 
 fn edit_text(text: &mut String, stroke: &Keystroke) -> bool {
@@ -1558,28 +1416,14 @@ fn save_review(plan: &OperationPlan, detail: ConfirmDetail) -> gpui::Div {
             )));
         }
     }
-    let total = plan.ops.len();
-    let deletions = groups
-        .iter()
-        .find(|group| group.kind == OpKind::Delete)
-        .map(|group| group.count);
+    let deletes = groups.iter().any(|group| group.kind == OpKind::Delete);
+    let show_entries = detail == ConfirmDetail::Full || plan.ops.len() <= 5;
     div()
-        .child(
-            div()
-                .mb_3()
-                .text_size(px(14.))
-                .text_color(rgb(Tone::Muted.color()))
-                .child(format!(
-                    "Apply {total} pending file operation{}?",
-                    if total == 1 { "" } else { "s" },
-                )),
-        )
         .child(counts)
-        .child(ui::divider())
-        .children(groups.into_iter().map(|group| {
+        .children(groups.into_iter().filter(|_| show_entries).map(|group| {
             let color = rgb(role(group.kind).color());
             div()
-                .mt_3()
+                .mt_1()
                 .flex()
                 .gap_2()
                 .child(
@@ -1603,17 +1447,11 @@ fn save_review(plan: &OperationPlan, detail: ConfirmDetail) -> gpui::Div {
                     ),
                 )
         }))
-        .when_some(deletions, |body, count| {
-            body.child(
-                div()
-                    .mt_3()
-                    .text_size(px(13.))
-                    .text_color(rgb(Tone::Warning.color()))
-                    .child(format!(
-                        "Includes {count} deletion{}. Review the operations before applying.",
-                        if count == 1 { "" } else { "s" },
-                    )),
-            )
+        .when(deletes, |body| {
+            body.child(ui::status_text(
+                Tone::Warning,
+                "Delete moves items to the Recycle Bin.",
+            ))
         })
 }
 
@@ -1670,10 +1508,6 @@ fn report_dialog<O: fmt::Debug + ReportOperation>(
     review: Option<String>,
 ) -> Dialog {
     let denied = report.permission_denied;
-    let incomplete = report
-        .results
-        .iter()
-        .any(|result| !matches!(result.outcome, OpOutcome::Success));
     let lines = report
         .results
         .into_iter()
@@ -1694,9 +1528,8 @@ fn report_dialog<O: fmt::Debug + ReportOperation>(
     Dialog::Report {
         title: title.into(),
         save,
-        lines,
-        warning: review
-            .or_else(|| (incomplete || denied).then(|| "Some operations did not complete.".into())),
+        lines: summarize_successes(lines),
+        warning: review.or_else(|| denied.then(|| "Permission denied".into())),
     }
 }
 
@@ -1715,7 +1548,7 @@ impl ReportOperation for TransferOp {
 }
 
 fn import_report(report: CommitReport<ImportOp>, effect: DropEffect) -> Dialog {
-    let failed = report.any_failed() || report.permission_denied;
+    let denied = report.permission_denied;
     let lines = report
         .results
         .into_iter()
@@ -1736,8 +1569,8 @@ fn import_report(report: CommitReport<ImportOp>, effect: DropEffect) -> Dialog {
     Dialog::Report {
         title: "Import result".into(),
         save: false,
-        lines,
-        warning: failed.then(|| "Some operations did not run.".into()),
+        lines: summarize_successes(lines),
+        warning: denied.then(|| "Permission denied".into()),
     }
 }
 
@@ -1745,18 +1578,33 @@ fn lines_report(title: &str, lines: Vec<String>, warning: Option<String>) -> Dia
     Dialog::Report {
         title: title.into(),
         save: false,
-        lines: lines
-            .into_iter()
-            .map(|line| {
-                if line.starts_with("NG") {
-                    Line::error(line)
-                } else {
-                    Line::normal(line)
-                }
-            })
-            .collect(),
+        lines: summarize_successes(lines.into_iter().map(classify_report_line).collect()),
         warning,
     }
+}
+
+fn classify_report_line(line: String) -> Line {
+    if line.starts_with("OK  ")
+        || line.starts_with("Restored: ")
+        || line.starts_with("Restored (identity evidence recorded): ")
+        || line.starts_with("Purged: ")
+    {
+        Line::success(line)
+    } else if line.starts_with("NG") {
+        Line::error(line)
+    } else {
+        Line::normal(line)
+    }
+}
+
+fn summarize_successes(mut lines: Vec<Line>) -> Vec<Line> {
+    let total = lines.len();
+    lines.retain(|line| !matches!(line.tone, Tone::Success));
+    let completed = total - lines.len();
+    if completed != 0 {
+        lines.insert(0, Line::normal(format!("{completed} completed")));
+    }
+    lines
 }
 
 fn validation_label(error: &ValidateError) -> String {
@@ -1767,15 +1615,11 @@ fn render_line(line: &Line) -> gpui::Div {
     ui::status_text(line.tone, line.text.clone())
 }
 
-fn choice_action(pane_id: PaneId, verb: &str, target: &Choice) -> GuiAction {
+fn choice_action(pane_id: PaneId, target: &Choice) -> GuiAction {
     use fyler_core::EditorEvent;
     let event = match target {
         Choice::Directory(path) => EditorEvent::ChangeDirectory {
             query: Some(path.clone()),
-        },
-        Choice::Workspace(name) => EditorEvent::Workspace {
-            command: format!("{verb} {name}"),
-            confirmed: false,
         },
         Choice::RecycleBin => EditorEvent::OpenRecycleBin { drive: None },
     };
@@ -1901,14 +1745,14 @@ mod tests {
         assert!(dialogs.key(&enter).is_none());
         dialogs.event(GuiEvent::ShowApplyProgress { total: 1 });
         assert!(!dialogs.is_open() && dialogs.has_running_operation());
-        assert!(dialogs.operation_status(Instant::now()).unwrap().2);
+        assert!(dialogs.operation_status().unwrap().2);
         dialogs.event(GuiEvent::ApplyProgress(ApplyProgress {
             completed: 1,
             total: 1,
             current: None,
         }));
         assert_eq!(
-            dialogs.operation_status(Instant::now()).unwrap().0,
+            dialogs.operation_status().unwrap().0,
             "Applying changes · 1/1"
         );
         dialogs.event(GuiEvent::ShowReport {
@@ -1917,15 +1761,7 @@ mod tests {
         });
         dialogs.present_pending_result();
         assert!(!dialogs.is_open() && !dialogs.has_running_operation());
-        assert!(matches!(
-            dialogs.operation_status(Instant::now()),
-            Some((_, Tone::Success, false))
-        ));
-        assert!(
-            dialogs
-                .operation_status(Instant::now() + OPERATION_NOTICE_DURATION)
-                .is_none()
-        );
+        assert!(dialogs.operation_status().is_none());
         dialogs.event(GuiEvent::ApplyProgress(ApplyProgress {
             completed: 1,
             total: 1,
@@ -1952,7 +1788,7 @@ mod tests {
         }));
         assert!(matches!(dialogs.dialog, Some(Dialog::Help { .. })));
         assert!(matches!(
-            dialogs.operation_status(Instant::now()),
+            dialogs.operation_status(),
             Some((_, Tone::Info, false))
         ));
         dialogs.event(GuiEvent::CloseDialog);
@@ -1980,8 +1816,9 @@ mod tests {
         let Dialog::Report { lines, warning, .. } = dialog else {
             panic!("expected report");
         };
-        assert!(warning.is_some());
-        assert!(matches!(lines[0].tone, Tone::Success) && lines[0].text.contains("file-0.txt"));
+        assert!(warning.is_none());
+        assert_eq!(lines[0].text, "1 completed");
+        assert!(!lines.iter().any(|line| line.text.contains("file-0.txt")));
         assert!(
             matches!(lines[1].tone, Tone::Error)
                 && lines[1].text.contains("access denied")
@@ -2004,7 +1841,7 @@ mod tests {
         assert!(
             matches!(dialogs.dialog, Some(Dialog::Report { warning: Some(ref warning), .. }) if warning == "Review recovery")
         );
-        assert!(dialogs.operation_status(Instant::now()).is_none());
+        assert!(dialogs.operation_status().is_none());
     }
 
     #[test]
@@ -2018,10 +1855,7 @@ mod tests {
         });
         assert!(matches!(dialogs.dialog, Some(Dialog::Help { .. })));
         assert!(!dialogs.review_pending());
-        assert!(matches!(
-            dialogs.operation_status(Instant::now()),
-            Some((_, Tone::Success, false))
-        ));
+        assert!(dialogs.operation_status().is_none());
 
         dialogs.event(GuiEvent::ShowApplyProgress { total: 1 });
         dialogs.event(GuiEvent::ShowReport {
@@ -2029,7 +1863,7 @@ mod tests {
             review: None,
         });
         assert!(dialogs.review_pending());
-        assert!(dialogs.operation_status(Instant::now()).is_none());
+        assert!(dialogs.operation_status().is_none());
     }
 
     #[test]

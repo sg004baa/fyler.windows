@@ -59,6 +59,7 @@ pub struct View {
     reverse: bool,
     filter_error: Option<String>,
     editing: bool,
+    help_open: bool,
     marked: BTreeSet<usize>,
     confirmation: Option<Plan>,
     preview: Option<FilePreview>,
@@ -81,6 +82,7 @@ impl View {
             reverse: false,
             filter_error: None,
             editing: false,
+            help_open: false,
             marked: BTreeSet::new(),
             confirmation: None,
             preview: None,
@@ -245,6 +247,17 @@ impl View {
             }
             return Key::Consume;
         }
+        let help = !self.editing
+            && !stroke.modifiers.control
+            && !stroke.modifiers.alt
+            && !stroke.modifiers.platform
+            && (key == "f1" || key == "?" || stroke.key_char.as_deref() == Some("?"));
+        if help || self.help_open {
+            if help || key == "escape" {
+                self.help_open = !self.help_open;
+            }
+            return Key::Consume;
+        }
         if key == "escape" {
             if self.editing {
                 self.editing = false;
@@ -390,36 +403,40 @@ impl View {
         self.selected = self.selected.min(self.matches.len().saturating_sub(1));
     }
 
-    pub fn render(
-        &self,
-        mut lookup: impl FnMut(fyler_core::shell_menu::ShellIcon) -> Option<Arc<gpui::RenderImage>>,
-    ) -> gpui::AnyElement {
+    pub fn render(&self) -> gpui::AnyElement {
         let title = self.drive.map_or_else(
             || "Recycle Bin — all drives".to_owned(),
             |d| format!("Recycle Bin — {d}:"),
         );
         let panel = components::modal_panel("recycle-bin-view", 940.)
             .child(components::dialog_header(title));
-        let mut body = components::dialog_body().child(
-            div()
-                .text_sm()
-                .mb_3()
-                .text_color(rgb(Tone::Muted.color()))
-                .child(format!(
-                    "Find: {}{}   ·   / filter · j/k or arrows · r refresh · Esc {}",
-                    if self.filter.is_empty() {
-                        "(none)"
-                    } else {
-                        &self.filter
-                    },
-                    if self.editing { "  [editing]" } else { "" },
-                    if self.editing {
-                        "finish search"
-                    } else {
-                        "close"
-                    }
-                )),
-        );
+        let mut body =
+            components::dialog_body().when(!self.filter.is_empty() || self.editing, |body| {
+                body.child(format!(
+                    "/{}{}",
+                    self.filter,
+                    if self.editing { "▏" } else { "" }
+                ))
+            });
+        if self.help_open {
+            return panel
+                .child(
+                    body.children(
+                        [
+                            "j/k or ↑/↓: select · /: filter · r: refresh · Esc: close",
+                            "o: sort · s: reverse · p: preview",
+                            "Filter fields: name: path: kind: deleted: size:",
+                            "Space: mark · Ctrl+A: mark visible",
+                            "Ctrl+R: restore · Ctrl+D: permanently delete",
+                            "Ctrl+E: empty ALL (including filtered-out items)",
+                            "Ctrl+Y: approve reviewed operation · Esc: cancel",
+                        ]
+                        .into_iter()
+                        .map(|text| div().child(text)),
+                    ),
+                )
+                .into_any_element();
+        }
         if let Some(view) = &self.preview
             && !self.refresh.stale()
         {
@@ -430,16 +447,14 @@ impl View {
                     .into_any_element(),
                 _ => div().child("Checking file…").into_any_element(),
             };
-            body = body
-                .child(div().child(format!("{} · preview · j/k scroll · Esc back", view.name)))
-                .child(
-                    div()
-                        .id("recycle-preview")
-                        .track_scroll(&view.scroll)
-                        .max_h(px(450.))
-                        .overflow_y_scroll()
-                        .child(content),
-                );
+            body = body.child(div().child(view.name.clone())).child(
+                div()
+                    .id("recycle-preview")
+                    .track_scroll(&view.scroll)
+                    .max_h(px(450.))
+                    .overflow_y_scroll()
+                    .child(content),
+            );
             return panel.child(body).into_any_element();
         }
         if let Some(plan) = &self.confirmation {
@@ -476,11 +491,13 @@ impl View {
                 if self.watch.is_none() {
                     body = body.child("Live notifications unavailable · r reloads the listing");
                 }
-                body = body.child(div().text_sm().child(format!(
-                    "o sort: {:?}{} · s reverse · p preview · name: path: kind: deleted: size:",
-                    self.sort,
-                    if self.reverse { " (reversed)" } else { "" }
-                )));
+                if self.sort != Sort::default() || self.reverse {
+                    body = body.child(format!(
+                        "{:?}{}",
+                        self.sort,
+                        if self.reverse { " ↓" } else { "" }
+                    ));
+                }
                 if let Some(error) = &self.filter_error {
                     return panel
                         .child(
@@ -492,10 +509,10 @@ impl View {
                         )
                         .into_any_element();
                 }
-                body=body.child(div().text_sm().mb_2().child(format!(
-                    "Space mark ({}) · Ctrl+A mark visible · Ctrl+R restore · Ctrl+D delete · Ctrl+E empty ALL",
-                    self.marked.len()
-                )));
+                // Marks outside the rendered page still participate in reviewed actions.
+                if !self.marked.is_empty() {
+                    body = body.child(format!("{} marked", self.marked.len()));
+                }
                 if entries.is_empty() {
                     body = body.child("The Recycle Bin is empty.");
                 } else if self.matches.is_empty() {
@@ -513,8 +530,6 @@ impl View {
                                 div().child("Name"),
                                 div().child("Original location"),
                                 div().child("Deleted"),
-                                div().child("Size"),
-                                div().child("Type"),
                             ])
                             .text_xs()
                             .text_color(rgb(Tone::Muted.color())),
@@ -522,42 +537,21 @@ impl View {
                     );
                     for match_index in start..end {
                         let entry = &entries[self.matches[match_index]];
-                        let name = div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(div().flex_none().size(px(16.)).when_some(
-                                lookup(recycle_listing::icon_key(entry)),
-                                |slot, img| slot.child(gpui::img(img).size_full()),
-                            ))
-                            .child(div().min_w_0().truncate().child(
-                                if self.marked.contains(&self.matches[match_index]) {
-                                    format!("✓ {}", entry.name)
-                                } else {
-                                    entry.name.clone()
-                                },
-                            ));
+                        let name = div().min_w_0().truncate().child(
+                            if self.marked.contains(&self.matches[match_index]) {
+                                format!("✓ {}", entry.name)
+                            } else {
+                                entry.name.clone()
+                            },
+                        );
                         let row = recycle_columns([
                             name,
                             div()
                                 .truncate()
                                 .child(entry.original_parent.display().to_string()),
-                            div().truncate().child(
-                                entry
-                                    .deleted_at
-                                    .as_deref()
-                                    .unwrap_or("Unavailable")
-                                    .to_owned(),
-                            ),
-                            div().truncate().child(
-                                entry
-                                    .size_bytes
-                                    .map(|size| format!("{size} bytes"))
-                                    .unwrap_or_else(|| "Unavailable".into()),
-                            ),
                             div()
                                 .truncate()
-                                .child(entry.kind.as_deref().unwrap_or("Unavailable").to_owned()),
+                                .child(entry.deleted_at.as_deref().unwrap_or("—").to_owned()),
                         ]);
                         body = body.child(
                             components::selectable_row(match_index == self.selected).child(row),
@@ -572,8 +566,8 @@ impl View {
 
 /// Share the column geometry between the header and data rows. Fractions
 /// allow narrow windows without changing the selection or review behavior.
-fn recycle_columns(cells: [gpui::Div; 5]) -> gpui::Div {
-    let widths = [0.21, 0.29, 0.19, 0.15, 0.16];
+fn recycle_columns(cells: [gpui::Div; 3]) -> gpui::Div {
+    let widths = [0.32, 0.43, 0.25];
     div()
         .flex()
         .w_full()
@@ -617,4 +611,20 @@ fn an_external_notice_does_not_enlarge_a_frozen_empty_dialog() {
     };
     assert_eq!(plan.review().count(), 2);
     assert!(!view.live_read(now + std::time::Duration::from_secs(3)).1);
+}
+
+#[cfg(test)]
+#[test]
+fn recycle_help_does_not_dispatch_operation_or_cancel_outer_modal() {
+    let mut view = View::new(None, 1);
+    let help = gpui::Keystroke::parse("f1").unwrap();
+    let empty = gpui::Keystroke::parse("ctrl-e").unwrap();
+    let escape = gpui::Keystroke::parse("escape").unwrap();
+    assert!(matches!(view.key(&help), Key::Consume));
+    assert!(view.help_open);
+    assert!(matches!(view.key(&empty), Key::Consume));
+    assert!(view.confirmation.is_none());
+    assert!(matches!(view.key(&escape), Key::Consume));
+    assert!(!view.help_open);
+    assert!(matches!(view.key(&escape), Key::Close));
 }

@@ -50,11 +50,7 @@ pub(in crate::workspace_window) fn tab_separator(chrome: Palette) -> Div {
         .child("/")
 }
 
-pub(in crate::workspace_window) fn tab_select_target(
-    pane: u64,
-    folder: Option<Arc<RenderImage>>,
-    title: String,
-) -> Stateful<Div> {
+pub(in crate::workspace_window) fn tab_select_target(pane: u64, title: String) -> Stateful<Div> {
     div()
         .id(("workspace-tab", pane))
         .min_w_0()
@@ -63,17 +59,7 @@ pub(in crate::workspace_window) fn tab_select_target(
         .flex()
         .items_center()
         .gap_2()
-        .child(
-            div()
-                .flex_none()
-                .size(px(19.))
-                .children(folder.map(|image| gpui::img(image).size_full())),
-        )
         .child(div().min_w_0().truncate().child(title))
-}
-
-pub(in crate::workspace_window) fn tab_close(chrome: Palette, pane: u64) -> Stateful<Div> {
-    tab_glyph(chrome, ("workspace-tab-close", pane), "×", 24., 19.)
 }
 
 pub(in crate::workspace_window) fn tab_toolbar(chrome: Palette) -> Div {
@@ -94,58 +80,6 @@ pub(in crate::workspace_window) fn tab_toolbar(chrome: Palette) -> Div {
         .text_size(px(14.))
 }
 
-pub(in crate::workspace_window) fn tab_add(chrome: Palette) -> Stateful<Div> {
-    tab_glyph(
-        chrome,
-        "workspace-tab-new",
-        "+",
-        crate::titlebar_layout::ADD_WIDTH,
-        20.,
-    )
-}
-
-fn tab_glyph(
-    chrome: Palette,
-    id: impl Into<gpui::ElementId>,
-    glyph: &'static str,
-    button_size: f32,
-    font_size: f32,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(button_size))
-        .rounded_full()
-        .hover(|button| button.bg(rgb(chrome.tab)))
-        .cursor_pointer()
-        .text_size(px(font_size))
-        .child(glyph)
-}
-
-pub(in crate::workspace_window) fn pane_status(
-    palette: Palette,
-    focused: bool,
-    family: gpui::SharedString,
-    left: String,
-    right: String,
-) -> Div {
-    div()
-        .relative()
-        .px_2()
-        .py_1()
-        .font_family(family)
-        .text_size(px(15.))
-        .bg(rgb(palette.header))
-        .text_color(rgb(palette.chrome_text(focused)))
-        .flex()
-        .justify_between()
-        .child(div().min_w_0().truncate().child(left))
-        .child(div().pl_2().flex_none().child(right))
-}
-
 pub(in crate::workspace_window) fn listing_row(
     palette: Palette,
     signal: RowSignal,
@@ -158,7 +92,6 @@ pub(in crate::workspace_window) fn listing_row(
         .flex()
         .items_center()
         .overflow_hidden()
-        .rounded(px(9.))
         .bg(rgb(palette.row(signal)))
 }
 
@@ -213,36 +146,6 @@ pub(in crate::workspace_window) fn breadcrumb_toolbar(
                     .bg(rgb(chrome.focus)),
             )
         })
-}
-
-pub(in crate::workspace_window) fn anchor_toggle(chrome: Palette, enabled: bool) -> Stateful<Div> {
-    let tone = rgb(chrome.canvas_text(enabled));
-    div()
-        .id("studio-anchor-toggle")
-        .w(px(crate::titlebar_layout::ANCHOR_WIDTH))
-        .h_full()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .hover(|button| button.bg(rgb(chrome.tab)))
-        .cursor_pointer()
-        .child(
-            div()
-                .w(px(15.))
-                .h(px(12.))
-                .flex()
-                .border_1()
-                .border_color(tone)
-                .child(
-                    div()
-                        .w(px(5.))
-                        .h_full()
-                        .border_r_1()
-                        .border_color(tone)
-                        .when(enabled, |rail| rail.bg(tone)),
-                ),
-        )
 }
 
 pub(in crate::workspace_window) fn breadcrumb_path() -> Div {
@@ -311,9 +214,10 @@ pub(in crate::workspace_window) fn terminal_strip(
         .flex()
         .flex_none()
         .min_w_0()
-        .px_4()
-        .py_2()
-        .gap_3()
+        .px_2()
+        .py_1()
+        .min_h(px(28.))
+        .gap_2()
         .items_center()
         .overflow_hidden()
         .bg(rgb(chrome.canvas))
@@ -379,7 +283,6 @@ pub(in crate::workspace_window) fn listing_details(
 pub(in crate::workspace_window) struct ListingIcon {
     pub image: Option<Arc<RenderImage>>,
     pub folder: bool,
-    pub cloud: bool,
 }
 
 pub(in crate::workspace_window) fn listing_icon(
@@ -397,39 +300,20 @@ pub(in crate::workspace_window) fn listing_icon(
         .flex()
         .justify_center()
         .items_center()
-        .when_some(
-            decoration,
-            |slot,
-             ListingIcon {
-                 image,
-                 folder,
-                 cloud,
-             }| {
-                let slot = if let Some(image) = image {
-                    slot.child(gpui::img(image).size(px(22.)))
-                } else {
-                    slot.child(
-                        div()
-                            .w(px(if folder { 14. } else { 10. }))
-                            .h(px(if folder { 10. } else { 13. }))
-                            .border_1()
-                            .border_color(rgb(if folder { 0xd8bc7a } else { 0x8da5b8 }))
-                            .rounded_sm(),
-                    )
-                };
-                slot.when(cloud, |slot| {
-                    slot.child(
-                        div()
-                            .absolute()
-                            .right_0()
-                            .bottom_0()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(rgb(0x6dc9ff)),
-                    )
-                })
-            },
-        )
+        .when_some(decoration, |slot, ListingIcon { image, folder }| {
+            if let Some(image) = image {
+                slot.child(gpui::img(image).size(px(22.)))
+            } else {
+                slot.child(
+                    div()
+                        .w(px(if folder { 14. } else { 10. }))
+                        .h(px(if folder { 10. } else { 13. }))
+                        .border_1()
+                        .border_color(rgb(if folder { 0xd8bc7a } else { 0x8da5b8 }))
+                        .rounded_sm(),
+                )
+            }
+        })
         .when(signal.has_mark(), |slot| {
             slot.child(
                 div()
@@ -496,7 +380,7 @@ pub(in crate::workspace_window) fn anchor_sidebar(chrome: Palette, width: f32) -
         .overflow_hidden()
         .border_r_1()
         .border_color(rgb(chrome.border))
-        .bg(rgb(chrome.header))
+        .bg(rgb(chrome.canvas))
         .text_size(px(13.))
 }
 
@@ -517,9 +401,9 @@ pub(in crate::workspace_window) fn anchor_link(
         .items_center()
         .gap_2()
         .cursor_pointer()
-        .text_color(rgb(chrome.chrome_text(selected && focused)))
+        .text_color(rgb(chrome.chrome_text(focused)))
         .when(selected && focused, |row| {
-            row.bg(rgb(chrome.tab)).text_color(rgb(chrome.focus))
+            row.bg(rgb(chrome.tab)).text_color(rgb(chrome.tab_text()))
         })
         .hover(|row| row.bg(rgb(chrome.tab)).text_color(rgb(chrome.tab_text())))
         .child(

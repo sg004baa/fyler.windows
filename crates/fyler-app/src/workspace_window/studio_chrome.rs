@@ -4,7 +4,6 @@ use super::super::components::workspace as ui;
 use fyler_core::{
     EditorEvent, PaneId,
     editor::{AnchorLocation, CmdlineState, Mode, TrailTarget},
-    options::StatusItem,
 };
 use fyler_gui::{app::GuiAction, modeline::StatusContext};
 use gpui::{
@@ -36,41 +35,7 @@ fn anchor_label(location: AnchorLocation) -> &'static str {
     USERNAME.as_deref().unwrap_or_else(|| location.label())
 }
 
-struct AnchorTooltip(&'static str);
-
-impl gpui::Render for AnchorTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
-        div()
-            .px_2()
-            .py_1()
-            .rounded(px(4.))
-            .bg(rgb(0x252429))
-            .text_color(rgb(0xf0edf3))
-            .text_size(px(12.))
-            .child(self.0)
-    }
-}
-
 impl Workspace {
-    pub(super) fn render_anchor_toggle(
-        &self,
-        chrome: Palette,
-        cx: &mut Context<WorkspaceWindow>,
-    ) -> AnyElement {
-        let label = if self.anchor_open {
-            "Hide Anchor"
-        } else {
-            "Show Anchor"
-        };
-        ui::anchor_toggle(chrome, self.anchor_open)
-            .tooltip(move |_, cx| cx.new(|_| AnchorTooltip(label)).into())
-            .on_click(cx.listener(|this, _, window, cx| {
-                Self::toggle_anchor(this, window, cx);
-                cx.stop_propagation();
-            }))
-            .into_any_element()
-    }
-
     pub(in crate::workspace_window) fn toggle_anchor(
         this: &mut WorkspaceWindow,
         window: &mut Window,
@@ -303,15 +268,6 @@ impl Workspace {
             .on_key_down(cx.listener(Self::anchor_key))
             .child(
                 div()
-                    .flex_none()
-                    .px_2()
-                    .py_1()
-                    .text_size(px(11.))
-                    .text_color(rgb(chrome.chrome_text(focused)))
-                    .child("ANCHOR"),
-            )
-            .child(
-                div()
                     .id("anchor-locations")
                     .flex_1()
                     .min_h_0()
@@ -340,81 +296,29 @@ impl Workspace {
             .message
             .clone()
             .or_else(|| snapshot.dirty.then(|| "Modified".to_owned()));
-        let message_visible = pane.command.is_none() && message.is_some();
-        let hints = focused
-            && snapshot.mode == Mode::Normal
-            && pane.command.is_none()
-            && !message_visible
-            && operation.is_none()
-            && !self.terminal_hints.is_empty();
-        let mut footer = ui::terminal_strip(chrome, self.font.family.clone())
-            .child(ui::terminal_mode(mode_fg, mode));
-        footer =
-            if let Some(command) = &pane.command {
-                let marked = if focused && self.ime.owns(id) {
-                    self.ime.marked.as_str()
-                } else {
-                    ""
-                };
-                let focus = focused.then(|| pane.focus.clone());
-                footer.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(command_surface(
-                            command, marked, chrome, &self.font, focus, cx,
-                        )),
-                )
+        let mut footer = ui::terminal_strip(chrome, self.font.family.clone());
+        if snapshot.mode != Mode::Normal {
+            footer = footer.child(ui::terminal_mode(mode_fg, mode));
+        }
+        footer = if let Some(command) = &pane.command {
+            let marked = if focused && self.ime.owns(id) {
+                self.ime.marked.as_str()
             } else {
-                let status = self.compact_chrome().then(|| {
-                    StatusContext::new(
-                        &snapshot,
-                        &pane.root,
-                        pane.branch.as_deref(),
-                        &Default::default(),
-                    )
-                });
-                let branch = status
-                    .as_ref()
-                    .map(|status| status.cluster(&[StatusItem::Branch]));
-                let position = status.map(|status| {
-                    status.cluster(&[StatusItem::Line, StatusItem::Column, StatusItem::Percent])
-                });
-                let muted = rgb(chrome.chrome_text(false));
-                footer
-                    .child(div().flex_1().min_w_0().truncate().children(message).when(
-                        hints,
-                        |hint| {
-                            hint.text_right()
-                                .text_color(muted)
-                                .child(self.terminal_hints.clone())
-                        },
-                    ))
-                    .when_some(
-                        branch.filter(|branch| !branch.is_empty() && !message_visible),
-                        |bar, branch| {
-                            bar.child(
-                                div()
-                                    .min_w_0()
-                                    .max_w(relative(0.2))
-                                    .truncate()
-                                    .text_color(muted)
-                                    .child(branch),
-                            )
-                        },
-                    )
-                    .when_some(position.filter(|_| operation.is_none()), |bar, position| {
-                        bar.child(
-                            div()
-                                .flex_none()
-                                .max_w(relative(if message_visible { 0.25 } else { 0.37 }))
-                                .truncate()
-                                .text_color(muted)
-                                .child(position),
-                        )
-                    })
+                ""
             };
+            let focus = focused.then(|| pane.focus.clone());
+            footer.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(command_surface(
+                        command, marked, chrome, &self.font, focus, cx,
+                    )),
+            )
+        } else {
+            footer.child(div().flex_1().min_w_0().truncate().children(message))
+        };
         Some(footer.children(operation).into_any_element())
     }
 }

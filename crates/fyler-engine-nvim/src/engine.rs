@@ -685,10 +685,8 @@ impl NvimEngine {
                                 let _ = event_tx.send(EditorEvent::ToggleDockFocus);
                             }
                             "fyler_preview" => {
-                                match notification.args.first().and_then(Value::as_str){
-                                    Some("focus")=>{let _=event_tx.send(EditorEvent::FocusPreview);}
-                                    Some(kind @ ("side"|"popup"))=>{let _=event_tx.send(EditorEvent::Preview{popup:kind=="popup",line:None});}
-                                    _=>{}
+                                if let Some("popup") = notification.args.first().and_then(Value::as_str) {
+                                    let _ = event_tx.send(EditorEvent::Preview { line: None });
                                 }
                             }
                             "fyler_explorer_status" => {
@@ -766,10 +764,10 @@ impl NvimEngine {
                             "fyler_close" => {
                                 let _ = event_tx.send(EditorEvent::WindowCloseRequested);
                             }
-                            "fyler_workspace" => {
-                                if let [Value::String(value),Value::Boolean(confirmed)]=notification.args.as_slice()
+                            "fyler_tab" => {
+                                if let [Value::String(value)]=notification.args.as_slice()
                                     && let Some(command)=value.as_str(){
-                                    let _=event_tx.send(EditorEvent::Workspace{command:command.into(),confirmed:*confirmed});
+                                    let _=event_tx.send(EditorEvent::TabCommand{command:command.into()});
                                 }
                             }
                             "fyler_move_tab_window" => {

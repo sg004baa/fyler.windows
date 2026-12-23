@@ -99,10 +99,7 @@ pub(crate) mod view {
         path::{Path, PathBuf},
     };
 
-    use fyler_core::{
-        editor::CmdlineState,
-        keymap::{EditorAction, HelpEntry},
-    };
+    use fyler_core::editor::CmdlineState;
 
     #[cfg(test)]
     use fyler_core::{
@@ -241,38 +238,13 @@ pub(crate) mod view {
             _ => ch,
         }
     }
-
-    pub(crate) fn terminal_hints(entries: &[HelpEntry]) -> String {
-        let binding = |description| {
-            entries
-                .iter()
-                .find(|entry| entry.description == description)
-                .and_then(|entry| entry.command.split(" / ").next())
-                .filter(|binding| !binding.is_empty() && binding.len() <= 22)
-        };
-        [
-            binding(EditorAction::FilePicker.description()).map(|key| format!("{key} Find")),
-            entries
-                .iter()
-                .any(|entry| entry.command == ":w")
-                .then_some(":w Review".into()),
-            Some("Ctrl+Tab Tab".to_owned()),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ")
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::view::{CommandLine, Trail, terminal_hints};
+    use super::view::{CommandLine, Trail};
     use super::*;
-    use fyler_core::{
-        editor::CmdlineState,
-        keymap::{EditorAction, HelpEntry},
-    };
+    use fyler_core::editor::CmdlineState;
 
     #[test]
     fn trail_targets_are_strict_exact_ancestors_of_the_same_root() {
@@ -683,24 +655,5 @@ mod tests {
             None
         );
         Ok(())
-    }
-
-    #[test]
-    fn hints_are_remapped_and_not_invented_for_unbound_actions() {
-        let entry = |key: &str, description: &str| HelpEntry {
-            command: key.into(),
-            description: description.into(),
-        };
-        assert_eq!(
-            terminal_hints(&[
-                entry("ff / g/", EditorAction::FilePicker.description()),
-                entry(":w", "Save changes"),
-            ]),
-            "ff Find · :w Review · Ctrl+Tab Tab"
-        );
-        assert_eq!(
-            terminal_hints(&[entry(":w", "Save changes")]),
-            ":w Review · Ctrl+Tab Tab"
-        );
     }
 }

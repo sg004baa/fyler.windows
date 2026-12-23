@@ -67,8 +67,6 @@ pub enum PaneAction {
 pub struct TabDetails {
     pub title: String,
     pub pinned: bool,
-    pub preview: bool,
-    pub preview_width: i8,
 }
 
 /// Layout and last focused pane live together when a tab moves.

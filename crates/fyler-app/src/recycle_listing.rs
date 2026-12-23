@@ -25,26 +25,6 @@ impl Sort {
     }
 }
 
-// Generic type icons only: never hand the Shell the item's physical path
-// or ask it to open deleted application content for an individual icon.
-#[cfg(any(test, all(windows, target_env = "msvc")))]
-pub fn icon_key(row: &RecycleEntry) -> fyler_core::shell_menu::ShellIcon {
-    use fyler_core::shell_menu::ShellIcon;
-    match row.is_folder {
-        Some(true) => ShellIcon::Folder { expanded: false },
-        Some(false) => {
-            let extension = std::path::Path::new(&row.name)
-                .extension()
-                .and_then(|s| s.to_str())
-                .filter(|s| s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            ShellIcon::FileType(extension)
-        }
-        None => ShellIcon::FileType(String::new()),
-    }
-}
-
 enum Term<'a> {
     Text(&'a str),
     Name(&'a str),
@@ -349,29 +329,5 @@ fn refreshing_never_falls_back_to_same_path_or_subset_of_a_marked_set() {
             &BTreeSet::new()
         ),
         (None, BTreeSet::new())
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn recycle_icon_requests_do_not_treat_a_folder_with_an_extension_as_a_file() {
-    use fyler_core::shell_menu::ShellIcon;
-    let row = |folder: Option<bool>, name: &str| -> RecycleEntry {
-        serde_json::from_value(serde_json::json!({
-            "name":name,"original_parent":"C:\\generated","identity":[1],"is_folder":folder
-        }))
-        .unwrap()
-    };
-    assert_eq!(
-        icon_key(&row(Some(true), "folder.exe")),
-        ShellIcon::Folder { expanded: false }
-    );
-    assert_eq!(
-        icon_key(&row(None, "unknown.exe")),
-        ShellIcon::FileType(String::new())
-    );
-    assert_eq!(
-        icon_key(&row(Some(false), "sample.TXT")),
-        ShellIcon::FileType("txt".into())
     );
 }

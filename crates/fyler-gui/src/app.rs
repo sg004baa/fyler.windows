@@ -267,11 +267,6 @@ pub enum GuiEvent {
     TabDetails {
         pane_id: PaneId,
         tab: fyler_core::pane::TabDetails,
-        restore_preview: bool,
-    },
-    Workspaces {
-        pane_id: PaneId,
-        names: Vec<String>,
     },
     PreviewSource {
         pane_id: PaneId,
@@ -938,9 +933,7 @@ impl FylerApp {
                     EditorEvent::GridUpdated => {}
                     EditorEvent::ActivateLine { .. } => {}
                     EditorEvent::OpenConfigRequested | EditorEvent::ReloadConfigRequested => {}
-                    EditorEvent::Workspace { .. }
-                    | EditorEvent::PreviewPreferences { .. }
-                    | EditorEvent::ReviewedTabs { .. } => {}
+                    EditorEvent::TabCommand { .. } | EditorEvent::ReviewedTabs { .. } => {}
                     EditorEvent::MoveTabWindow => {}
                     EditorEvent::WindowCloseRequested => self.viewport_close_requested = true,
                     EditorEvent::WindowMaximizeRequested => self.viewport_maximize_requested = true,
@@ -979,9 +972,7 @@ impl FylerApp {
                     EditorEvent::JumpBookmark { .. } => {}
                     EditorEvent::OpenFilePicker | EditorEvent::OpenRecycleBin { .. } => {}
                     EditorEvent::FeedbackRequested => {}
-                    EditorEvent::Preview { .. }
-                    | EditorEvent::FocusPreview
-                    | EditorEvent::ExplorerSettings => {}
+                    EditorEvent::Preview { .. } | EditorEvent::ExplorerSettings => {}
                     EditorEvent::ShowHelp => {
                         self.dialog = Some(DialogState::Help {
                             query: String::new(),
@@ -1067,7 +1058,6 @@ impl FylerApp {
                 GuiEvent::ActivateWindow(_)
                 | GuiEvent::MoveGroup(..)
                 | GuiEvent::TabDetails { .. }
-                | GuiEvent::Workspaces { .. }
                 | GuiEvent::ReviewTabs { .. } => {}
                 GuiEvent::PreviewSource { .. } => {}
                 GuiEvent::PaneHealth {

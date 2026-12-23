@@ -17,7 +17,6 @@ use fyler_core::path::TreePath;
 use fyler_fsops::scan::ScanOptions;
 
 use crate::config;
-pub mod named;
 use fyler_core::pane::TabDetails;
 
 const SESSION_FILE: &str = "session.toml";
@@ -336,15 +335,6 @@ fn encode(state: &SessionState) -> anyhow::Result<toml::Table> {
             if pane.tab.pinned {
                 value.insert("pinned".into(), true.into());
             }
-            if pane.tab.preview {
-                value.insert("preview".into(), true.into());
-            }
-            if pane.tab.preview_width != 0 {
-                value.insert(
-                    "preview_width".into(),
-                    i64::from(pane.tab.preview_width).into(),
-                );
-            }
             if let Some(cursor) = &pane.cursor {
                 value.insert("cursor".to_owned(), tree_path_value(cursor));
             }
@@ -461,16 +451,6 @@ fn parse(source: &str) -> anyhow::Result<SessionState> {
                     tab: TabDetails {
                         title: optional_str(pane_table, "title", "")?.to_owned(),
                         pinned: optional_bool(pane_table, "pinned", false)?,
-                        preview: optional_bool(pane_table, "preview", false)?,
-                        preview_width: pane_table
-                            .get("preview_width")
-                            .map(|v| {
-                                v.as_integer()
-                                    .and_then(|n| i8::try_from(n).ok())
-                                    .context("invalid preview width")
-                            })
-                            .transpose()?
-                            .unwrap_or(0),
                     },
                     root,
                     cursor,
@@ -534,10 +514,7 @@ fn parse(source: &str) -> anyhow::Result<SessionState> {
 
 fn validate(state: &SessionState) -> anyhow::Result<()> {
     for pane in state.panes.values() {
-        if pane.tab.title.chars().count() > 80
-            || pane.tab.title.chars().any(char::is_control)
-            || !(-3..=4).contains(&pane.tab.preview_width)
-        {
+        if pane.tab.title.chars().count() > 80 || pane.tab.title.chars().any(char::is_control) {
             bail!("invalid tab preferences");
         }
     }
@@ -870,6 +847,26 @@ mod tests {
                 reverse: true,
             },
         }
+    }
+
+    #[test]
+    fn legacy_side_preview_preferences_are_ignored_and_no_longer_written() {
+        let id = PaneId::new(1);
+        let state = SessionState {
+            active: id,
+            layout: PaneLayout::leaf(id),
+            panes: BTreeMap::from([(id, pane(absolute_root("alpha").to_str().unwrap()))]),
+            secondary: None,
+            window: None,
+        };
+        let mut old = encode(&state).unwrap();
+        let entries = old.get_mut("panes").unwrap().as_array_mut().unwrap();
+        let entry = entries[0].as_table_mut().unwrap();
+        entry.insert("preview".into(), true.into());
+        entry.insert("preview_width".into(), 4.into());
+        let restored = parse(&old.to_string()).unwrap();
+        assert_eq!(restored, state);
+        assert_eq!(encode(&restored).unwrap(), encode(&state).unwrap());
     }
 
     #[test]

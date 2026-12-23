@@ -61,9 +61,7 @@ pub enum EditorAction {
     ToggleAnchor,
     /// ヘルプを表示する。
     Help,
-    Preview,
     PreviewPopup,
-    PreviewFocus,
     MoveTabWindow,
     /// paneを上下に分割する。
     PaneSplitHorizontal,
@@ -129,9 +127,7 @@ impl EditorAction {
             "toggle_anchor" => Self::ToggleAnchor,
             "help" => Self::Help,
             "move_tab_window" => Self::MoveTabWindow,
-            "preview" => Self::Preview,
             "preview_popup" => Self::PreviewPopup,
-            "preview_focus" => Self::PreviewFocus,
             "pane_split_horizontal" => Self::PaneSplitHorizontal,
             "pane_split_vertical" => Self::PaneSplitVertical,
             "pane_focus_left" => Self::PaneFocusLeft,
@@ -182,9 +178,7 @@ impl EditorAction {
             Self::ToggleAnchor => "toggle_anchor",
             Self::Help => "help",
             Self::MoveTabWindow => "move_tab_window",
-            Self::Preview => "preview",
             Self::PreviewPopup => "preview_popup",
-            Self::PreviewFocus => "preview_focus",
             Self::PaneSplitHorizontal => "pane_split_horizontal",
             Self::PaneSplitVertical => "pane_split_vertical",
             Self::PaneFocusLeft => "pane_focus_left",
@@ -234,9 +228,7 @@ impl EditorAction {
             Self::ToggleAnchor => "Toggle Anchor locations",
             Self::Help => "Show help",
             Self::MoveTabWindow => "Move active tab to other window",
-            Self::Preview => "Toggle side preview",
             Self::PreviewPopup => "Open preview popup",
-            Self::PreviewFocus => "Focus side preview",
             Self::PaneSplitHorizontal => "Split pane horizontally",
             Self::PaneSplitVertical => "Split pane vertically",
             Self::PaneFocusLeft => "Focus left pane",
@@ -551,10 +543,8 @@ pub fn default_bindings(leader: KeyInput) -> Vec<KeyBinding> {
         ("<leader>e", EditorAction::ToggleDockFocus),
         ("<leader>a", EditorAction::ToggleAnchor),
         ("?", EditorAction::Help),
-        ("<A-p>", EditorAction::Preview),
         ("<leader>w", EditorAction::MoveTabWindow),
         ("<leader>p", EditorAction::PreviewPopup),
-        ("<leader>P", EditorAction::PreviewFocus),
         ("<Space>", EditorAction::PreviewPopup),
         ("<C-t>", EditorAction::TabNew),
         ("gt", EditorAction::TabNext),
@@ -781,6 +771,20 @@ mod tests {
             space_bindings[0].target,
             BindingTarget::Action(EditorAction::PreviewPopup)
         );
+    }
+
+    #[test]
+    fn removed_side_preview_actions_are_not_bindable() {
+        assert!(EditorAction::from_config_name("preview").is_none());
+        assert!(EditorAction::from_config_name("preview_focus").is_none());
+        let bindings = default_bindings(default_leader());
+        for obsolete in ["<A-p>", ",P"] {
+            assert!(
+                !bindings
+                    .iter()
+                    .any(|binding| binding.sequence.to_string() == obsolete)
+            );
+        }
     }
 
     #[test]

@@ -104,7 +104,6 @@ projects = 'D:\projects'
 | `sort_key` | string | `"name"` | `"name"`, `"date"`, `"size"`, or `"ext"` |
 | `sort_reverse` | boolean | `false` | Reverse the selected sort key |
 | `restore_session` | boolean | `false` | Restore pane layout, roots, cursor hints, folds, and per-pane display settings |
-| `startup_workspace` | string | unset | Name saved with `:FylerWorkspace save NAME`, preferred to session restore |
 | `external_open` | string | `"tab"` | Forwarded paths: `"tab"`, `"pane"` (one clean unpinned pane) or `"window"` (second window) |
 | `terminal` | string | `"auto"` | `"auto"`, `"windows_terminal"`, `"powershell"`, or `"cmd"` |
 | `confirm_detail` | string | `"full"` | `"full"` or `"summary"` |
@@ -147,7 +146,7 @@ On non-Windows platforms there is no Downloads known folder, so this default nev
 
 ### Statusline
 
-The bottom statusline is built from two ordered clusters. `[statusline].left` fills from the left
+The legacy egui renderer uses a statusline built from two ordered clusters. The Windows MSVC GPUI renderer instead shows only the current command, non-normal mode, essential messages, and in-flight operation state; Git branch remains in each pane header. `[statusline].left` fills from the left
 and `[statusline].right` fills from the right, each listing item names in display order:
 
 ```toml
@@ -165,12 +164,9 @@ values are ignored with a warning. Pending-change and health indicators (`[offli
 ### Session and window restoration
 
 The default is one tab with one pane. Set `restore_session = true` to reopen the
-last normally closed layout, or `startup_workspace = "Work"` to open a named
-snapshot created with `:FylerWorkspace save Work`. A named snapshot takes
-precedence. A missing or damaged snapshot warns and opens one pane instead of
-restoring an unrelated session. Normal shutdown never updates a named snapshot.
+last normally closed layout. A missing or damaged session warns and opens one pane.
 
-Explicit command-line locations take precedence over both settings. These
+Explicit command-line locations take precedence over session restoration. These
 one-off launches do not replace the last session. Window geometry can still
 be restored independently. Otherwise, normal shutdown records display state
 in `session.toml` beside `config.toml`: tab and split layouts, roots, active
@@ -396,9 +392,7 @@ Rules and limitations:
 | `toggle_dock_focus` | Open the GPUI location picker | `<leader>e` |
 | `toggle_anchor` | Toggle the Anchor sidebar and focus it when opened | `<leader>a` |
 | `help` | Show help | `?` |
-| `preview` | Toggle the side panel without moving focus | `<A-p>` |
 | `preview_popup` | Open a focused popup | `<Space>`, `<leader>p` |
-| `preview_focus` | Open and focus the side panel | `<leader>P` |
 | `move_tab_window` | Move the current tab to the other window | `<leader>w` |
 | `tab_new` | New tab at the current directory | `<C-t>` |
 | `tab_next` | Select the next tab | `gt`, Ctrl+Tab (GPUI) |
@@ -472,8 +466,7 @@ In a popup preview, `j` / `k` move the listing cursor to the next / previous fil
 without closing the popup. Directories are skipped and the list does not wrap.
 Arrow keys still pan or scroll the preview, and `n` / `p` still turn PDF pages.
 
-The side preview keeps the editor active until you click the panel or issue
-`:FylerPreview focus`. Use `<Esc>` to return to the list.
+Use `<Esc>` to close the popup and return to the list.
 
 ### Navigation history and manual refresh
 

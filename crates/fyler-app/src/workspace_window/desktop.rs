@@ -346,10 +346,7 @@ impl Desktop {
                 .unwrap_or(self.dialog_secondary),
             // Keep non-rendering pane metadata in sync in both frames. Only
             // the owning frame renders it or accepts pointer and key input.
-            GuiEvent::TabDetails {
-                restore_preview: false,
-                ..
-            }
+            GuiEvent::TabDetails { .. }
             | GuiEvent::AddPane { .. }
             | GuiEvent::RemovePane(_)
             | GuiEvent::ReloadOptions(_)
@@ -374,9 +371,7 @@ impl Desktop {
             }
             GuiEvent::Editor { pane_id, .. }
             | GuiEvent::ActivateWindow(pane_id)
-            | GuiEvent::Workspaces { pane_id, .. }
             | GuiEvent::ReviewTabs { pane_id, .. }
-            | GuiEvent::TabDetails { pane_id, .. }
             | GuiEvent::PreviewSource { pane_id, .. }
             | GuiEvent::TreeShellMenu { pane_id, .. }
             | GuiEvent::ShowFilePicker { pane_id, .. }

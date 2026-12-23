@@ -15,10 +15,7 @@ use gpui::{AnyElement, Context, Keystroke, Window, div, prelude::*, px, rgb};
 
 use super::{
     WorkspaceWindow,
-    components::{
-        Tone, dialog_body, dialog_footer, dialog_header, modal_panel, modal_scrim, pill,
-        selectable_row, surface,
-    },
+    components::{Tone, dialog_body, modal_panel, modal_scrim, selectable_row, surface},
 };
 use crate::{
     global_index::{Control, Handle, History, Hit, Status},
@@ -308,7 +305,7 @@ impl WorkspaceWindow {
                 }
                 "enter" if view.enrollment.is_none() => {
                     global.history.remember(&view.query);
-                    view.note = "Valid search conditions can be recalled with Ctrl+Up";
+                    view.note = "";
                 }
                 "space" if view.enrollment.is_none() => {
                     if let Some(hit) = view.selected() {
@@ -340,7 +337,7 @@ impl WorkspaceWindow {
                 }
                 "h" if view.enrollment.is_none() => {
                     global.history.clear();
-                    view.note = "Session search history cleared";
+                    view.note = "";
                 }
                 "r" => global.handle.control(Control::Resume),
                 "x" if key.modifiers.shift && view.enrollment.is_none() => {
@@ -832,36 +829,36 @@ impl WorkspaceWindow {
         });
         let prompt = match &view.enrollment {
             Some((edit, path)) => format!("{}: {path} (Enter / Esc)", edit.label()),
-            None => format!("Query: {}", view.query),
+            None => format!("/{}", view.query),
         };
         // Keep the query and its real IME input bounds visible while the results scroll.
         let query = div()
             .flex()
             .items_center()
-            .px_5()
-            .pb_2()
+            .px_3()
+            .pt_2()
             .min_w_0()
             .child(div().min_w_0().truncate().child(prompt))
             .when(shown, |row| row.child(self.workspace.ime.marked.clone()))
             .children(caret);
         let status_tone = match snapshot.status {
             Status::Waiting | Status::Building => Tone::Info,
-            Status::Available => Tone::Success,
+            Status::Available => Tone::Text,
             Status::Degraded => Tone::Warning,
             Status::Unavailable => Tone::Error,
             Status::Paused | Status::Disabled => Tone::Muted,
         };
         let body = dialog_body()
-            .child(div().flex().items_center().gap_2().flex_wrap()
-                .child(pill(status_tone).child(snapshot.status.label()))
-                .child(div().text_color(rgb(Tone::Muted.color()))
-                    .child(format!("Scopes ready: {}/{} · Page {}", snapshot.roots_ready, snapshot.roots_total, snapshot.page.saturating_add(1)))))
-            .when(snapshot.more, |d| d.child("Page Down: retrieve next verified results"))
+            .when(snapshot.status != Status::Available, |d| {
+                d.child(div().text_color(rgb(status_tone.color())).child(snapshot.status.label()))
+            })
+            .when(snapshot.more, |d| d.child("More · PgDn"))
             .when(view.help_open, |d| d.child(surface().flex().flex_col().gap_1().p_2()
-            .child("Enter: reveal · Ctrl+P: preview (PDF ←/→) · Ctrl+X: pause · Ctrl+D: disable · Ctrl+R: resume")
+            .child("Enter: reveal · PgDn: next page · Esc: back / close")
+            .child("Ctrl+P: preview (PDF ←/→) · Ctrl+X: pause · Ctrl+D: disable · Ctrl+R: resume")
             .child("Ctrl+O: open file · Ctrl+I: file properties · Ctrl+M: Windows Shell menu")
             .child("Ctrl+N: rename · Ctrl+Delete: mark for deletion (opens reviewed edit in pane; :w to review)")
-            .child("Ctrl+T: new tab · Ctrl+S: split · Ctrl+W: new window")
+            .child("↑/↓: select · Ctrl+T: new tab · Ctrl+S: split · Ctrl+W: new window")
             .child("Ctrl+Shift+X: stage an in-app cut · Ctrl+Shift+Backspace: clear cut")
             .child("Default: fuzzy name · exact: · contains: · glob: · re: · path:")
             .child(r#"Scopes: scope:pc · scope:registered · drive:D · in:"C:\folder" · under:"C:\folder""#)
@@ -872,10 +869,12 @@ impl WorkspaceWindow {
             .when(!view.marked.is_empty(), |d| d.child(format!("{} marked", view.marked.len())))
             .when(view.enrollment.as_ref().is_some_and(|(mode,_)|matches!(mode,PathEdit::Include)),|d|
                 d.children(snapshot.exclusions.iter().map(|path|div().truncate().child(path.display().to_string()))))
-            .child(view.note)
-            .child(snapshot.action_note)
-            .when_some(snapshot.startup_detail, |d, detail| d.child(detail))
-            .child(snapshot.query_note)
+            .children(index_notices(
+                view.note,
+                snapshot.action_note,
+                snapshot.startup_detail.as_deref(),
+                snapshot.query_note,
+            ).into_iter().map(|text| div().child(text)))
             .when(view.enrollment.is_none() && rows.is_empty() && !view.query.is_empty() &&
                 !matches!(snapshot.status, Status::Unavailable | Status::Disabled | Status::Paused),|d|d.child(
                 if snapshot.status==Status::Available && snapshot.query==view.query &&
@@ -909,7 +908,7 @@ impl WorkspaceWindow {
                     }))
             }))
             .when_some(view.shell_menu.as_ref().filter(|(hit, _)| hit.fresh()), |d, (hit, entries)| {
-                d.child(surface().p_2().child("Windows Shell")
+                d.child(surface().p_2()
                     .children(entries.iter().enumerate().map(|(index, entry)| {
                         let entry = entry.clone();
                         let picked = hit.clone();
@@ -930,42 +929,25 @@ impl WorkspaceWindow {
                 d.child(div().pt_2().child(preview.draw()))
             });
         let panel = modal_panel("global-filename-search", 720.)
-            .child(dialog_header("PC filename index"))
             .child(query)
-            .child(body)
-            .child(
-                dialog_footer()
-                    .child(
-                        div()
-                            .id("global-search-help")
-                            .px_2()
-                            .cursor_pointer()
-                            .child(if view.help_open {
-                                "Hide help (?)"
-                            } else {
-                                "Help (?)"
-                            })
-                            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                                if event.is_right_click() || this.workspace.ime.composing() {
-                                    return;
-                                }
-                                if let Some(view) =
-                                    this.global.as_mut().and_then(|g| g.view.as_mut())
-                                {
-                                    view.help_open = !view.help_open;
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(Tone::Muted.color()))
-                            .child("Esc: back / close · ↑/↓: select · Enter: reveal"),
-                    ),
-            );
+            .child(body);
         Some(modal_scrim(false).child(panel).into_any_element())
     }
+}
+
+fn index_notices(
+    local: &str,
+    action: &str,
+    startup_detail: Option<&str>,
+    query: &str,
+) -> Vec<String> {
+    let mut notices = Vec::new();
+    for text in [local, action, startup_detail.unwrap_or_default(), query] {
+        if !text.is_empty() && !notices.iter().any(|old| old == text) {
+            notices.push(text.to_owned());
+        }
+    }
+    notices
 }
 
 #[derive(Clone)]
@@ -979,4 +961,23 @@ enum Intent {
 enum Reply {
     Preview(Document),
     Reveal(fyler_core::editor::IndexedLocation),
+}
+
+#[cfg(test)]
+#[test]
+fn index_notice_list_removes_only_identical_messages() {
+    assert_eq!(
+        index_notices(
+            "Checking access",
+            "Checking access",
+            Some("Storage unavailable"),
+            "Ctrl+R: retry indexing"
+        ),
+        [
+            "Checking access",
+            "Storage unavailable",
+            "Ctrl+R: retry indexing"
+        ]
+    );
+    assert!(index_notices("", "", None, "").is_empty());
 }

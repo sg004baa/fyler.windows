@@ -50,9 +50,7 @@ fn binding_payload(action: EditorAction) -> BindingPayload {
         ToggleAnchor => ("anchor", None, &["n"]),
         MoveTabWindow => ("move_tab_window", None, &["n"]),
         Help => ("help", None, &["n"]),
-        Preview => ("preview", Some("side"), &["n"]),
         PreviewPopup => ("preview", Some("popup"), &["n"]),
-        PreviewFocus => ("preview", Some("focus"), &["n"]),
         PaneSplitHorizontal => ("pane", Some("split_horizontal"), &["n"]),
         PaneSplitVertical => ("pane", Some("split_vertical"), &["n"]),
         PaneFocusLeft => ("pane", Some("focus_left"), &["n"]),
@@ -238,7 +236,7 @@ vim.bo[buffer].cindent = false
 vim.bo[buffer].indentexpr = ""
 
 local group = vim.api.nvim_create_augroup("fyler_guards", { clear = true })
-for _, name in ipairs({ "FylerExplorer", "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerRecover", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerFilter", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract", "FylerCompress", "FylerRecycleBin", "FylerPreview", "FylerMoveWindow", "FylerWorkspace", "FylerTab" }) do
+for _, name in ipairs({ "FylerExplorer", "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerRecover", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerFilter", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract", "FylerCompress", "FylerRecycleBin", "FylerPreview", "FylerMoveWindow", "FylerTab" }) do
   pcall(vim.api.nvim_buf_del_user_command, buffer, name)
 end
 
@@ -683,11 +681,8 @@ vim.api.nvim_buf_create_user_command(buffer, "FylerCompress", function(opts)
   local destination = opts.fargs[1]
   vim.rpcnotify(channel, "fyler_compress", opts.line1 - 1, opts.line2 - 1, destination)
 end, { range = true, nargs = "?", complete = "file" })
-vim.api.nvim_buf_create_user_command(buffer, "FylerWorkspace", function(opts)
-  vim.rpcnotify(channel, "fyler_workspace", opts.args, opts.bang)
-end, { nargs = "*", bang = true })
 vim.api.nvim_buf_create_user_command(buffer, "FylerTab", function(opts)
-  vim.rpcnotify(channel, "fyler_workspace", "tab " .. opts.args, false)
+  vim.rpcnotify(channel, "fyler_tab", "tab " .. opts.args)
 end, { nargs = "*" })
 vim.api.nvim_buf_create_user_command(buffer, "FylerMoveWindow", function()
   vim.rpcnotify(channel, "fyler_move_tab_window")
@@ -695,22 +690,16 @@ end, {})
 vim.api.nvim_buf_create_user_command(buffer, "FylerExplorer", function()
   vim.rpcnotify(channel, "fyler_explorer_status")
 end, {})
-vim.api.nvim_buf_create_user_command(buffer, "FylerPreview", function(opts)
-  if opts.args == "focus" and not opts.bang then
-    vim.rpcnotify(channel, "fyler_preview", "focus")
-  elseif opts.args == "" then
-    vim.rpcnotify(channel, "fyler_preview", opts.bang and "popup" or "side")
-  else
-    error("Use :FylerPreview, :FylerPreview focus, or :FylerPreview!")
-  end
-end, { bang = true, nargs = "?" })
+vim.api.nvim_buf_create_user_command(buffer, "FylerPreview", function()
+  vim.rpcnotify(channel, "fyler_preview", "popup")
+end, { bang = true })
 vim.api.nvim_buf_create_user_command(buffer, "FylerRecycleBin", function(opts)
   vim.rpcnotify(channel, "fyler_recycle_bin", opts.args)
 end, { nargs = "?" })
 
 
 vim.o.wildcharm = 26
-local command_aliases = { Filter = "FylerFilter", workspace = "FylerWorkspace", preview = "FylerPreview", b = "FylerBookmark", cd = "FylerCd", feedback = "FylerFeedback", RecycleBin = "FylerRecycleBin", recyclebin = "FylerRecycleBin", sort = "FylerSort", terminal = "FylerTerminal", back = "FylerBack", forward = "FylerForward", config = "FylerConfig", refresh = "FylerRefresh", reload = "FylerReload", q = "FylerQuit", max = "FylerMax", min = "FylerMin", admin = "FylerAdmin", shortcut = "FylerShortcut", extract = "FylerExtract", compress = "FylerCompress" }
+local command_aliases = { Filter = "FylerFilter", preview = "FylerPreview", b = "FylerBookmark", cd = "FylerCd", feedback = "FylerFeedback", RecycleBin = "FylerRecycleBin", recyclebin = "FylerRecycleBin", sort = "FylerSort", terminal = "FylerTerminal", back = "FylerBack", forward = "FylerForward", config = "FylerConfig", refresh = "FylerRefresh", reload = "FylerReload", q = "FylerQuit", max = "FylerMax", min = "FylerMin", admin = "FylerAdmin", shortcut = "FylerShortcut", extract = "FylerExtract", compress = "FylerCompress" }
 -- nvim_paste経由ではcnoreabbrevが展開されないため、実行/補完直前に先頭語を正式コマンドへ書き換える。
 local function rewrite_command_alias(executing)
   if vim.fn.getcmdtype() ~= ":" then return end
@@ -876,9 +865,7 @@ mod tests {
             (ToggleAnchor, "anchor", None, &["n"][..]),
             (MoveTabWindow, "move_tab_window", None, &["n"][..]),
             (Help, "help", None, &["n"][..]),
-            (Preview, "preview", Some("side"), &["n"][..]),
             (PreviewPopup, "preview", Some("popup"), &["n"][..]),
-            (PreviewFocus, "preview", Some("focus"), &["n"][..]),
             (
                 PaneSplitHorizontal,
                 "pane",
@@ -929,7 +916,7 @@ mod tests {
     fn defaults_keep_only_normal_maps_until_ctrl_w_is_customized() {
         let bindings = fyler_core::keymap::default_bindings(fyler_core::keymap::default_leader());
         let (normal, _keys, trie) = binding_values(&bindings);
-        assert_eq!(normal.as_array().unwrap().len(), 37);
+        assert_eq!(normal.as_array().unwrap().len(), 36);
         assert!(trie.as_map().unwrap().is_empty());
     }
 

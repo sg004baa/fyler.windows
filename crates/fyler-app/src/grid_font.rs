@@ -55,7 +55,6 @@ mod direct {
     pub(crate) struct GridFont {
         pub family: SharedString,
         pub cell_width: f32,
-        pub warning: bool,
     }
 
     impl Fonts {
@@ -83,24 +82,21 @@ mod direct {
             let choice = GridFont {
                 family,
                 cell_width: width,
-                warning: false,
             };
             self.0.insert(key, choice.clone());
             Ok(choice)
         }
 
         pub fn select(&mut self, path: Option<&Path>, text: &TextSystem) -> GridFont {
-            let mut fallback = self.load(None, text).unwrap_or_else(|_| GridFont {
+            let fallback = self.load(None, text).unwrap_or_else(|_| GridFont {
                 family: "Consolas".into(),
                 cell_width: 9.,
-                warning: true,
             });
             if let Some(path) = path {
                 match self.load(Some(path), text) {
                     Ok(chosen) => return chosen,
                     Err(error) => {
                         eprintln!("Could not load configured grid font: {error:#}");
-                        fallback.warning = true;
                     }
                 }
             }

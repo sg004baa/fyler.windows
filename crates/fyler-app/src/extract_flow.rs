@@ -45,9 +45,8 @@ pub(super) fn confirm_lines(plan: &ExtractPlan) -> Vec<String> {
     } else {
         "entries"
     };
-    let approx_mb = (plan.total_bytes as f64 / (1024.0 * 1024.0)).max(0.01);
     vec![format!(
-        "EXTRACT {} \u{2192} {}/ ({} {entry_noun}, ~{approx_mb:.1} MB)",
+        "EXTRACT {} \u{2192} {}/ ({} {entry_noun})",
         plan.archive.display(),
         plan.dest_dir.display(),
         plan.ops.len(),
@@ -480,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn confirm_lines_reports_entry_count_and_size() {
+    fn confirm_lines_reports_entry_count_without_size() {
         let mut single = ExtractPlan {
             archive: PathBuf::from("C:/src/a.zip"),
             dest_dir: PathBuf::from("C:/src/a"),
@@ -496,7 +495,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("EXTRACT C:/src/a.zip"));
         assert!(lines[0].contains("1 entry"));
-        assert!(lines[0].contains("2.0 MB"));
+        assert!(!lines[0].contains("MB"));
 
         let mut multi = single;
         multi.ops.push(ExtractOp {

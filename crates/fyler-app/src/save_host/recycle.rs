@@ -70,11 +70,6 @@ impl Plan {
 
     #[cfg(any(test, target_env = "msvc"))]
     pub(crate) fn confirmation(&self) -> String {
-        let bytes = self
-            .entries
-            .iter()
-            .try_fold(0u64, |sum, row| sum.checked_add(row.size_bytes?))
-            .map_or_else(|| "size unknown".into(), |n| format!("{n} bytes"));
         let verb = match self.action {
             Action::Restore => "Restore selected items to original locations",
             Action::Delete => "Permanently delete selected items",
@@ -82,10 +77,7 @@ impl Plan {
                 "Permanently empty this Recycle Bin view (ALL rows, including filtered-out items)"
             }
         };
-        format!(
-            "{verb}: {} item(s), {bytes}. Cannot be undone.",
-            self.entries.len()
-        )
+        format!("{verb}: {} item(s). Cannot be undone.", self.entries.len())
     }
 
     fn validate(&self) -> anyhow::Result<()> {
@@ -518,7 +510,8 @@ mod tests {
         let mut rows = vec![row(dir.path(), 1), row(dir.path(), 2)];
         let frozen = Plan::freeze(Action::Empty, &rows, &[0]).unwrap();
         assert!(frozen.confirmation().contains("including filtered-out"));
-        assert!(frozen.confirmation().contains("30 bytes"));
+        assert!(frozen.confirmation().contains("2 item(s)"));
+        assert!(!frozen.confirmation().contains("bytes"));
         rows.push(row(dir.path(), 3)); // arrived during confirmation
         let wire = serde_json::to_vec(&frozen).unwrap();
         rows.push(row(dir.path(), 4)); // arrived while waiting for Host

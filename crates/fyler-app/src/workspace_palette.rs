@@ -12,8 +12,6 @@ use fyler_gui::tree_view::INDENT_UNIT_PX;
 pub(crate) const NATIVE_TEXT: u32 = 0xeeeef2;
 #[cfg(all(windows, target_env = "msvc"))]
 pub(crate) const NATIVE_SELECTION: u32 = 0x492575;
-#[cfg(all(windows, target_env = "msvc"))]
-pub(crate) const NATIVE_SELECTION_OUTLINE: u32 = 0x703c9e;
 
 const STOCK_FOREGROUND: u32 = 0xe0e2ea;
 const STOCK_BACKGROUND: u32 = 0x14161b;

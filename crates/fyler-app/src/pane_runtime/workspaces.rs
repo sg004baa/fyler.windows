@@ -1,10 +1,9 @@
-//! Named layouts and closed tabs store navigation hints, not live edits.
+//! Closed tabs store navigation hints, not live edits.
 //! Stage every new engine first, then freeze and revalidate only the reviewed
 //! panes that will close. Failed staging leaves old editors and Undo intact.
 use super::*;
 use anyhow::{Result, bail, ensure};
 use fyler_core::pane::Tab;
-use session::named::with_catalog;
 
 fn tabs(layout: &PaneLayout, active: PaneId) -> Vec<Tab> {
     match layout {
@@ -71,18 +70,15 @@ fn translated(layout: &PaneLayout, ids: &BTreeMap<PaneId, PaneId>) -> PaneLayout
     }
 }
 
-pub(super) fn details(pane: &PaneSession, restore_preview: bool) -> GuiEvent {
+pub(super) fn details(pane: &PaneSession) -> GuiEvent {
     GuiEvent::TabDetails {
         pane_id: pane.id,
         tab: pane.tab.clone(),
-        restore_preview,
     }
 }
 
 // A prompt is a capability for one exact layout transition. Detect file
-// edits, tab reorder, root navigation, renames and a concurrently changed
-// catalog before discarding anything. The bang form of a Neovim command
-// cannot create approval.
+// edits, tab reorder, root navigation, and renames before discarding anything.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Review {
     pub source: PaneId,
@@ -247,9 +243,8 @@ impl Review {
     pub fn command_event(&self) -> AppEvent {
         AppEvent::Editor(
             self.source,
-            EditorEvent::Workspace {
+            EditorEvent::TabCommand {
                 command: self.command.clone(),
-                confirmed: false,
             },
         )
     }
@@ -297,7 +292,7 @@ impl Settling {
     }
     pub fn into_event(mut self, active: PaneId) -> (AppEvent, Approval) {
         if self.partial {
-            // Do not reopen the original workspace or replay the interrupted
+            // Do not replay the interrupted
             // command. Work from the current focus, retaining it when possible.
             self.review.source = active;
             (self.review.command_event(), Approval::Partial(self.review))
@@ -450,7 +445,7 @@ pub(super) fn freeze_clean(
 ) -> Result<()> {
     freeze_reviewed(runtime, panes, closing, None, None, || true)
 }
-/// Reload can replace a buffer, just like a workspace swap. Keep these
+/// Reload can replace a buffer, just like a tab replacement. Keep these
 /// gates live until all replacement commands have been queued. Never
 /// acquire them for key or visual settings alone.
 pub(super) fn lock_for_reload(
@@ -530,9 +525,7 @@ fn freeze_reviewed(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
-    profile: impl FnOnce() -> Result<PathBuf>,
     command: &str,
-    confirmed: bool,
     source: PaneId,
     runtime: &tokio::runtime::Runtime,
     nvim_exe: &Path,
@@ -605,7 +598,7 @@ pub(super) fn run(
                         layout: layout.clone(),
                         active: next,
                     })?;
-                    return send(details(&panes[&next], true));
+                    return send(details(&panes[&next]));
                 }
                 "ratio" => {
                     resize(layout, source, value)?;
@@ -646,7 +639,7 @@ pub(super) fn run(
                         } else {
                             pane.tab.title = title.to_owned();
                         }
-                        send(details(pane, false))?;
+                        send(details(pane))?;
                     }
                     if op == "pin" {
                         let mut ordered = tabs(layout, source);
@@ -696,24 +689,7 @@ pub(super) fn run(
                 ),
             }
         }
-        "" | "list" => {
-            let names = with_catalog(&profile()?, false, |c| Ok(c.list()))?;
-            return send(GuiEvent::Workspaces {
-                pane_id: source,
-                names,
-            });
-        }
-        "open" | "window" | "add" => {
-            replace = verb == "open";
-            Some(with_catalog(&profile()?, false, |c| c.get(name))?)
-        }
-        _ => {
-            let state = (verb == "save").then(|| {
-                book.capture(capture_session(panes, layout.clone(), *active, None), false)
-            });
-            with_catalog(&profile()?, true, |c| c.edit(verb, name, confirmed, state))?;
-            return message("Workspace catalog updated");
-        }
+        _ => bail!("Use :FylerTab followed by a tab command"),
     };
     let mut keep = tabs(layout, *active);
     if let Some(Approval::Partial(original)) = &approval {
@@ -780,7 +756,7 @@ pub(super) fn run(
         Some(Approval::Discard(original)) => {
             ensure!(
                 original == &review,
-                "The tab or workspace changed. No edits were discarded."
+                "The tab changed. No edits were discarded."
             );
             Some(original)
         }
@@ -814,7 +790,6 @@ pub(super) fn run(
         source
     };
     let mut move_group = Vec::new();
-    let mut placement = None;
     if let Some(state) = incoming {
         let mut ids = BTreeMap::new();
         for (old, hint) in state.panes {
@@ -842,13 +817,8 @@ pub(super) fn run(
         }
         focus = ids[&state.active];
         let added = tabs(&translated(&state.layout, &ids), focus);
-        if verb == "window" || window {
+        if window {
             move_group = added.iter().map(|t| t.active).collect();
-        } else if verb == "open"
-            && let Some(group) = state.secondary
-        {
-            placement = resolve_startup_window(group.geometry);
-            move_group = group.members.iter().map(|old| ids[old]).collect();
         }
         if let Some(item) = selected {
             item.check(&panes[&source], &ready[0])?;
@@ -874,8 +844,8 @@ pub(super) fn run(
             .or_else(|| ready.iter().find(|p| p.id == tab.active))
             .is_some_and(|p| p.tab.pinned)
     });
-    let next = PaneLayout::from_tabs(keep).context("Invalid workspace layout")?;
-    ensure!(next.contains(focus), "Invalid workspace focus");
+    let next = PaneLayout::from_tabs(keep).context("Invalid tab layout")?;
+    ensure!(next.contains(focus), "Invalid tab focus");
     let dismissed: Vec<_> = tabs(layout, source)
         .iter()
         .filter(|t| closing.contains(&t.active))
@@ -921,7 +891,7 @@ pub(super) fn run(
             engine: pane.engine.clone(),
             root: pane.root.clone(),
         })?;
-        send(details(&pane, false))?;
+        send(details(&pane))?;
         send_view_state(gui, id, &mut pane.save_controller, &pane.computed_dir_sizes)
             .map_err(|_| anyhow::anyhow!("Window closed"))?;
         for warning in pane.restoration_warnings.drain(..) {
@@ -950,9 +920,9 @@ pub(super) fn run(
         added: staged_tabs,
     })?;
     if !move_group.is_empty() {
-        send(GuiEvent::MoveGroup(move_group, placement))?;
+        send(GuiEvent::MoveGroup(move_group, None))?;
     }
-    send(details(&panes[&focus], !background))
+    send(details(&panes[&focus]))
 }
 
 #[cfg(test)]
@@ -1009,10 +979,6 @@ mod tests {
         assert_eq!(choose(d, false), [a, c, d]);
         assert_eq!(choose(d, true), [a, b, c, d]);
         assert_eq!(choose(b, true), [a, b, c]);
-        // A named workspace replacement is application-wide and separate.
-        assert!(!keep_outside_close_scope(
-            &tabs[2], None, b, false, false, false
-        ));
     }
 
     #[test]
@@ -1101,7 +1067,7 @@ mod tests {
 #[cfg(test)]
 #[test]
 #[ignore = "requires compatible Neovim; uses a disposable profile"]
-fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() -> Result<()> {
+fn tab_close_rechecks_live_edits_and_keeps_pinned_engines() -> Result<()> {
     use fyler_core::keymap::{default_bindings, default_leader};
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("fixture");
@@ -1151,9 +1117,7 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
         };
         ($name:expr,$approval:expr) => {
             run(
-                || Ok(tmp.path().join("profile")),
                 $name,
-                false,
                 active,
                 &runtime,
                 &exe,
@@ -1193,34 +1157,16 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
     };
     wait(&panes[&first].engine, false)?;
     action!("tab name 日常")?;
-    action!("save Layout")?;
-    let startup = startup_layout(
-        false,
-        &crate::config::Config {
-            startup_workspace: Some("layout".into()),
-            ..Default::default()
-        },
-        None,
-        || Ok(tmp.path().join("profile")),
-    )?
-    .unwrap();
-    assert_eq!(startup.panes[&startup.active].tab.title, "日常");
-    assert_eq!(startup.panes[&startup.active].root, root);
-    assert_eq!(startup.window, None);
     action!("tab pin")?;
     action!("tab duplicate")?;
     assert_eq!(panes.len(), 2);
     let second = active;
-    windows.project(BTreeSet::from([second]), false);
-    *windows.secondary.lock().unwrap() = WindowGeometry::new(800., 600., 500., 50., false, 1.25);
-    action!("save Pair")?;
-    windows.project(BTreeSet::new(), false);
     let pinned = panes[&first].engine.clone();
     let changed = panes[&second].engine.clone();
     wait(&changed, false)?;
     changed.send(EditorCommand::Text("X".into()))?;
     wait(&changed, true)?;
-    let review = action!("open Layout").unwrap_err().downcast::<Review>()?;
+    let review = action!("tab close").unwrap_err().downcast::<Review>()?;
     assert_eq!(review.dirty().collect::<Vec<_>>(), [second]);
     assert!(review.current(&panes, &layout, active));
     assert!(!review.current(&panes, &layout, first));
@@ -1228,7 +1174,7 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
         review.dialog(3),
         GuiEvent::ReviewTabs { token: 3, .. }
     ));
-    assert!(action!("open Layout", Some(Approval::Saved(review.clone()))).is_err());
+    assert!(action!("tab close", Some(Approval::Saved(review.clone()))).is_err());
     let result = review.save_plan(&runtime, second, panes.get_mut(&second).unwrap())?;
     assert!(matches!(result, SaveFlowResult::ShowPlan { .. }));
     assert!(matches!(
@@ -1255,14 +1201,14 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
     changed.send(EditorCommand::Undo)?;
     wait(&changed, false)?;
     assert!(!review.current(&panes, &layout, active));
-    assert!(action!("open Layout", Some(Approval::Discard(review.clone()))).is_err());
-    action!("open Layout", Some(Approval::Saved(review)))?;
-    assert_eq!(panes.len(), 2);
+    assert!(action!("tab close", Some(Approval::Discard(review.clone()))).is_err());
+    action!("tab close", Some(Approval::Saved(review)))?;
+    assert_eq!(panes.len(), 1);
     assert!(!panes.contains_key(&second));
     assert!(Arc::ptr_eq(&pinned, &panes[&first].engine));
     assert_eq!(panes[&active].tab.title, "日常");
     action!("tab reopen")?;
-    assert_eq!(panes.len(), 3);
+    assert_eq!(panes.len(), 2);
     assert_ne!(active, second);
     let reopened = panes[&active].engine.clone();
     wait(&reopened, false)?;
@@ -1271,31 +1217,9 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
     let review = action!("tab close").unwrap_err().downcast::<Review>()?;
     assert_eq!(review.dirty().collect::<Vec<_>>(), [active]);
     action!("tab close", Some(Approval::Discard(review)))?;
-    assert_eq!(panes.len(), 2);
+    assert_eq!(panes.len(), 1);
     assert!(Arc::ptr_eq(&pinned, &panes[&first].engine));
-    action!("open Pair")?;
-    assert_ne!(active, second);
-    assert!(_gui.try_iter().any(|event|matches!(event,GuiEvent::MoveGroup(ids,Some(startup)) if ids==[active] && startup.geometry.scale==1.25)));
-    for pane in panes.values() {
-        wait(&pane.engine, false)?
-    }
-    let imported = panes
-        .keys()
-        .find(|id| **id != first && **id != active)
-        .copied()
-        .unwrap();
-    if panes[&imported].tab.pinned {
-        let index = tabs(&layout, active)
-            .iter()
-            .position(|t| t.layout.contains(imported))
-            .unwrap()
-            + 1;
-        action!(&format!("tab goto {index}"))?;
-        action!("tab pin")?;
-    }
-    action!("open Layout")?;
-    assert_eq!(panes.len(), 2);
-    wait(&panes[&active].engine, false)?;
+    action!("tab duplicate")?;
     let folder = root.join("nested");
     std::fs::create_dir(&folder)?;
     std::fs::write(folder.join("example.txt"), "nested")?;
@@ -1345,7 +1269,8 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
         panes[&id].engine.send(EditorCommand::Text("X".into()))?;
         wait(&panes[&id].engine, true)?;
     }
-    let review = action!("open Layout").unwrap_err().downcast::<Review>()?;
+    action!("tab goto 1")?;
+    let review = action!("tab only").unwrap_err().downcast::<Review>()?;
     let mut pending = VecDeque::from([split]);
     let mut settled = None;
     interrupt(&mut Some(review), &mut settled, &mut pending);
@@ -1355,6 +1280,8 @@ fn named_workspace_replacement_rechecks_live_edits_and_keeps_pinned_engines() ->
     saved_engine.send(EditorCommand::Undo)?;
     wait(&saved_engine, false)?;
     assert!(settled.ready(&panes));
+    action!("tab goto 3")?;
+    assert_eq!(active, split);
     let (_, partial) = settled.into_event(active);
     action!("", Some(partial))?;
     assert_eq!(active, split);
@@ -1585,22 +1512,16 @@ fn generated_tab_only_review_cannot_remove_edits_in_a_different_window() -> Resu
     let deadline = std::time::Instant::now() + Duration::from_secs(4);
     let command = loop {
         match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))? {
-            AppEvent::Editor(
-                pane,
-                EditorEvent::Workspace {
-                    command,
-                    confirmed: false,
-                },
-            ) if pane == b => break command,
+            AppEvent::Editor(pane, EditorEvent::TabCommand { command }) if pane == b => {
+                break command;
+            }
             _ => {}
         }
     };
     assert_eq!(command, "tab only");
     let mut perform = |approval| {
         run(
-            || Ok(tmp.path().join("profile")),
             &command,
-            false,
             b,
             &runtime,
             &exe,

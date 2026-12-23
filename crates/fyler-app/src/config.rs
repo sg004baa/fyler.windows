@@ -51,7 +51,6 @@ pub struct Config {
     pub sort_reverse: bool,
     /// 正常終了した前回セッションのpane配置と表示状態を復元するか。
     pub restore_session: bool,
-    pub startup_workspace: Option<String>,
     pub picker_prefix: &'static str,
     pub external_open: ExternalOpen,
     pub win_e_while_running: bool,
@@ -83,7 +82,6 @@ impl Default for Config {
             sort_key: SortKey::Name,
             sort_reverse: false,
             restore_session: false,
-            startup_workspace: None,
             picker_prefix: "",
             external_open: ExternalOpen::Tab,
             win_e_while_running: false,
@@ -229,14 +227,6 @@ pub(crate) fn load_file(path: &Path) -> (Config, Vec<String>) {
             None => warnings.push("keep_running must be true or false".into()),
         }
     }
-    if let Some(value) = table.get("startup_workspace") {
-        match value.as_str() {
-            Some(name) if super::session::named::valid_name(name) => {
-                config.startup_workspace = Some(name.to_owned())
-            }
-            _ => warnings.push("startup_workspace must name a saved workspace".to_owned()),
-        }
-    }
     if let Some(value) = table.get("terminal") {
         match value.as_str() {
             Some("auto") => config.terminal = TerminalKind::Auto,
@@ -373,7 +363,6 @@ pub(crate) fn load_file(path: &Path) -> (Config, Vec<String>) {
                 | "sort_key"
                 | "sort_reverse"
                 | "restore_session"
-                | "startup_workspace"
                 | "picker_scope"
                 | "external_open"
                 | "win_e_while_running"
@@ -807,14 +796,13 @@ mod tests {
             assert_eq!(warnings.is_empty(), value != "invalid");
         }
         assert!(!Config::default().restore_session);
-        fs::write(&path, "restore_session = true\nstartup_workspace = '作業'").unwrap();
+        fs::write(&path, "restore_session = true").unwrap();
         let (config, warnings) = load();
         assert!(config.restore_session);
-        assert_eq!(config.startup_workspace.as_deref(), Some("作業"));
         assert!(warnings.is_empty(), "{warnings:?}");
         fs::write(&path, "startup_workspace = ' bad '").unwrap();
         let (config, warnings) = load();
-        assert!(config.startup_workspace.is_none());
+        assert!(!config.restore_session);
         assert!(
             warnings
                 .iter()

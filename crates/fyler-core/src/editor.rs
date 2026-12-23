@@ -677,13 +677,8 @@ pub enum EditorEvent {
     WindowCloseRequested,
     /// Move the active tab intact between native windows.
     MoveTabWindow,
-    Workspace {
+    TabCommand {
         command: String,
-        confirmed: bool,
-    },
-    PreviewPreferences {
-        side: bool,
-        width: i8,
     },
     /// Maximize the application window.
     WindowMaximizeRequested,
@@ -731,12 +726,9 @@ pub enum EditorEvent {
         token: u64,
         decision: TabDecision,
     },
-    /// Open or focus the side panel without changing the editor cursor.
-    FocusPreview,
-    /// Toggle side preview or open the popup. A context menu may target a
+    /// Open the popup. A context menu may target a
     /// specific verified row instead of the current cursor.
     Preview {
-        popup: bool,
         line: Option<usize>,
     },
     /// ユーザーがpaneの分割・focus移動・closeを要求した。
