@@ -7,13 +7,13 @@ pub(super) mod workspace;
 
 use crate::workspace_palette::{NATIVE_SELECTION, NATIVE_TEXT};
 
-const PANEL: u32 = 0x19171d;
-pub(super) const OUTLINE: u32 = 0x65606c;
-const CONTROL_BORDER: u32 = 0x585260;
-const ACTIVE: u32 = 0x6633a0;
-const ACTIVE_HOVER: u32 = 0x783bb9;
-const ACTIVE_BORDER: u32 = 0xa15bdf;
-const SELECTION_HOVER: u32 = 0x332243;
+const PANEL: u32 = 0x1c1a21;
+pub(super) const OUTLINE: u32 = 0x484252;
+const CONTROL_BORDER: u32 = 0x51495e;
+const ACTIVE: u32 = 0x493764;
+const ACTIVE_HOVER: u32 = 0x594478;
+const ACTIVE_BORDER: u32 = 0x8066ad;
+const SELECTION_HOVER: u32 = 0x30283e;
 const SCRIM: u32 = 0x1914_2064;
 
 #[derive(Clone, Copy)]
@@ -31,12 +31,12 @@ impl Tone {
     pub(super) const fn color(self) -> u32 {
         match self {
             Self::Text => NATIVE_TEXT,
-            Self::Muted => 0xaaa4b1,
+            Self::Muted => 0xa19bae,
             Self::Info => 0x9bbce8,
             Self::Success => 0x9bd4b0,
             Self::Warning => 0xffce62,
             Self::Error => 0xf0a2a5,
-            Self::Accent => 0xc6a2f0,
+            Self::Accent => 0xb59af7,
         }
     }
 }

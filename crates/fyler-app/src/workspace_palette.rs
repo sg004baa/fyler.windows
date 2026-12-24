@@ -1,4 +1,4 @@
-//! Native Purple surfaces and independent signals for the normal GPUI editor listing.
+//! Quiet Modern surfaces and independent signals for the normal GPUI editor listing.
 //! No GPUI objects here: palette/contrast and role precedence are testable
 //! without starting a native window or changing the Neovim highlight state.
 
@@ -9,9 +9,9 @@ use fyler_core::{
 use fyler_gui::tree_view::INDENT_UNIT_PX;
 
 // Shared by the native listing and the independent GPUI pickers and dialogs.
-pub(crate) const NATIVE_TEXT: u32 = 0xeeeef2;
+pub(crate) const NATIVE_TEXT: u32 = 0xdfdee6;
 #[cfg(all(windows, target_env = "msvc"))]
-pub(crate) const NATIVE_SELECTION: u32 = 0x492575;
+pub(crate) const NATIVE_SELECTION: u32 = 0x3b3051;
 
 const STOCK_FOREGROUND: u32 = 0xe0e2ea;
 const STOCK_BACKGROUND: u32 = 0x14161b;
@@ -50,24 +50,32 @@ pub(crate) struct Palette {
     pub header: u32,
     pub tab: u32,
     pub border: u32,
+    pub structure: u32,
     pub text: u32,
     pub muted: u32,
+    numbers: u32,
+    current_detail: u32,
     pub focus: u32,
     pub mark: u32,
+    cursor_row: u32,
     marked_row: u32,
 }
 
 impl Palette {
     const DARK: Self = Self {
         canvas: 0x100f13,
-        workspace: 0x100f13,
-        header: 0x100f13,
-        tab: 0x252429,
-        border: 0x39353e,
+        workspace: 0x151419,
+        header: 0x151419,
+        tab: 0x232228,
+        border: 0x2b2932,
+        structure: 0x383441,
         text: NATIVE_TEXT,
-        muted: 0xbcb7c4,
-        focus: 0xc39ce9,
+        muted: 0x918e9f,
+        numbers: 0x858191,
+        current_detail: 0xb1acbd,
+        focus: 0xb59af7,
         mark: 0xe8b17b,
+        cursor_row: 0x25222f,
         marked_row: 0x2b2824,
     };
 
@@ -77,10 +85,14 @@ impl Palette {
         header: 0xeeece7,
         tab: 0xe4e2dc,
         border: 0xcecbc5,
+        structure: 0xb8b5b0,
         text: 0x24272a,
         muted: 0x5a6064,
+        numbers: 0x5a6064,
+        current_detail: 0x4c4856,
         focus: 0x653496,
         mark: 0x87491f,
+        cursor_row: 0xeee8f3,
         marked_row: 0xf5ece1,
     };
 
@@ -100,6 +112,8 @@ impl Palette {
                 Self {
                     text,
                     muted: readable_muted(text, base.workspace),
+                    numbers: readable_text(mix(text, base.workspace, 0.34), text, base.workspace),
+                    current_detail: readable_muted(text, base.cursor_row),
                     ..base
                 }
             } else {
@@ -107,7 +121,9 @@ impl Palette {
             };
         };
         let text = defaults.foreground.unwrap_or(base.text);
-        let header = mix(bg, base.header, 0.72);
+        // The breadcrumb belongs to the listing, while the title and command
+        // strip keep their own slightly darker chrome.
+        let header = bg;
         let focus = role_contrast(base.focus, header, if light { 0x4d276d } else { 0xe4c8ff });
         let mark = role_contrast(base.mark, bg, if light { 0x6c3815 } else { 0xffc998 });
         Self {
@@ -116,10 +132,14 @@ impl Palette {
             header,
             tab: mix(bg, base.tab, 0.72),
             border: mix(bg, base.border, 0.72),
+            structure: mix(bg, base.structure, 0.72),
             text,
             muted: readable_muted(text, bg),
+            numbers: readable_text(mix(text, bg, 0.34), text, bg),
+            current_detail: readable_muted(text, mix(bg, focus, 0.09)),
             focus,
             mark,
+            cursor_row: mix(bg, focus, 0.09),
             marked_row: mix(bg, mark, 0.09),
         }
     }
@@ -150,9 +170,45 @@ impl Palette {
         }
     }
 
+    /// The tab label stays neutral; the underline carries selection.
+    pub(crate) fn tab_label(self, selected: bool) -> u32 {
+        readable_text(
+            if selected { self.text } else { self.muted },
+            self.text,
+            self.canvas,
+        )
+    }
+
+    pub(crate) fn number_text(self, signal: RowSignal) -> u32 {
+        readable_text(
+            if signal.has_cursor() {
+                self.focus
+            } else {
+                self.numbers
+            },
+            self.text,
+            self.row(signal),
+        )
+    }
+
+    pub(crate) fn detail_text(self, signal: RowSignal) -> u32 {
+        readable_text(
+            if signal.has_cursor() {
+                self.current_detail
+            } else {
+                self.muted
+            },
+            self.text,
+            self.row(signal),
+        )
+    }
+
     pub(crate) fn row(self, signal: RowSignal) -> u32 {
         match signal {
-            RowSignal::Plain | RowSignal::Cursor => self.workspace,
+            RowSignal::Plain => self.workspace,
+            RowSignal::Cursor => self.cursor_row,
+            // Marks remain independent of the cursor. The cursor indicator on a
+            // marked row is the accent rail and the block, never a competing tint.
             RowSignal::Mark | RowSignal::CursorAndMark => self.marked_row,
         }
     }
@@ -504,13 +560,18 @@ fn role_contrast(color: u32, bg: u32, alternate: u32) -> u32 {
     }
 }
 
-fn readable_muted(text: u32, bg: u32) -> u32 {
-    let muted = mix(text, bg, 0.24);
-    if contrast(muted, bg) >= 4.5 {
-        muted
+fn readable_text(preferred: u32, fallback: u32, bg: u32) -> u32 {
+    if contrast(preferred, bg) >= 4.5 {
+        preferred
+    } else if contrast(fallback, bg) >= 4.5 {
+        fallback
     } else {
-        text
+        contrasting_gray(bg)
     }
+}
+
+fn readable_muted(text: u32, bg: u32) -> u32 {
+    readable_text(mix(text, bg, 0.24), text, bg)
 }
 
 #[cfg(test)]
@@ -518,7 +579,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stock_dark_uses_native_purple_and_independent_mark_role() {
+    fn stock_dark_uses_quiet_modern_and_independent_mark_role() {
         let p = Palette::for_grid(GridColors {
             foreground: Some(STOCK_FOREGROUND),
             background: Some(STOCK_BACKGROUND),
@@ -526,11 +587,11 @@ mod tests {
         });
         assert_eq!(
             (p.canvas, p.workspace, p.header, p.border),
-            (0x100f13, 0x100f13, 0x100f13, 0x39353e)
+            (0x100f13, 0x151419, 0x151419, 0x2b2932)
         );
-        assert_eq!((p.focus, p.mark), (0xc39ce9, 0xe8b17b));
-        assert_eq!(p.chrome_text(false), 0xbcb7c4);
-        assert_eq!(p.tab, 0x252429);
+        assert_eq!((p.focus, p.mark), (0xb59af7, 0xe8b17b));
+        assert_eq!(p.chrome_text(false), 0x918e9f);
+        assert_eq!(p.tab, 0x232228);
         assert!(contrast(p.tab_text(), p.tab) >= 4.5);
         assert_ne!(p.canvas_text(true), p.canvas_text(false));
         for active in [true, false] {
@@ -543,7 +604,23 @@ mod tests {
             p.cell(GridColors::default(), cursor, true, false),
             p.cell(GridColors::default(), mark, true, false)
         );
-        assert_eq!(p.row(cursor), p.row(RowSignal::Plain));
+        assert_eq!(p.row(cursor), 0x25222f);
+        assert_eq!(
+            p.cell(GridColors::default(), cursor, true, false),
+            (p.text, p.row(cursor))
+        );
+        assert_ne!(p.row(cursor), p.row(RowSignal::Plain));
+        assert_eq!(p.number_text(cursor), p.focus);
+        assert_eq!(p.number_text(RowSignal::Plain), 0x858191);
+        assert_eq!(p.detail_text(RowSignal::Plain), 0x918e9f);
+        assert_eq!(p.detail_text(cursor), 0xb1acbd);
+        assert_eq!(p.tab_label(true), p.text);
+        for signal in [RowSignal::Plain, cursor, mark, both] {
+            assert!(contrast(p.number_text(signal), p.row(signal)) >= 4.5);
+            assert!(contrast(p.detail_text(signal), p.row(signal)) >= 4.5);
+            assert!(contrast(p.text, p.row(signal)) >= 4.5);
+        }
+        assert!(contrast(p.tab_label(false), p.canvas) >= 4.5);
         assert_eq!(p.row(mark), p.row(both));
         assert_eq!(p.cell(GridColors::default(), both, true, true).1, p.focus);
         assert!(!cursor.has_mark() && !mark.has_cursor() && both.has_cursor() && both.has_mark());
@@ -1091,5 +1168,43 @@ mod tests {
         }
         assert!(contrast(p.focus, p.header) >= 3.0);
         assert!(contrast(p.mark, p.workspace) >= 3.0);
+        assert_ne!(p.row(RowSignal::Cursor), p.workspace);
+        assert_eq!(p.row(RowSignal::Mark), p.row(RowSignal::CursorAndMark));
+        for signal in [
+            RowSignal::Plain,
+            RowSignal::Cursor,
+            RowSignal::Mark,
+            RowSignal::CursorAndMark,
+        ] {
+            assert!(contrast(p.number_text(signal), p.row(signal)) >= 4.5);
+            assert!(contrast(p.detail_text(signal), p.row(signal)) >= 4.5);
+        }
+        assert!(contrast(p.tab_label(true), p.canvas) >= 4.5);
+    }
+
+    #[test]
+    fn custom_dark_grid_retains_user_colors_and_readable_details() {
+        let p = Palette::for_grid(GridColors {
+            foreground: Some(0xbfc9b2),
+            background: Some(0x202920),
+            reverse: false,
+        });
+        assert_eq!(p.workspace, 0x202920);
+        assert_eq!(p.header, p.workspace);
+        assert_eq!(
+            p.cell(GridColors::default(), RowSignal::Plain, true, false),
+            (0xbfc9b2, 0x202920)
+        );
+        for signal in [
+            RowSignal::Plain,
+            RowSignal::Cursor,
+            RowSignal::Mark,
+            RowSignal::CursorAndMark,
+        ] {
+            assert!(contrast(p.number_text(signal), p.row(signal)) >= 4.5);
+            assert!(contrast(p.detail_text(signal), p.row(signal)) >= 4.5);
+        }
+        assert_ne!(p.row(RowSignal::Cursor), p.row(RowSignal::Mark));
+        assert!(contrast(p.tab_label(true), p.canvas) >= 4.5);
     }
 }

@@ -37,10 +37,23 @@ pub(in crate::workspace_window) fn tab_item(chrome: Palette, selected: bool) -> 
         .items_center()
         .max_w(px(240.))
         .h_full()
+        .relative()
         .pl_2()
         .pr_2()
         .gap_2()
-        .text_color(rgb(chrome.canvas_text(selected)))
+        .font_family("Segoe UI")
+        .text_color(rgb(chrome.tab_label(selected)))
+        .when(selected, |tab| {
+            tab.child(
+                div()
+                    .absolute()
+                    .left_2()
+                    .right_2()
+                    .bottom(px(2.))
+                    .h(px(2.))
+                    .bg(rgb(chrome.focus)),
+            )
+        })
 }
 
 pub(in crate::workspace_window) fn tab_separator(chrome: Palette) -> Div {
@@ -92,8 +105,33 @@ pub(in crate::workspace_window) fn listing_row(
         .flex()
         .items_center()
         .overflow_hidden()
-        .rounded(px(9.))
-        .bg(rgb(palette.row(signal)))
+        // Inset only the painted selection, not the editor grid: hitboxes,
+        // relative numbers, the text origin and the IME caret stay aligned.
+        .bg(rgb(palette.workspace))
+        .when(signal != RowSignal::Plain, |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .left(px(8.))
+                    .right(px(8.))
+                    .top_0()
+                    .bottom_0()
+                    .rounded(px(5.))
+                    .bg(rgb(palette.row(signal))),
+            )
+        })
+        .when(signal.has_cursor(), |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .left(px(8.))
+                    .top(px(5.))
+                    .bottom(px(5.))
+                    .w(px(2.))
+                    .rounded(px(1.))
+                    .bg(rgb(palette.focus)),
+            )
+        })
 }
 
 pub(in crate::workspace_window) fn listing_number(
@@ -108,12 +146,11 @@ pub(in crate::workspace_window) fn listing_number(
         .px_1()
         .text_center()
         .font_family("Segoe UI")
-        .text_size(px(14.))
-        .text_color(rgb(if signal.has_cursor() {
-            palette.text
-        } else {
-            palette.muted
-        }))
+        .text_size(px(12.))
+        .text_color(rgb(palette.number_text(signal)))
+        .when(signal.has_cursor(), |number| {
+            number.font_weight(FontWeight::SEMIBOLD)
+        })
         .truncate()
         .children(number)
 }
@@ -133,9 +170,10 @@ pub(in crate::workspace_window) fn breadcrumb_toolbar(
         .px_3()
         .h(px(42.))
         .overflow_hidden()
-        .bg(rgb(chrome.canvas))
+        .bg(rgb(chrome.header))
         .text_color(rgb(chrome.chrome_text(focused)))
-        .text_size(px(15.))
+        .font_family("Segoe UI")
+        .text_size(px(13.))
         .when(show_focus_stripe, |header| {
             header.child(
                 div()
@@ -256,13 +294,9 @@ pub(in crate::workspace_window) fn listing_details(
         .flex()
         .items_center()
         .font_family("Segoe UI")
-        .text_size(px(13.))
+        .text_size(px(12.))
         .bg(rgb(palette.row(signal)))
-        .text_color(rgb(if signal.has_cursor() {
-            palette.text
-        } else {
-            palette.muted
-        }))
+        .text_color(rgb(palette.detail_text(signal)))
         .child(cell(
             DetailColumns::DATE,
             info.modified.clone().unwrap_or_default(),
@@ -380,7 +414,7 @@ pub(in crate::workspace_window) fn anchor_sidebar(chrome: Palette, width: f32) -
         .flex_col()
         .overflow_hidden()
         .border_r_1()
-        .border_color(rgb(chrome.border))
+        .border_color(rgb(chrome.structure))
         .bg(rgb(chrome.canvas))
         .text_size(px(13.))
 }

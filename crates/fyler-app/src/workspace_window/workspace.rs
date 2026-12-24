@@ -834,7 +834,7 @@ impl Workspace {
                 second,
             } => {
                 let vertical = *direction == SplitDirection::Horizontal;
-                let divider = self.chrome_palette().border;
+                let divider = self.chrome_palette().structure;
                 let child = |element, fraction: f32, second: bool| {
                     div()
                         .flex()
@@ -1092,6 +1092,12 @@ impl Workspace {
         if let Some(count) = listing_marks.summary_count() {
             header_details.push(format!("{count} marked"));
         }
+        let detail_tone =
+            if header_details.len() == 1 && header_details.first() == pane.branch.as_ref() {
+                palette.chrome_text(false)
+            } else {
+                palette.chrome_text(focused)
+            };
         let header = ui::breadcrumb_toolbar(palette, focused, split_visible && focused)
             .child(self.breadcrumbs(id, palette, cx))
             .when(!header_details.is_empty(), |header| {
@@ -1100,6 +1106,7 @@ impl Workspace {
                         .min_w_0()
                         .max_w(relative(0.34))
                         .truncate()
+                        .text_color(rgb(detail_tone))
                         .child(header_details.join(" · ")),
                 )
             });
@@ -1350,8 +1357,7 @@ impl Workspace {
                                 continue;
                             }
                             let signal = RowSignal::new(
-                                active
-                                    && window.is_window_active()
+                                focused
                                     && !command
                                     && !pane.offline
                                     && snapshot.mode == fyler_core::editor::Mode::Normal
@@ -1476,7 +1482,7 @@ impl Workspace {
                                             .left(px(number_width + GridIndent::guide_x(level)))
                                             .w(px(1.))
                                             .h(px(row_height))
-                                            .bg(rgb(palette.border))
+                                            .bg(rgb(palette.structure))
                                     }))
                                     .child(icon)
                                     .when(git_width > 0., |r| {
