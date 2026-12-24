@@ -829,14 +829,15 @@ impl WorkspaceWindow {
         });
         let prompt = match &view.enrollment {
             Some((edit, path)) => format!("{}: {path} (Enter / Esc)", edit.label()),
-            None => format!("/{}", view.query),
+            None => crate::workspace_studio::view::search_prompt(&view.query),
         };
         // Keep the query and its real IME input bounds visible while the results scroll.
         let query = div()
             .flex()
             .items_center()
-            .px_3()
-            .pt_2()
+            .px_5()
+            .pt_4()
+            .pb_2()
             .min_w_0()
             .child(div().min_w_0().truncate().child(prompt))
             .when(shown, |row| row.child(self.workspace.ime.marked.clone()))

@@ -766,7 +766,6 @@ impl Workspace {
             Some(layout) => self.active.map(|id| (id, layout)).into_iter().collect(),
             None => Vec::new(),
         };
-        let single = strip.len() == 1;
         for (pane_id, tree) in strip {
             let selected = self.active.is_some_and(|id| tree.contains(id));
             let Some(pane) = self.panes.get(&pane_id) else {
@@ -782,10 +781,8 @@ impl Workspace {
                 .file_name()
                 .unwrap_or(pane.root.as_os_str())
                 .to_string_lossy();
-            // In a single tab the directory is already identified by its pane
-            // breadcrumb. Keep explicit tab names and the pin/dirty states.
             let name = if pane.tab.title.is_empty() {
-                if single { "" } else { root.as_ref() }
+                root.as_ref()
             } else {
                 &pane.tab.title
             };
@@ -795,9 +792,6 @@ impl Workspace {
                 name,
                 if dirty { " •" } else { "" }
             );
-            if title.is_empty() {
-                continue;
-            }
             if has_tab {
                 tabs = tabs.child(ui::tab_separator(chrome));
             }
@@ -902,7 +896,7 @@ impl Workspace {
         let viewport = viewport_state.get();
         let engine = Arc::clone(&pane.engine);
         // The decoration column never enters the editable buffer or the IME range.
-        const ICON_WIDTH: f32 = 32.;
+        const ICON_WIDTH: f32 = 38.;
         // Keep the grid, click coordinates and IME anchor on exactly the
         // same origin. Layout changes resize the editor, not its contents.
         let columns_state = pane.detail_columns.clone();
@@ -912,8 +906,8 @@ impl Workspace {
             columns_state.get()
         };
         let digits = snapshot.lines.len().max(1).ilog10() as f32 + 1.;
-        let number_width = (digits * cell_width + 12.).max(34.);
-        const END_PAD: f32 = 4.;
+        let number_width = (digits * cell_width + 16.).max(42.);
+        const END_PAD: f32 = 8.;
         let git_width = if pane.branch.is_some() || !pane.badges.is_empty() {
             2. * cell_width
         } else {

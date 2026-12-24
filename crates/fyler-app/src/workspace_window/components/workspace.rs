@@ -92,6 +92,7 @@ pub(in crate::workspace_window) fn listing_row(
         .flex()
         .items_center()
         .overflow_hidden()
+        .rounded(px(9.))
         .bg(rgb(palette.row(signal)))
 }
 
@@ -214,10 +215,10 @@ pub(in crate::workspace_window) fn terminal_strip(
         .flex()
         .flex_none()
         .min_w_0()
-        .px_2()
-        .py_1()
+        .px_4()
+        .py_2()
         .min_h(px(28.))
-        .gap_2()
+        .gap_3()
         .items_center()
         .overflow_hidden()
         .bg(rgb(chrome.canvas))

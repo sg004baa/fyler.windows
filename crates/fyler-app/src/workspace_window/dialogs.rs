@@ -1045,7 +1045,7 @@ impl Dialogs {
                 panel
                     .child(div().py_2().child(status))
                     .child(scope)
-                    .child(div().py_1().child(hint))
+                    .child(div().py_2().child(hint))
                     .child("F2: switch integration")
                     .when(matches!(&view.result, Some(Err(_)) | Some(Ok("Recovery pending"))), |panel| {
                         panel.child(format!("Recovery: fyler.exe {recovery}"))
@@ -1104,7 +1104,7 @@ impl Dialogs {
                     }).absolute().left_0().top_0().w(px(2.)).h(px(22.)))
                 });
                 let mut view = panel
-                    .child(div().flex().items_center().child(div().min_w_0().truncate().child(format!("/{}", picker.query))).children(caret));
+                    .child(div().mt_2().flex().items_center().child(div().min_w_0().truncate().child(crate::workspace_studio::view::search_prompt(&picker.query))).children(caret));
                 let label = match rows {
                     None if composing => None,
                     None => Some(picker.query_error.clone().unwrap_or_else(|| "Checking access…".into())),
@@ -1151,8 +1151,8 @@ impl Dialogs {
                 submitting,
             } => {
                 let mut view = panel
-                    .child(div().child(kind.display_name()))
-                    .child(div().py_1().child(body.clone()));
+                    .child(div().mt_2().child(kind.display_name()))
+                    .child(div().mt_2().child(body.clone()));
                 if body.chars().count() > 4000 {
                     view = view.child(ui::status_text(Tone::Error, "Maximum 4000 characters"));
                 }
@@ -1187,7 +1187,7 @@ impl Dialogs {
                 selected,
             } => {
                 let needle = query.to_lowercase();
-                let mut view = panel.child(format!("/{query}"));
+                let mut view = panel.child(crate::workspace_studio::view::search_prompt(query));
                 for (i, (name, target)) in items
                     .iter()
                     .filter(|(n, _)| n.to_lowercase().contains(&needle))
@@ -1399,31 +1399,14 @@ fn save_review(plan: &OperationPlan, detail: ConfirmDetail) -> gpui::Div {
         OpKind::Move | OpKind::Copy => Tone::Info,
         OpKind::Delete => Tone::Error,
     };
-    let mut counts = div().flex().flex_wrap().gap_2().mb_2();
-    // Match the released badge order, which differs from the group order.
-    for kind in [
-        OpKind::Create,
-        OpKind::Rename,
-        OpKind::Copy,
-        OpKind::Move,
-        OpKind::Delete,
-    ] {
-        if let Some(group) = groups.iter().find(|group| group.kind == kind) {
-            counts = counts.child(ui::pill(role(kind)).child(format!(
-                "{} {}",
-                group.count,
-                kind.heading().to_ascii_lowercase()
-            )));
-        }
-    }
     let deletes = groups.iter().any(|group| group.kind == OpKind::Delete);
-    let show_entries = detail == ConfirmDetail::Full || plan.ops.len() <= 5;
+    // plan_groups already provides paths or a plain per-kind item count,
+    // depending on the configured detail level. Never hide summary counts.
     div()
-        .child(counts)
-        .children(groups.into_iter().filter(|_| show_entries).map(|group| {
+        .children(groups.into_iter().map(|group| {
             let color = rgb(role(group.kind).color());
             div()
-                .mt_1()
+                .mt_3()
                 .flex()
                 .gap_2()
                 .child(
@@ -1448,10 +1431,10 @@ fn save_review(plan: &OperationPlan, detail: ConfirmDetail) -> gpui::Div {
                 )
         }))
         .when(deletes, |body| {
-            body.child(ui::status_text(
+            body.child(div().mt_3().child(ui::status_text(
                 Tone::Warning,
                 "Delete moves items to the Recycle Bin.",
-            ))
+            )))
         })
 }
 

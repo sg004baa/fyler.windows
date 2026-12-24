@@ -413,7 +413,7 @@ impl View {
             .when_some(title, |panel, title| {
                 panel.child(components::dialog_header(title))
             })
-            .child(body);
+            .child(body.when(bitmap_popup.is_none(), |body| body.mx_3().my_3()));
         let panel = if let Some((w, h)) = bitmap_popup {
             panel
                 .flex_none()

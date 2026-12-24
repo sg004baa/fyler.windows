@@ -412,11 +412,11 @@ impl View {
             .child(components::dialog_header(title));
         let mut body =
             components::dialog_body().when(!self.filter.is_empty() || self.editing, |body| {
-                body.child(format!(
-                    "/{}{}",
-                    self.filter,
+                body.child(div().mb_3().child(format!(
+                    "{}{}",
+                    crate::workspace_studio::view::search_prompt(&self.filter),
                     if self.editing { "▏" } else { "" }
-                ))
+                )))
             });
         if self.help_open {
             return panel

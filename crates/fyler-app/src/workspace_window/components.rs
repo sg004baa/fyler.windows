@@ -9,7 +9,6 @@ use crate::workspace_palette::{NATIVE_SELECTION, NATIVE_TEXT};
 
 const PANEL: u32 = 0x19171d;
 pub(super) const OUTLINE: u32 = 0x65606c;
-const CONTROL: u32 = 0x292530;
 const CONTROL_BORDER: u32 = 0x585260;
 const ACTIVE: u32 = 0x6633a0;
 const ACTIVE_HOVER: u32 = 0x783bb9;
@@ -53,7 +52,10 @@ pub(super) fn surface() -> Div {
 }
 
 pub(super) fn popup_panel() -> Div {
-    surface().border_1().border_color(rgb(OUTLINE))
+    surface()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(OUTLINE))
 }
 
 pub(super) fn modal_panel(id: &'static str, width: f32) -> Stateful<Div> {
@@ -65,6 +67,7 @@ pub(super) fn modal_panel(id: &'static str, width: f32) -> Stateful<Div> {
         .w(px(width))
         .max_w_full()
         .max_h(relative(0.95))
+        .rounded(px(16.))
         .bg(rgb(PANEL))
         .text_color(rgb(Tone::Text.color()))
         .border_1()
@@ -78,9 +81,9 @@ pub(super) fn dialog_header(title: impl Into<SharedString>) -> Div {
         .items_center()
         .justify_between()
         .gap_2()
-        .px_3()
-        .pt_2()
-        .pb_1()
+        .px_5()
+        .pt_4()
+        .pb_2()
         .child(
             div()
                 .min_w_0()
@@ -101,8 +104,9 @@ pub(super) fn dialog_body_for(id: &'static str) -> Stateful<Div> {
         .flex_shrink_1()
         .min_h_0()
         .overflow_y_scroll()
-        .px_3()
-        .py_2()
+        .px_5()
+        .pt_2()
+        .pb_5()
 }
 
 pub(super) fn dialog_footer() -> Div {
@@ -113,8 +117,8 @@ pub(super) fn dialog_footer() -> Div {
         .items_center()
         .justify_end()
         .gap_2()
-        .px_3()
-        .py_2()
+        .px_5()
+        .py_4()
 }
 
 /// Only styles a button. The caller must not attach click handlers while disabled.
@@ -124,7 +128,7 @@ pub(super) fn button(
     kind: ButtonKind,
     disabled: bool,
 ) -> Stateful<Div> {
-    let base = div().id(id).flex_none();
+    let base = div().id(id).rounded(px(8.)).flex_none();
     let base = match kind {
         ButtonKind::Primary => base
             .px_3()
@@ -153,17 +157,6 @@ pub(super) fn button(
     }
 }
 
-pub(super) fn pill(tone: Tone) -> Div {
-    div()
-        .flex_none()
-        .rounded_full()
-        .px_2()
-        .py_1()
-        .bg(rgb(CONTROL))
-        .text_color(rgb(tone.color()))
-        .text_size(px(12.))
-}
-
 pub(super) fn selectable_row(selected: bool) -> Div {
     div()
         .flex()
@@ -172,6 +165,7 @@ pub(super) fn selectable_row(selected: bool) -> Div {
         .min_w_0()
         .px_2()
         .py_1()
+        .rounded(px(8.))
         .when(selected, |row| row.bg(rgb(NATIVE_SELECTION)))
 }
 

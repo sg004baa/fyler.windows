@@ -201,6 +201,16 @@ pub(crate) mod view {
         }
     }
 
+    pub(crate) const SEARCH_PROMPT: &str = "> ";
+
+    pub(crate) fn search_prompt(query: &str) -> String {
+        format!("{SEARCH_PROMPT}{query}")
+    }
+
+    fn is_search_prompt(prompt: char) -> bool {
+        matches!(prompt, '/' | '?')
+    }
+
     pub(crate) struct CommandLine {
         pub text: String,
         pub caret: usize,
@@ -214,7 +224,11 @@ pub(crate) mod view {
                 cursor -= 1;
             }
             let mut text = String::with_capacity(state.content.len() + marked.len() + 4);
-            text.push(single_line(state.prompt));
+            if is_search_prompt(state.prompt) {
+                text.push_str(SEARCH_PROMPT);
+            } else {
+                text.push(single_line(state.prompt));
+            }
             text.extend(state.content[..cursor].chars().map(single_line));
             let caret = text.len();
             text.extend(marked.chars().map(single_line));
@@ -468,15 +482,15 @@ mod tests {
     }
 
     #[test]
-    fn command_keeps_actual_prompt_byte_caret_and_owned_preedit_separate() {
+    fn command_keeps_display_prompt_byte_caret_and_owned_preedit_separate() {
         let state = CmdlineState {
             prompt: '/',
             content: "前後".into(),
             cursor: 3,
         };
         let drawing = CommandLine::from_neovim(&state, "かな");
-        assert_eq!(drawing.text, "/前かな後");
-        assert_eq!(drawing.caret, "/前".len());
+        assert_eq!(drawing.text, "> 前かな後");
+        assert_eq!(drawing.caret, "> 前".len());
         assert_eq!(&drawing.text[drawing.preedit], "かな");
         assert_eq!(state.content, "前後");
 
@@ -489,6 +503,23 @@ mod tests {
         assert_eq!(drawing.text, ":行␊tail");
         assert_eq!(drawing.caret, 1);
         assert_eq!(drawing.preedit, 1..1);
+    }
+
+    #[test]
+    fn shared_search_prompt_preserves_query_and_backward_search_caret() {
+        use super::view::search_prompt;
+        assert_eq!(search_prompt(""), "> ");
+        assert_eq!(search_prompt("glob:*.txt 日本語"), "> glob:*.txt 日本語");
+        let state = CmdlineState {
+            prompt: '?',
+            content: "前後".into(),
+            cursor: 3,
+        };
+        let drawing = CommandLine::from_neovim(&state, "かな");
+        assert_eq!(drawing.text, "> 前かな後");
+        assert_eq!(drawing.caret, "> 前".len());
+        assert_eq!(&drawing.text[drawing.preedit], "かな");
+        assert_eq!(state.prompt, '?');
     }
 
     #[tokio::test]
@@ -531,7 +562,7 @@ mod tests {
                 mods: Default::default(),
             }))
         };
-        for (prompt, text) in [(':', "cd 確認"), ('/', "生成")] {
+        for (prompt, display, text) in [(':', ":", "cd 確認"), ('/', "> ", "生成")] {
             send_key(Key::Char(prompt))?;
             engine.send(EditorCommand::Text(text.into()))?;
             send_key(Key::Left)?;
@@ -551,8 +582,8 @@ mod tests {
             .await?
             .context("Neovim command line and byte caret")?;
             let command = CommandLine::from_neovim(&state, "");
-            assert_eq!(command.text, format!("{prompt}{text}"));
-            assert_eq!(command.caret, prompt.len_utf8() + expected_caret);
+            assert_eq!(command.text, format!("{display}{text}"));
+            assert_eq!(command.caret, display.len() + expected_caret);
             assert!(command.preedit.is_empty());
 
             send_key(Key::Esc)?;

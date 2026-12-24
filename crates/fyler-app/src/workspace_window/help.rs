@@ -196,16 +196,15 @@ impl Help {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap_2()
-                .px_3()
-                .pt_2()
-                .child(ui::status_text(ui::Tone::Accent, "/"))
+                .px_5()
+                .pt_4()
+                .pb_2()
                 .child(
                     div()
                         .min_w_0()
                         .max_w(relative(0.76))
                         .truncate()
-                        .child(query.to_owned()),
+                        .child(crate::workspace_studio::view::search_prompt(query)),
                 )
                 .when(
                     session.is_some_and(|id| ime.owns(Target::Help(id))),
