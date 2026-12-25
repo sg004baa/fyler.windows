@@ -966,7 +966,7 @@ async fn u_key_emits_undo_request_when_buffer_is_clean() -> anyhow::Result<()> {
 
     engine.send(key_command(Key::Char('u')))?;
     wait_for_event(&mut events, |event| {
-        matches!(event, EditorEvent::UndoRequested)
+        matches!(event, EditorEvent::UndoStageRequested { .. })
     })
     .await
     .context("`u` on a clean buffer did not emit UndoRequested")?;
@@ -1012,7 +1012,7 @@ async fn u_key_performs_text_undo_without_undo_request_when_buffer_is_dirty() ->
 
     // ファイル操作undoへは流れない: 拒否メッセージすら出さず、テキストundoのみ効く。
     assert_no_event(&mut events, |event| {
-        matches!(event, EditorEvent::UndoRequested)
+        matches!(event, EditorEvent::UndoStageRequested { .. })
     })
     .await
     .context("`u` on a dirty buffer must not emit UndoRequested")?;

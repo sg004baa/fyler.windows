@@ -162,8 +162,15 @@ impl FixtureWindow {
                     self.status = error.to_string();
                 }
             }
-            EditorEvent::UndoRequested if index == 0 => self.propose_undo(),
-            EditorEvent::CommitRequested { .. } | EditorEvent::UndoRequested => {
+            EditorEvent::UndoRequested if index == 0 => {
+                self.stage_undo(self.panes[0].engine.snapshot().changedtick)
+            }
+            EditorEvent::UndoStageRequested { changedtick } if index == 0 => {
+                self.stage_undo(changedtick)
+            }
+            EditorEvent::CommitRequested { .. }
+            | EditorEvent::UndoRequested
+            | EditorEvent::UndoStageRequested { .. } => {
                 self.status = "Scratch pane edits stay in Neovim.".into();
             }
             _ => return,
@@ -199,8 +206,20 @@ impl FixtureWindow {
             self.status = "No file changes.".into();
             return Ok(());
         }
-        let from = TreePath::parse(FixtureName::Original.as_str());
-        let to = TreePath::parse(FixtureName::Renamed.as_str());
+        let (target, action) = match source {
+            FixtureName::Original => (FixtureName::Renamed, Action::Rename),
+            FixtureName::Renamed => (
+                FixtureName::Original,
+                Action::Undo {
+                    rename_id: self
+                        .fixture
+                        .undo_target()
+                        .context("No recorded rename to undo")?,
+                },
+            ),
+        };
+        let from = TreePath::parse(source.as_str());
+        let to = TreePath::parse(target.as_str());
         ensure!(
             operations.ops
                 == [FsOperation::Move {
@@ -208,19 +227,24 @@ impl FixtureWindow {
                     from,
                     to
                 }],
-            "This fixture accepts only a.txt → b.txt."
+            "This fixture accepts only the exact recorded a.txt ↔ b.txt rename."
         );
-        self.propose(Action::Rename, changedtick);
+        self.propose(action, changedtick);
         Ok(())
     }
 
-    fn propose_undo(&mut self) {
-        let snapshot = self.panes[0].engine.snapshot();
-        if self.can_plan()
-            && !snapshot.dirty
-            && let Some(rename_id) = self.fixture.undo_target()
+    fn stage_undo(&mut self, changedtick: u64) {
+        let pane = &self.panes[0];
+        if self.can_plan() && !pane.engine.snapshot().dirty && self.fixture.undo_target().is_some()
         {
-            self.propose(Action::Undo { rename_id }, snapshot.changedtick);
+            match pane.engine.send(EditorCommand::StageUndo {
+                changedtick,
+                expected: vec![fixture_line(FixtureName::Renamed)],
+                edited: vec![fixture_line(FixtureName::Original)],
+            }) {
+                Ok(()) => self.status = "Undo staged. Save with :w to review.".into(),
+                Err(error) => self.status = error.to_string(),
+            }
         }
     }
 
@@ -564,10 +588,10 @@ impl Render for FixtureWindow {
             && self.fixture.undo_target().is_some()
             && !self.panes[0].engine.snapshot().dirty
         {
-            controls = controls.child(button("Undo confirmed rename").on_click(cx.listener(
+            controls = controls.child(button("Stage undo").on_click(cx.listener(
                 |this, _, window, cx| {
                     window.focus(&this.panes[0].focus, cx);
-                    this.propose_undo();
+                    this.stage_undo(this.panes[0].engine.snapshot().changedtick);
                     cx.notify();
                 },
             )));

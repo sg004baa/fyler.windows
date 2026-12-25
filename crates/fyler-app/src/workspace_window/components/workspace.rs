@@ -24,6 +24,7 @@ pub(in crate::workspace_window) fn tab_strip(budget: f32) -> Stateful<Div> {
         .flex()
         .items_center()
         .gap_1()
+        .pl(px(8.))
         .h_full()
         .min_w_0()
         .max_w(px(budget))

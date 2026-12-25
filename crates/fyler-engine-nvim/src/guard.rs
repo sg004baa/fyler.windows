@@ -484,7 +484,7 @@ local function dispatch(binding)
     if vim.bo[buffer].modified then
       vim.cmd("silent! undo")
     else
-      vim.rpcnotify(channel, "fyler_undo")
+      vim.rpcnotify(channel, "fyler_stage_undo", vim.api.nvim_buf_get_changedtick(buffer))
     end
   elseif binding.kind == "dir_size" then
     vim.rpcnotify(channel, "fyler_dir_size", line)

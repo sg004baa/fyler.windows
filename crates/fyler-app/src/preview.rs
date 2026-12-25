@@ -5,6 +5,7 @@ use fyler_core::{
     editor::Mode,
     grammar::{DIR_SUFFIX, PrefixParse, split_id_prefix, split_indent},
 };
+pub(super) mod syntax;
 use std::{
     path::{Path, PathBuf},
     sync::{

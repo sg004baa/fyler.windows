@@ -49,6 +49,12 @@ impl Handler for NvimHandler {
 enum EngineCommand {
     Editor(EditorCommand),
     SetInitialLines(Vec<EditorLine>),
+    StageUndoChecked {
+        changedtick: u64,
+        expected: Vec<EditorLine>,
+        edited: Vec<EditorLine>,
+        reply: oneshot::Sender<anyhow::Result<bool>>,
+    },
     LockForCommit {
         changedtick: u64,
         reply: oneshot::Sender<anyhow::Result<bool>>,
@@ -112,6 +118,34 @@ impl NvimEngine {
             .send(EngineCommand::LockForCommit { changedtick, reply })
             .map_err(|_| anyhow::anyhow!("NvimEngine task has stopped"))?;
         result.await?
+    }
+
+    /// Atomically compare the clean buffer and stage one undoable edit.
+    /// A false result means no buffer mutation occurred.
+    pub async fn stage_undo_checked(
+        &self,
+        changedtick: u64,
+        expected: Vec<EditorLine>,
+        edited: Vec<EditorLine>,
+    ) -> anyhow::Result<bool> {
+        let (reply, result) = oneshot::channel();
+        self.cmd_tx
+            .send(EngineCommand::StageUndoChecked {
+                changedtick,
+                expected,
+                edited,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("NvimEngine task has stopped"))?;
+        let applied = result.await??;
+        if applied {
+            // Wait for the normal snapshot publisher to observe a newer
+            // revision before the runtime resumes processing pane actions.
+            while self.snapshot().changedtick == changedtick {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        Ok(applied)
     }
 
     /// 初回スキャンで生成した行をバッファへ設定する。
@@ -915,6 +949,11 @@ impl NvimEngine {
                                     .map(str::to_owned);
                                 let _ = event_tx.send(EditorEvent::JumpBookmark { query });
                             }
+                            "fyler_stage_undo" => {
+                                if let Some(changedtick) = notification.args.first().and_then(value_as_u64) {
+                                    let _ = event_tx.send(EditorEvent::UndoStageRequested { changedtick });
+                                }
+                            }
                             "fyler_undo" => {
                                 let _ = event_tx.send(EditorEvent::UndoRequested);
                             }
@@ -1126,6 +1165,21 @@ async fn handle_command(
             )
             .await?;
         }
+        EngineCommand::Editor(EditorCommand::StageUndo {
+            changedtick,
+            expected,
+            edited,
+        }) => {
+            let _ = stage_undo_checked(nvim, changedtick, expected, edited).await?;
+        }
+        EngineCommand::StageUndoChecked {
+            changedtick,
+            expected,
+            edited,
+            reply,
+        } => {
+            let _ = reply.send(stage_undo_checked(nvim, changedtick, expected, edited).await);
+        }
         EngineCommand::Editor(EditorCommand::SetCursorLine(line)) => {
             set_cursor_line(nvim, buffer, line).await?;
         }
@@ -1211,6 +1265,39 @@ async fn handle_command(
         }
     }
     Ok(())
+}
+
+async fn stage_undo_checked(
+    nvim: &Nvim,
+    changedtick: u64,
+    expected: Vec<EditorLine>,
+    edited: Vec<EditorLine>,
+) -> anyhow::Result<bool> {
+    let encode = |lines: Vec<EditorLine>| {
+        Value::Array(if lines.is_empty() {
+            vec![Value::from("")]
+        } else {
+            lines
+                .into_iter()
+                .map(|line| Value::from(line.text.as_ref()))
+                .collect()
+        })
+    };
+    let result = nvim.exec_lua(
+                r#"local tick, expected, edited = ...
+                    local b = vim.api.nvim_get_current_buf()
+                    if vim.api.nvim_buf_get_changedtick(b) ~= tick
+                        or vim.bo[b].modified or not vim.bo[b].modifiable
+                        or vim.api.nvim_get_mode().mode ~= "n"
+                        or not vim.deep_equal(vim.api.nvim_buf_get_lines(b, 0, -1, false), expected) then
+                        vim.api.nvim_echo({{"Undo draft refused: the buffer changed", "WarningMsg"}}, true, {})
+                        return false
+                    end
+                    vim.api.nvim_buf_set_lines(b, 0, -1, false, edited)
+                    return true"#,
+                vec![Value::from(changedtick), encode(expected), encode(edited)],
+            ).await.map_err(|e| anyhow::anyhow!("Stage file operation undo: {e}"))?;
+    Ok(result.as_bool().unwrap_or(false))
 }
 
 /// バッファを変更せず、指定行へカーソルだけを移動する。

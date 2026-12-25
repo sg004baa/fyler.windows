@@ -80,6 +80,13 @@ pub enum EditorCommand {
         edited: Vec<EditorLine>,
         cursor_line: Option<usize>,
     },
+    /// Present the exact journal inverse as one native, undoable buffer change.
+    /// The live clean buffer must still match the reviewed revision and rows.
+    StageUndo {
+        changedtick: u64,
+        expected: Vec<EditorLine>,
+        edited: Vec<EditorLine>,
+    },
     /// バッファ内容を変更せず、カーソルを0始まりの指定行へ移動する。
     /// 行数を超える指定は最終行へクランプする。
     SetCursorLine(usize),
@@ -769,8 +776,12 @@ pub enum EditorEvent {
         changedtick: u64,
         lines: Arc<[EditorLine]>,
     },
-    /// `:FylerUndo` — 直近のapply transactionのundo要求。バッファundoの`u`とは無関係。
+    /// Explicit journal undo command; opaque transactions retain their exact review.
     UndoRequested,
+    /// Clean-buffer u requests a reversible draft, not an immediate filesystem operation.
+    UndoStageRequested {
+        changedtick: u64,
+    },
     /// `:FylerRecover` requests an inactive edit checkpoint for this folder.
     RecoverEditsRequested,
     /// Save the current file list and close the window only after success.

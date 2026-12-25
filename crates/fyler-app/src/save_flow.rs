@@ -26,6 +26,7 @@ use fyler_gui::confirm::ConfirmChoice;
 
 pub(crate) mod filter;
 mod retry;
+pub(super) mod undo_draft;
 
 /// 保存フローから配線層へ返す結果。
 #[derive(Debug, Clone)]
@@ -411,6 +412,7 @@ pub struct SaveController {
     retained_overwrites: Vec<retry::VisibleOverwrite>,
     pending_edits: retry::PendingEdits,
     apply_cancel: Option<Arc<AtomicBool>>,
+    undo_draft: Option<undo_draft::Draft>,
     offline: Option<String>,
     transfer_rescan_pending: bool,
     reported_incomplete: BTreeSet<TreePath>,
@@ -539,6 +541,7 @@ impl SaveController {
             retained_overwrites: Vec::new(),
             pending_edits: retry::PendingEdits::default(),
             apply_cancel: None,
+            undo_draft: None,
             offline: None,
             transfer_rescan_pending: false,
             reported_incomplete: BTreeSet::new(),
@@ -1287,6 +1290,7 @@ impl SaveController {
             self.volume = fyler_fsops::drives::VolumeLocation::capture(&root).ok();
         }
         self.indexed_edit = None;
+        self.undo_draft = None;
         self.root = root;
         self.baseline = baseline;
         self.pending_cursor = None;
@@ -1328,6 +1332,37 @@ impl SaveController {
             && let Err(error) = self.verify_root_identity()
         {
             return self.enter_offline(error.to_string());
+        }
+        if self.undo_draft.is_some() && self.is_idle() {
+            let draft = self.undo_draft.as_ref().expect("checked draft");
+            if undo_draft::same_lines(lines, &draft.clean)
+                || undo_draft::same_lines(lines, &self.visible_lines())
+            {
+                // Clear native redo history as well: the synthetic inverse must
+                // never be replayed into the ordinary create/delete planner.
+                if let Err(error) = self.engine.send(EditorCommand::SetLines {
+                    lines: self.visible_lines(),
+                    cursor_line: Some(self.engine.snapshot().cursor.line),
+                }) {
+                    return SaveFlowResult::ExternalChangeFailed(error.to_string());
+                }
+                self.undo_draft = None;
+                return SaveFlowResult::NoChanges;
+            }
+            if !undo_draft::same_lines(lines, &draft.edited) || self.root != draft.transaction.root
+            {
+                return SaveFlowResult::ExternalChangeNotified(
+                    "Save the exact undo draft first, or use u to return to the original listing and :w to discard it.".into());
+            }
+            let transaction = draft.transaction.clone();
+            if !fyler_fsops::preflight_undo(&transaction)
+                .iter()
+                .all(|status| matches!(status, UndoStepStatus::Ready))
+            {
+                return SaveFlowResult::ExternalChangeNotified(
+                    "Undo draft is no longer valid. Return to the original listing with u and :w, then request undo again.".into());
+            }
+            return self.request_undo(transaction);
         }
         let effects = self.apply_event(SaveEvent::CommitRequested { changedtick });
         if !effects
@@ -1423,6 +1458,63 @@ impl SaveController {
             self.retained_overwrites.clear();
             SaveFlowResult::NoChanges
         }
+    }
+
+    pub(super) fn prepare_undo_draft(
+        &self,
+        transaction: &UndoTransaction,
+    ) -> anyhow::Result<undo_draft::Draft> {
+        anyhow::ensure!(
+            self.is_idle() && !self.is_offline(),
+            "Finish the current operation first"
+        );
+        self.verify_root_identity()?;
+        undo_draft::Draft::build(self, transaction)
+    }
+
+    /// Keep the receipt only if the editor accepted staging (or if the result
+    /// was uncertain, in which case normal save must remain blocked).
+    pub(super) fn install_undo_draft(
+        &mut self,
+        draft: undo_draft::Draft,
+        changedtick: u64,
+        stage: impl FnOnce(u64, Vec<EditorLine>, Vec<EditorLine>) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
+        match stage(changedtick, draft.clean.clone(), draft.edited.clone()) {
+            Ok(true) => {
+                self.undo_draft = Some(draft);
+                Ok(())
+            }
+            Ok(false) => anyhow::bail!("Buffer changed; Undo was not staged."),
+            Err(error) => {
+                // An RPC timeout does not establish whether set_lines executed.
+                // Fail closed instead of passing synthetic rows to generic save.
+                self.undo_draft = Some(draft);
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn stage_undo(
+        &mut self,
+        transaction: &UndoTransaction,
+        changedtick: u64,
+    ) -> anyhow::Result<()> {
+        let draft = self.prepare_undo_draft(transaction)?;
+        let engine = self.engine.clone();
+        self.install_undo_draft(draft, changedtick, |changedtick, expected, edited| {
+            engine.send(EditorCommand::StageUndo {
+                changedtick,
+                expected,
+                edited,
+            })?;
+            Ok(true)
+        })
+    }
+
+    pub fn has_undo_draft(&self) -> bool {
+        self.undo_draft.is_some()
     }
 
     /// `:FylerUndo` 起点。Idle以外やdirty状態は呼び出し元でゲートするが、
@@ -1614,6 +1706,21 @@ impl SaveController {
             };
         }
 
+        if self.undo_draft.is_some() && matches!(self.state, SaveState::Idle) {
+            // All rejected/failed: discard the staged listing; durable recovery
+            // is still governed by the journal result.
+            if let Err(error) = self.engine.send(EditorCommand::SetLines {
+                lines: self.visible_lines(),
+                cursor_line: None,
+            }) {
+                self.apply_cancel = None;
+                return SaveFlowResult::UndoReconcileFailed {
+                    report,
+                    error: error.to_string(),
+                };
+            }
+            self.undo_draft = None;
+        }
         self.apply_cancel = None;
         SaveFlowResult::ShowUndoReport(report)
     }
@@ -1666,7 +1773,7 @@ impl SaveController {
             return SaveFlowResult::UndoInvalidated {
                 transaction,
                 message:
-                    "Undo was cancelled because files changed externally. Review the changes and run :FylerUndo again."
+                    "Undo was cancelled because files changed externally. Review the changes before saving again."
                         .to_owned(),
             };
         }
@@ -1722,6 +1829,7 @@ impl SaveController {
             return SaveFlowResult::ExternalChangeFailed(error.to_string());
         }
         self.remember_pending_cursor(&baseline, &context, cursor_line, snapshot.revision);
+        self.undo_draft = None;
         self.baseline = baseline;
         self.context = context;
         SaveFlowResult::ExternalChanged
@@ -1886,6 +1994,7 @@ impl SaveController {
                 return SaveFlowResult::ExternalChangeFailed(error.to_string());
             }
             self.remember_pending_cursor(&baseline, &context, cursor_line, snapshot.revision);
+            self.undo_draft = None;
         }
         self.root = baseline.root.clone();
         self.baseline = baseline;
@@ -2153,6 +2262,7 @@ impl SaveController {
             .send(command)
             .context("Failed to send buffer lines to the engine after reconcile")?;
         self.remember_pending_cursor(&baseline, &context, cursor_line, snapshot.revision);
+        self.undo_draft = None;
 
         self.baseline = baseline;
         self.context = context;
@@ -5436,6 +5546,243 @@ mod tests {
             "same name but not the object chosen"
         );
         assert!(!root.path().join("renamed.txt").exists());
+    }
+
+    #[test]
+    fn clean_u_stages_inverse_until_write_and_cancel_keeps_draft() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("created.txt");
+        fs::write(&path, "content").unwrap();
+        let (mut flow, engine) = scanned_controller(root.path(), ScanOptions::default());
+        let transaction = undo_transaction_for_existing_file(root.path(), "created.txt");
+        let clean = flow.visible_lines();
+        flow.stage_undo(&transaction, 10).unwrap();
+        assert!(flow.has_undo_draft());
+        assert!(flow.is_idle());
+        assert!(path.exists());
+        assert!(engine.commands.lock().unwrap().iter().any(|command|
+            matches!(command, EditorCommand::StageUndo { changedtick: 10, expected, edited }
+                if *expected == clean && edited.is_empty())));
+        assert!(matches!(
+            flow.on_commit(11, &lines(&["different.txt"])),
+            SaveFlowResult::ExternalChangeNotified(_)
+        ));
+        assert!(path.exists());
+        assert!(matches!(flow.on_commit(12, &lines(&[""])),
+            SaveFlowResult::ShowUndoPlan { transaction: actual, .. } if actual == transaction));
+        assert!(path.exists());
+        assert!(matches!(
+            flow.on_choice(ConfirmChoice::Cancel),
+            SaveFlowResult::UndoCancelled { .. }
+        ));
+        assert!(flow.has_undo_draft());
+        assert_eq!(flow.on_commit(13, &clean), SaveFlowResult::NoChanges);
+        assert!(!flow.has_undo_draft());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn refused_stage_does_not_turn_a_normal_edit_into_an_undo_draft() {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("created.txt"), "content").unwrap();
+        let (mut flow, _) = scanned_controller(root.path(), ScanOptions::default());
+        let draft = flow
+            .prepare_undo_draft(&undo_transaction_for_existing_file(
+                root.path(),
+                "created.txt",
+            ))
+            .unwrap();
+        assert!(
+            flow.install_undo_draft(draft, 1, |_, _, _| Ok(false))
+                .is_err()
+        );
+        assert!(!flow.has_undo_draft());
+        assert!(matches!(
+            flow.on_commit(2, &lines(&["/001 renamed.txt"])),
+            SaveFlowResult::ShowPlan { .. }
+        ));
+    }
+
+    #[test]
+    fn undo_draft_rechecks_original_receipt_before_save() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("created.txt");
+        fs::write(&path, "content").unwrap();
+        let (mut flow, _) = scanned_controller(root.path(), ScanOptions::default());
+        flow.stage_undo(
+            &undo_transaction_for_existing_file(root.path(), "created.txt"),
+            1,
+        )
+        .unwrap();
+        fs::write(&path, "changed external contents").unwrap();
+        assert!(matches!(
+            flow.on_commit(2, &lines(&[""])),
+            SaveFlowResult::ExternalChangeNotified(_)
+        ));
+        assert!(flow.has_undo_draft());
+        assert!(flow.is_idle());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "changed external contents"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires a compatible nvim executable"]
+    async fn real_neovim_clean_u_stages_deleted_file_and_write_restores_original_bytes()
+    -> anyhow::Result<()> {
+        use fyler_core::editor::{EditorEvent, Key, KeyInput};
+        use fyler_engine_nvim::{NvimConfig, NvimEngine};
+        use std::time::Duration;
+        let root = tempdir()?;
+        let backups = tempdir()?;
+        let path = root.path().join("deleted.txt");
+        fs::write(&path, "original contents")?;
+        let backup = fyler_fsops::backup::backup_entry(&path, backups.path(), 0)?;
+        fs::remove_file(&path)?;
+        fs::write(root.path().join("kept.txt"), "kept")?;
+        let transaction = UndoTransaction {
+            id: "deleted".into(),
+            root: root.path().to_path_buf(),
+            steps: vec![UndoStep::RestoreDeleted {
+                path: path.clone(),
+                backup,
+                recycled_from: None,
+            }],
+            backup_dir: Some(backups.path().to_path_buf()),
+        };
+        let executable = std::env::var_os("FYLER_NVIM_EXE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "nvim".into());
+        let (engine, mut events) =
+            NvimEngine::start(NvimConfig::new(executable, root.path().to_path_buf())).await?;
+        let mut ids = IdAllocator::new();
+        let baseline = fyler_fsops::scan::scan_baseline(root.path(), &mut ids)?;
+        let mut flow =
+            SaveController::new(root.path().to_path_buf(), ids, baseline, engine.clone());
+        engine.set_initial_lines(flow.visible_lines())?;
+        let timeout = Duration::from_secs(4);
+        tokio::time::timeout(timeout, async {
+            while !engine
+                .snapshot()
+                .lines
+                .iter()
+                .any(|l| l.text.ends_with("kept.txt"))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let key = |key| {
+            engine.send(EditorCommand::Key(KeyInput {
+                key,
+                mods: Default::default(),
+            }))
+        };
+        key(Key::Char('u'))?;
+        let tick = tokio::time::timeout(timeout, async {
+            loop {
+                if let EditorEvent::UndoStageRequested { changedtick } =
+                    events.recv().await.unwrap()
+                {
+                    break changedtick;
+                }
+            }
+        })
+        .await?;
+        let draft = flow.prepare_undo_draft(&transaction)?;
+        flow.install_undo_draft(draft, tick, |tick, expected, edited| {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(engine.stage_undo_checked(tick, expected, edited))
+            })
+        })?;
+        tokio::time::timeout(timeout, async {
+            while !engine.snapshot().dirty
+                || !engine
+                    .snapshot()
+                    .lines
+                    .iter()
+                    .any(|l| l.text.as_ref() == "deleted.txt")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert!(flow.is_idle());
+        assert!(!path.exists());
+        key(Key::Char('u'))?;
+        tokio::time::timeout(timeout, async {
+            while engine.snapshot().dirty
+                || engine
+                    .snapshot()
+                    .lines
+                    .iter()
+                    .any(|l| l.text.as_ref() == "deleted.txt")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert!(!path.exists());
+        // Another clean u stages the same original journal, not a new empty file.
+        key(Key::Char('u'))?;
+        let tick = tokio::time::timeout(timeout, async {
+            loop {
+                if let EditorEvent::UndoStageRequested { changedtick } =
+                    events.recv().await.unwrap()
+                {
+                    break changedtick;
+                }
+            }
+        })
+        .await?;
+        let draft = flow.prepare_undo_draft(&transaction)?;
+        flow.install_undo_draft(draft, tick, |tick, expected, edited| {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(engine.stage_undo_checked(tick, expected, edited))
+            })
+        })?;
+        tokio::time::timeout(timeout, async {
+            while !engine.snapshot().dirty {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        engine.send(EditorCommand::RequestCommit)?;
+        let (tick, lines) = tokio::time::timeout(timeout, async {
+            loop {
+                if let EditorEvent::CommitRequested { changedtick, lines } =
+                    events.recv().await.unwrap()
+                {
+                    break (changedtick, lines);
+                }
+            }
+        })
+        .await?;
+        assert!(engine.lock_for_commit(tick).await?);
+        assert!(matches!(
+            flow.on_commit(tick, &lines),
+            SaveFlowResult::ShowUndoPlan { .. }
+        ));
+        assert!(!path.exists());
+        let SaveFlowResult::StartUndo {
+            transaction,
+            cancel,
+        } = flow.on_choice(ConfirmChoice::Approve)
+        else {
+            anyhow::bail!("Expected authorized journal inverse");
+        };
+        let report = fyler_fsops::apply_undo_cancellable(&transaction, &cancel, &mut |_| {});
+        assert!(report.all_succeeded(), "{report:?}");
+        assert_eq!(fs::read_to_string(&path)?, "original contents");
+        assert!(matches!(
+            flow.on_undo_finished(report),
+            SaveFlowResult::ShowUndoReport(_)
+        ));
+        assert!(!flow.has_undo_draft());
+        Ok(())
     }
 
     #[test]

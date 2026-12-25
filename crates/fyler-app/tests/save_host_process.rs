@@ -805,7 +805,9 @@ async fn vim_range_substitution_distinguishes_edits_from_approved_host_undo() ->
         loop {
             match events.recv().await.unwrap() {
                 EditorEvent::CommitRequested { changedtick, lines } => break (changedtick, lines),
-                EditorEvent::UndoRequested => panic!("dirty buffer u requested filesystem Undo"),
+                EditorEvent::UndoRequested | EditorEvent::UndoStageRequested { .. } => {
+                    panic!("dirty buffer u requested filesystem Undo")
+                }
                 _ => (),
             }
         }
@@ -846,7 +848,10 @@ async fn vim_range_substitution_distinguishes_edits_from_approved_host_undo() ->
     wait_buffer(&engine, &renamed, false).await?;
     keys("u")?;
     timeout(DEADLINE, async {
-        while !matches!(events.recv().await.unwrap(), EditorEvent::UndoRequested) {}
+        while !matches!(
+            events.recv().await.unwrap(),
+            EditorEvent::UndoStageRequested { .. }
+        ) {}
     })
     .await?;
     check_tree(after)?;

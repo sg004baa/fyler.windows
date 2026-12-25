@@ -234,7 +234,11 @@ impl Review {
         let result = pane
             .save_controller
             .on_commit(snap.changedtick, &snap.lines);
-        if matches!(result, SaveFlowResult::ShowPlan { .. }) || pane.save_controller.is_offline() {
+        if matches!(
+            result,
+            SaveFlowResult::ShowPlan { .. } | SaveFlowResult::ShowUndoPlan { .. }
+        ) || pane.save_controller.is_offline()
+        {
             // SaveController now owns the read-only lifetime.
             guard.0.clear();
         }

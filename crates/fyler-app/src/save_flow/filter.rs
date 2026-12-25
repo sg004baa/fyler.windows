@@ -328,6 +328,7 @@ impl SaveController {
                 cursor_line: Some(0),
             })?;
             self.context = next;
+            self.undo_draft = None;
             self.pending_cursor = None;
             Ok(count)
         })();

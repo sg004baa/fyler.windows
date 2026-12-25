@@ -340,8 +340,8 @@ impl Dialogs {
             }
             GuiEvent::ShowUndoPlan { lines } => {
                 self.dialog = Some(plan_dialog(
-                    "Confirm undo",
-                    "Undo (y)",
+                    "Confirm changes",
+                    "Apply",
                     lines.into_iter().map(Line::normal).collect(),
                 ))
             }

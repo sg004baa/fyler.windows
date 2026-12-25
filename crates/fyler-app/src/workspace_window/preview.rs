@@ -1,11 +1,14 @@
 //! Read-only popup; one worker request and at most three page textures.
 use super::{WorkspaceWindow, components};
-use crate::preview::{BrowseCursor, BrowseDirection, Freshness, Lease, Target};
+use crate::preview::{
+    BrowseCursor, BrowseDirection, Freshness, Lease, Target,
+    syntax::{Style, TextLine, visible_text},
+};
 use fyler_fsops::preview::{Document, Header};
 use fyler_gui::app::{GuiAction, PreviewAddress};
 use gpui::{
-    AnyElement, Context, Keystroke, RenderImage, ScrollHandle, Window, div, img, prelude::*, px,
-    relative,
+    AnyElement, Context, HighlightStyle, Keystroke, RenderImage, ScrollHandle, StyledText, Window,
+    div, img, prelude::*, px, relative, rgb,
 };
 use std::{
     sync::Arc,
@@ -18,6 +21,39 @@ struct Page {
     width: u32,
     height: u32,
 }
+/// Shared by the main popup and the secondary index/Recycle Bin previews.
+fn draw_text_line(line: &TextLine) -> AnyElement {
+    // Preserve blank lines and inherited text styling, without restoring
+    // the old line-number gutter or informational header.
+    if line.colors.is_empty() {
+        return div()
+            .child(if line.text.is_empty() {
+                " ".to_owned()
+            } else {
+                line.text.clone()
+            })
+            .into_any_element();
+    }
+    let colors = line.colors.iter().map(|(range, style)| {
+        let color = match style {
+            Style::Comment => 0x89bd92,
+            Style::Keyword => 0x99cffe,
+            Style::String => 0xeac48c,
+            Style::Number => 0xc9a9fa,
+        };
+        (
+            range.clone(),
+            HighlightStyle {
+                color: Some(rgb(color).into()),
+                ..Default::default()
+            },
+        )
+    });
+    div()
+        .child(StyledText::new(line.text.clone()).with_highlights(colors))
+        .into_any_element()
+}
+
 enum Content {
     Pdf {
         pages: u32,
@@ -25,7 +61,7 @@ enum Content {
     },
     Text {
         partial: bool,
-        lines: Vec<String>,
+        lines: Vec<TextLine>,
     },
     Bitmap {
         image: Arc<RenderImage>,
@@ -76,20 +112,12 @@ impl Content {
                 }
                 Some(Self::Pdf { pages, strip })
             }
-            Header::Text { partial, .. } => {
+            Header::Text {
+                partial, syntax, ..
+            } => {
                 let body = String::from_utf8(doc.data).ok()?;
-                let lines: Vec<_> = body
-                    .lines()
-                    .take(400)
-                    .map(|line| line.chars().take(500).collect::<String>())
-                    .collect();
-                let truncated = partial
-                    || body.lines().count() > lines.len()
-                    || body.lines().any(|s| s.chars().count() > 500);
-                Some(Self::Text {
-                    partial: truncated,
-                    lines,
-                })
+                let (partial, lines) = visible_text(&body, partial, syntax);
+                Some(Self::Text { partial, lines })
             }
             Header::Bitmap { width, height } => {
                 let frame = image::Frame::new(image::RgbaImage::from_raw(width, height, doc.data)?);
@@ -129,13 +157,7 @@ impl Snapshot {
             Content::Text { partial, lines } => div()
                 .when(*partial, |body| body.child("Partial preview"))
                 .font_family("Consolas")
-                .children(lines.iter().map(|line| {
-                    div().child(if line.is_empty() {
-                        " ".to_owned()
-                    } else {
-                        line.clone()
-                    })
-                }))
+                .children(lines.iter().map(draw_text_line))
                 .into_any_element(),
             Content::Bitmap {
                 image: frame,
@@ -381,13 +403,7 @@ impl View {
                     .font_family("Consolas")
                     .text_size(px(14. + f32::from(self.zoom)))
                     .when(*partial, |body| body.child("Partial preview"))
-                    .children(lines.iter().map(|line| {
-                        div().child(if line.is_empty() {
-                            " ".to_owned()
-                        } else {
-                            line.clone()
-                        })
-                    }));
+                    .children(lines.iter().map(draw_text_line));
             }
             Some(Content::Unavailable) => {
                 body = body.child("Unavailable · access, format, safety or timeout")

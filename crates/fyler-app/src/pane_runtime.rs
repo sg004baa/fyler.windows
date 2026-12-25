@@ -2448,6 +2448,10 @@ fn run_session(
                         };
                         match &result {
                             SaveFlowResult::ShowPlan { .. } => dialog_owner = Some(pane_id),
+                            SaveFlowResult::ShowUndoPlan { .. } => {
+                                session.undo_slot = None;
+                                dialog_owner = Some(pane_id);
+                            }
                             SaveFlowResult::NoChanges => {
                                 save_before_close.pop_front();
                                 pending_events.push_back(AppEvent::ContinueSaveAndClose);
@@ -2948,8 +2952,24 @@ fn run_session(
                                     }
                                     continue;
                                 }
+                                let staged_undo = session.save_controller.has_undo_draft();
+                                if staged_undo && !matches!(runtime.block_on(async {
+                                    tokio::time::timeout(Duration::from_secs(2), session.nvim.lock_for_commit(changedtick)).await
+                                }), Ok(Ok(true))) {
+                                    let _ = session.engine.send(EditorCommand::SetModifiable(true));
+                                    let _ = send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn,
+                                        "Undo draft changed before save; review it and run :w again.");
+                                    continue;
+                                }
                                 let result = session.save_controller.on_commit(changedtick, &lines);
-                                if matches!(result, SaveFlowResult::ShowPlan { .. }) {
+                                if staged_undo && !matches!(result, SaveFlowResult::ShowUndoPlan { .. })
+                                    && !session.save_controller.is_offline() {
+                                    let _ = session.engine.send(EditorCommand::SetModifiable(true));
+                                }
+                                if matches!(result, SaveFlowResult::ShowPlan { .. } | SaveFlowResult::ShowUndoPlan { .. }) {
+                                    if matches!(result, SaveFlowResult::ShowUndoPlan { .. }) {
+                                        session.undo_slot = None;
+                                    }
                                     dialog_owner = Some(pane_id);
                                 }
                                 if send_save_result(&gui_event_tx, pane_id, result).is_err() {
@@ -2981,7 +3001,11 @@ fn run_session(
                                 if send_view_state(&gui_event_tx, pane_id, &mut session.save_controller, &session.computed_dir_sizes).is_err()
                                     || send_gui_message(&gui_event_tx, pane_id, kind, message).is_err() { return; }
                             }
-                            EditorEvent::UndoRequested => {
+                            EditorEvent::UndoRequested | EditorEvent::UndoStageRequested { .. } => {
+                                let stage_tick = match event {
+                                    EditorEvent::UndoStageRequested { changedtick } => Some(changedtick),
+                                    _ => None,
+                                };
                                 if let Some(reason) = save_host_recovery.as_deref().or(
                                     (!pending_recovery.is_empty()).then_some("A recovery record is awaiting review"),
                                 ) {
@@ -3036,9 +3060,39 @@ fn run_session(
                                     }
                                     continue;
                                 }
-                                let Some(transaction) = session.undo_slot.take() else {
+                                let Some(transaction) = session.undo_slot.as_ref().cloned() else {
                                     continue;
                                 };
+                                let tick = stage_tick.unwrap_or_else(||session.engine.snapshot().changedtick);
+                                match session.save_controller.prepare_undo_draft(&transaction) {
+                                    Ok(draft) => {
+                                        let result = session.save_controller.install_undo_draft(draft, tick, |tick, expected, edited| {
+                                            runtime.block_on(async {
+                                                tokio::time::timeout(Duration::from_secs(2), session.nvim.stage_undo_checked(tick, expected, edited)).await?
+                                            })
+                                        });
+                                        let (kind, message) = match result {
+                                            Ok(()) => (MessageKind::Info, "Undo staged. Save with :w or revert the draft with u.".to_owned()),
+                                            Err(error) => (MessageKind::Warn, format!("Could not stage Undo: {error:#}")),
+                                        };
+                                        if send_gui_message(&gui_event_tx, pane_id, kind, message).is_err() { return; }
+                                        continue;
+                                    }
+                                    Err(error) if stage_tick.is_some() || session.save_controller.has_undo_draft() => {
+                                        if send_gui_message(&gui_event_tx, pane_id, MessageKind::Info,
+                                            format!("Could not stage Undo: {error:#}")).is_err() { return; }
+                                        continue;
+                                    }
+                                    // Explicit recovery command may review an opaque
+                                    // transaction that a single listing cannot show.
+                                    Err(_) => {
+                                        if let Err(error) = session.save_controller.verify_root_identity() {
+                                            let _ = send_gui_message(&gui_event_tx, pane_id, MessageKind::Warn, error.to_string());
+                                            continue;
+                                        }
+                                    }
+                                }
+                                session.undo_slot = None;
                                 let restore_transaction = transaction.clone();
                                 let result = session.save_controller.request_undo(transaction);
                                 match &result {
@@ -5571,6 +5625,10 @@ fn run_session(
                                 }
                             }
                             SaveFlowResult::UndoCancelled { transaction } => {
+                                if save_before_close.front() == Some(&pane_id) {
+                                    workspaces::interrupt(&mut saving_tabs,&mut saved_tabs,&mut save_before_close);
+                                    window_close_requested=false;
+                                }
                                 session.undo_slot = Some(transaction.clone());
                                 dialog_owner = None;
                                 if send_save_result(
@@ -5587,6 +5645,10 @@ fn run_session(
                                 transaction,
                                 message,
                             } => {
+                                if save_before_close.front() == Some(&pane_id) {
+                                    workspaces::interrupt(&mut saving_tabs,&mut saved_tabs,&mut save_before_close);
+                                    window_close_requested=false;
+                                }
                                 session.undo_slot = Some(transaction.clone());
                                 dialog_owner = None;
                                 if send_save_result(
@@ -6051,7 +6113,17 @@ fn run_session(
                                 return;
                             }
                         }
+                        let undo_succeeded = report.all_succeeded() && save_host_recovery.is_none();
                         let result = session.save_controller.on_undo_finished(report);
+                        if save_before_close.front() == Some(&pane_id) {
+                            if undo_succeeded && matches!(&result, SaveFlowResult::ShowUndoReport(_)) {
+                                save_before_close.pop_front();
+                                pending_events.push_back(AppEvent::ContinueSaveAndClose);
+                            } else {
+                                workspaces::interrupt(&mut saving_tabs,&mut saved_tabs,&mut save_before_close);
+                                window_close_requested=false;
+                            }
+                        }
                         // undoもbaselineを変え得るため、カーソル行dirサイズの
                         // overlayを破棄する(issue #38フォローアップ、案B)。
                         session.computed_dir_sizes.clear();
@@ -6761,7 +6833,13 @@ fn run_session(
                                     || (!snapshot.dirty && previous.is_none()) {
                                     continue;
                                 }
-                                if snapshot.dirty {
+                                if snapshot.dirty && session.save_controller.has_undo_draft() {
+                                    // A deleted-file undo is a backup restore, not a
+                                    // normal unsaved create. Never persist it as text.
+                                    if store.retire(pane_id.get()).is_ok() {
+                                        checkpoint_ticks.remove(&pane_id);
+                                    }
+                                } else if snapshot.dirty {
                                     let checkpoint = session.save_controller.checkpoint_snapshot(Arc::clone(&snapshot.lines));
                                     if store.enqueue(pane_id.get(), checkpoint) {
                                         checkpoint_ticks.insert(pane_id, (session.root.clone(), snapshot.changedtick));

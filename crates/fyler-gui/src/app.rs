@@ -991,6 +991,7 @@ impl FylerApp {
                     EditorEvent::CommitRequested { .. }
                     | EditorEvent::ShellDeleteRequested { .. } => {}
                     EditorEvent::UndoRequested
+                    | EditorEvent::UndoStageRequested { .. }
                     | EditorEvent::RecoverEditsRequested
                     | EditorEvent::SaveAndCloseRequested => {}
                     EditorEvent::CmdlineShow(state) if self.active == Some(pane_id) => {

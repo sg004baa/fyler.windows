@@ -248,7 +248,7 @@ impl EditorAction {
             Self::HistoryForward => "Go forward in navigation history",
             Self::Refresh => "Refresh the current root from disk",
             Self::Undo => {
-                "Undo text edits in modified buffers; undo the last file operation in clean buffers"
+                "Undo text edits; stage the last file operation in clean buffers, then save with :w"
             }
             Self::DirSize => "Compute directory size",
         }
