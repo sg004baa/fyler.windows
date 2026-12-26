@@ -128,9 +128,11 @@ impl Hit {
         self.path().display().to_string()
     }
     pub(super) fn path(&self) -> PathBuf {
-        self.relative
-            .split('/')
-            .fold(self.root.path.clone(), |p, c| p.join(c))
+        let mut path = self.root.path.clone();
+        for component in self.relative.split('/') {
+            path.push(component);
+        }
+        path
     }
     pub(super) fn begin_preview(&mut self) -> Result<fyler_fsops::preview::IndexedSource> {
         self.verify()?;
@@ -626,9 +628,10 @@ fn reconcile(store: &mut Store, live: &mut Live, permit: impl Fn() -> bool) -> R
                 entry.kind == EntryKind::Dir,
                 "Indexed parent is not a directory"
             );
-            let full = parent
-                .split('/')
-                .fold(root.path.clone(), |base, c| base.join(c));
+            let mut full = root.path.clone();
+            for component in parent.split('/') {
+                full.push(component);
+            }
             (full, entry.id)
         } else {
             (root.path.clone(), root.identity.clone())
@@ -675,6 +678,12 @@ enum NameQuery {
     Contains(String),
     Regex(regex::Regex),
 }
+
+fn fuzzy_fold(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+}
 impl NameQuery {
     fn parse(text: &str) -> Result<Self> {
         ensure!(
@@ -709,7 +718,7 @@ impl NameQuery {
                     .build()?,
             )
         } else {
-            Self::Fuzzy(text.to_lowercase())
+            Self::Fuzzy(fuzzy_fold(text).collect())
         };
         Ok(query)
     }
@@ -719,7 +728,7 @@ impl NameQuery {
             Self::Exact(p) => candidate.to_lowercase() == *p,
             Self::Contains(p) => candidate.to_lowercase().contains(p),
             Self::Fuzzy(p) => {
-                let mut input = candidate.chars().flat_map(char::to_lowercase);
+                let mut input = fuzzy_fold(candidate);
                 p.chars().all(|c| input.any(|v| v == c))
             }
         }
@@ -1688,5 +1697,18 @@ mod tests {
         handle.control(Control::Pause);
         assert_eq!(handle.snapshot().status, Status::Paused);
         Ok(())
+    }
+    #[test]
+    fn fuzzy_search_folds_greek_sigma_and_unicode_expansions_in_order() {
+        for (query, candidate) in [("ΟΣ", "ΟΣ"), ("οσ", "ος"), ("οΣ", "Ος"), ("i\u{307}", "İ")]
+        {
+            assert!(
+                NameQuery::parse(query).unwrap().matches(candidate),
+                "{query:?} should match {candidate:?}"
+            );
+        }
+
+        assert!(NameQuery::parse("σxσ").unwrap().matches("Σxς"));
+        assert!(!NameQuery::parse("σxσ").unwrap().matches("Σςx"));
     }
 }

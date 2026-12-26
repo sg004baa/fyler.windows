@@ -745,16 +745,18 @@ fn run_search(
         if (!request.include_hidden && candidate.hidden) || !parsed.eligible(candidate) {
             return Some(false);
         }
-        for directory in &removed_directories {
+        if !removed_directories.is_empty() {
+            let display = candidate.display.as_ref();
             if is_cancelled() {
                 return None;
             }
-            let display = candidate.display.as_ref();
-            if display.len() > directory.len()
-                && display.starts_with(directory.as_ref())
-                && display.as_bytes().get(directory.len()) == Some(&b'/')
-            {
-                return Some(false);
+            for (slash, _) in display.match_indices('/') {
+                if is_cancelled() {
+                    return None;
+                }
+                if removed_directories.contains(&display[..slash]) {
+                    return Some(false);
+                }
             }
         }
         Some(true)
@@ -1036,6 +1038,47 @@ mod tests {
         path_matches.sort();
         assert_eq!(path_matches, ["docs/foo.txt", "foo/other.txt"]);
     }
+
+    #[test]
+    fn removed_directory_prefixes_filter_sealed_and_overlay_paths_exactly() {
+        let c = catalog(vec![
+            file("deleted/child.txt"),
+            file("src/日本語 folder/child.txt"),
+            file("src/日本語 folderish/keep.txt"),
+            file("src-copy/keep.txt"),
+            file("keep/sibling.txt"),
+        ]);
+        {
+            let mut overlay = c.overlay.lock().unwrap();
+            overlay
+                .removed_directories
+                .extend((0..512).map(|index| format!("unused-{index}").into_boxed_str()));
+            overlay.removed_directories.insert("deleted".into());
+            overlay
+                .removed_directories
+                .insert("src/日本語 folder".into());
+            for path in ["deleted/overlay.txt", "src/日本語 folderish/overlay.txt"] {
+                overlay.entries.insert(path.into(), Some(file(path)));
+                overlay.order.push(path.into());
+            }
+        }
+
+        let mut results = searched(&c, "", true)
+            .into_iter()
+            .map(|hit| hit.display)
+            .collect::<Vec<_>>();
+        results.sort();
+        assert_eq!(
+            results,
+            [
+                "keep/sibling.txt",
+                "src-copy/keep.txt",
+                "src/日本語 folderish/keep.txt",
+                "src/日本語 folderish/overlay.txt",
+            ]
+        );
+    }
+
     #[test]
     fn directory_scope_is_component_exact_and_does_not_expand_the_catalog() {
         let c = catalog(vec![

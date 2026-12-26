@@ -112,16 +112,31 @@ impl Query {
         if !self.kinds.is_empty() && !self.kinds.contains(&kind) {
             return false;
         }
-        if self.terms.is_empty() && self.extensions.is_empty() {
+        if !self.extensions.is_empty() {
+            if kind != EntryKind::File {
+                return false;
+            }
+            let Some((stem, ext)) = name.rsplit_once('.') else {
+                return false;
+            };
+            if stem.is_empty() {
+                return false;
+            }
+            let extension_matches = if ext.bytes().all(|b| !b.is_ascii_uppercase() && b.is_ascii())
+            {
+                self.extensions.contains(ext)
+            } else {
+                self.extensions.contains(&ext.to_lowercase())
+            };
+            if !extension_matches {
+                return false;
+            }
+        }
+        if self.terms.is_empty() {
             return true;
         }
         let name = name.to_lowercase();
         self.terms.iter().all(|q| name.contains(q))
-            && (self.extensions.is_empty()
-                || kind == EntryKind::File
-                    && name.rsplit_once('.').is_some_and(|(stem, ext)| {
-                        !stem.is_empty() && self.extensions.contains(ext)
-                    }))
     }
     pub(crate) fn matches_metadata(
         &self,
@@ -397,5 +412,32 @@ mod tests {
         }
         assert!(Comparison::parse(">=2kb", false).unwrap().matches(2048));
         assert!(!Comparison::parse("<2d", true).unwrap().matches(172800));
+    }
+
+    #[test]
+    fn name_filters_preserve_extension_and_term_semantics() {
+        let matches =
+            |raw: &str, name: &str, kind| Query::parse(raw).unwrap().matches_name(name, kind);
+
+        assert!(matches("ext:TXT", "report.TxT", EntryKind::File));
+        assert!(matches("ext:gz", "archive.tar.GZ", EntryKind::File));
+        assert!(!matches("ext:tar", "archive.tar.gz", EntryKind::File));
+        assert!(!matches("ext:txt", ".txt", EntryKind::File));
+        assert!(!matches("ext:txt", "report", EntryKind::File));
+        assert!(!matches("ext:txt", "report.txt", EntryKind::Dir));
+        assert!(!matches("ext:txt", "report.txt", EntryKind::Symlink));
+        assert!(matches("ext:txt kind:file", "REPORT.txt", EntryKind::File));
+        assert!(!matches("ext:txt kind:dir", "REPORT.txt", EntryKind::File));
+        assert!(matches(
+            "ext:txt report quarterly",
+            "Quarterly-REPORT.txt",
+            EntryKind::File
+        ));
+        assert!(!matches(
+            "ext:txt report missing",
+            "Quarterly-REPORT.txt",
+            EntryKind::File
+        ));
+        assert!(matches("ext:ä", "report.Ä", EntryKind::File));
     }
 }

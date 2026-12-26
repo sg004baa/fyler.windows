@@ -23,22 +23,26 @@ pub(crate) struct TextLine {
 pub(crate) fn visible_text(body: &str, partial: bool, syntax: Syntax) -> (bool, Vec<TextLine>) {
     const MAX_LINES: usize = 400;
     const MAX_LINE_CHARS: usize = 500;
-    let lines: Vec<_> = body
-        .lines()
-        .take(MAX_LINES)
-        .map(|line| {
-            let text: String = line.chars().take(MAX_LINE_CHARS).collect();
-            TextLine {
-                colors: highlights(&text, syntax),
-                text,
-            }
-        })
-        .collect();
-    let truncated = partial
-        || body.lines().count() > lines.len()
-        || body
-            .lines()
-            .any(|line| line.chars().count() > MAX_LINE_CHARS);
+    let mut lines = Vec::new();
+    let mut truncated = partial;
+    for (index, line) in body.lines().take(MAX_LINES + 1).enumerate() {
+        if index == MAX_LINES {
+            truncated = true;
+            break;
+        }
+        let end = line
+            .char_indices()
+            .nth(MAX_LINE_CHARS)
+            .map_or(line.len(), |(at, _)| {
+                truncated = true;
+                at
+            });
+        let text = line[..end].to_owned();
+        lines.push(TextLine {
+            colors: highlights(&text, syntax),
+            text,
+        });
+    }
     (truncated, lines)
 }
 
@@ -49,6 +53,17 @@ fn next(line: &str, at: usize) -> Option<(char, usize)> {
 fn word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
+fn quoted_end(line: &str, mut at: usize, quote: char) -> Option<usize> {
+    while let Some((c, end)) = next(line, at) {
+        at = end;
+        if c == '\\' {
+            at = next(line, at)?.1;
+        } else if c == quote {
+            return Some(at);
+        }
+    }
+    None
+}
 
 pub fn highlights(line: &str, syntax: Syntax) -> Vec<(Range<usize>, Style)> {
     let mut out = Vec::new();
@@ -56,6 +71,7 @@ pub fn highlights(line: &str, syntax: Syntax) -> Vec<(Range<usize>, Style)> {
         return out;
     }
     let mut at = 0;
+    let mut last_non_whitespace = None;
     while let Some((c, end)) = next(line, at) {
         let start = at;
         at = end;
@@ -66,7 +82,7 @@ pub fn highlights(line: &str, syntax: Syntax) -> Vec<(Range<usize>, Style)> {
         if (code && tail.starts_with("//"))
             || (sql && tail.starts_with("--"))
             || (hash && c == '#')
-            || (syntax == Syntax::Config && line[..start].trim().is_empty() && c == ';')
+            || (syntax == Syntax::Config && c == ';' && last_non_whitespace.is_none())
         {
             out.push((start..line.len(), Style::Comment));
             break;
@@ -74,19 +90,15 @@ pub fn highlights(line: &str, syntax: Syntax) -> Vec<(Range<usize>, Style)> {
         if (code || sql) && tail.starts_with("/*") {
             at = tail[2..].find("*/").map_or(line.len(), |i| start + i + 4);
             out.push((start..at, Style::Comment));
-        } else if c == '"'
-            || (c == '\'' && (hash || sql || line[at..].starts_with(|c: char| !word(c))))
+        } else if c == '"' || (c == '\'' && (hash || sql)) {
+            at = quoted_end(line, at, c).unwrap_or(line.len());
+            out.push((start..at, Style::String));
+        } else if c == '\''
+            && syntax == Syntax::Code
+            && !matches!(last_non_whitespace, Some('<' | '&'))
+            && let Some(end) = quoted_end(line, at, c)
         {
-            while let Some((d, end)) = next(line, at) {
-                at = end;
-                if d == '\\' {
-                    if let Some((_, skipped)) = next(line, at) {
-                        at = skipped;
-                    }
-                } else if d == c {
-                    break;
-                }
-            }
+            at = end;
             out.push((start..at, Style::String));
         } else if word(c) {
             while let Some((_, end)) = next(line, at).filter(|(d, _)| word(*d)) {
@@ -151,6 +163,9 @@ pub fn highlights(line: &str, syntax: Syntax) -> Vec<(Range<usize>, Style)> {
             {
                 out.push((start..at, Style::Keyword));
             }
+        }
+        if !c.is_whitespace() {
+            last_non_whitespace = Some(c);
         }
     }
     out
@@ -251,5 +266,64 @@ mod tests {
             assert_eq!(lines[0].text, body);
             assert_eq!(lines[0].colors, expected);
         }
+    }
+    #[test]
+    fn code_single_quoted_strings_hide_comment_and_keyword_delimiters() {
+        assert_eq!(
+            tokens(
+                r#"let url = 'https://example.com'; let text = 'let // x';"#,
+                Syntax::Code
+            ),
+            [
+                ("let", Style::Keyword),
+                ("'https://example.com'", Style::String),
+                ("let", Style::Keyword),
+                ("'let // x'", Style::String),
+            ]
+        );
+        assert_eq!(
+            tokens(r#"let text = 'it\'s // text'; // actual"#, Syntax::Code),
+            [
+                ("let", Style::Keyword),
+                (r#"'it\'s // text'"#, Style::String),
+                ("// actual", Style::Comment)
+            ]
+        );
+        assert_eq!(
+            tokens(
+                "fn borrow<'a>(value: &'a str) { let text = 'let // x'; }",
+                Syntax::Code
+            ),
+            [
+                ("fn", Style::Keyword),
+                ("let", Style::Keyword),
+                ("'let // x'", Style::String)
+            ]
+        );
+    }
+
+    #[test]
+    fn visible_text_handles_utf8_crlf_and_exact_display_boundaries() {
+        let (truncated, lines) = visible_text(
+            &format!("{}\r\nlast", "語".repeat(501)),
+            false,
+            Syntax::Plain,
+        );
+        assert!(truncated);
+        assert_eq!(lines[0].text, "語".repeat(500));
+        assert_eq!(lines[1].text, "last");
+
+        let (truncated, lines) = visible_text(&"x\n".repeat(400), false, Syntax::Plain);
+        assert!(!truncated);
+        assert_eq!(lines.len(), 400);
+        let (truncated, lines) = visible_text(&"x\n".repeat(401), false, Syntax::Plain);
+        assert!(truncated);
+        assert_eq!(lines.len(), 400);
+
+        assert_eq!(
+            tokens("   ; comment", Syntax::Config),
+            [("; comment", Style::Comment)]
+        );
+        assert!(tokens(" key; value", Syntax::Config).is_empty());
     }
 }

@@ -127,13 +127,10 @@ impl View {
         if let Some(deadline) = self.until {
             self.refresh = Some(deadline - Duration::from_millis(600));
             if let Some(old) = self.hits.get(self.selected) {
-                // A changed path at the same index is not the selected object.
                 self.selected = results
                     .iter()
                     .position(|hit| hit.target == old.target)
-                    .unwrap_or(results.len());
-            } else if !self.hits.is_empty() {
-                self.selected = results.len();
+                    .unwrap_or(usize::MAX);
             }
             self.hits = results;
         } else {
@@ -166,6 +163,9 @@ impl View {
             .map(|_| self.hits.as_slice())
     }
     pub fn step(&mut self, down: bool) {
+        if self.hits.is_empty() {
+            return;
+        }
         self.selected = if self.selected >= self.hits.len() {
             0
         } else if down {
@@ -217,6 +217,62 @@ mod tests {
             indexed_count: 99,
             indexing: false,
         }
+    }
+    fn empty_response(action: &GuiAction, now: Instant) -> GuiEvent {
+        let mut event = response(action, "unused", now);
+        if let GuiEvent::PickerResults { results, .. } = &mut event {
+            results.clear();
+        }
+        event
+    }
+
+    #[test]
+    fn invalid_selection_survives_empty_refresh_until_stepping_actual_rows() {
+        let now = Instant::now();
+        let (mut view, request) = View::open(PaneId::new(1), "");
+        view.receive(response(&request, "removed", now), now);
+        view.receive(empty_response(&request, now), now);
+        view.receive(response(&request, "unrelated", now), now);
+
+        assert!(view.choose(view.selected, true, now).is_none());
+        view.step(true);
+        assert!(view.choose(view.selected, true, now).is_some());
+    }
+
+    #[test]
+    fn stepping_while_empty_does_not_select_a_future_result() {
+        let now = Instant::now();
+        let (mut view, request) = View::open(PaneId::new(1), "");
+        view.receive(response(&request, "removed", now), now);
+        view.receive(empty_response(&request, now), now);
+        view.step(true);
+        view.receive(response(&request, "new", now), now);
+
+        assert!(view.choose(view.selected, true, now).is_none());
+    }
+
+    #[test]
+    fn initial_empty_results_still_autoselect_first_hit() {
+        let now = Instant::now();
+        let (mut view, request) = View::open(PaneId::new(1), "");
+        view.receive(empty_response(&request, now), now);
+        view.receive(response(&request, "first", now), now);
+
+        assert!(view.choose(view.selected, true, now).is_some());
+    }
+
+    #[test]
+    fn a_new_query_clears_selection_invalidation() {
+        let now = Instant::now();
+        let (mut view, request) = View::open(PaneId::new(1), "");
+        view.receive(response(&request, "removed", now), now);
+        view.receive(empty_response(&request, now), now);
+
+        view.query = "new".into();
+        let new_request = view.edited();
+        view.receive(response(&new_request, "new result", now), now);
+
+        assert!(view.choose(view.selected, true, now).is_some());
     }
     #[test]
     fn invalid_pattern_hides_hits_and_never_retries_as_a_fuzzy_query() {

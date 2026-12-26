@@ -724,6 +724,7 @@ impl SaveController {
     /// lazy baselineで未ロードのdirectoryは常にcollapsedとし、保存時に存在したが
     /// 現在は消えているpathは無視する。
     pub fn restore_collapsed_paths(&mut self, collapsed: &[TreePath]) {
+        let collapsed: HashSet<_> = collapsed.iter().collect();
         self.context.collapsed_dirs = self
             .baseline
             .entries()
@@ -778,13 +779,14 @@ impl SaveController {
         for ancestor in collapsed_ancestors {
             self.context.collapsed_dirs.remove(&ancestor);
         }
-
         let visible = visible_entries(&self.baseline, &self.context);
         let Some(line) = visible.iter().position(|entry| entry.id == id) else {
             return RevealResult::NotFound;
         };
-        let lines = baseline_to_lines(&self.baseline, &self.context);
-        debug_assert_eq!(visible.len(), lines.len());
+        let lines = visible
+            .into_iter()
+            .map(|entry| entry_to_line(entry, &entry.path))
+            .collect();
         RevealResult::Revealed { lines, line }
     }
 
@@ -793,18 +795,15 @@ impl SaveController {
     /// 親ディレクトリへ移動した直後に、元いた子ディレクトリへカーソルを合わせる用途。
     /// 見つからない場合(隠しファイル設定で非表示等)は`None`。
     pub fn find_top_level_line(&self, name: &std::ffi::OsStr) -> Option<usize> {
-        self.visible_lines().iter().position(|line| {
-            let PrefixParse::WithId { rest, .. } = fyler_core::grammar::split_id_prefix(&line.text)
-            else {
-                return false;
-            };
-            let (indent, name_with_suffix) = fyler_core::grammar::split_indent(rest);
-            if indent != 0 {
-                return false;
-            }
-            let (entry_name, _) = fyler_core::grammar::split_dir_suffix(name_with_suffix);
-            std::ffi::OsStr::new(entry_name) == name
-        })
+        visible_entries(&self.baseline, &self.context)
+            .iter()
+            .position(|entry| {
+                entry.path.depth() == 1
+                    && entry
+                        .path
+                        .name()
+                        .is_some_and(|entry_name| std::ffi::OsStr::new(entry_name) == name)
+            })
     }
 
     /// 現在のスキャンオプションを返す。
@@ -1355,13 +1354,6 @@ impl SaveController {
                     "Save the exact undo draft first, or use u to return to the original listing and :w to discard it.".into());
             }
             let transaction = draft.transaction.clone();
-            if !fyler_fsops::preflight_undo(&transaction)
-                .iter()
-                .all(|status| matches!(status, UndoStepStatus::Ready))
-            {
-                return SaveFlowResult::ExternalChangeNotified(
-                    "Undo draft is no longer valid. Return to the original listing with u and :w, then request undo again.".into());
-            }
             return self.request_undo(transaction);
         }
         let effects = self.apply_event(SaveEvent::CommitRequested { changedtick });
@@ -1533,6 +1525,14 @@ impl SaveController {
         }
 
         let statuses = fyler_fsops::preflight_undo(&transaction);
+        if self.undo_draft.is_some()
+            && !statuses
+                .iter()
+                .all(|status| matches!(status, UndoStepStatus::Ready))
+        {
+            return SaveFlowResult::ExternalChangeNotified(
+                "Undo draft is no longer valid. Return to the original listing with u and :w, then request undo again.".into());
+        }
         if !statuses
             .iter()
             .any(|status| matches!(status, UndoStepStatus::Ready))
@@ -5627,6 +5627,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn undo_draft_rejects_partial_preflight_readiness() {
+        let root = tempdir().unwrap();
+        let stale_path = root.path().join("stale.txt");
+        let ready_path = root.path().join("ready.txt");
+        fs::write(&stale_path, "original").unwrap();
+        fs::write(&ready_path, "ready").unwrap();
+        let (mut flow, _) = scanned_controller(root.path(), ScanOptions::default());
+        let mut transaction = undo_transaction_for_existing_file(root.path(), "stale.txt");
+        transaction.steps.push(UndoStep::RemoveCreated {
+            post: fyler_fsops::identity::capture_fingerprint(&ready_path).unwrap(),
+            path: ready_path,
+            identity: None,
+        });
+        flow.stage_undo(&transaction, 1).unwrap();
+        fs::write(&stale_path, "externally changed").unwrap();
+
+        assert!(matches!(
+            flow.request_undo(transaction),
+            SaveFlowResult::ExternalChangeNotified(message)
+                if message.contains("Undo draft is no longer valid")
+        ));
+        assert!(flow.has_undo_draft());
+        assert!(flow.is_idle());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires a compatible nvim executable"]
     async fn real_neovim_clean_u_stages_deleted_file_and_write_restores_original_bytes()
@@ -6542,6 +6568,48 @@ mod tests {
         assert_eq!(
             controller.find_top_level_line(std::ffi::OsStr::new("missing")),
             None
+        );
+    }
+
+    #[test]
+    fn find_top_level_line_matches_visible_baseline_paths() {
+        let (mut controller, _) = hierarchy_controller("C:/test-root");
+        controller.baseline.insert(BaselineEntry {
+            id: EntryId(99),
+            path: TreePath::parse(" leading"),
+            kind: EntryKind::File,
+        });
+
+        assert_eq!(
+            controller.find_top_level_line(std::ffi::OsStr::new(" leading")),
+            Some(5)
+        );
+        assert_eq!(
+            controller.find_top_level_line(std::ffi::OsStr::new("leaf.txt")),
+            None
+        );
+        assert_eq!(
+            controller.find_top_level_line(std::ffi::OsStr::new("top.txt")),
+            Some(4)
+        );
+
+        controller.context.collapsed_dirs.insert(EntryId(1));
+        assert_eq!(
+            controller.find_top_level_line(std::ffi::OsStr::new("top.txt")),
+            Some(1)
+        );
+
+        controller.context.projection = Some(Arc::new(fyler_core::tree::Projection {
+            editable: HashSet::from([EntryId(5)]),
+            ..Default::default()
+        }));
+        assert_eq!(
+            controller.find_top_level_line(std::ffi::OsStr::new(" leading")),
+            None
+        );
+        assert_eq!(
+            controller.find_top_level_line(std::ffi::OsStr::new("top.txt")),
+            Some(0)
         );
     }
 
