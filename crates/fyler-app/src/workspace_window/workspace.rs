@@ -1,3 +1,4 @@
+use crate::design_tokens::{color, geometry};
 #[path = "shell_ui.rs"]
 mod shell_ui;
 #[path = "studio_chrome.rs"]
@@ -896,7 +897,7 @@ impl Workspace {
         let viewport = viewport_state.get();
         let engine = Arc::clone(&pane.engine);
         // The decoration column never enters the editable buffer or the IME range.
-        const ICON_WIDTH: f32 = 38.;
+        const ICON_WIDTH: f32 = geometry::LIST_ICON_SLOT;
         // Keep the grid, click coordinates and IME anchor on exactly the
         // same origin. Layout changes resize the editor, not its contents.
         let columns_state = pane.detail_columns.clone();
@@ -906,8 +907,9 @@ impl Workspace {
             columns_state.get()
         };
         let digits = snapshot.lines.len().max(1).ilog10() as f32 + 1.;
-        let number_width = (digits * cell_width + 16.).max(42.);
-        const END_PAD: f32 = 8.;
+        let number_width = (digits * cell_width + geometry::NUMBER_GUTTER_PADDING)
+            .max(geometry::NUMBER_GUTTER_MIN);
+        const END_PAD: f32 = geometry::LIST_EDGE_PADDING;
         let git_width = if pane.branch.is_some() || !pane.badges.is_empty() {
             2. * cell_width
         } else {
@@ -1027,7 +1029,7 @@ impl Workspace {
                                 .absolute()
                                 .top_0()
                                 .left_0()
-                                .w(px(1.5))
+                                .w(px(geometry::INSERT_CARET_WIDTH))
                                 .h(px(TEXT_HEIGHT))
                                 .bg(rgb(palette.focus)),
                         )
@@ -1035,8 +1037,8 @@ impl Workspace {
                 )
                 .when(self.ime.owns(id), |layer| {
                     layer
-                        .bg(rgb(0xb8dfff))
-                        .text_color(rgb(0x000000))
+                        .bg(rgb(color::IME_BACKGROUND))
+                        .text_color(rgb(color::IME_TEXT))
                         .child(self.ime.marked.clone())
                 })
                 .child(
@@ -1104,7 +1106,7 @@ impl Workspace {
                 header.child(
                     div()
                         .min_w_0()
-                        .max_w(relative(0.34))
+                        .max_w(relative(geometry::PANE_HEADER_DETAIL_MAX_FRACTION))
                         .truncate()
                         .text_color(rgb(detail_tone))
                         .child(header_details.join(" · ")),
@@ -1457,10 +1459,12 @@ impl Workspace {
                                 native_icon,
                             );
                             let color = match badge {
-                                Some(GitBadge::Modified | GitBadge::Renamed) => 0xf2ce75,
-                                Some(GitBadge::Added) => 0x85e0a3,
-                                Some(GitBadge::Deleted | GitBadge::Conflicted) => 0xff7878,
-                                _ => 0x95adbd,
+                                Some(GitBadge::Modified | GitBadge::Renamed) => color::GIT_CHANGED,
+                                Some(GitBadge::Added) => color::GIT_ADDED,
+                                Some(GitBadge::Deleted | GitBadge::Conflicted) => {
+                                    color::GIT_DELETED
+                                }
+                                _ => color::GIT_OTHER,
                             };
                             rendered.push(
                                 ui::listing_row(palette, signal, row_height)
@@ -1480,7 +1484,7 @@ impl Workspace {
                                             .absolute()
                                             .top_0()
                                             .left(px(number_width + GridIndent::guide_x(level)))
-                                            .w(px(1.))
+                                            .w(px(geometry::INDENT_GUIDE_WIDTH))
                                             .h(px(row_height))
                                             .bg(rgb(palette.structure))
                                     }))

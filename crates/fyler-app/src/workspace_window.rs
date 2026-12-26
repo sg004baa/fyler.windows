@@ -1,5 +1,6 @@
 //! GPUI host for the production workspace on Windows MSVC.
 
+use crate::design_tokens::{geometry, typography};
 mod caption;
 mod components;
 mod desktop;
@@ -28,8 +29,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use self::{dialogs::Dialogs, workspace::Workspace};
 
-const INITIAL_WIDTH: f32 = 1_120.0;
-const INITIAL_HEIGHT: f32 = 760.0;
+const INITIAL_WIDTH: f32 = geometry::WINDOW_INITIAL_WIDTH;
+const INITIAL_HEIGHT: f32 = geometry::WINDOW_INITIAL_HEIGHT;
 
 enum BridgeMessage {
     Gui(GuiEvent),
@@ -414,7 +415,7 @@ impl WorkspaceWindow {
                             false,
                         )
                         .py_0()
-                        .text_size(px(12.))
+                        .text_size(px(typography::METADATA))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.async_cancel(cx);
                             cx.stop_propagation();
@@ -858,7 +859,7 @@ impl Render for WorkspaceWindow {
         let popup = self.draw_preview(window, cx);
         self.update_insert_caret(window, cx);
         let width = window.viewport_size().width.as_f32();
-        let anchor_width = width * 0.20;
+        let anchor_width = width * geometry::ANCHOR_FRACTION;
         let workspace = self.workspace.render(window, anchor_width, cx);
         let titlebar = self
             .workspace
@@ -1129,7 +1130,10 @@ pub(super) fn run(
         let options = WindowOptions {
             display_id,
             window_bounds: Some(bounds),
-            window_min_size: Some(size(px(crate::titlebar_layout::MIN_WIDTH), px(96.))),
+            window_min_size: Some(size(
+                px(crate::titlebar_layout::MIN_WIDTH),
+                px(geometry::WINDOW_MIN_HEIGHT),
+            )),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("fyler".into()),
                 appears_transparent: true,

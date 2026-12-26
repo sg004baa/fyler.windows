@@ -1,9 +1,10 @@
 //! Shared logical titlebar geometry (GPUI scales the hitboxes for Windows DPI).
-pub(crate) const HEIGHT: f32 = 34.;
-pub(crate) const CONTROL_WIDTH: f32 = 46.;
+use crate::design_tokens::geometry;
+pub(crate) const HEIGHT: f32 = geometry::TITLEBAR_HEIGHT;
+pub(crate) const CONTROL_WIDTH: f32 = geometry::CAPTION_CONTROL_WIDTH;
 pub(crate) const CONTROL_COUNT: f32 = 3.;
-pub(crate) const DRAG_WIDTH: f32 = 24.;
-pub(crate) const MIN_WIDTH: f32 = 260.;
+pub(crate) const DRAG_WIDTH: f32 = geometry::TITLEBAR_DRAG_WIDTH;
+pub(crate) const MIN_WIDTH: f32 = geometry::WINDOW_MIN_WIDTH;
 
 pub(crate) fn tab_width(width: f32) -> f32 {
     (width - CONTROL_WIDTH * CONTROL_COUNT - DRAG_WIDTH).max(0.)

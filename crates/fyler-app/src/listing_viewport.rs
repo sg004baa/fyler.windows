@@ -1,7 +1,8 @@
 //! Logical-pixel geometry and wheel quantization for the GPUI file list.
 
-pub(crate) const ROW_HEIGHT: f32 = 28.;
-pub(crate) const TEXT_HEIGHT: f32 = 22.;
+use crate::design_tokens::geometry;
+pub(crate) const ROW_HEIGHT: f32 = geometry::ROW_HEIGHT;
+pub(crate) const TEXT_HEIGHT: f32 = geometry::GRID_TEXT_HEIGHT;
 const MAX_ROWS: u16 = 256;
 
 /// The measured list is already bounded by its header and status/command bar.

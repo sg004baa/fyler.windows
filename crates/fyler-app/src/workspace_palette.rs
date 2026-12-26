@@ -2,6 +2,7 @@
 //! No GPUI objects here: palette/contrast and role precedence are testable
 //! without starting a native window or changing the Neovim highlight state.
 
+use crate::design_tokens::{color, geometry};
 use fyler_core::{
     editor::{EditorSnapshot, Mode},
     grid::{Grid, GridColors},
@@ -9,9 +10,7 @@ use fyler_core::{
 use fyler_gui::tree_view::INDENT_UNIT_PX;
 
 // Shared by the native listing and the independent GPUI pickers and dialogs.
-pub(crate) const NATIVE_TEXT: u32 = 0xdfdee6;
-#[cfg(all(windows, target_env = "msvc"))]
-pub(crate) const NATIVE_SELECTION: u32 = 0x3b3051;
+pub(crate) const NATIVE_TEXT: u32 = color::TEXT;
 
 const STOCK_FOREGROUND: u32 = 0xe0e2ea;
 const STOCK_BACKGROUND: u32 = 0x14161b;
@@ -73,8 +72,8 @@ impl Palette {
         muted: 0x918e9f,
         numbers: 0x858191,
         current_detail: 0xb1acbd,
-        focus: 0xb59af7,
-        mark: 0xe8b17b,
+        focus: color::FOCUS,
+        mark: color::MARK,
         cursor_row: 0x25222f,
         marked_row: 0x2b2824,
     };
@@ -450,14 +449,14 @@ pub(crate) enum DetailColumns {
 }
 
 impl DetailColumns {
-    pub(crate) const DATE: f32 = 136.;
-    pub(crate) const KIND: f32 = 90.;
-    pub(crate) const SIZE: f32 = 76.;
+    pub(crate) const DATE: f32 = geometry::DETAIL_DATE_WIDTH;
+    pub(crate) const KIND: f32 = geometry::DETAIL_KIND_WIDTH;
+    pub(crate) const SIZE: f32 = geometry::DETAIL_SIZE_WIDTH;
 
     pub(crate) fn for_width(width: f32) -> Self {
-        if width >= 780. {
+        if width >= geometry::DETAIL_ALL_MIN {
             Self::All
-        } else if width >= 560. {
+        } else if width >= geometry::DETAIL_DATE_SIZE_MIN {
             Self::DateSize
         } else {
             Self::None
@@ -577,6 +576,41 @@ fn readable_muted(text: u32, bg: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_dialog_and_preview_colors_meet_text_contrast() {
+        for foreground in [
+            color::TEXT,
+            color::MUTED,
+            color::INFO,
+            color::SUCCESS,
+            color::WARNING,
+            color::ERROR,
+            color::FOCUS,
+            color::SYNTAX_COMMENT,
+            color::SYNTAX_KEYWORD,
+            color::SYNTAX_STRING,
+            color::SYNTAX_NUMBER,
+        ] {
+            assert!(contrast(foreground, color::PANEL) >= 4.5, "{foreground:#x}");
+        }
+        for background in [
+            color::PRIMARY,
+            color::PRIMARY_HOVER,
+            color::HOVER,
+            color::SELECTION,
+        ] {
+            assert!(contrast(color::TEXT, background) >= 4.5);
+        }
+        // Muted metadata can appear within a selected/hovered picker row.
+        for background in [color::HOVER, color::SELECTION] {
+            assert!(contrast(color::MUTED, background) >= 4.5);
+        }
+        for foreground in [color::IME_TEXT, color::HELP_IME_TEXT] {
+            assert!(contrast(foreground, color::IME_BACKGROUND) >= 4.5);
+        }
+        assert!(contrast(color::CAPTION_CLOSE_TEXT, color::CAPTION_CLOSE_HOVER) >= 4.5);
+    }
 
     #[test]
     fn stock_dark_uses_quiet_modern_and_independent_mark_role() {

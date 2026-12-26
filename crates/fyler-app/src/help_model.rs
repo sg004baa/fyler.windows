@@ -1,12 +1,14 @@
 //! State of the Help-only search. Never writes to the pane or finder query.
+use crate::design_tokens::geometry;
 use fyler_core::keymap::HelpEntry;
 
 const QUERY_LIMIT: usize = 512;
 
-pub(crate) const PANEL_MARGIN: f32 = 12.;
+pub(crate) const PANEL_MARGIN: f32 = geometry::HELP_MARGIN;
 
 pub(crate) fn panel_height(viewport_height: f32) -> f32 {
-    (viewport_height - crate::titlebar_layout::HEIGHT - 2. * PANEL_MARGIN).clamp(0., 640.)
+    (viewport_height - crate::titlebar_layout::HEIGHT - 2. * PANEL_MARGIN)
+        .clamp(0., geometry::HELP_MAX_HEIGHT)
 }
 
 #[derive(Default)]

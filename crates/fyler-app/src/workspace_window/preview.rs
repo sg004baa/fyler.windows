@@ -1,5 +1,6 @@
 //! Read-only popup; one worker request and at most three page textures.
 use super::{WorkspaceWindow, components};
+use crate::design_tokens::{color, geometry, typography};
 use crate::preview::{
     BrowseCursor, BrowseDirection, Freshness, Lease, Target,
     syntax::{Style, TextLine, visible_text},
@@ -36,10 +37,10 @@ fn draw_text_line(line: &TextLine) -> AnyElement {
     }
     let colors = line.colors.iter().map(|(range, style)| {
         let color = match style {
-            Style::Comment => 0x89bd92,
-            Style::Keyword => 0x99cffe,
-            Style::String => 0xeac48c,
-            Style::Number => 0xc9a9fa,
+            Style::Comment => color::SYNTAX_COMMENT,
+            Style::Keyword => color::SYNTAX_KEYWORD,
+            Style::String => color::SYNTAX_STRING,
+            Style::Number => color::SYNTAX_NUMBER,
         };
         (
             range.clone(),
@@ -192,7 +193,7 @@ impl Snapshot {
                 ..
             } => div()
                 .when(*display_partial, |body| body.child("Partial preview"))
-                .font_family("Consolas")
+                .font_family(typography::MONO_FALLBACK)
                 .children(lines.iter().map(draw_text_line))
                 .into_any_element(),
             Content::Bitmap {
@@ -440,8 +441,8 @@ impl View {
                 ..
             }) => {
                 body = body
-                    .font_family("Consolas")
-                    .text_size(px(14. + f32::from(self.zoom)))
+                    .font_family(typography::MONO_FALLBACK)
+                    .text_size(px(typography::BODY + f32::from(self.zoom)))
                     .when(*display_partial, |body| body.child("Partial preview"))
                     .children(lines.iter().map(draw_text_line));
             }
@@ -476,7 +477,9 @@ impl View {
                 .w(px(w.min(available.0) + 2.))
                 .h(px(h.min(available.1) + 2.))
         } else {
-            panel.w(relative(0.8)).h(relative(0.85))
+            panel
+                .w(relative(geometry::PREVIEW_MAX_WIDTH_FRACTION))
+                .h(relative(geometry::PREVIEW_MAX_HEIGHT_FRACTION))
         };
         components::modal_scrim(true)
             .top(px(caption))

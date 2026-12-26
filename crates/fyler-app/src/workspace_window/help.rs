@@ -1,4 +1,5 @@
 //! GPUI Help content on the same modal primitives as file confirmation.
+use crate::design_tokens::{color, geometry};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fyler_core::keymap::HelpEntry;
@@ -13,7 +14,7 @@ use crate::{
     ime::{Composition, Target},
 };
 
-const ROW_STEP: f32 = 29.;
+const ROW_STEP: f32 = geometry::HELP_ROW_STEP;
 static NEXT_SEARCH: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct Help {
@@ -187,8 +188,8 @@ impl Help {
                     },
                 )
                 .flex_none()
-                .w(px(2.))
-                .h(px(20.)),
+                .w(px(geometry::RAIL_WIDTH))
+                .h(px(geometry::HELP_CARET_HEIGHT)),
             )
         });
         let filter = (!query.is_empty() || session.is_some()).then(|| {
@@ -202,7 +203,7 @@ impl Help {
                 .child(
                     div()
                         .min_w_0()
-                        .max_w(relative(0.76))
+                        .max_w(relative(geometry::HELP_QUERY_MAX_FRACTION))
                         .truncate()
                         .child(crate::workspace_studio::view::search_prompt(query)),
                 )
@@ -211,8 +212,8 @@ impl Help {
                     |row| {
                         row.child(
                             div()
-                                .bg(rgb(0xb8dfff))
-                                .text_color(rgb(0x18121e))
+                                .bg(rgb(color::IME_BACKGROUND))
+                                .text_color(rgb(color::HELP_IME_TEXT))
                                 .truncate()
                                 .child(ime.marked.clone()),
                         )
@@ -240,7 +241,7 @@ impl Help {
                     .py_1()
                     .child(
                         div()
-                            .w(relative(0.5))
+                            .w(relative(geometry::HELP_KEY_COLUMN_FRACTION))
                             .min_w_0()
                             .child(entry.command.clone()),
                     )
@@ -253,7 +254,7 @@ impl Help {
             .top(px(crate::titlebar_layout::HEIGHT))
             .py(px(PANEL_MARGIN))
             .child(
-                ui::modal_panel("workspace-help", 680.)
+                ui::modal_panel("workspace-help", geometry::DIALOG_WIDTH)
                     .h(height)
                     .max_h(height)
                     .overflow_hidden()

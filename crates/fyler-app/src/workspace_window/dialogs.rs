@@ -1,3 +1,4 @@
+use crate::design_tokens::{color, geometry, typography};
 use crate::explorer_registration::{
     Action as ExplorerAction,
     settings::{Key as ExplorerKey, View as Explorer},
@@ -1097,11 +1098,11 @@ impl Dialogs {
                 let rows = if composing {None}else{picker.visible(now)};
                 let caret=focus.map(|focus|{
                     let input=cx.entity();
-                    div().relative().flex_none().min_w(px(2.)).h(px(22.))
-                    .when(composing,|mark|mark.bg(rgb(0xb8dfff)).text_color(rgb(0x000000)).child(ime.marked.clone()))
+                    div().relative().flex_none().min_w(px(geometry::RAIL_WIDTH)).h(px(geometry::PICKER_CARET_HEIGHT))
+                    .when(composing,|mark|mark.bg(rgb(color::IME_BACKGROUND)).text_color(rgb(color::IME_TEXT)).child(ime.marked.clone()))
                     .child(gpui::canvas(|_,_,_|(),move|bounds,(),window,cx|{
                         window.handle_input(&focus,gpui::ElementInputHandler::new(bounds,input),cx);
-                    }).absolute().left_0().top_0().w(px(2.)).h(px(22.)))
+                    }).absolute().left_0().top_0().w(px(geometry::RAIL_WIDTH)).h(px(geometry::PICKER_CARET_HEIGHT)))
                 });
                 let mut view = panel
                     .child(div().mt_2().flex().items_center().child(div().min_w_0().truncate().child(crate::workspace_studio::view::search_prompt(&picker.query))).children(caret));
@@ -1208,7 +1209,7 @@ impl Dialogs {
         Some(
             ui::modal_scrim(false)
                 .child(
-                    ui::modal_panel("workspace-utility", 680.)
+                    ui::modal_panel("workspace-utility", geometry::DIALOG_WIDTH)
                         .when(!title.is_empty(), |panel| {
                             panel.child(ui::dialog_header(title))
                         })
@@ -1344,7 +1345,7 @@ fn operation_modal(
         _ => return None,
     };
     Some(
-        ui::modal_panel("workspace-operation", 680.)
+        ui::modal_panel("workspace-operation", geometry::DIALOG_WIDTH)
             .child(ui::dialog_header(title.to_owned()))
             .child(body)
             .child(footer),
@@ -1412,9 +1413,9 @@ fn save_review(plan: &OperationPlan, detail: ConfirmDetail) -> gpui::Div {
                 .child(
                     div()
                         .flex_none()
-                        .w(px(62.))
+                        .w(px(geometry::REVIEW_LABEL_WIDTH))
                         .pt_1()
-                        .text_size(px(11.))
+                        .text_size(px(typography::REVIEW_LABEL))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(color)
                         .child(group.kind.heading()),
@@ -1422,12 +1423,16 @@ fn save_review(plan: &OperationPlan, detail: ConfirmDetail) -> gpui::Div {
                 // Preserve path text verbatim. In particular, a literal arrow
                 // can occur in a filename and is not a safe split delimiter.
                 .child(
-                    div().min_w_0().flex_1().text_size(px(14.)).children(
-                        group
-                            .entries
-                            .into_iter()
-                            .map(|entry| div().py_1().child(entry)),
-                    ),
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(typography::BODY))
+                        .children(
+                            group
+                                .entries
+                                .into_iter()
+                                .map(|entry| div().py_1().child(entry)),
+                        ),
                 )
         }))
         .when(deletes, |body| {

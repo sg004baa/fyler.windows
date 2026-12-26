@@ -17,6 +17,9 @@ mod compress_flow;
 mod config;
 #[cfg(any(test, all(windows, target_env = "msvc")))]
 mod context_menu_model;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+#[cfg_attr(not(all(windows, target_env = "msvc")), allow(dead_code))]
+mod design_tokens;
 mod dirty_checkpoint;
 mod drag_flow;
 #[cfg(any(windows, test))]

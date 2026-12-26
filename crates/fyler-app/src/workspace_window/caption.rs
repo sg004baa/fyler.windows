@@ -1,6 +1,7 @@
 //! The titlebar owns GPUI hit boxes, not mouse click handlers for system
 //! operations. On Windows the backend turns these areas into non-client
 //! caption hit codes and handles the native frame/sizing/message sequence.
+use crate::design_tokens::{color, typography};
 use gpui::{Div, WindowControlArea, div, prelude::*, px, rgb};
 
 use crate::{titlebar_layout, workspace_palette::Palette};
@@ -16,7 +17,7 @@ pub(super) fn drag_gap() -> Div {
 pub(super) fn buttons(chrome: Palette, maximized: bool) -> Div {
     let button = |id, area, glyph| {
         let hover = if matches!(area, WindowControlArea::Close) {
-            0xc42b1c
+            color::CAPTION_CLOSE_HOVER
         } else {
             chrome.tab
         };
@@ -33,7 +34,7 @@ pub(super) fn buttons(chrome: Palette, maximized: bool) -> Div {
             .hover(move |button| {
                 let button = button.bg(rgb(hover));
                 if matches!(area, WindowControlArea::Close) {
-                    button.text_color(rgb(0xffffff))
+                    button.text_color(rgb(color::CAPTION_CLOSE_TEXT))
                 } else {
                     button
                 }
@@ -46,8 +47,8 @@ pub(super) fn buttons(chrome: Palette, maximized: bool) -> Div {
         .h_full()
         // Native system glyphs: the Windows built-in icon font works on
         // both Windows 10 and 11; hit tests remain independent of glyphs.
-        .font_family("Segoe MDL2 Assets")
-        .text_size(px(10.))
+        .font_family(typography::CAPTION_GLYPH_FAMILY)
+        .text_size(px(typography::CAPTION_GLYPH))
         .text_color(rgb(chrome.canvas_text(false)))
         .child(button(
             "window-minimize",

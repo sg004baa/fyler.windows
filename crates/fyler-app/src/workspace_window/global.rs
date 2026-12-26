@@ -1,4 +1,5 @@
 //! Separate filename-index result view. It never replaces the local Picker.
+use crate::design_tokens::geometry;
 use std::{
     cell::RefCell,
     sync::{
@@ -809,23 +810,28 @@ impl WorkspaceWindow {
         let shown = self.workspace.ime.owns(Target::Global(view.session));
         let caret = self.workspace.input_focus().map(|focus| {
             let entity = cx.entity();
-            div().relative().flex_none().w(px(2.)).h(px(21.)).child(
-                gpui::canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, cx| {
-                        window.handle_input(
-                            &focus,
-                            gpui::ElementInputHandler::new(bounds, entity),
-                            cx,
-                        );
-                    },
+            div()
+                .relative()
+                .flex_none()
+                .w(px(geometry::RAIL_WIDTH))
+                .h(px(geometry::INDEX_CARET_HEIGHT))
+                .child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, cx| {
+                            window.handle_input(
+                                &focus,
+                                gpui::ElementInputHandler::new(bounds, entity),
+                                cx,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .w(px(geometry::RAIL_WIDTH))
+                    .h(px(geometry::INDEX_CARET_HEIGHT)),
                 )
-                .absolute()
-                .left_0()
-                .top_0()
-                .w(px(2.))
-                .h(px(21.)),
-            )
         });
         let prompt = match &view.enrollment {
             Some((edit, path)) => format!("{}: {path} (Enter / Esc)", edit.label()),
@@ -929,7 +935,7 @@ impl WorkspaceWindow {
             .when_some(view.preview.as_ref().filter(|(hit,_)|hit.fresh()),|d,(_,preview)| {
                 d.child(div().pt_2().child(preview.draw()))
             });
-        let panel = modal_panel("global-filename-search", 720.)
+        let panel = modal_panel("global-filename-search", geometry::INDEX_WIDTH)
             .child(query)
             .child(body);
         Some(modal_scrim(false).child(panel).into_any_element())

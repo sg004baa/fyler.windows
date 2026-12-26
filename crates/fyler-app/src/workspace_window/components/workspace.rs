@@ -1,5 +1,6 @@
 //! Presentational components for the workspace. Navigation, input routing and
 //! row attestation stay with the callers; these constructors paint supplied state.
+use crate::design_tokens::{color, geometry, radius, space, typography};
 use std::sync::Arc;
 
 use gpui::{Div, FontWeight, RenderImage, Stateful, div, prelude::*, px, relative, rgb};
@@ -24,7 +25,7 @@ pub(in crate::workspace_window) fn tab_strip(budget: f32) -> Stateful<Div> {
         .flex()
         .items_center()
         .gap_1()
-        .pl(px(8.))
+        .pl(px(geometry::TAB_LEFT_INSET))
         .h_full()
         .min_w_0()
         .max_w(px(budget))
@@ -36,13 +37,13 @@ pub(in crate::workspace_window) fn tab_item(chrome: Palette, selected: bool) -> 
         .flex_none()
         .flex()
         .items_center()
-        .max_w(px(240.))
+        .max_w(px(geometry::TAB_MAX_WIDTH))
         .h_full()
         .relative()
         .pl_2()
         .pr_2()
         .gap_2()
-        .font_family("Segoe UI")
+        .font_family(typography::UI_FAMILY)
         .text_color(rgb(chrome.tab_label(selected)))
         .when(selected, |tab| {
             tab.child(
@@ -50,8 +51,8 @@ pub(in crate::workspace_window) fn tab_item(chrome: Palette, selected: bool) -> 
                     .absolute()
                     .left_2()
                     .right_2()
-                    .bottom(px(2.))
-                    .h(px(2.))
+                    .bottom(px(space::XS))
+                    .h(px(geometry::RAIL_WIDTH))
                     .bg(rgb(chrome.focus)),
             )
         })
@@ -91,7 +92,7 @@ pub(in crate::workspace_window) fn tab_toolbar(chrome: Palette) -> Div {
         .bg(rgb(chrome.canvas))
         .border_b_1()
         .border_color(rgb(chrome.border))
-        .text_size(px(14.))
+        .text_size(px(typography::BODY))
 }
 
 pub(in crate::workspace_window) fn listing_row(
@@ -113,11 +114,11 @@ pub(in crate::workspace_window) fn listing_row(
             row.child(
                 div()
                     .absolute()
-                    .left(px(8.))
-                    .right(px(8.))
+                    .left(px(geometry::LIST_EDGE_PADDING))
+                    .right(px(geometry::LIST_EDGE_PADDING))
                     .top_0()
                     .bottom_0()
-                    .rounded(px(5.))
+                    .rounded(px(radius::ROW))
                     .bg(rgb(palette.row(signal))),
             )
         })
@@ -125,11 +126,11 @@ pub(in crate::workspace_window) fn listing_row(
             row.child(
                 div()
                     .absolute()
-                    .left(px(8.))
-                    .top(px(5.))
-                    .bottom(px(5.))
-                    .w(px(2.))
-                    .rounded(px(1.))
+                    .left(px(geometry::LIST_EDGE_PADDING))
+                    .top(px(geometry::RAIL_INSET_Y))
+                    .bottom(px(geometry::RAIL_INSET_Y))
+                    .w(px(geometry::RAIL_WIDTH))
+                    .rounded(px(radius::RAIL))
                     .bg(rgb(palette.focus)),
             )
         })
@@ -146,8 +147,8 @@ pub(in crate::workspace_window) fn listing_number(
         .w(px(number_width))
         .px_1()
         .text_center()
-        .font_family("Segoe UI")
-        .text_size(px(12.))
+        .font_family(typography::UI_FAMILY)
+        .text_size(px(typography::METADATA))
         .text_color(rgb(palette.number_text(signal)))
         .when(signal.has_cursor(), |number| {
             number.font_weight(FontWeight::SEMIBOLD)
@@ -169,20 +170,20 @@ pub(in crate::workspace_window) fn breadcrumb_toolbar(
         .gap_3()
         .relative()
         .px_3()
-        .h(px(42.))
+        .h(px(geometry::BREADCRUMB_HEIGHT))
         .overflow_hidden()
         .bg(rgb(chrome.header))
         .text_color(rgb(chrome.chrome_text(focused)))
-        .font_family("Segoe UI")
-        .text_size(px(13.))
+        .font_family(typography::UI_FAMILY)
+        .text_size(px(typography::COMPACT_BODY))
         .when(show_focus_stripe, |header| {
             header.child(
                 div()
                     .absolute()
                     .top_0()
-                    .left(px(12.))
-                    .w(px(28.))
-                    .h(px(2.))
+                    .left(px(space::LG))
+                    .w(px(geometry::PANE_FOCUS_WIDTH))
+                    .h(px(geometry::RAIL_WIDTH))
                     .bg(rgb(chrome.focus)),
             )
         })
@@ -213,7 +214,7 @@ pub(in crate::workspace_window) fn breadcrumb_ancestor(
     div()
         .id(("listing-breadcrumb", index))
         .min_w_0()
-        .max_w(relative(0.22))
+        .max_w(relative(geometry::BREADCRUMB_SEGMENT_MAX_FRACTION))
         .truncate()
         .text_color(rgb(chrome.chrome_text(false)))
         .child(label)
@@ -228,7 +229,7 @@ pub(in crate::workspace_window) fn compact_breadcrumb_segment(
     div()
         .flex()
         .min_w_0()
-        .max_w(relative(0.22))
+        .max_w(relative(geometry::BREADCRUMB_SEGMENT_MAX_FRACTION))
         .gap_1()
         .overflow_hidden()
         .child(segment)
@@ -256,7 +257,7 @@ pub(in crate::workspace_window) fn terminal_strip(
         .min_w_0()
         .px_4()
         .py_2()
-        .min_h(px(28.))
+        .min_h(px(geometry::FOOTER_MIN_HEIGHT))
         .gap_3()
         .items_center()
         .overflow_hidden()
@@ -265,12 +266,12 @@ pub(in crate::workspace_window) fn terminal_strip(
         .border_color(rgb(chrome.border))
         .text_color(rgb(chrome.chrome_text(true)))
         .font_family(family)
-        .text_size(px(13.))
+        .text_size(px(typography::COMPACT_BODY))
 }
 
 pub(in crate::workspace_window) fn terminal_mode(mode_fg: u32, mode: String) -> Div {
     div()
-        .max_w(relative(0.36))
+        .max_w(relative(geometry::TERMINAL_MODE_MAX_FRACTION))
         .flex_none()
         .truncate()
         .text_color(rgb(mode_fg))
@@ -294,8 +295,8 @@ pub(in crate::workspace_window) fn listing_details(
         .w(px(columns.width()))
         .flex()
         .items_center()
-        .font_family("Segoe UI")
-        .text_size(px(12.))
+        .font_family(typography::UI_FAMILY)
+        .text_size(px(typography::METADATA))
         .bg(rgb(palette.row(signal)))
         .text_color(rgb(palette.detail_text(signal)))
         .child(cell(
@@ -338,14 +339,26 @@ pub(in crate::workspace_window) fn listing_icon(
         .items_center()
         .when_some(decoration, |slot, ListingIcon { image, folder }| {
             if let Some(image) = image {
-                slot.child(gpui::img(image).size(px(22.)))
+                slot.child(gpui::img(image).size(px(geometry::LIST_ICON_SIZE)))
             } else {
                 slot.child(
                     div()
-                        .w(px(if folder { 14. } else { 10. }))
-                        .h(px(if folder { 10. } else { 13. }))
+                        .w(px(if folder {
+                            geometry::FALLBACK_FOLDER_WIDTH
+                        } else {
+                            geometry::FALLBACK_FILE_WIDTH
+                        }))
+                        .h(px(if folder {
+                            geometry::FALLBACK_FOLDER_HEIGHT
+                        } else {
+                            geometry::FALLBACK_FILE_HEIGHT
+                        }))
                         .border_1()
-                        .border_color(rgb(if folder { 0xd8bc7a } else { 0x8da5b8 }))
+                        .border_color(rgb(if folder {
+                            color::FALLBACK_FOLDER
+                        } else {
+                            color::FALLBACK_FILE
+                        }))
                         .rounded_sm(),
                 )
             }
@@ -354,9 +367,9 @@ pub(in crate::workspace_window) fn listing_icon(
             slot.child(
                 div()
                     .absolute()
-                    .top(px(2.))
-                    .right(px(1.))
-                    .size(px(4.))
+                    .top(px(space::XS))
+                    .right(px(geometry::MARK_END_INSET))
+                    .size(px(geometry::MARK_SIZE))
                     .bg(rgb(palette.mark)),
             )
         })
@@ -401,13 +414,13 @@ pub(in crate::workspace_window) fn pane_listing(
         .overflow_hidden()
         .bg(rgb(palette.workspace))
         .font_family(family)
-        .text_size(px(15.))
+        .text_size(px(typography::GRID))
 }
 
 pub(in crate::workspace_window) fn anchor_sidebar(chrome: Palette, width: f32) -> Div {
     div()
         .w(px(width))
-        .max_w(relative(0.35))
+        .max_w(relative(geometry::ANCHOR_MAX_FRACTION))
         .h_full()
         .min_h_0()
         .flex_none()
@@ -417,7 +430,7 @@ pub(in crate::workspace_window) fn anchor_sidebar(chrome: Palette, width: f32) -
         .border_r_1()
         .border_color(rgb(chrome.structure))
         .bg(rgb(chrome.canvas))
-        .text_size(px(13.))
+        .text_size(px(typography::COMPACT_BODY))
 }
 
 pub(in crate::workspace_window) fn anchor_link(
@@ -445,7 +458,7 @@ pub(in crate::workspace_window) fn anchor_link(
         .child(
             div()
                 .flex_none()
-                .size(px(16.))
+                .size(px(geometry::ANCHOR_ICON))
                 .children(icon.map(|image| gpui::img(image).size_full())),
         )
         .child(div().min_w_0().truncate().child(label))

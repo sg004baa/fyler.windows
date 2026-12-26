@@ -2,6 +2,7 @@ use super::{
     components::{self, Tone},
     preview::Snapshot,
 };
+use crate::design_tokens::geometry;
 use crate::preview::Freshness;
 use crate::recycle_listing::{self, Refresh, Sort};
 use crate::save_host::recycle::{Action, Plan};
@@ -408,7 +409,7 @@ impl View {
             || "Recycle Bin — all drives".to_owned(),
             |d| format!("Recycle Bin — {d}:"),
         );
-        let panel = components::modal_panel("recycle-bin-view", 940.)
+        let panel = components::modal_panel("recycle-bin-view", geometry::RECYCLE_WIDTH)
             .child(components::dialog_header(title));
         let mut body =
             components::dialog_body().when(!self.filter.is_empty() || self.editing, |body| {
@@ -451,7 +452,7 @@ impl View {
                 div()
                     .id("recycle-preview")
                     .track_scroll(&view.scroll)
-                    .max_h(px(450.))
+                    .max_h(px(geometry::RECYCLE_RESULTS_MAX_HEIGHT))
                     .overflow_y_scroll()
                     .child(content),
             );

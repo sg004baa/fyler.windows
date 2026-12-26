@@ -1,0 +1,201 @@
+# FYLER design system
+
+The source of truth for the native GPUI workspace (Windows MSVC).
+This is **Quiet Modern**, informed by Fluent 2, not a Fluent skin. FYLER is a
+keyboard-first file manager for people who use Vim, not a browser application.
+The file listing, accurate editing and fast navigation are the product.
+
+## 1. Foundation
+
+We adopt Microsoft's [Fluent 2 layout](https://fluent2.microsoft.design/layout),
+[design tokens](https://fluent2.microsoft.design/design-tokens),
+[typography](https://fluent2.microsoft.design/typography) and
+[color](https://fluent2.microsoft.design/color) principles: shared spacing,
+semantic roles, contrast, clear alignment, and resize-aware composition.
+The accepted purple design is the visual baseline, not Microsoft's brand colors.
+
+We considered the other systems' layout foundations: [Apple HIG](https://developer.apple.com/design/human-interface-guidelines/layout)
+has useful hierarchy and disclosure guidance but Apple-specific platform materials
+are not a Windows desktop baseline; [Material 3](https://m3.material.io/foundations/layout/canonical-examples/overview)
+focuses on adaptive app layouts, not the Vim grid; [Carbon](https://www.carbondesignsystem.com/building-blocks/foundations/spacing/overview)
+supports information-dense UI; [Atlassian](https://atlassian.design/foundations/spacing/)
+offers systematic spacing; [Ant Design](https://ant.design/docs/spec/layout/)
+targets responsive enterprise screens. Do not combine their spacing scales,
+component defaults or brand aesthetics. Fluent's Windows heritage and compact
+spacing fit FYLER; use the other references for research, not additional tokens.
+
+## 2. Visual identity and hierarchy
+
+- **Content first.** File names and their tree relationships are primary. Date,
+  type, size, relative line numbers and Git status are secondary but readable.
+  The path is in each pane, not a detached app-level navigation bar.
+- A restrained dark purple-neutral shell, slightly lighter workspace and
+  popup surface. The selected tab uses a thin accent underline; the cursor
+  has a subtle row tint and rail. Explicit marks use warm amber independently
+  of cursor, Vim Visual/search, Git states and IME.
+- Native Windows Shell file/folder and registered Anchor icons where available;
+  preserve native caption glyphs and accessibility. Do not retint system
+  icons or swap them for a generic icon library.
+- No gratuitous cards, gradient, badges, ornamental pills, large headings,
+  shadows, extra descriptions, repeated toolbars or permanently visible hints.
+  Keep explicit error, unavailable, progress, incomplete-result and destructive
+  review information when required for safe decisions.
+- Keep the current native dark/default palette and Neovim custom color
+  compatibility. Text uses semantic role colors, not decorative status colors.
+  The static modal palette is independent of the editor theme; do not claim
+  OS high-contrast support until it is implemented and verified.
+
+## 3. Tokens and measured layout
+
+Canonical implementation:
+- `crates/fyler-app/src/design_tokens.rs`: fixed geometry, typography, radius,
+  semantic overlay/control/status colors and spacing.
+- `crates/fyler-app/src/workspace_palette.rs`: workspace palette, actual grid
+  theme adaptation, independent cursor/mark signals, contrast and column roles.
+- `listing_viewport.rs`, `titlebar_layout.rs`, `grid_font.rs`: measured geometry
+  and editor/caption constraints. These consume tokens; do not duplicate sizes.
+- `workspace_window/components.rs` and `components/workspace.rs`: shared visual
+  components. GPUI's numbered spacing helpers (`gap_1`, `px_2`, `py_3`, etc.)
+  are the existing 4-logical-pixel spacing ramp at default rem size. Prefer
+  these helpers or named pixel roles; do not add a competing spacing system.
+
+Logical px, scaled by GPUI/Windows for DPI, never literal physical screen pixels.
+Use 4px base spacing, dense 2px accents, then 8/12/16/20/24px gaps and insets.
+When a layout measurement is coupled to a hitbox, text metrics or system chrome,
+keep it in its named geometry role. Preserve the intentionally off-ramp values
+(e.g. 34px titlebar, 46px native controls, 42px breadcrumb, 22px grid text,
+5px row radius and 1.5px insert caret) until a specific change and measurement
+justify a different value.
+
+| Role | Current value |
+| --- | --- |
+| Tab starting inset / underline | 8 / 2px |
+| Titlebar / native caption control width | 34 / 46px |
+| Breadcrumb / file row / grid text box | 42 / 28 / 22px |
+| Grid font and popup body font | 15 / 14px |
+| Chrome body / compact labels / metadata | 14 / 13 / 12px |
+| Modal heading / small review label | 15 / 11px |
+| Control & popup radius / dialog radius / row radius | 8 / 16 / 5px |
+| Native file icon / Anchor icon | 22 / 16px |
+| Tree indent | 20px (`fyler_gui::tree_view::INDENT_UNIT_PX`) |
+| Modal max width | 680px general & Help, 720px Index, 940px Bin |
+
+Use Segoe UI for chrome where already specified, the configured/bundled
+monospace editor face for actual grid and command-line text, Consolas for read-only
+text previews and as the grid fallback, and the native caption glyph font
+for system buttons. Weights: regular for body, semibold for current breadcrumb
+and focused row number, not blanket bold. Keep native/default text inheritance
+where a shared control intentionally inherits its caller's style.
+
+Background roles (default dark) include title #100f13, workspace #151419,
+neutral panel #1c1a21 and foreground #dfdee6. Focus #b59af7 and mark #e8b17b
+are semantic, not interchangeable. Read code for exact role values; do not copy
+hex literals into views. Text contrast is at least 4.5:1 on the normal
+backgrounds; meaningful focus/mark signals target at least 3:1 relative to
+their surroundings. Maintain independent non-color cues (underline, cursor,
+mark, text/error wording). Test contrast through palette tests; contrast alone
+does not establish visual or accessibility acceptance.
+
+Use the closest existing token according to its role. Add a new named token
+only when an existing role cannot meet the requested requirement. Update
+the contract and test impact, rather than sprinkling raw values or changing
+unrelated roles to fit one screen. Do not create one-off generic exceptions.
+Measured cell widths, relative proportions, PDF/image fit, scroll deltas,
+timing, and native window hit testing are geometry/behavior rather than
+arbitrary visual tokens. Preserve them when restyling.
+
+## 4. Responsive desktop composition
+
+Responsive means **resizable Windows windows and panes**, not mobile breakpoints.
+The grid adapts continuously to available pane width; never apply a 12- or
+24-column web grid. Keep native caption controls and a draggable region.
+The default window is 1120 x 760 logical px and the floor is 260 x 96;
+use the same minimum in both native windows. Keep the current one-pane layout
+when splitting: each pane owns its row-aligned breadcrumb, listing and cursor;
+a thin shared divider replaces an extra thick pane border. No empty row above
+the command line when content fits. The final partial row may render only
+when the complete text and caret fit.
+
+Available pane width (before metadata) controls column disclosure:
+
+- >= 780px: date, kind and size.
+- >= 560px and < 780px: date and size.
+- < 560px: preserve the name grid, omit metadata.
+- Dirty or offline listings suppress unattested details. Do not expose
+  stale metadata to fill space.
+
+Anchor toggles, uses about 20% of the window and is capped at 35%; opening it
+focuses it and Enter navigates while retaining that focus. Keep icon slot/indent
+and focus behavior. The tab strip scrolls/truncates within the budget after
+reserving caption controls and drag space. Single-tab naming stays visible.
+Do not hide the active directory just because a pane is narrow.
+
+Dialogs/popups stay within the usable window; long content scrolls instead of
+clipping top/bottom or changing the native window. Help fits below the titlebar.
+Preview images preserve aspect ratio within the available area at base zoom;
+zoomed content can scroll. Do not add side preview or named Workspace back.
+
+## 5. Common components and interaction
+
+- **Dialogs:** reusable panel/header/body/footer/button/row/scrim constructors.
+  Same geometry/spacing, one primary action. Use concise sentence case. Colored
+  backdrop for ordinary modals, keep the existing transparent save-review
+  exception; never replace the main window with a solid scrim. No ornamental
+  operation badges or redundant close hints. Preserve review targets, warnings,
+  apply/cancel, disabled state and ownership/focus gates.
+- **Search:** Find File, Index, Help and other searches display `> ` using the
+  shared search prompt. Real Neovim search/command mode, IME and invocation
+  keys are unchanged. Use selectable rows and clear focus; retain only status
+  information needed to understand results. Keep `?` help and explicit scope
+  registration/editing paths.
+- **Preview:** Space opens read-only popup, j/k traverses files and Esc returns
+  to the viewed file; keep text syntax colors and image sizing. No superfluous
+  title/line numbers, except required PDF/status information. Do not relax
+  access, lease or file identity checks to make rendering easier.
+- **Menu:** compact standard right-click items remain, native extras under
+  Show more options; one complete, position-bounded menu without flicker.
+  Preserve native ordinals and contextual actions (background Paste and
+  selected-range Delete are not interchangeable with key bindings).
+- **Editor:** Vim is the source of truth. Dirty `u` edits the buffer; clean
+  `u` stages an appropriate inverse without disk change. `:w` uses ordinary
+  save confirmation, with safe explicit recovery for unrepresentable Undo.
+  No successful/running modal spam. Do not alter file-operation state,
+  confirmation safety, revalidation, modal ownership, shell worker isolation,
+  or key mappings as part of visual cleanup.
+
+## 6. Verification before delivery
+
+1. Read this document and the affected components. Inspect the diff against
+   the latest branch; do not overwrite a newer user change.
+2. Run from the repository root:
+   - `python3 scripts/check-design-tokens.py` (CI also runs this)
+   - `cargo fmt --all --check`
+   - Relevant tests; for broad UI/token changes use
+     `cargo test --locked --workspace --features fyler-app/sqlite-index-prototype`
+     on Linux and `cargo check --locked --target x86_64-pc-windows-msvc -p fyler-app --all-targets`
+     in a compatible MSVC toolchain.
+3. If a safe Windows runtime is available, use the actual native build with
+   matching Neovim/companions and disposable fixture files. Save screenshots
+   of the affected states, inspect them, and fix in-scope problems. Test
+   1120x760 and narrow/wide panes around 560/780 logical px thresholds, split
+   and expanded folders, Anchor on/off, light/custom editor theme if touched,
+   100% and 150% DPI where available. Do not resize the user's everyday
+   windows or use real files for destructive testing.
+4. Visual checklist: aligned text baselines, icon and grid alignment (including
+   indentation), consistent margins/radii, hierarchy, first-tab inset,
+   underline/mark/cursor independence, native icons, command/footer alignment,
+   no clipping/overlap at smallest supported window, modal placement/scrim,
+   selected/disabled/error states, search prompt and IME. For changed flows,
+   exercise user-facing keys and clicks as well as appearances. In a file
+   operation test, verify actual fixture content and cancel behavior.
+5. `scripts/verify-104-windows.ps1` is the existing Windows acceptance harness.
+   For staged Undo also run
+   `cargo test --locked --target x86_64-pc-windows-msvc -p fyler-app --bin fyler real_neovim_clean_u_stages_deleted_file_and_write_restores_original_bytes -- --ignored`.
+   In the real app verify that `u` brings the row back while the file stays
+   absent, cancelling `:w` preserves this, and approval restores original bytes.
+   Compare actual anchor icons against Windows on the guest; fallback-only
+   icon tests cannot prove folder-specific appearance.
+6. If a Windows runtime or DPI/IME hardware is unavailable, record which
+   checks were not run. Never present a screenshot of a mock or successful
+   Linux/cross check as a screenshot of the product. Keep independent product
+   release/acceptance work separate from the requested design change.

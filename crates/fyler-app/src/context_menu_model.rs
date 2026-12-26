@@ -1,9 +1,10 @@
 //! Presentation-only state for the native, in-window context menu. A pending
 //! request is invisible; a terminal result never changes under the pointer.
+use crate::design_tokens::geometry;
 use fyler_core::shell_menu::ShellMenuEntry;
 
 pub(super) const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_millis(4500);
-pub(super) const MARGIN: f32 = 4.;
+pub(super) const MARGIN: f32 = geometry::MENU_MARGIN;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) enum ShellItems<T> {
@@ -25,8 +26,8 @@ impl<T> ShellItems<T> {
 
 pub(super) fn menu_size(width: f32, height: f32) -> (f32, f32) {
     (
-        (width - 2. * MARGIN).clamp(1., 260.),
-        (height - 2. * MARGIN).clamp(1., 560.),
+        (width - 2. * MARGIN).clamp(1., geometry::MENU_MAX_WIDTH),
+        (height - 2. * MARGIN).clamp(1., geometry::MENU_MAX_HEIGHT),
     )
 }
 

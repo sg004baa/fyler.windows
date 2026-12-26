@@ -5,16 +5,7 @@ use gpui::{
 
 pub(super) mod workspace;
 
-use crate::workspace_palette::{NATIVE_SELECTION, NATIVE_TEXT};
-
-const PANEL: u32 = 0x1c1a21;
-pub(super) const OUTLINE: u32 = 0x484252;
-const CONTROL_BORDER: u32 = 0x51495e;
-const ACTIVE: u32 = 0x493764;
-const ACTIVE_HOVER: u32 = 0x594478;
-const ACTIVE_BORDER: u32 = 0x8066ad;
-const SELECTION_HOVER: u32 = 0x30283e;
-const SCRIM: u32 = 0x1914_2064;
+use crate::design_tokens::{color, geometry, radius, typography};
 
 #[derive(Clone, Copy)]
 pub(super) enum Tone {
@@ -30,13 +21,13 @@ pub(super) enum Tone {
 impl Tone {
     pub(super) const fn color(self) -> u32 {
         match self {
-            Self::Text => NATIVE_TEXT,
-            Self::Muted => 0xa19bae,
-            Self::Info => 0x9bbce8,
-            Self::Success => 0x9bd4b0,
-            Self::Warning => 0xffce62,
-            Self::Error => 0xf0a2a5,
-            Self::Accent => 0xb59af7,
+            Self::Text => color::TEXT,
+            Self::Muted => color::MUTED,
+            Self::Info => color::INFO,
+            Self::Success => color::SUCCESS,
+            Self::Warning => color::WARNING,
+            Self::Error => color::ERROR,
+            Self::Accent => color::FOCUS,
         }
     }
 }
@@ -48,14 +39,16 @@ pub(super) enum ButtonKind {
 }
 
 pub(super) fn surface() -> Div {
-    div().bg(rgb(PANEL)).text_color(rgb(Tone::Text.color()))
+    div()
+        .bg(rgb(color::PANEL))
+        .text_color(rgb(Tone::Text.color()))
 }
 
 pub(super) fn popup_panel() -> Div {
     surface()
-        .rounded(px(8.))
+        .rounded(px(radius::CONTROL))
         .border_1()
-        .border_color(rgb(OUTLINE))
+        .border_color(rgb(color::PANEL_OUTLINE))
 }
 
 pub(super) fn modal_panel(id: &'static str, width: f32) -> Stateful<Div> {
@@ -66,12 +59,12 @@ pub(super) fn modal_panel(id: &'static str, width: f32) -> Stateful<Div> {
         .flex_col()
         .w(px(width))
         .max_w_full()
-        .max_h(relative(0.95))
-        .rounded(px(16.))
-        .bg(rgb(PANEL))
+        .max_h(relative(geometry::MODAL_MAX_HEIGHT_FRACTION))
+        .rounded(px(radius::DIALOG))
+        .bg(rgb(color::PANEL))
         .text_color(rgb(Tone::Text.color()))
         .border_1()
-        .border_color(rgb(OUTLINE))
+        .border_color(rgb(color::PANEL_OUTLINE))
 }
 
 pub(super) fn dialog_header(title: impl Into<SharedString>) -> Div {
@@ -87,7 +80,7 @@ pub(super) fn dialog_header(title: impl Into<SharedString>) -> Div {
         .child(
             div()
                 .min_w_0()
-                .text_size(px(15.))
+                .text_size(px(typography::DIALOG_HEADING))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title.into()),
         )
@@ -128,29 +121,29 @@ pub(super) fn button(
     kind: ButtonKind,
     disabled: bool,
 ) -> Stateful<Div> {
-    let base = div().id(id).rounded(px(8.)).flex_none();
+    let base = div().id(id).rounded(px(radius::CONTROL)).flex_none();
     let base = match kind {
         ButtonKind::Primary => base
             .px_3()
             .py_2()
-            .text_size(px(14.))
+            .text_size(px(typography::BODY))
             .border_1()
-            .border_color(rgb(ACTIVE_BORDER))
-            .bg(rgb(ACTIVE)),
+            .border_color(rgb(color::PRIMARY_BORDER))
+            .bg(rgb(color::PRIMARY)),
         ButtonKind::Secondary => base
             .px_3()
             .py_2()
-            .text_size(px(14.))
+            .text_size(px(typography::BODY))
             .border_1()
-            .border_color(rgb(CONTROL_BORDER)),
+            .border_color(rgb(color::CONTROL_BORDER)),
     };
     let base = base.child(label.into());
     if disabled {
         base.opacity(0.55)
     } else {
         let hover = match kind {
-            ButtonKind::Primary => ACTIVE_HOVER,
-            ButtonKind::Secondary => SELECTION_HOVER,
+            ButtonKind::Primary => color::PRIMARY_HOVER,
+            ButtonKind::Secondary => color::HOVER,
         };
         base.cursor_pointer()
             .hover(move |style| style.bg(rgb(hover)))
@@ -165,8 +158,8 @@ pub(super) fn selectable_row(selected: bool) -> Div {
         .min_w_0()
         .px_2()
         .py_1()
-        .rounded(px(8.))
-        .when(selected, |row| row.bg(rgb(NATIVE_SELECTION)))
+        .rounded(px(radius::CONTROL))
+        .when(selected, |row| row.bg(rgb(color::SELECTION)))
 }
 
 pub(super) fn modal_scrim(clear: bool) -> Div {
@@ -179,7 +172,7 @@ pub(super) fn modal_scrim(clear: bool) -> Div {
         .items_center()
         .justify_center()
         .px_3()
-        .when(!clear, |scrim| scrim.bg(rgba(SCRIM)))
+        .when(!clear, |scrim| scrim.bg(rgba(color::SCRIM)))
 }
 
 pub(super) fn status_text(tone: Tone, text: impl Into<SharedString>) -> Div {
@@ -191,5 +184,5 @@ pub(super) fn status_text(tone: Tone, text: impl Into<SharedString>) -> Div {
 
 /// Adopt the same hover state after assigning a surface-specific element ID.
 pub(super) fn row_hover(style: gpui::StyleRefinement) -> gpui::StyleRefinement {
-    style.bg(rgb(SELECTION_HOVER))
+    style.bg(rgb(color::HOVER))
 }

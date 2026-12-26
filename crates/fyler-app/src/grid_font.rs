@@ -45,6 +45,7 @@ pub(crate) use direct::{Fonts, GridFont};
 #[cfg(all(windows, target_env = "msvc"))]
 mod direct {
     use super::*;
+    use crate::design_tokens::typography;
     use gpui::{SharedString, TextSystem, px};
     use std::{borrow::Cow, collections::BTreeMap, path::PathBuf};
 
@@ -74,7 +75,7 @@ mod direct {
             text.add_fonts(vec![bytes])?;
             let font = text.resolve_font(&gpui::font(family.clone()));
             let width = text
-                .advance(font, px(15.), '0')
+                .advance(font, px(typography::GRID), '0')
                 .ok()
                 .map(|v| f32::from(v.width))
                 .filter(|n| (4.0..=24.0).contains(n))
@@ -89,7 +90,7 @@ mod direct {
 
         pub fn select(&mut self, path: Option<&Path>, text: &TextSystem) -> GridFont {
             let fallback = self.load(None, text).unwrap_or_else(|_| GridFont {
-                family: "Consolas".into(),
+                family: typography::MONO_FALLBACK.into(),
                 cell_width: 9.,
             });
             if let Some(path) = path {

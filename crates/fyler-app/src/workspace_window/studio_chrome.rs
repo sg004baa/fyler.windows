@@ -1,6 +1,7 @@
 //! Index toolbar and terminal footer. The command surface renders Neovim's
 //! line and registers the pane's existing input handler; it is not an input.
 use super::super::components::workspace as ui;
+use crate::design_tokens::{color, geometry, typography};
 use fyler_core::{
     EditorEvent, PaneId,
     editor::{AnchorLocation, CmdlineState, Mode, TrailTarget},
@@ -140,8 +141,11 @@ impl Workspace {
                 chrome,
             ));
         }
-        bar.child(ui::breadcrumb_current(chrome, current.label).min_w(px(38.)))
-            .into_any_element()
+        bar.child(
+            ui::breadcrumb_current(chrome, current.label)
+                .min_w(px(geometry::BREADCRUMB_MIN_CURRENT_WIDTH)),
+        )
+        .into_any_element()
     }
 
     fn trail_available(&self, pane: &Pane) -> bool {
@@ -355,8 +359,8 @@ fn command_surface(
                 vec![
                     shape(&font, preedit.start),
                     TextRun {
-                        color: rgb(0x000000).into(),
-                        background_color: Some(rgb(0xb8dfff).into()),
+                        color: rgb(color::IME_TEXT).into(),
+                        background_color: Some(rgb(color::IME_BACKGROUND).into()),
                         ..shape(&font, preedit.len())
                     },
                     shape(&font, text.len() - preedit.end),
@@ -365,9 +369,12 @@ fn command_surface(
                 .filter(|run| run.len != 0)
                 .collect()
             };
-            window
-                .text_system()
-                .shape_line(SharedString::from(text), px(15.), &runs, None)
+            window.text_system().shape_line(
+                SharedString::from(text),
+                px(typography::GRID),
+                &runs,
+                None,
+            )
         },
         move |bounds, line, window, cx| {
             if bounds.size.width <= px(0.) {
@@ -398,7 +405,7 @@ fn command_surface(
                 let at = point(origin.x + caret_x, origin.y);
                 let input_bounds = Bounds::new(at, size(cushion, bounds.size.height));
                 window.paint_quad(fill(
-                    Bounds::new(at, size(px(2.), bounds.size.height)),
+                    Bounds::new(at, size(px(geometry::RAIL_WIDTH), bounds.size.height)),
                     rgb(palette.focus),
                 ));
                 window.handle_input(

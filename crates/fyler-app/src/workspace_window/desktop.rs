@@ -55,7 +55,7 @@ impl Desktop {
             window_bounds: Some(bounds),
             window_min_size: Some(gpui::size(
                 gpui::px(crate::titlebar_layout::MIN_WIDTH),
-                gpui::px(96.),
+                gpui::px(crate::design_tokens::geometry::WINDOW_MIN_HEIGHT),
             )),
             ..Default::default()
         };
