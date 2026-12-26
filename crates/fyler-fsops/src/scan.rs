@@ -6,7 +6,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -408,12 +408,7 @@ fn refresh_metadata_if_structure_unchanged(
         }
 
         for (scanned, index) in scanned.into_iter().zip(children) {
-            let name = scanned.file_name.to_str().with_context(|| {
-                format!(
-                    "File name cannot be represented as UTF-8: {}",
-                    scanned.path.display()
-                )
-            })?;
+            let name = scanned.name.as_str();
             let previous_entry = &previous.entries()[index];
             if previous_entry.path != relative.child(name) || previous_entry.kind != scanned.kind {
                 return Ok(None);
@@ -471,13 +466,7 @@ fn rebuild_directory(
         };
         apply_read_access_state(tree, relative, &read);
         for entry in read.entries {
-            let name = entry.file_name.to_str().with_context(|| {
-                format!(
-                    "File name cannot be represented as UTF-8: {}",
-                    entry.path.display()
-                )
-            })?;
-            let path = relative.child(name);
+            let path = relative.child(&entry.name);
             let id = previous
                 .get_by_path(&path)
                 .map(|entry| entry.id)
@@ -940,9 +929,10 @@ struct ScanFrame {
 #[derive(Debug, Clone)]
 struct ScannedEntry {
     path: PathBuf,
-    file_name: OsString,
     name: String,
-    extension_key: String,
+    extension_start: usize,
+    #[cfg(windows)]
+    sort_name: NulTerminated,
     kind: EntryKind,
     meta: EntryMeta,
 }
@@ -1187,7 +1177,8 @@ fn read_sorted_entries_impl(
         if !options.show_hidden && is_hidden(&file_name, &metadata) {
             continue;
         }
-        let Some(name) = file_name.to_str() else {
+        let meta = meta_from_metadata(&file_name, &metadata);
+        let Ok(name) = file_name.into_string() else {
             incomplete_kind.get_or_insert(ScanErrorKind::NonUnicodeName);
             warnings.push(ScanWarning {
                 path: PathBuf::from(path.to_string_lossy().into_owned()),
@@ -1196,15 +1187,19 @@ fn read_sorted_entries_impl(
             });
             continue;
         };
-        let name = name.to_owned();
-        let extension_key = extension_sort_key(&name).to_owned();
+        #[cfg(not(windows))]
+        let extension_start = extension_sort_start(name.as_bytes());
+        #[cfg(windows)]
+        let sort_name = NulTerminated::new(&name);
+        #[cfg(windows)]
+        let extension_start = sort_name.extension_start();
         let kind = kind_from_metadata(&metadata);
-        let meta = meta_from_metadata(&file_name, &metadata);
         entries.push(ScannedEntry {
             path,
-            file_name,
             name,
-            extension_key,
+            extension_start,
+            #[cfg(windows)]
+            sort_name,
             kind,
             meta,
         });
@@ -1218,8 +1213,7 @@ fn read_sorted_entries_impl(
     if control.as_deref().is_some_and(ScanControl::cancelled) {
         return Ok(None);
     }
-    // read_dirの順序は未規定なので、設定された自然順で表示とID採番を
-    // セッションごとに安定させる。同値時は元のOsStringで順序を確定する。
+    // read_dirの順序に依存せず、表示順とID採番を安定させる。
     entries.sort_by(|left, right| compare_scanned(left, right, options));
     Ok(Some(ReadEntries {
         entries,
@@ -1231,8 +1225,14 @@ fn read_sorted_entries_impl(
 fn compare_scanned(left: &ScannedEntry, right: &ScannedEntry, options: &ScanOptions) -> Ordering {
     kind_order(left, right, options)
         .then_with(|| compare_sort_key(left, right, options))
-        .then_with(|| explorer_name_cmp(&left.name, &right.name))
-        .then_with(|| left.file_name.cmp(&right.file_name))
+        .then_with(|| {
+            if options.key == SortKey::Name {
+                Ordering::Equal
+            } else {
+                compare_name(left, right)
+            }
+        })
+        .then_with(|| left.name.cmp(&right.name))
 }
 
 fn kind_order(left: &ScannedEntry, right: &ScannedEntry, options: &ScanOptions) -> Ordering {
@@ -1248,14 +1248,14 @@ fn kind_order(left: &ScannedEntry, right: &ScannedEntry, options: &ScanOptions) 
 
 fn compare_sort_key(left: &ScannedEntry, right: &ScannedEntry, options: &ScanOptions) -> Ordering {
     let ordering = match options.key {
-        SortKey::Name => explorer_name_cmp(&left.name, &right.name),
+        SortKey::Name => compare_name(left, right),
         SortKey::Date => {
             return compare_optional_last(left.meta.modified, right.meta.modified, options.reverse);
         }
         SortKey::Size => {
             return compare_optional_last(left.meta.size, right.meta.size, options.reverse);
         }
-        SortKey::Extension => explorer_name_cmp(&left.extension_key, &right.extension_key),
+        SortKey::Extension => compare_extension(left, right),
     };
 
     if options.reverse {
@@ -1281,13 +1281,40 @@ fn compare_optional_last<T: Ord>(left: Option<T>, right: Option<T>, reverse: boo
     }
 }
 
-/// 表示名から拡張子(最後の`.`以降)を取り出す。先頭の`.`はdotfileであって
-/// 拡張子ではないので空を返す。大小は比較側(`explorer_name_cmp`)で無視するため、
-/// ここでは元の名前のまま切り出す(小文字化しない)。
-fn extension_sort_key(name: &str) -> &str {
-    match name.rfind('.') {
-        Some(index) if index > 0 => &name[index + 1..],
-        _ => "",
+/// 先頭のドットだけなら拡張子なし。末尾の空スライスを比較する。
+fn extension_sort_start<T: From<u8> + PartialEq>(name: &[T]) -> usize {
+    match name.iter().rposition(|unit| *unit == T::from(b'.')) {
+        Some(index) if index > 0 => index + 1,
+        _ => name.len(),
+    }
+}
+
+fn compare_name(left: &ScannedEntry, right: &ScannedEntry) -> Ordering {
+    #[cfg(windows)]
+    {
+        left.sort_name.cmp(&right.sort_name, 0, 0)
+    }
+    #[cfg(not(windows))]
+    {
+        explorer_name_cmp(&left.name, &right.name)
+    }
+}
+
+fn compare_extension(left: &ScannedEntry, right: &ScannedEntry) -> Ordering {
+    #[cfg(windows)]
+    {
+        left.sort_name.cmp(
+            &right.sort_name,
+            left.extension_start,
+            right.extension_start,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        explorer_name_cmp(
+            &left.name[left.extension_start..],
+            &right.name[right.extension_start..],
+        )
     }
 }
 
@@ -1309,30 +1336,40 @@ pub fn is_hidden(file_name: &OsStr, metadata: &Metadata) -> bool {
     }
 }
 
-/// Windows Explorer と同じ表示順で名前を比較する(唯一の名前比較入口)。
-///
-/// Windows では Explorer 自身が使う `StrCmpLogicalW`(shlwapi の logical ordering)を
-/// 直接呼ぶ。これが「Explorer と同じ順」であることの根拠なので独自ロジックで上書きしない。
-/// それ以外のプラットフォーム(Linux 開発 / CI)では同じ意味論の純Rust複製 [`logical_cmp`]
-/// を使う。両者が一致することは `#[cfg(windows)]` のパリティテストで担保する。
+/// StrCmpLogicalWで名前と拡張子を比較するためのNUL終端UTF-16文字列。
 #[cfg(windows)]
+#[derive(Debug, Clone)]
+struct NulTerminated(Vec<u16>);
+
+#[cfg(windows)]
+impl NulTerminated {
+    fn new(value: &str) -> Self {
+        let mut wide = Vec::with_capacity(value.len() + 1);
+        wide.extend(value.encode_utf16());
+        wide.push(0);
+        Self(wide)
+    }
+
+    fn extension_start(&self) -> usize {
+        extension_sort_start(&self.0[..self.0.len() - 1])
+    }
+
+    fn cmp(&self, other: &Self, self_offset: usize, other_offset: usize) -> Ordering {
+        use windows::Win32::UI::Shell::StrCmpLogicalW;
+        use windows::core::PCWSTR;
+
+        assert!(self_offset < self.0.len() && other_offset < other.0.len());
+        let left = self.0[self_offset..].as_ptr();
+        let right = other.0[other_offset..].as_ptr();
+        // SAFETY: offsets point within the stored UTF-16 strings, whose final element is NUL.
+        let diff = unsafe { StrCmpLogicalW(PCWSTR::from_raw(left), PCWSTR::from_raw(right)) };
+        diff.cmp(&0)
+    }
+}
+
+#[cfg(all(windows, test))]
 pub(crate) fn explorer_name_cmp(left: &str, right: &str) -> Ordering {
-    use std::iter::once;
-
-    use windows::Win32::UI::Shell::StrCmpLogicalW;
-    use windows::core::PCWSTR;
-
-    // UTF-16 + NUL 終端に変換して渡す。ローカル変数が生存する間だけポインタを使う。
-    let left: Vec<u16> = left.encode_utf16().chain(once(0)).collect();
-    let right: Vec<u16> = right.encode_utf16().chain(once(0)).collect();
-    // SAFETY: 両バッファは NUL 終端済みで、呼び出し中は生存している。
-    let diff = unsafe {
-        StrCmpLogicalW(
-            PCWSTR::from_raw(left.as_ptr()),
-            PCWSTR::from_raw(right.as_ptr()),
-        )
-    };
-    diff.cmp(&0)
+    NulTerminated::new(left).cmp(&NulTerminated::new(right), 0, 0)
 }
 
 /// [`explorer_name_cmp`] を参照。非Windowsでは純Rust複製を使う。
@@ -1566,6 +1603,8 @@ pub(crate) fn kind_from_metadata(metadata: &Metadata) -> EntryKind {
 mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeSet;
+    #[cfg(unix)]
+    use std::ffi::OsString;
     use std::fs;
     use std::rc::Rc;
     use std::time::{Duration, Instant, SystemTime};
@@ -1608,12 +1647,18 @@ mod tests {
         size: Option<u64>,
         modified_seconds: Option<u64>,
     ) -> ScannedEntry {
-        let extension_key = extension_sort_key(name).to_owned();
+        #[cfg(not(windows))]
+        let extension_start = extension_sort_start(name.as_bytes());
+        #[cfg(windows)]
+        let sort_name = NulTerminated::new(name);
+        #[cfg(windows)]
+        let extension_start = sort_name.extension_start();
         ScannedEntry {
             path: PathBuf::from(name),
-            file_name: OsString::from(name),
             name: name.to_owned(),
-            extension_key,
+            extension_start,
+            #[cfg(windows)]
+            sort_name,
             kind,
             meta: EntryMeta {
                 size,
@@ -1627,10 +1672,7 @@ mod tests {
 
     fn sorted_names(mut entries: Vec<ScannedEntry>, options: ScanOptions) -> Vec<String> {
         entries.sort_by(|left, right| compare_scanned(left, right, &options));
-        entries
-            .into_iter()
-            .map(|entry| entry.file_name.to_string_lossy().into_owned())
-            .collect()
+        entries.into_iter().map(|entry| entry.name).collect()
     }
 
     #[test]
@@ -1743,7 +1785,7 @@ mod tests {
     }
 
     #[test]
-    fn compare_scanned_sorts_extension_by_precomputed_lowercase_key() {
+    fn compare_scanned_sorts_extension_by_precomputed_start() {
         let entries = vec![
             scanned_entry("beta.TXT", EntryKind::File, Some(1), Some(1)),
             scanned_entry(".profile", EntryKind::File, Some(1), Some(1)),
@@ -1752,8 +1794,6 @@ mod tests {
             scanned_entry("zeta.RS", EntryKind::File, Some(1), Some(1)),
         ];
 
-        assert_eq!(extension_sort_key(".profile"), "");
-        assert_eq!(extension_sort_key("archive.tar.gz"), "gz");
         assert_eq!(
             sorted_names(
                 entries,

@@ -391,7 +391,8 @@ pub fn read_matching(
     );
     let limit = if media { MEDIA } else { TEXT };
     ensure!(!media || meta.len() <= limit as u64);
-    let mut bytes = Vec::new();
+    let capacity = meta.len().min((limit + 1) as u64) as usize;
+    let mut bytes = Vec::with_capacity(capacity);
     (&file).take((limit + 1) as u64).read_to_end(&mut bytes)?;
     let partial = bytes.len() > limit;
     bytes.truncate(limit);
@@ -406,7 +407,7 @@ pub fn read_matching(
             raster(&bytes, rotation)?
         }
     } else {
-        let mut doc = text(&bytes, partial)?;
+        let mut doc = text(bytes, partial)?;
         if let Header::Text { syntax, .. } = &mut doc.header {
             *syntax = Syntax::for_path(path, &ext);
         }
@@ -426,7 +427,7 @@ pub fn read_matching(
     Ok(doc)
 }
 
-fn text(bytes: &[u8], partial: bool) -> Result<Document> {
+fn text(mut bytes: Vec<u8>, partial: bool) -> Result<Document> {
     let (encoding, body) = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         let le = bytes[0] == 0xff;
         ensure!(bytes.len().is_multiple_of(2) || partial);
@@ -450,19 +451,24 @@ fn text(bytes: &[u8], partial: bool) -> Result<Document> {
             String::from_utf16(&units)?,
         )
     } else {
-        let bom = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]);
-        let bytes = bom.unwrap_or(bytes);
-        match std::str::from_utf8(bytes) {
-            Ok(s) => ("UTF-8", s.to_owned()),
-            Err(e) if partial && e.error_len().is_none() => (
-                "UTF-8",
-                std::str::from_utf8(&bytes[..e.valid_up_to()])?.to_owned(),
-            ),
+        let bom = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
+        if bom {
+            bytes.drain(..3);
+        }
+        match String::from_utf8(bytes) {
+            Ok(s) => ("UTF-8", s),
+            Err(error) if partial && error.utf8_error().error_len().is_none() => {
+                let valid_up_to = error.utf8_error().valid_up_to();
+                let mut bytes = error.into_bytes();
+                bytes.truncate(valid_up_to);
+                ("UTF-8", String::from_utf8(bytes)?)
+            }
             #[cfg(windows)]
-            Err(_) if bom.is_none() => {
+            Err(error) if !bom => {
                 use windows::Win32::Globalization::{
                     IsDBCSLeadByteEx, MB_ERR_INVALID_CHARS, MultiByteToWideChar,
                 };
+                let bytes = error.as_bytes();
                 let mut out = vec![0u16; bytes.len()];
                 // SAFETY: both slices are bounded by TEXT; the binding derives their lengths.
                 let mut n = unsafe {
@@ -482,7 +488,7 @@ fn text(bytes: &[u8], partial: bool) -> Result<Document> {
                 ensure!(n > 0);
                 ("CP932", String::from_utf16(&out[..n as usize])?)
             }
-            Err(e) => return Err(e.into()),
+            Err(error) => return Err(error.into()),
         }
     };
     ensure!(
@@ -739,11 +745,12 @@ mod tests {
             relative: "generated.pdf".into(),
             file_id: capture_identity(&file)?,
         };
-        let result = read_indexed(&proof, 2, 0)?;
+        assert!(read_indexed(&proof, 2, 0).is_err());
+        let result = read_indexed(&proof, 1, 0)?;
         assert!(matches!(
             result.header,
             Header::Pdf {
-                page: 2,
+                page: 1,
                 pages: 2,
                 ..
             }
@@ -829,16 +836,31 @@ mod tests {
 
     #[test]
     fn a_utf8_bom_should_not_reinterpret_invalid_payload_as_cp932() {
-        assert!(text(&[0xef, 0xbb, 0xbf, 0x93, 0xfa], false).is_err());
+        assert!(text(vec![0xef, 0xbb, 0xbf, 0x93, 0xfa], false).is_err());
+    }
+    #[test]
+    fn partial_utf8_with_bom_discards_only_a_split_trailing_character() -> Result<()> {
+        let doc = text([0xef, 0xbb, 0xbf, b'x', 0xf0, 0x9f].to_vec(), true)?;
+        assert_eq!(doc.data, b"x");
+        assert!(matches!(
+            doc.header,
+            Header::Text {
+                encoding,
+                partial: true,
+                ..
+            } if encoding == "UTF-8"
+        ));
+        assert!(text([0xef, 0xbb, 0xbf, b'x', 0xff, b'y'].to_vec(), true).is_err());
+        Ok(())
     }
     #[cfg(windows)]
     #[test]
     fn cp932_partial_preview_accepts_only_the_trailing_split_lead_byte() -> Result<()> {
         let bytes = [0x93, 0xfa, 0x96, 0x7b, 0x82]; // 日本 + split lead byte
-        let doc = text(&bytes, true)?;
+        let doc = text(bytes.to_vec(), true)?;
         assert_eq!(std::str::from_utf8(&doc.data)?, "日本");
         assert!(matches!(doc.header,Header::Text{partial:true,encoding,..} if encoding=="CP932"));
-        assert!(text(&bytes, false).is_err());
+        assert!(text(bytes.to_vec(), false).is_err());
         Ok(())
     }
 

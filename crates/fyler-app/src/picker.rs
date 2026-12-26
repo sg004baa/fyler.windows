@@ -213,16 +213,13 @@ impl SearchCatalog {
             let Ok(mut dir_index) = self.dir_index.lock() else {
                 continue;
             };
-            let removed_directory = candidate.is_none() && dir_index.contains(display.as_str());
-            match &candidate {
-                Some(candidate) if candidate.kind == EntryKind::Dir => {
-                    dir_index.insert(display.clone().into_boxed_str());
-                }
-                Some(_) => {
-                    dir_index.remove(display.as_str());
-                }
-                None => {}
-            }
+            let directory = candidate.as_ref().is_some_and(|c| c.kind == EntryKind::Dir);
+            let removed_directory = if directory {
+                dir_index.insert(display.clone().into_boxed_str());
+                false
+            } else {
+                dir_index.remove(display.as_str())
+            };
             drop(dir_index);
             let Ok(mut overlay) = self.overlay.lock() else {
                 continue;
@@ -240,7 +237,7 @@ impl SearchCatalog {
                         *candidate = None;
                     }
                 }
-            } else if candidate.is_some() {
+            } else if directory {
                 overlay.removed_directories.remove(display.as_str());
             }
             overlay.entries.insert(display.into_boxed_str(), candidate);
@@ -857,40 +854,23 @@ fn run_search(
             .cmp(&left.1)
             .then_with(|| left.0.display.cmp(&right.0.display))
     };
-    if is_cancelled() {
-        return None;
-    }
-    let shortlist_len = matches.len().min(PICKER_RESULT_LIMIT);
-    if matches.len() > PICKER_RESULT_LIMIT {
-        matches.select_nth_unstable_by(PICKER_RESULT_LIMIT, rank);
-    }
-    if is_cancelled() {
-        return None;
-    }
-    matches[..shortlist_len].sort_by(rank);
-    if is_cancelled() {
-        return None;
-    }
-    let mut hits = Vec::with_capacity(shortlist_len);
-    for (candidate, _) in &matches[..shortlist_len] {
+    let mut hits = Vec::with_capacity(matches.len().min(PICKER_RESULT_LIMIT));
+    let mut batch_len = PICKER_RESULT_LIMIT;
+    let mut remaining = matches.as_mut_slice();
+    loop {
         if is_cancelled() {
             return None;
         }
-        let identity = accepts(candidate);
+        let selected_len = remaining.len().min(batch_len);
+        if selected_len < remaining.len() {
+            remaining.select_nth_unstable_by(selected_len, rank);
+        }
         if is_cancelled() {
             return None;
         }
-        if let Some(identity) = identity {
-            hits.push(picker_hit(&request.catalog.root, candidate, identity));
-        }
-    }
-    if hits.len() < PICKER_RESULT_LIMIT && matches.len() > shortlist_len {
-        let remainder = &mut matches[shortlist_len..];
-        remainder.sort_by(rank);
-        if is_cancelled() {
-            return None;
-        }
-        for (candidate, _) in remainder {
+        let (batch, rest) = remaining.split_at_mut(selected_len);
+        batch.sort_unstable_by(rank);
+        for (candidate, _) in batch {
             if is_cancelled() {
                 return None;
             }
@@ -901,12 +881,16 @@ fn run_search(
             if let Some(identity) = identity {
                 hits.push(picker_hit(&request.catalog.root, candidate, identity));
                 if hits.len() == PICKER_RESULT_LIMIT {
-                    break;
+                    return Some(hits);
                 }
             }
         }
+        if rest.is_empty() {
+            return Some(hits);
+        }
+        remaining = rest;
+        batch_len = batch_len.saturating_mul(2);
     }
-    Some(hits)
 }
 
 fn picker_hit(root: &Arc<Path>, candidate: &SearchCandidate, identity: FileIdentity) -> PickerHit {
@@ -1239,6 +1223,56 @@ mod tests {
     }
 
     #[test]
+    fn rejected_rows_across_ranked_batches_preserve_tie_order_and_limit() {
+        let candidates = (0..500)
+            .rev()
+            .map(|index| file(&format!("dir-{index:04}/item.txt")))
+            .collect::<Vec<_>>();
+        let catalog = catalog(candidates);
+        let request = SearchRequest {
+            generation: 0,
+            pane_id: PaneId::new(1),
+            request_id: 0,
+            query: "item.txt".to_owned(),
+            include_hidden: true,
+            catalog,
+        };
+        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+        let results = run_search(
+            &request,
+            &Query::parse(&request.query).unwrap(),
+            &mut matcher,
+            || false,
+            |candidate| {
+                let index = candidate
+                    .display
+                    .split('/')
+                    .next()
+                    .unwrap()
+                    .strip_prefix("dir-")
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                (index % 2 == 1).then_some(FileIdentity { volume: 0, file: 0 })
+            },
+        )
+        .unwrap();
+
+        let expected = (1..=PICKER_RESULT_LIMIT * 2)
+            .step_by(2)
+            .map(|index| format!("dir-{index:04}/item.txt"))
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), PICKER_RESULT_LIMIT);
+        assert_eq!(
+            results
+                .into_iter()
+                .map(|hit| hit.display)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
     fn delayed_first_catalog_cannot_bind_replacement_of_the_panes_opened_root() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
@@ -1402,6 +1436,23 @@ mod tests {
                 .collect::<Vec<_>>();
             all.sort();
             assert_eq!(all, [".hidden.txt", "visible.txt"]);
+        }
+    }
+
+    #[test]
+    fn replacing_directory_with_file_excludes_old_children_across_updates() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("item");
+        let catalog = catalog(vec![
+            SearchCandidate::new("item".into(), EntryKind::Dir, false),
+            file("item/child.txt"),
+        ]);
+        std::fs::write(&path, b"replacement").unwrap();
+        let paths = BTreeSet::from([path]);
+        for _ in 0..2 {
+            catalog.update_overlay(root.path(), &paths);
+            assert!(searched(&catalog, "child", true).is_empty());
+            assert_eq!(searched(&catalog, "", true)[0].display, "item");
         }
     }
 

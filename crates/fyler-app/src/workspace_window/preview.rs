@@ -60,7 +60,10 @@ enum Content {
         strip: Vec<Page>,
     },
     Text {
-        partial: bool,
+        body: String,
+        source_partial: bool,
+        syntax: fyler_fsops::preview::Syntax,
+        display_partial: bool,
         lines: Vec<TextLine>,
     },
     Bitmap {
@@ -71,6 +74,27 @@ enum Content {
     Unavailable,
 }
 impl Content {
+    fn matches_text(&self, doc: &Document) -> bool {
+        let Self::Text {
+            body,
+            source_partial,
+            syntax,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let Header::Text {
+            partial,
+            syntax: next_syntax,
+            ..
+        } = doc.header
+        else {
+            return false;
+        };
+        *source_partial == partial && *syntax == next_syntax && body.as_bytes() == doc.data
+    }
+
     fn matches_bitmap(&self, doc: &Document) -> bool {
         let Self::Bitmap {
             image,
@@ -113,11 +137,19 @@ impl Content {
                 Some(Self::Pdf { pages, strip })
             }
             Header::Text {
-                partial, syntax, ..
+                partial: source_partial,
+                syntax,
+                ..
             } => {
                 let body = String::from_utf8(doc.data).ok()?;
-                let (partial, lines) = visible_text(&body, partial, syntax);
-                Some(Self::Text { partial, lines })
+                let (display_partial, lines) = visible_text(&body, source_partial, syntax);
+                Some(Self::Text {
+                    body,
+                    source_partial,
+                    syntax,
+                    display_partial,
+                    lines,
+                })
             }
             Header::Bitmap { width, height } => {
                 let frame = image::Frame::new(image::RgbaImage::from_raw(width, height, doc.data)?);
@@ -154,8 +186,12 @@ impl Snapshot {
                 .into_any_element()
         };
         match &self.0 {
-            Content::Text { partial, lines } => div()
-                .when(*partial, |body| body.child("Partial preview"))
+            Content::Text {
+                display_partial,
+                lines,
+                ..
+            } => div()
+                .when(*display_partial, |body| body.child("Partial preview"))
                 .font_family("Consolas")
                 .children(lines.iter().map(draw_text_line))
                 .into_any_element(),
@@ -398,11 +434,15 @@ impl View {
                 });
                 body = body.child(img(image.clone()).flex_none().w(px(w)).h(px(h)));
             }
-            Some(Content::Text { partial, lines }) => {
+            Some(Content::Text {
+                display_partial,
+                lines,
+                ..
+            }) => {
                 body = body
                     .font_family("Consolas")
                     .text_size(px(14. + f32::from(self.zoom)))
-                    .when(*partial, |body| body.child("Partial preview"))
+                    .when(*display_partial, |body| body.child("Partial preview"))
                     .children(lines.iter().map(draw_text_line));
             }
             Some(Content::Unavailable) => {
@@ -597,17 +637,12 @@ impl WorkspaceWindow {
                         }
                         let doc =
                             doc.filter(|doc| proof.valid(Instant::now()) && doc.validate().is_ok());
-                        // Renew in place when the reauthorized pixel buffer is identical.
-                        // Avoid evicting and uploading the same GPU texture each refresh.
-                        let keep_bitmap = doc.as_ref().is_some_and(|doc| {
-                            this.preview
-                                .content
-                                .as_ref()
-                                .is_some_and(|visible| visible.matches_bitmap(doc))
-                        }) && proof.valid(Instant::now());
-                        if keep_bitmap {
+                        if let (Some(visible), Some(doc)) = (&this.preview.content, &doc)
+                            && (visible.matches_text(doc) || visible.matches_bitmap(doc))
+                            && proof.valid(Instant::now())
+                        {
                             this.preview.displayed = Some(proof);
-                            return Some(true);
+                            return Some(matches!(visible, Content::Bitmap { .. }));
                         }
                         let result = doc
                             .and_then(Content::from_doc)
@@ -691,4 +726,43 @@ fn bitmap_refresh_reuses_only_identical_dimensions_and_pixels() {
         },
         data: vec![10, 20, 30, 255, 10, 20, 30, 255],
     }));
+}
+
+#[cfg(test)]
+#[test]
+fn text_refresh_reuses_only_identical_data_and_header() {
+    let doc = |data, partial, syntax| Document {
+        header: Header::Text {
+            encoding: "UTF-8".into(),
+            partial,
+            syntax,
+        },
+        data,
+    };
+    let content = Content::from_doc(doc(
+        b"fn main() {}".to_vec(),
+        false,
+        fyler_fsops::preview::Syntax::Code,
+    ))
+    .unwrap();
+    assert!(content.matches_text(&doc(
+        b"fn main() {}".to_vec(),
+        false,
+        fyler_fsops::preview::Syntax::Code,
+    )));
+    assert!(!content.matches_text(&doc(
+        b"fn main() { }".to_vec(),
+        false,
+        fyler_fsops::preview::Syntax::Code,
+    )));
+    assert!(!content.matches_text(&doc(
+        b"fn main() {}".to_vec(),
+        false,
+        fyler_fsops::preview::Syntax::Script,
+    )));
+    assert!(!content.matches_text(&doc(
+        b"fn main() {}".to_vec(),
+        true,
+        fyler_fsops::preview::Syntax::Code,
+    )));
 }
