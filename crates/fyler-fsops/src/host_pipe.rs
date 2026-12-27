@@ -227,6 +227,19 @@ pub(crate) fn process_user_sid() -> io::Result<String> {
     token_user_sid(token.as_raw_handle())
 }
 
+/// The default owner of files created without an explicit owner may be a group
+/// rather than the token user (notably on an elevated Windows CI runner).
+#[cfg(test)]
+pub(crate) fn process_default_owner_sid() -> io::Result<String> {
+    use windows_sys::Win32::Security::{TOKEN_OWNER, TokenOwner};
+
+    let token = process_token(unsafe { GetCurrentProcess() })?;
+    let buffer = token_info(token.as_raw_handle(), TokenOwner)?;
+    // The owner SID is stored inside this aligned buffer by GetTokenInformation.
+    let owner = unsafe { &*buffer.as_ptr().cast::<TOKEN_OWNER>() };
+    sid_string(owner.Owner)
+}
+
 fn token_user_sid(token: HANDLE) -> io::Result<String> {
     let buffer = token_info(token, TokenUser)?;
     // GetTokenInformation populates this aligned buffer. Its SID pointer stays

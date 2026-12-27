@@ -299,6 +299,53 @@ mod tests {
         Ok(())
     }
 
+    /// Create only the generated file, specifying its owner but allowing Windows
+    /// to inherit its DACL from the private parent. Never change an existing ACL.
+    fn create_user_owned_fixture(path: &Path, sid: &str) -> Result<()> {
+        use std::{io::Write, os::windows::io::FromRawHandle};
+        use windows_sys::Win32::{
+            Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE},
+            Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
+        };
+
+        let owner: Vec<_> = format!("O:{sid}").encode_utf16().chain([0]).collect();
+        let mut descriptor = null_mut();
+        check(unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                owner.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        })?;
+        let descriptor = Allocation(descriptor);
+        let security = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        // CREATE_NEW cannot overwrite an existing file, and only the owner is
+        // explicit: the actual inherited DACL is verified by prepare below.
+        let handle = unsafe {
+            CreateFileW(
+                wide(path).as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &security,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: CreateFileW returned a new owned handle; File closes it on drop.
+        let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
+        file.write_all(b"generated ACL fixture; not a DB")?;
+        Ok(())
+    }
+
     #[test]
     fn only_generated_private_index_directory_is_accepted() -> Result<()> {
         let base = tempfile::tempdir()?;
@@ -312,10 +359,32 @@ mod tests {
         assert!(foreign.is_dir());
         std::fs::remove_dir(&foreign)?;
         let cache = prepare(base.path())?;
-        std::fs::write(
-            cache.join("filename-v1.sqlite3"),
-            b"generated ACL fixture; not a DB",
-        )?;
+        let sid = crate::host_pipe::process_user_sid()?;
+        let default_owner = crate::host_pipe::process_default_owner_sid()?;
+        let path = cache.join("filename-v1.sqlite3");
+        std::fs::write(&path, b"generated ACL fixture; not a DB")?;
+        // Windows assigns TokenOwner, not necessarily TokenUser, by default.
+        // The supported non-elevated user path must still succeed. An elevated
+        // runner may create a group-owned file, which must still fail closed.
+        if default_owner == sid || default_owner == SYSTEM {
+            assert_eq!(prepare(base.path())?, cache);
+        } else {
+            let rejection = prepare(base.path())
+                .expect_err("a group-owned or foreign-owned child must be rejected");
+            assert!(matches!(
+                rejection.downcast_ref::<PrepareStep>(),
+                Some(PrepareStep::CacheEntry)
+            ));
+            assert!(
+                rejection.chain().any(|cause| {
+                    cause.to_string() == "Index cache belongs to a different owner"
+                })
+            );
+        }
+        std::fs::remove_file(&path)?;
+        // Exercise successful reuse under every CI token, without weakening
+        // the production owner check or altering the process token.
+        create_user_owned_fixture(&path, &sid)?;
         assert_eq!(prepare(base.path())?, cache);
         Ok(())
     }
