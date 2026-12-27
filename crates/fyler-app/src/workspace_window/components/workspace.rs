@@ -305,11 +305,17 @@ pub(in crate::workspace_window) fn listing_details(
     palette: Palette,
     signal: RowSignal,
 ) -> gpui::Div {
+    let [date_width, kind_width, size_width] = columns.widths();
+    let cell_inset = if columns == DetailColumns::Compact {
+        geometry::DETAIL_COMPACT_CELL_INSET
+    } else {
+        geometry::DETAIL_CELL_INSET
+    };
     let cell = |width, text: String| {
         div()
             .w(px(width))
             .flex_none()
-            .px(px(geometry::DETAIL_CELL_INSET))
+            .px(px(cell_inset))
             .truncate()
             .child(text)
     };
@@ -326,17 +332,17 @@ pub(in crate::workspace_window) fn listing_details(
         .when_some(info, |meta, (info, name, directory)| {
             meta.child(
                 cell(
-                    DetailColumns::DATE,
-                    info.modified.clone().unwrap_or_default(),
+                    date_width,
+                    columns
+                        .modified(info.modified.as_deref().unwrap_or_default())
+                        .to_owned(),
                 )
                 .font_family(typography::MONO_FALLBACK),
             )
-            .when(columns == DetailColumns::All, |meta| {
-                meta.child(cell(DetailColumns::KIND, listing_kind(name, directory)))
-            })
+            .child(cell(kind_width, listing_kind(name, directory)))
             .child(
                 cell(
-                    DetailColumns::SIZE,
+                    size_width,
                     info.size
                         .map(fyler_core::fileinfo::human_readable_size)
                         .unwrap_or_default(),
@@ -349,7 +355,7 @@ pub(in crate::workspace_window) fn listing_details(
 
 pub(in crate::workspace_window) struct ListingIcon {
     pub image: Option<Arc<RenderImage>>,
-    pub folder: bool,
+    pub folder: Option<bool>, // Some(expanded) for directories, None for file types
 }
 
 pub(in crate::workspace_window) fn listing_icon(
@@ -370,25 +376,18 @@ pub(in crate::workspace_window) fn listing_icon(
         .when_some(decoration, |slot, ListingIcon { image, folder }| {
             if let Some(image) = image {
                 slot.child(gpui::img(image).size(px(geometry::LIST_ICON_SIZE)))
+            } else if let Some(expanded) = folder {
+                slot.child(location_glyph(
+                    crate::location_icons::folder(expanded),
+                    color::FALLBACK_FOLDER,
+                ))
             } else {
                 slot.child(
                     div()
-                        .w(px(if folder {
-                            geometry::FALLBACK_FOLDER_WIDTH
-                        } else {
-                            geometry::FALLBACK_FILE_WIDTH
-                        }))
-                        .h(px(if folder {
-                            geometry::FALLBACK_FOLDER_HEIGHT
-                        } else {
-                            geometry::FALLBACK_FILE_HEIGHT
-                        }))
+                        .w(px(geometry::FALLBACK_FILE_WIDTH))
+                        .h(px(geometry::FALLBACK_FILE_HEIGHT))
                         .border_1()
-                        .border_color(rgb(if folder {
-                            color::FALLBACK_FOLDER
-                        } else {
-                            color::FALLBACK_FILE
-                        }))
+                        .border_color(rgb(color::FALLBACK_FILE))
                         .rounded_sm(),
                 )
             }
@@ -468,7 +467,7 @@ pub(in crate::workspace_window) fn anchor_link(
     chrome: Palette,
     index: usize,
     label: &'static str,
-    icon: Option<Arc<RenderImage>>,
+    location: fyler_core::editor::AnchorLocation,
     selected: bool,
     focused: bool,
 ) -> Stateful<Div> {
@@ -493,11 +492,53 @@ pub(in crate::workspace_window) fn anchor_link(
                 ))
         })
         .hover(|row| row.bg(rgb(chrome.tab)).text_color(rgb(chrome.tab_text())))
-        .child(
-            div()
-                .flex_none()
-                .size(px(geometry::ANCHOR_ICON))
-                .children(icon.map(|image| gpui::img(image).size_full())),
-        )
+        .child(location_glyph(
+            crate::location_icons::anchor(location),
+            if selected && focused {
+                chrome.tab_text()
+            } else {
+                chrome.canvas_text(false)
+            },
+        ))
         .child(div().min_w_0().truncate().child(label))
+}
+
+/// Paint original logical-coordinate glyphs directly, with no icon worker,
+/// filesystem probe, font fallback or per-location texture cache.
+fn location_glyph(outline: crate::location_icons::Outline, tint: u32) -> gpui::AnyElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let mut path = gpui::PathBuilder::stroke(px(geometry::LOCATION_ICON_STROKE))
+                .with_style(gpui::PathStyle::Stroke(gpui::StrokeOptions {
+                    line_width: geometry::LOCATION_ICON_STROKE,
+                    line_cap: gpui::LineCap::Round,
+                    line_join: gpui::LineJoin::Round,
+                    ..Default::default()
+                }));
+            let at = |(x, y)| gpui::point(bounds.origin.x + px(x), bounds.origin.y + px(y));
+            for &stroke in outline {
+                let Some((&first, rest)) = stroke.split_first() else {
+                    continue;
+                };
+                path.move_to(at(first));
+                if rest.last() == Some(&first) {
+                    for &next in &rest[..rest.len() - 1] {
+                        path.line_to(at(next));
+                    }
+                    path.close();
+                } else {
+                    for &next in rest {
+                        path.line_to(at(next));
+                    }
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(tint));
+            }
+        },
+    )
+    .size(px(geometry::ANCHOR_ICON))
+    .flex_none()
+    .into_any_element()
 }

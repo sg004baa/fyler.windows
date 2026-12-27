@@ -249,21 +249,24 @@ impl Workspace {
             .enumerate()
             .map(|(i, location)| {
                 let selected = i == self.anchor_selected;
-                let stock = self.shell_icon(fyler_core::shell_menu::ShellIcon::Anchor(location));
-                let icon = stock.or_else(|| {
-                    self.shell_icon(fyler_core::shell_menu::ShellIcon::Folder { expanded: false })
-                });
-                ui::anchor_link(chrome, i, anchor_label(location), icon, selected, focused)
-                    .on_click(
-                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                            if !event.is_right_click() && !this.blocks_workspace_action() {
-                                this.workspace.anchor_selected = i;
-                                this.workspace.anchor_keys.clear();
-                                Self::visit_anchor(this, location, window, cx);
-                            }
-                            cx.stop_propagation();
-                        }),
-                    )
+                ui::anchor_link(
+                    chrome,
+                    i,
+                    anchor_label(location),
+                    location,
+                    selected,
+                    focused,
+                )
+                .on_click(cx.listener(
+                    move |this, event: &gpui::ClickEvent, window, cx| {
+                        if !event.is_right_click() && !this.blocks_workspace_action() {
+                            this.workspace.anchor_selected = i;
+                            this.workspace.anchor_keys.clear();
+                            Self::visit_anchor(this, location, window, cx);
+                        }
+                        cx.stop_propagation();
+                    },
+                ))
             })
             .collect::<Vec<_>>();
         ui::anchor_sidebar(chrome, width)

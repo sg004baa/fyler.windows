@@ -1132,6 +1132,9 @@ pub(super) fn run(
     let startup_error = Arc::new(Mutex::new(None::<anyhow::Error>));
     let startup_error_for_run = Arc::clone(&startup_error);
     let app = Application::with_platform(Rc::new(gpui_windows::WindowsPlatform::new(false)?));
+    // Warm a single unbound decoder off the UI thread while opening the
+    // main window. The guard retires its idle process on shutdown.
+    let _preview_warm = crate::shell_host::start_preview_warm();
     app.run(move |cx: &mut App| {
         let (bounds, display_id) = restore_bounds(initial_window, cx);
         let options = WindowOptions {

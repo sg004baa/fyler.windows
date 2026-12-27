@@ -3,7 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -113,6 +113,119 @@ pub(super) fn render_icon(
     Ok(bytes)
 }
 
+// An idle preview process has not seen a path or decoder input. It
+// reads exactly one bounded request, renders it, then exits. This removes
+// CreateProcess/DLL startup from normal Space/j/k without reusing a process
+// after running untrusted codecs. EOF or parent shutdown closes an idle host.
+const PREVIEW_REQUEST_LIMIT: usize = 512 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct WarmPreviewRequest {
+    path: PathBuf,
+    root: PathBuf,
+    identity: FileIdentity,
+    page: u32,
+    rotation: u8,
+    previous: Option<fyler_fsops::preview::Stamp>,
+}
+
+#[cfg(all(windows, target_env = "msvc"))]
+mod warm_preview {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct State {
+        enabled: bool,
+        starting: bool,
+        idle: Option<Child>,
+    }
+    static STATE: Mutex<State> = Mutex::new(State {
+        enabled: false,
+        starting: false,
+        idle: None,
+    });
+
+    pub(super) struct Guard;
+    pub(super) fn start() -> Guard {
+        if let Ok(mut state) = STATE.lock() {
+            state.enabled = true;
+        }
+        warm();
+        Guard
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let child = if let Ok(mut state) = STATE.lock() {
+                state.enabled = false;
+                state.idle.take()
+            } else {
+                None
+            };
+            if let Some(mut child) = child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    pub(super) fn warm() {
+        let Ok(mut state) = STATE.lock() else { return };
+        if !state.enabled || state.starting || state.idle.is_some() {
+            return;
+        }
+        state.starting = true;
+        drop(state);
+        if thread::Builder::new()
+            .name("fyler-preview-warm".into())
+            .spawn(|| {
+                let child = std::env::current_exe().ok().and_then(|exe| {
+                    Command::new(exe)
+                        .args([ARGUMENT, "preview-ready"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .ok()
+                });
+                let mut child = child;
+                if let Ok(mut state) = STATE.lock() {
+                    state.starting = false;
+                    if state.enabled && state.idle.is_none() {
+                        state.idle = child.take();
+                    }
+                }
+                // A process may have started while the main window was closing.
+                if let Some(mut child) = child {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            })
+            .is_err()
+        {
+            if let Ok(mut state) = STATE.lock() {
+                state.starting = false;
+            }
+        }
+    }
+
+    pub(super) fn take() -> Option<Child> {
+        let mut child = STATE.lock().ok()?.idle.take()?;
+        match child.try_wait() {
+            Ok(None) => Some(child),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                None
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, target_env = "msvc"))]
+pub(super) fn start_preview_warm() -> impl Drop {
+    warm_preview::start()
+}
+
 #[cfg(all(windows, target_env = "msvc"))]
 pub(super) fn preview(
     source: fyler_gui::app::PreviewAddress,
@@ -122,21 +235,52 @@ pub(super) fn preview(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<fyler_fsops::preview::Update> {
     use fyler_fsops::preview::{MAX_RESPONSE, Stamp, Update};
-    let mut bytes = query_cancellable(
-        [
-            "preview-rooted-update".into(),
-            page.to_string().into(),
-            rotation.to_string().into(),
-            source.path.into_os_string(),
-            source.root.into_os_string(),
-            serde_json::to_string(&source.identity)?.into(),
-            serde_json::to_string(&previous)?.into(),
-        ],
-        "preview",
-        MAX_RESPONSE + 256,
-        Duration::from_secs(4),
-        Some(cancel),
-    )?;
+    let request = WarmPreviewRequest {
+        path: source.path,
+        root: source.root,
+        identity: source.identity,
+        page,
+        rotation,
+        previous,
+    };
+    ensure!(
+        !cancel.load(std::sync::atomic::Ordering::Acquire),
+        "Superseded preview"
+    );
+    // Native path names that cannot be serialized as Unicode use the
+    // original argv route, preserving their exact OS representation.
+    let ready = serde_json::to_vec(&request)
+        .ok()
+        .filter(|payload| payload.len() <= PREVIEW_REQUEST_LIMIT)
+        .and_then(|payload| warm_preview::take().map(|child| (child, payload)));
+    // Start the next isolated (unbound) worker in parallel with this read.
+    warm_preview::warm();
+    let mut bytes = if let Some((child, payload)) = ready {
+        collect_query(
+            child,
+            "preview",
+            MAX_RESPONSE + 256,
+            Duration::from_secs(4),
+            Some(cancel),
+            Some(payload),
+        )?
+    } else {
+        query_cancellable(
+            [
+                "preview-rooted-update".into(),
+                page.to_string().into(),
+                rotation.to_string().into(),
+                request.path.into_os_string(),
+                request.root.into_os_string(),
+                serde_json::to_string(&request.identity)?.into(),
+                serde_json::to_string(&previous)?.into(),
+            ],
+            "preview",
+            MAX_RESPONSE + 256,
+            Duration::from_secs(4),
+            Some(cancel),
+        )?
+    };
     let split = bytes
         .iter()
         .take(256)
@@ -243,7 +387,7 @@ fn query_cancellable(
 ) -> anyhow::Result<Vec<u8>> {
     let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
     ensure!(!cancelled(), "Superseded query");
-    let mut child = Command::new(std::env::current_exe()?)
+    let child = Command::new(std::env::current_exe()?)
         .arg(ARGUMENT)
         .args(args)
         .stdin(Stdio::null())
@@ -251,57 +395,129 @@ fn query_cancellable(
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("Start Windows Shell {kind} query process"))?;
+    collect_query(child, kind, response_limit, timeout, cancel, None)
+}
+
+fn collect_query(
+    child: Child,
+    kind: &str,
+    response_limit: usize,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    request: Option<Vec<u8>>,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Write;
+    // Every error/timeout/cancellation path must reap the dispatched
+    // process. An idle prewarmed host is never included in this guard.
+    struct Running(Child, bool);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            if !self.1 {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+    let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    let mut running = Running(child, false);
+    let child = &mut running.0;
+    ensure!(!cancelled(), "Superseded query");
+    let expires = Instant::now() + timeout;
+    let writer = if let Some(request) = request {
+        let mut input = child.stdin.take().context("Missing preview request pipe")?;
+        // A slow or stalled process must not block cancellation while writing
+        // a long bounded path request into its pipe.
+        Some(
+            thread::Builder::new()
+                .name("fyler-preview-writer".into())
+                .spawn(move || input.write_all(&request))?,
+        )
+    } else {
+        None
+    };
     let stdout = child.stdout.take().context("Missing Shell query output")?;
     let reader_limit = response_limit.saturating_add(1);
-    let reader = match thread::Builder::new()
+    let (output_tx, output_rx) = std::sync::mpsc::sync_channel(1);
+    thread::Builder::new()
         .name(format!("fyler-shell-{kind}-reader"))
         .spawn(move || {
             let mut bytes = Vec::new();
-            stdout
+            let output = stdout
                 .take(reader_limit as u64)
                 .read_to_end(&mut bytes)
-                .map(|_| bytes)
-        }) {
-        Ok(reader) => reader,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error.into());
-        }
-    };
-    let expires = Instant::now() + timeout;
-    // This latency is directly visible on Space/j/k. Other, potentially
-    // long-running Windows Shell operations keep the existing cadence.
+                .map(|_| bytes);
+            let _ = output_tx.send(output);
+        })?;
+    // Wake immediately on the bounded stdout reader's completion rather
+    // than adding a polling interval to every fast text/image request.
+    // Still require process exit; EOF alone is not a trust signal.
     let poll = Duration::from_millis(if kind == "preview" { 5 } else { 25 });
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+    let mut output = None;
+    let mut output_at = None;
+    let receive = |output: &mut Option<Vec<u8>>| -> anyhow::Result<()> {
+        use std::sync::mpsc::RecvTimeoutError;
+        match output_rx.recv_timeout(poll.min(expires.saturating_duration_since(Instant::now()))) {
+            Ok(bytes) => {
+                let bytes = bytes?;
+                ensure!(
+                    bytes.len() <= response_limit,
+                    "Windows Shell {kind} response is too large"
+                );
+                *output = Some(bytes);
+            }
+            Err(RecvTimeoutError::Timeout) => (),
+            Err(RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("Windows Shell {kind} reader failed")
+            }
         }
+        Ok(())
+    };
+    let status = loop {
         if cancelled() || Instant::now() >= expires {
-            let _ = child.kill();
-            let _ = child.wait();
             anyhow::bail!("Windows Shell did not respond to the {kind} request");
         }
-        thread::sleep(poll);
+        if let Some(status) = child.try_wait()? {
+            running.1 = true;
+            break status;
+        }
+        if output.is_none() {
+            receive(&mut output)?;
+            if output.is_some() {
+                output_at = Some(Instant::now());
+            }
+        } else if output_at.is_some_and(|at| at.elapsed() < Duration::from_millis(1)) {
+            // The pipe may close just before the process handle signals.
+            // Bound the yield window; a misbehaving child still times out.
+            thread::yield_now();
+        } else {
+            thread::sleep(poll);
+        }
     };
     ensure!(
         status.success(),
         "Windows Shell {kind} query failed ({status})"
     );
-    while !reader.is_finished() && Instant::now() < expires {
-        thread::sleep(poll);
+    while output.is_none() {
+        ensure!(
+            !cancelled() && Instant::now() < expires,
+            "Windows Shell {kind} output did not close"
+        );
+        receive(&mut output)?;
     }
-    ensure!(
-        reader.is_finished(),
-        "Windows Shell {kind} output did not close"
-    );
-    let bytes = reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("Windows Shell {kind} reader failed"))??;
-    ensure!(
-        bytes.len() <= response_limit,
-        "Windows Shell {kind} response is too large"
-    );
+    if let Some(writer) = writer {
+        while !writer.is_finished() {
+            ensure!(
+                !cancelled() && Instant::now() < expires,
+                "Preview request did not close"
+            );
+            thread::sleep(poll);
+        }
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("Preview request writer failed"))??;
+    }
+    ensure!(!cancelled(), "Superseded query");
+    let bytes = output.context("Missing Shell query output")?;
     Ok(bytes)
 }
 
@@ -368,6 +584,19 @@ fn write_preview(doc: &fyler_fsops::preview::Document) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn write_preview_update(update: fyler_fsops::preview::Update) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, &update.stamp)?;
+    out.write_all(b"\n")?;
+    if let Some(doc) = update.document {
+        serde_json::to_writer(&mut out, &doc.header)?;
+        out.write_all(b"\n")?;
+        out.write_all(&doc.data)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn run() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(2);
     let dialog = match args.next().as_deref().and_then(OsStr::to_str) {
@@ -391,8 +620,28 @@ pub(crate) fn run() -> anyhow::Result<()> {
                 &root, &identity, &path, page, rotation,
             )?);
         }
+        Some("preview-ready") => {
+            ensure!(args.next().is_none(), "Unexpected warm preview arguments");
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .lock()
+                .take((PREVIEW_REQUEST_LIMIT + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            ensure!(
+                !bytes.is_empty() && bytes.len() <= PREVIEW_REQUEST_LIMIT,
+                "Invalid preview request length"
+            );
+            let request: WarmPreviewRequest = serde_json::from_slice(&bytes)?;
+            return write_preview_update(fyler_fsops::preview::read_in_root_update(
+                &request.root,
+                &request.identity,
+                &request.path,
+                request.page,
+                request.rotation,
+                request.previous,
+            )?);
+        }
         Some("preview-rooted-update") => {
-            use std::io::Write;
             let page = required_text(args.next())?.parse()?;
             let rotation = required_text(args.next())?.parse()?;
             let path = PathBuf::from(args.next().context("Missing preview target")?);
@@ -403,15 +652,7 @@ pub(crate) fn run() -> anyhow::Result<()> {
             let update = fyler_fsops::preview::read_in_root_update(
                 &root, &identity, &path, page, rotation, previous,
             )?;
-            let mut out = std::io::stdout().lock();
-            serde_json::to_writer(&mut out, &update.stamp)?;
-            out.write_all(b"\n")?;
-            if let Some(doc) = update.document {
-                serde_json::to_writer(&mut out, &doc.header)?;
-                out.write_all(b"\n")?;
-                out.write_all(&doc.data)?;
-            }
-            return Ok(());
+            return write_preview_update(update);
         }
         #[cfg(windows)]
         Some("preview-indexed") => {

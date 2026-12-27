@@ -14,8 +14,9 @@ description: Design, implement, or review fyler.windows native GPUI UI changes, 
    dynamic editor colors belong in `workspace_palette.rs`. Use the existing
    spacing ramp rather than inventing values at call sites. For a genuinely new
    role, justify and name it in the token catalog and update DESIGN.md.
-3. Preserve the keyboard-first flows, Windows-native icons, layout hitboxes,
-   Neovim grid/caret/IME agreement, and all review/error/recovery boundaries.
+3. Preserve the keyboard-first flows, Windows-native file/folder and caption
+   icons, FYLER's original monochrome Anchor glyphs, layout hitboxes, Neovim
+   grid/caret/IME agreement, and all review/error/recovery boundaries.
    Do not resurrect named workspaces, docked preview, decorative status or
    extra buttons unless requested. Do not replace the user's design with a
    web dashboard or a Fluent clone.

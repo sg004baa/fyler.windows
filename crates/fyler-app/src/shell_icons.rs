@@ -19,6 +19,7 @@ pub fn key(
     line: &EditorLine,
     next: Option<&EditorLine>,
     infos: &HashMap<fyler_core::EntryId, FileInfo>,
+    collapsed: &HashSet<EntryId>,
 ) -> Option<(ShellIcon, bool)> {
     let grammar::PrefixParse::WithId { id, rest } = grammar::split_id_prefix(&line.text) else {
         return None;
@@ -28,10 +29,15 @@ pub fn key(
     let info = infos.get(&id);
     let cloud = info.is_some_and(|i| i.is_placeholder);
     let key = if dir {
-        let expanded = next.is_some_and(|n| {
-            matches!(grammar::split_id_prefix(&n.text),
-                grammar::PrefixParse::WithId{rest,..} if grammar::split_indent(rest).0>indent)
-        });
+        // The fold-state event is authoritative for known directories,
+        // including expanded empty folders or a filtered-out child list.
+        // Before metadata arrives, only an actual child row proves expansion.
+        let expanded = !collapsed.contains(&id)
+            && (info.is_some_and(|i| i.baseline_is_directory)
+                || next.is_some_and(|n| {
+                    matches!(grammar::split_id_prefix(&n.text),
+                        grammar::PrefixParse::WithId{rest,..} if grammar::split_indent(rest).0>indent)
+                }));
         ShellIcon::Folder { expanded }
     } else {
         let extension = file_extension(name);
@@ -247,7 +253,7 @@ mod tests {
         let file = EditorLine::new("/009 \tTool.EXE");
         let mut infos = HashMap::new();
         assert_eq!(
-            key(id, 7, &file, None, &infos),
+            key(id, 7, &file, None, &infos, &HashSet::new()),
             Some((ShellIcon::FileType("exe".into()), false))
         );
         infos.insert(
@@ -261,16 +267,16 @@ mod tests {
             },
         );
         assert_eq!(
-            key(id, 7, &file, None, &infos),
+            key(id, 7, &file, None, &infos, &HashSet::new()),
             Some((ShellIcon::FileType("exe".into()), true))
         );
         infos.get_mut(&entry).unwrap().is_placeholder = false;
         assert_ne!(
-            key(id, 7, &file, None, &infos),
-            key(id, 8, &file, None, &infos)
+            key(id, 7, &file, None, &infos, &HashSet::new()),
+            key(id, 8, &file, None, &infos, &HashSet::new())
         );
         assert_eq!(
-            key(id, 7, &file, None, &infos),
+            key(id, 7, &file, None, &infos, &HashSet::new()),
             Some((
                 ShellIcon::Individual {
                     pane: 4,
@@ -282,18 +288,75 @@ mod tests {
             ))
         );
         assert_eq!(
-            key(id, 7, &EditorLine::new("/008 src/"), Some(&file), &infos),
+            key(
+                id,
+                7,
+                &EditorLine::new("/008 src/"),
+                Some(&file),
+                &infos,
+                &HashSet::new()
+            ),
             Some((ShellIcon::Folder { expanded: true }, false))
         );
         assert_eq!(
-            key(id, 7, &EditorLine::new("unsaved.exe"), None, &infos),
+            key(
+                id,
+                7,
+                &EditorLine::new("unsaved.exe"),
+                None,
+                &infos,
+                &HashSet::new()
+            ),
             None
         );
         assert_eq!(
-            key(id, 7, &EditorLine::new("/009 x.a b"), None, &infos),
+            key(
+                id,
+                7,
+                &EditorLine::new("/009 x.a b"),
+                None,
+                &infos,
+                &HashSet::new()
+            ),
             Some((ShellIcon::FileType(String::new()), false))
         );
     }
+    #[test]
+    fn folder_icon_uses_attested_fold_state_even_without_visible_children() {
+        let pane = PaneId::new(4);
+        let dir = EntryId(1);
+        let info = FileInfo {
+            baseline_name: "empty".into(),
+            baseline_is_directory: true,
+            size: None,
+            modified: None,
+            is_placeholder: false,
+        };
+        let line = EditorLine::new("/001 empty/");
+        let infos = HashMap::from([(dir, info)]);
+        let closed = HashSet::from([dir]);
+        let open = HashSet::new();
+        let child = EditorLine::new("/002 \tfile.txt");
+        assert_eq!(
+            key(pane, 7, &line, None, &infos, &open),
+            Some((ShellIcon::Folder { expanded: true }, false))
+        );
+        assert_eq!(
+            key(pane, 7, &line, None, &infos, &closed),
+            Some((ShellIcon::Folder { expanded: false }, false))
+        );
+        assert_eq!(
+            key(pane, 7, &line, Some(&child), &infos, &closed),
+            Some((ShellIcon::Folder { expanded: false }, false))
+        );
+        // An unattested draft/non-baseline directory doesn't appear open
+        // merely because its ID is absent from the folded set.
+        assert_eq!(
+            key(pane, 7, &line, None, &HashMap::new(), &open),
+            Some((ShellIcon::Folder { expanded: false }, false))
+        );
+    }
+
     #[test]
     fn draft_icons_use_attested_original_type_and_reject_duplicate_or_new_ids() {
         let pane = PaneId::new(4);

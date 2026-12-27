@@ -3,7 +3,7 @@
 use fyler_core::{
     EditorCommand, EditorEngine, EditorLine, PaneId,
     editor::Mode,
-    grammar::{DIR_SUFFIX, PrefixParse, split_id_prefix, split_indent},
+    grammar::{PrefixParse, split_id_prefix, split_indent},
 };
 pub(super) mod syntax;
 use std::{
@@ -35,28 +35,28 @@ pub(crate) struct BrowseCursor {
     line: usize,
 }
 
-fn adjacent_file(lines: &[EditorLine], start: usize, direction: BrowseDirection) -> Option<usize> {
-    fn file(line: &EditorLine) -> bool {
+fn adjacent_entry(lines: &[EditorLine], start: usize, direction: BrowseDirection) -> Option<usize> {
+    fn entry(line: &EditorLine) -> bool {
         let PrefixParse::WithId { rest, .. } = split_id_prefix(&line.text) else {
             return false;
         };
         let (_, name) = split_indent(rest);
-        !name.is_empty() && !name.ends_with(DIR_SUFFIX)
+        !name.is_empty()
     }
     match direction {
-        BrowseDirection::Previous => lines.get(..start)?.iter().rposition(file),
+        BrowseDirection::Previous => lines.get(..start)?.iter().rposition(entry),
         BrowseDirection::Next => {
             let next = start.checked_add(1)?;
             lines
                 .get(next..)?
                 .iter()
-                .position(file)
+                .position(entry)
                 .map(|offset| next + offset)
         }
     }
 }
 
-pub(crate) fn browse_file(
+pub(crate) fn browse_entry(
     engine: &dyn EditorEngine,
     pane: PaneId,
     root: &Path,
@@ -80,7 +80,7 @@ pub(crate) fn browse_file(
     } else {
         snapshot.cursor.line
     };
-    let line = adjacent_file(&snapshot.lines, start, direction)?;
+    let line = adjacent_entry(&snapshot.lines, start, direction)?;
     // Move only the cursor: a user remap for j or k must never execute.
     engine.send(EditorCommand::SetCursorLine(line)).ok()?;
     Some(BrowseCursor {
@@ -202,7 +202,7 @@ pub fn jump(text: &str, pages: u32) -> Option<u32> {
 mod tests {
     use super::*;
     #[test]
-    fn preview_navigation_skips_fold_headers_and_does_not_wrap() {
+    fn preview_navigation_includes_directories_and_skips_unbound_rows() {
         use BrowseDirection::{Next, Previous};
         let listing = [
             "/1 root.png",
@@ -214,12 +214,16 @@ mod tests {
             "/5 final.pdf",
         ]
         .map(EditorLine::new);
-        assert_eq!(adjacent_file(&listing, 0, Next), Some(2));
-        assert_eq!(adjacent_file(&listing, 2, Next), Some(6));
-        assert_eq!(adjacent_file(&listing, 6, Previous), Some(2));
-        assert_eq!(adjacent_file(&listing, 2, Previous), Some(0));
-        assert_eq!(adjacent_file(&listing, 0, Previous), None);
-        assert_eq!(adjacent_file(&listing, 6, Next), None);
+        assert_eq!(adjacent_entry(&listing, 0, Next), Some(1));
+        assert_eq!(adjacent_entry(&listing, 1, Next), Some(2));
+        assert_eq!(adjacent_entry(&listing, 2, Next), Some(5));
+        assert_eq!(adjacent_entry(&listing, 5, Next), Some(6));
+        assert_eq!(adjacent_entry(&listing, 6, Previous), Some(5));
+        assert_eq!(adjacent_entry(&listing, 5, Previous), Some(2));
+        assert_eq!(adjacent_entry(&listing, 2, Previous), Some(1));
+        assert_eq!(adjacent_entry(&listing, 1, Previous), Some(0));
+        assert_eq!(adjacent_entry(&listing, 0, Previous), None);
+        assert_eq!(adjacent_entry(&listing, 6, Next), None);
     }
 
     #[tokio::test]
@@ -258,19 +262,21 @@ mod tests {
         })
         .await?;
         let pane = PaneId::new(1);
-        let first = browse_file(engine.as_ref(), pane, &root, None, None, Next)
+        let first = browse_entry(engine.as_ref(), pane, &root, None, None, Next)
             .context("first preview destination")?;
-        let second = browse_file(engine.as_ref(), pane, &root, Some(&first), None, Next)
+        let second = browse_entry(engine.as_ref(), pane, &root, Some(&first), None, Next)
             .context("second preview destination without waiting for redraw")?;
-        assert_eq!((first.line, second.line), (2, 3));
-        assert!(browse_file(engine.as_ref(), pane, &root, Some(&second), None, Next).is_none());
+        let third = browse_entry(engine.as_ref(), pane, &root, Some(&second), None, Next)
+            .context("third preview destination without waiting for redraw")?;
+        assert_eq!((first.line, second.line, third.line), (1, 2, 3));
+        assert!(browse_entry(engine.as_ref(), pane, &root, Some(&third), None, Next).is_none());
         tokio::time::timeout(wait, async {
             while engine.snapshot().cursor.line != 3 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await?;
-        let previous = browse_file(engine.as_ref(), pane, &root, Some(&second), None, Previous)
+        let previous = browse_entry(engine.as_ref(), pane, &root, Some(&third), None, Previous)
             .context("previous preview destination")?;
         assert_eq!(previous.line, 2);
         tokio::time::timeout(wait, async {

@@ -49,6 +49,8 @@ mod launch;
 mod launch_broker;
 #[cfg(any(test, all(windows, target_env = "msvc")))]
 mod listing_viewport;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod location_icons;
 mod nvim_locate;
 #[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
 mod operation_host;

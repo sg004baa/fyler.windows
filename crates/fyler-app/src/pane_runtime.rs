@@ -4324,7 +4324,7 @@ fn run_session(
                         let source=panes.get(&pane_id).filter(|pane|pane_id==active&&!pane.crashed&&!pane.save_controller.is_offline()).and_then(|pane|{
                             let snapshot=pane.engine.snapshot();
                             if snapshot.dirty || snapshot.revision!=revision{return None}
-                            let (path,EntryKind::File)=pane.save_controller.resolve_line(&snapshot.lines,line)? else{return None};
+                            let (path,EntryKind::File|EntryKind::Dir)=pane.save_controller.resolve_line(&snapshot.lines,line)? else{return None};
                             Some(Box::new(fyler_gui::app::PreviewAddress{
                                 path:path.to_fs_path(&pane.root),
                                 root:pane.root.clone(),

@@ -476,7 +476,7 @@ impl View {
                 body = body.child("Unavailable · access, format, safety or timeout")
             }
             None if self.lease.target.is_none() => {
-                body = body.child("Select a file in a clean, online pane.")
+                body = body.child("Select a file or folder in a clean, online pane.")
             }
             None => body = body.child(components::status_text(components::Tone::Muted, "Reading…")),
         }

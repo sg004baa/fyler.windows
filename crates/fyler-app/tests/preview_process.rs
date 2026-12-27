@@ -466,3 +466,67 @@ Set-Acl -LiteralPath $Target -AclObject $acl
     assert_eq!(fs::read(selected)?, b"Original");
     Ok(())
 }
+
+#[test]
+fn warm_preview_protocol_is_one_shot_and_preserves_root_and_stamp_checks() -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join(".zshrc.local");
+    fs::write(&path, "# test\nexport FOO=1\n")?;
+    let identity = fyler_fsops::catalog::current_root_identity(root).expect("root identity");
+    let argv = Command::new(env!("CARGO_BIN_EXE_fyler"))
+        .args(["--internal-shell-dialog", "preview-rooted-update", "0", "0"])
+        .arg(&path)
+        .arg(root)
+        .arg(serde_json::to_string(&identity)?)
+        .arg("null")
+        .output()?;
+    assert!(argv.status.success());
+    let request = |previous| {
+        serde_json::json!({
+            "path": path, "root": root, "identity": identity,
+            "page": 0, "rotation": 0, "previous": previous,
+        })
+    };
+    let launch = || {
+        Command::new(env!("CARGO_BIN_EXE_fyler"))
+            .args(["--internal-shell-dialog", "preview-ready"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+    };
+    let send = |payload: serde_json::Value| -> anyhow::Result<std::process::Output> {
+        let mut child = launch()?;
+        child
+            .stdin
+            .take()
+            .expect("request pipe")
+            .write_all(&serde_json::to_vec(&payload)?)?;
+        Ok(child.wait_with_output()?)
+    };
+    let warm = send(request(serde_json::Value::Null))?;
+    assert!(warm.status.success());
+    assert_eq!(warm.stdout, argv.stdout);
+    let stamp = serde_json::from_slice(
+        &warm.stdout[..warm.stdout.iter().position(|&b| b == b'\n').unwrap()],
+    )?;
+    let renewed = send(request(stamp))?;
+    assert!(renewed.status.success());
+    assert_eq!(renewed.stdout.iter().filter(|&&b| b == b'\n').count(), 1);
+
+    let mut wrong = request(serde_json::Value::Null);
+    wrong["identity"]["volume"] = serde_json::json!(identity.volume ^ 1);
+    let denied = send(wrong)?;
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+
+    // Dropping the only request pipe without sending anything (parent exit
+    // or aborted warm-up) leaves no decoder waiting indefinitely.
+    let abandoned = launch()?.wait_with_output()?;
+    assert!(!abandoned.status.success());
+    assert!(abandoned.stdout.is_empty());
+    Ok(())
+}

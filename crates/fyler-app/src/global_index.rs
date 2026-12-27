@@ -138,7 +138,10 @@ impl Hit {
     }
     pub(super) fn begin_preview(&mut self) -> Result<fyler_fsops::preview::IndexedSource> {
         self.verify()?;
-        ensure!(self.kind == EntryKind::File, "Only files can be previewed");
+        ensure!(
+            matches!(self.kind, EntryKind::File | EntryKind::Dir),
+            "Only files and folders can be previewed"
+        );
         // A specific preview can run for up to four seconds. Extend its
         // request proof only after checking the live hit, never from elapsed I/O.
         self.until = Instant::now() + Duration::from_secs(5);
@@ -147,6 +150,7 @@ impl Hit {
             scope_id: self.root.identity.clone(),
             relative: self.relative.clone(),
             file_id: self.id.clone(),
+            kind: self.kind,
         })
     }
     pub(super) fn finish_preview(&mut self) -> Result<()> {

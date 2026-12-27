@@ -537,7 +537,7 @@ impl Workspace {
         if state.offline || state.command.is_some() {
             return None;
         }
-        crate::preview::browse_file(
+        crate::preview::browse_entry(
             state.engine.as_ref(),
             pane,
             &state.root,
@@ -916,7 +916,8 @@ impl Workspace {
             0.
         };
         let gutter = git_width + ICON_WIDTH;
-        let row_extras = number_width + gutter + details.width() + END_PAD;
+        let fixed_extras = number_width + gutter + END_PAD;
+        let row_extras = fixed_extras + details.width();
         let painted = grid.as_ref().and_then(|grid| {
             if grid.changedtick != Some(snapshot.changedtick)
                 || grid.wrapped_rows.iter().any(|&wrapped| wrapped)
@@ -962,7 +963,8 @@ impl Workspace {
             .unwrap_or_default();
         let hitbox = canvas(
             move |bounds, window, _| {
-                let measured = DetailColumns::for_width(bounds.size.width.as_f32());
+                let measured =
+                    DetailColumns::for_width(bounds.size.width.as_f32(), fixed_extras, cell_width);
                 if columns_state.replace(measured) != measured {
                     // A refresh requested while GPUI is painting is ignored.
                     // Only schedule a frame on a tier transition (not each paint).
@@ -991,8 +993,8 @@ impl Workspace {
                 } else {
                     bounds_map.borrow_mut().remove(&id);
                 }
-                let columns =
-                    (((bounds.size.width - px(row_extras)) / px(cell_width)) as u16).clamp(12, 512);
+                let columns = (((bounds.size.width - px(row_extras)) / px(cell_width)) as u16)
+                    .clamp(geometry::GRID_MIN_COLUMNS, 512);
                 let rows = measured_viewport.grid_rows();
                 if last_size.get() != Some((columns, rows))
                     && engine
@@ -1419,6 +1421,7 @@ impl Workspace {
                                     snapshot.lines.get(i)?,
                                     snapshot.lines.get(i + 1),
                                     &pane.infos,
+                                    &pane.collapsed,
                                 )
                             });
                             let decoration = decoration.or_else(|| {
@@ -1435,7 +1438,10 @@ impl Workspace {
                                 )
                             });
                             let native_icon = decoration.map(|(key, _cloud)| {
-                                let folder = matches!(key, ShellIcon::Folder { .. });
+                                let folder = match &key {
+                                    ShellIcon::Folder { expanded } => Some(*expanded),
+                                    _ => None,
+                                };
                                 let image = if snapshot.dirty
                                     && let ShellIcon::Individual { extension, .. } = &key
                                 {

@@ -457,36 +457,66 @@ fn draws_exact_name(cells: &[fyler_core::grid::GridCell], line: &str) -> bool {
         .is_some_and(|tail| tail.bytes().all(|b| b == b' '))
 }
 
-/// Decoration outside the Neovim grid. Narrow panes give space back to real
-/// editor cells; no filesystem / shell calls may be made by the renderer.
+/// Decoration outside the Neovim grid. Choose a single row-wide layout from
+/// the measured pane width and editor font. All three details are present in
+/// both full and compact modes. Only panes that cannot accommodate a usable
+/// name grid and the compact columns hide metadata.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DetailColumns {
     #[default]
     None,
-    DateSize,
+    Compact,
     All,
 }
 
 impl DetailColumns {
-    pub(crate) const DATE: f32 = geometry::DETAIL_DATE_WIDTH;
-    pub(crate) const KIND: f32 = geometry::DETAIL_KIND_WIDTH;
-    pub(crate) const SIZE: f32 = geometry::DETAIL_SIZE_WIDTH;
-
-    pub(crate) fn for_width(width: f32) -> Self {
-        if width >= geometry::DETAIL_ALL_MIN {
+    pub(crate) fn for_width(width: f32, fixed: f32, cell_width: f32) -> Self {
+        // `fixed` includes numbers, icons, Git space, and the trailing pad.
+        // Keep the same minimum actual editor columns used by grid resize.
+        if !width.is_finite() || !fixed.is_finite() || !cell_width.is_finite() || cell_width <= 0. {
+            return Self::None;
+        }
+        let remaining = (width - fixed).max(0.);
+        if remaining
+            >= Self::All.width() + f32::from(geometry::DETAIL_FULL_NAME_COLUMNS) * cell_width
+        {
             Self::All
-        } else if width >= geometry::DETAIL_DATE_SIZE_MIN {
-            Self::DateSize
+        } else if remaining
+            >= Self::Compact.width() + f32::from(geometry::GRID_MIN_COLUMNS) * cell_width
+        {
+            Self::Compact
         } else {
             Self::None
         }
     }
 
-    pub(crate) fn width(self) -> f32 {
+    pub(crate) fn widths(self) -> [f32; 3] {
         match self {
-            Self::None => 0.,
-            Self::DateSize => Self::DATE + Self::SIZE,
-            Self::All => Self::DATE + Self::KIND + Self::SIZE,
+            Self::None => [0.; 3],
+            Self::Compact => [
+                geometry::DETAIL_COMPACT_DATE_WIDTH,
+                geometry::DETAIL_COMPACT_KIND_WIDTH,
+                geometry::DETAIL_COMPACT_SIZE_WIDTH,
+            ],
+            Self::All => [
+                geometry::DETAIL_DATE_WIDTH,
+                geometry::DETAIL_KIND_WIDTH,
+                geometry::DETAIL_SIZE_WIDTH,
+            ],
+        }
+    }
+
+    pub(crate) fn width(self) -> f32 {
+        self.widths().iter().sum()
+    }
+
+    pub(crate) fn modified(self, value: &str) -> &str {
+        // The OS scanner already produces YYYY-MM-DD HH:mm. Keep the
+        // calendar date in a compact pane, not a clipped timestamp.
+        if self == Self::Compact {
+            value.split_once(' ').map_or(value, |(date, _)| date)
+        } else {
+            value
         }
     }
 }
@@ -728,13 +758,52 @@ mod tests {
             [2, 1, 3, 1, 2]
         );
         assert_eq!(listing_number(10002, 10000), 2);
-        assert_eq!(DetailColumns::for_width(350.).width(), 0.);
-        assert_eq!(DetailColumns::for_width(559.99), DetailColumns::None);
-        assert_eq!(DetailColumns::for_width(560.), DetailColumns::DateSize);
-        assert_eq!(DetailColumns::for_width(779.99), DetailColumns::DateSize);
-        assert_eq!(DetailColumns::for_width(780.), DetailColumns::All);
-        assert_eq!(DetailColumns::for_width(620.).width(), 224.);
-        assert_eq!(DetailColumns::for_width(900.).width(), 312.);
+        // Default 1120px side-by-side and Anchor-open 448px panes
+        // both retain date, type and size after the actual grid gutters.
+        let fixed = 102.;
+        let cell = 8.5;
+        assert_eq!(
+            DetailColumns::for_width(559., fixed, cell),
+            DetailColumns::Compact
+        );
+        assert_eq!(
+            DetailColumns::for_width(447., fixed, cell),
+            DetailColumns::Compact
+        );
+        assert_eq!(
+            DetailColumns::for_width(900., fixed, cell),
+            DetailColumns::All
+        );
+        assert_eq!(
+            DetailColumns::for_width(350., fixed, cell),
+            DetailColumns::None
+        );
+        let min =
+            fixed + DetailColumns::Compact.width() + f32::from(geometry::GRID_MIN_COLUMNS) * cell;
+        assert_eq!(
+            DetailColumns::for_width(min - 0.01, fixed, cell),
+            DetailColumns::None
+        );
+        assert_eq!(
+            DetailColumns::for_width(min, fixed, cell),
+            DetailColumns::Compact
+        );
+        assert_eq!(DetailColumns::Compact.widths(), [88., 56., 80.]);
+        assert_eq!(DetailColumns::All.width(), 312.);
+        assert_eq!(
+            DetailColumns::Compact.modified("2026-12-27 12:34"),
+            "2026-12-27"
+        );
+        assert_eq!(
+            DetailColumns::All.modified("2026-12-27 12:34"),
+            "2026-12-27 12:34"
+        );
+        // Larger custom fonts must not reserve columns at the expense of the
+        // minimum real Neovim grid.
+        assert_eq!(
+            DetailColumns::for_width(447., fixed, 14.),
+            DetailColumns::None
+        );
         let cells = |s: &str| {
             s.chars()
                 .map(|c| fyler_core::grid::GridCell {

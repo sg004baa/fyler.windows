@@ -33,9 +33,12 @@ spacing fit FYLER; use the other references for research, not additional tokens.
   popup surface. The selected tab uses a thin accent underline; the cursor
   has a subtle row tint and rail. Explicit marks use warm amber independently
   of cursor, Vim Visual/search, Git states and IME.
-- Native Windows Shell file/folder and registered Anchor icons where available;
-  preserve native caption glyphs and accessibility. Do not retint system
-  icons or swap them for a generic icon library.
+- Keep native Windows Shell file/folder icons (including the native
+  open-folder glyph) and native caption glyphs. Anchor alone uses original
+  FYLER monochrome navigation outlines, with palette-derived color; render
+  the nine destinations directly without Shell requests. Do not retint native
+  file icons or swap them for a generic icon library. The asynchronous folder
+  fallback has distinct open and closed outlines based on canonical fold state.
 - No gratuitous cards, gradient, badges, ornamental pills, large headings,
   shadows, extra descriptions, repeated toolbars or permanently visible hints.
   Keep explicit error, unavailable, progress, incomplete-result and destructive
@@ -80,10 +83,12 @@ justify a different value.
 | Finder name and location columns | half available width each (when location exists) |
 | Mark slot in Index and Bin / Anchor top inset | 16 / 8px |
 | Control & popup radius / dialog radius / row radius | 8 / 16 / 5px |
-| Native file icon / Anchor icon | 22 / 16px |
+| Native file icon / Anchor glyph | 22 / 16px |
+| Original location and folder fallback stroke | 1.4px |
 | File icon slot / minimum number gutter | 36 / 40px |
-| Listing metadata date / kind / size widths | 136 / 88 / 88px |
-| Listing metadata text / cell inset | 13 / 8px |
+| Listing metadata full date / kind / size widths | 136 / 88 / 88px |
+| Compact metadata date / kind / size widths | 88 / 56 / 80px |
+| Listing metadata text / cell inset (full / compact) | 13 / 8 / 4px |
 | Tree indent | 20px (`fyler_gui::tree_view::INDENT_UNIT_PX`) |
 | Modal max width | 680px general & Help, 720px Index, 940px Bin |
 
@@ -132,11 +137,15 @@ a thin shared divider replaces an extra thick pane border. No empty row above
 the command line when content fits. The final partial row may render only
 when the complete text and caret fit.
 
-Available pane width (before metadata) controls column disclosure:
+Each pane measures available width, actual grid cell advance, number/icon/Git
+gutters and the trailing inset before reserving detail columns:
 
-- >= 780px: date, kind and size.
-- >= 560px and < 780px: date and size.
-- < 560px: preserve the name grid, omit metadata.
+- Prefer full date/time, kind and size when at least 24 editor cells remain.
+- Otherwise use compact calendar date, kind and size if at least the grid
+  minimum of 12 editor cells remains. Default two-pane and Anchor-open
+  two-pane layouts should show **all three columns**.
+- Only extremely narrow panes that cannot fit the compact layout alongside
+  the minimum editable name grid omit metadata.
 - Dirty or offline listings suppress unattested details. Do not expose
   stale metadata to fill space.
 
@@ -174,14 +183,22 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
   and no-match states remain explicit. Cache only immutable ranking work,
   never permission/identity proofs. Keep `?` help and explicit scope
   registration/editing paths.
-- **Preview:** Space opens read-only popup, j/k traverses files and Esc returns
-  to the viewed file; keep text syntax colors and image sizing. No superfluous
+- **Preview:** Space opens read-only popup, j/k traverses files and directories
+  and Esc returns to the viewed entry; keep text syntax colors and image sizing.
+  Directory/ZIP listings contain only direct names (folders indicated by a
+  slash); no extraction, recursive reads or filename-driven execution.
+  Unknown extensions can display strict Unicode text, not ambiguous binary data. No superfluous
   title/line numbers, except required PDF/status information. Do not relax
   access, lease or file identity checks to make rendering easier. Start reads
   immediately; show a muted wait message only when the worker actually takes
   longer than a brief interval. For a rooted popup, re-read and authorize
   bounded bytes before renewing an identical cryptographic rendering stamp;
-  do not re-decode unchanged media or revive an expired texture.
+  do not re-decode unchanged media or revive an expired texture. Development
+  builds also optimize the specific image/thumbnail/hash dependencies so
+  ordinary cargo run does not stall a valid preview on unoptimized decoder CPU. Keep one
+  unbound warm single-request preview host so launching the full executable
+  does not usually sit on the UI's latency path; never reuse a host after
+  decoder execution.
 - **Menu:** compact standard right-click items remain, native extras under
   Show more options; one complete, position-bounded menu without flicker.
   Preserve native ordinals and contextual actions (background Paste and
@@ -207,7 +224,7 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
 3. If a safe Windows runtime is available, use the actual native build with
    matching Neovim/companions and disposable fixture files. Save screenshots
    of the affected states, inspect them, and fix in-scope problems. Test
-   1120x760 and narrow/wide panes around 560/780 logical px thresholds, split
+   1120x760 and narrow/wide panes around measured full/compact thresholds, split
    and expanded folders, Anchor on/off, light/custom editor theme if touched,
    100% and 150% DPI where available. Do not resize the user's everyday
    windows or use real files for destructive testing.
@@ -223,8 +240,9 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
    `cargo test --locked --target x86_64-pc-windows-msvc -p fyler-app --bin fyler real_neovim_clean_u_stages_deleted_file_and_write_restores_original_bytes -- --ignored`.
    In the real app verify that `u` brings the row back while the file stays
    absent, cancelling `:w` preserves this, and approval restores original bytes.
-   Compare actual anchor icons against Windows on the guest; fallback-only
-   icon tests cannot prove folder-specific appearance.
+   Inspect all nine original Anchor glyphs (focus, light/dark and DPI), and
+   verify the native open/closed folder images in the real listing, including
+   expanded empty folders; static shape tests do not establish visual acceptance.
 6. If a Windows runtime or DPI/IME hardware is unavailable, record which
    checks were not run. Never present a screenshot of a mock or successful
    Linux/cross check as a screenshot of the product. Keep independent product

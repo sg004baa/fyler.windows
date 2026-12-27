@@ -72,13 +72,19 @@ pub(crate) mod geometry {
     pub const DETAIL_CELL_INSET: f32 = space::MD;
     pub const DETAIL_KIND_WIDTH: f32 = 88.;
     pub const DETAIL_SIZE_WIDTH: f32 = 88.;
-    pub const DETAIL_ALL_MIN: f32 = 780.;
-    pub const DETAIL_DATE_SIZE_MIN: f32 = 560.;
+    // Compact siblings keep all three roles. The date drops time only; kind
+    // and size retain their own cells. Reserve the actual editor cell advance.
+    pub const DETAIL_COMPACT_DATE_WIDTH: f32 = 88.;
+    pub const DETAIL_COMPACT_KIND_WIDTH: f32 = 56.;
+    pub const DETAIL_COMPACT_SIZE_WIDTH: f32 = 80.;
+    pub const DETAIL_COMPACT_CELL_INSET: f32 = space::SM;
+    pub const GRID_MIN_COLUMNS: u16 = 12;
+    pub const DETAIL_FULL_NAME_COLUMNS: u16 = 24;
     pub const ANCHOR_FRACTION: f32 = 0.20;
     pub const ANCHOR_MAX_FRACTION: f32 = 0.35;
     pub const ANCHOR_ICON: f32 = space::XL;
-    pub const FALLBACK_FOLDER_WIDTH: f32 = 14.;
-    pub const FALLBACK_FOLDER_HEIGHT: f32 = 10.;
+    // Original monochrome navigation glyphs and pending folder fallback.
+    pub const LOCATION_ICON_STROKE: f32 = 1.4;
     pub const FALLBACK_FILE_WIDTH: f32 = 10.;
     pub const FALLBACK_FILE_HEIGHT: f32 = 13.;
     pub const DIALOG_WIDTH: f32 = 680.;

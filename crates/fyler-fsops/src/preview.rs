@@ -2,7 +2,7 @@
 //! extension. Decoders consume bounded bytes, never paths, URIs or markup.
 use crate::identity::capture_identity;
 use anyhow::{Context, Result, ensure};
-use fyler_core::undo::FileIdentity;
+use fyler_core::{tree::EntryKind, undo::FileIdentity};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -11,6 +11,7 @@ use std::{
 };
 
 const TEXT: usize = 48 * 1024;
+mod listing;
 const MEDIA: usize = 16 * 1024 * 1024;
 const EDGE: u32 = 1280;
 // Three uncompressed page surfaces still fit in a single response envelope.
@@ -49,7 +50,14 @@ impl Syntax {
                 .file_name()
                 .and_then(|p| p.to_str())
                 .is_some_and(|name| {
-                    name.eq_ignore_ascii_case("dockerfile") || name.eq_ignore_ascii_case("makefile")
+                    name.eq_ignore_ascii_case("dockerfile")
+                        || name.eq_ignore_ascii_case("makefile")
+                        || matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            ".zshrc" | ".zshenv" | ".zprofile" | ".bashrc" | ".bash_profile"
+                        )
+                        || name.starts_with(".zshrc.")
+                        || name.starts_with(".bashrc.")
                 }) =>
             {
                 Self::Script
@@ -99,13 +107,14 @@ impl Stamp {
         rotation: u8,
         partial: bool,
         bytes: &[u8],
+        listing: bool,
     ) -> Self {
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
         digest.update(id.volume.to_le_bytes());
         digest.update(id.file.to_le_bytes());
         digest.update(page.to_le_bytes());
-        digest.update([rotation, u8::from(partial)]);
+        digest.update([rotation, u8::from(partial), u8::from(listing)]);
         // Encoded OS bytes distinguish paths and syntax/decoder extension,
         // including native filenames not representable as UTF-8.
         let path = path.as_os_str().as_encoded_bytes();
@@ -218,13 +227,23 @@ fn check_path(path: &Path, _purpose: ReadPurpose) -> Result<()> {
 
 #[cfg(windows)]
 pub(crate) fn open_for_shell_icon(path: &Path) -> Result<fs::File> {
-    open_checked(path, ReadPurpose::ShellIcon)
+    Ok(open_checked(path, ReadPurpose::ShellIcon)?.file)
 }
 
-fn open_checked(path: &Path, purpose: ReadPurpose) -> Result<fs::File> {
+struct CheckedFile {
+    file: fs::File,
+    id: FileIdentity,
+    metadata: fs::Metadata,
+}
+
+fn open_checked(path: &Path, purpose: ReadPurpose) -> Result<CheckedFile> {
     check_path(path, purpose)?;
+    ensure!(fs::symlink_metadata(crate::long_path::to_fs(path))?.is_file());
+    open_file_after_probe(path, purpose)
+}
+
+fn open_file_after_probe(path: &Path, purpose: ReadPurpose) -> Result<CheckedFile> {
     let physical = crate::long_path::to_fs(path);
-    ensure!(fs::symlink_metadata(&physical)?.is_file());
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -238,15 +257,17 @@ fn open_checked(path: &Path, purpose: ReadPurpose) -> Result<fs::File> {
             .share_mode(FILE_SHARE_READ.0);
     }
     let file = options.open(physical)?;
-    ensure!(file.metadata()?.is_file());
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file());
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        ensure!(file.metadata()?.file_attributes() & 0x0044_1400 == 0);
+        ensure!(metadata.file_attributes() & 0x0044_1400 == 0);
     }
     check_path(path, purpose)?;
-    ensure!(read_identity(&file, path)? == capture_identity(path)?);
-    Ok(file)
+    let id = read_identity(&file, path)?;
+    ensure!(id == capture_identity(path)?);
+    Ok(CheckedFile { file, id, metadata })
 }
 
 fn read_identity(file: &fs::File, _path: &Path) -> Result<FileIdentity> {
@@ -332,6 +353,7 @@ pub struct IndexedSource {
     pub scope_id: FileIdentity,
     pub relative: String,
     pub file_id: FileIdentity,
+    pub kind: EntryKind,
 }
 impl IndexedSource {
     fn verified(&self) -> Result<std::path::PathBuf> {
@@ -343,13 +365,9 @@ impl IndexedSource {
             crate::catalog::current_root_identity(&self.scope).as_ref() == Some(&self.scope_id),
             "Indexed preview scope changed"
         );
-        let (id, attrs) = crate::catalog::current_candidate(
-            &self.scope,
-            &self.relative,
-            fyler_core::tree::EntryKind::File,
-            true,
-        )
-        .context("Indexed preview path unavailable")?;
+        let (id, attrs) =
+            crate::catalog::current_candidate(&self.scope, &self.relative, self.kind, true)
+                .context("Indexed preview path unavailable")?;
         ensure!(
             id == self.file_id && !attrs.is_placeholder,
             "Indexed preview object changed or is offline"
@@ -397,18 +415,50 @@ fn read_matching_inner(
     expected: Option<&FileIdentity>,
     mode: DecodeMode,
 ) -> Result<(Option<Stamp>, Option<Document>)> {
-    let file = open_checked(path, ReadPurpose::PreviewBytes)?;
-    let id = read_identity(&file, path)?;
+    // Probe the ancestors before inspecting the type. A directory preview
+    // is a freshly authorized listing, never a cached or recursive tree.
+    check_path(path, ReadPurpose::PreviewBytes)?;
+    let kind = fs::symlink_metadata(crate::long_path::to_fs(path))?;
+    if kind.is_dir() {
+        let (id, doc) = listing::directory(path, expected)?;
+        return stamped_listing(path, &id, page, rotation, mode, doc);
+    }
+    ensure!(kind.is_file());
+    let CheckedFile {
+        mut file,
+        id,
+        metadata: meta,
+    } = open_file_after_probe(path, ReadPurpose::PreviewBytes)?;
     ensure!(
         expected.is_none_or(|expected| *expected == id),
         "Preview source was replaced"
     );
-    let meta = file.metadata()?;
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    // A bounded prefix supports text even when the name has an arbitrary
+    // suffix, e.g. .zshrc.local. Keep executable file names away from
+    // the decoder route; preview never executes an input.
+    ensure!(!matches!(
+        ext.as_str(),
+        "exe" | "dll" | "com" | "msi" | "sys" | "scr"
+    ));
+    if ext == "zip" {
+        // Inspect central-directory metadata only, not compressed payloads.
+        let doc = listing::archive(&mut file, meta.len())?;
+        verify_file_after_read(path, &id, &meta)?;
+        return stamped_listing(path, &id, page, rotation, mode, doc);
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min((TEXT + 1) as u64) as usize);
+    (&file).take((TEXT + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        let doc = listing::archive(&mut file, meta.len())?;
+        verify_file_after_read(path, &id, &meta)?;
+        return stamped_listing(path, &id, page, rotation, mode, doc);
+    }
+    let is_pdf = bytes.starts_with(b"%PDF-");
     let system_image = matches!(
         ext.as_str(),
         "avif"
@@ -424,14 +474,59 @@ fn read_matching_inner(
             | "rw2"
             | "raw"
     );
-    let media = system_image
-        || matches!(
-            ext.as_str(),
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "pdf"
-        );
-    ensure!(
-        media
-            || matches!(
+    // Do not dispatch an arbitrary format to an installed system codec.
+    // The supported native-image suffixes retain the existing explicit route.
+    let raster_format = image::guess_format(&bytes).ok().is_some_and(|format| {
+        matches!(
+            format,
+            image::ImageFormat::Png
+                | image::ImageFormat::Jpeg
+                | image::ImageFormat::Gif
+                | image::ImageFormat::WebP
+                | image::ImageFormat::Bmp
+                | image::ImageFormat::Ico
+                | image::ImageFormat::Tiff
+        )
+    });
+    let media = is_pdf || system_image || raster_format;
+    if media {
+        ensure!(meta.len() <= MEDIA as u64, "Preview media is too large");
+        bytes.reserve((meta.len() as usize).saturating_sub(bytes.len()));
+        (&file)
+            .take((MEDIA + 1 - bytes.len()) as u64)
+            .read_to_end(&mut bytes)?;
+    }
+    let limit = if media { MEDIA } else { TEXT };
+    let partial = bytes.len() > limit;
+    bytes.truncate(limit);
+    ensure!(!media || !partial);
+    // Hash the bounded bytes, not mtime/size. These attributes cannot prove
+    // equality after an in-place or same-length rewrite. Preserve the
+    // partial flag and page/rotation so only the exact prior view can reuse
+    // its rendered content.
+    let (stamp, unchanged) = match mode {
+        DecodeMode::Always => (None, false),
+        DecodeMode::Conditional(previous) => {
+            let stamp = Stamp::new(path, &id, page, rotation, partial, &bytes, false);
+            (Some(stamp), previous == Some(stamp))
+        }
+    };
+    let doc = if unchanged {
+        None
+    } else {
+        let doc = if media {
+            if is_pdf {
+                pdf(&bytes, page)?
+            } else if system_image {
+                native_image(&bytes, rotation)?
+            } else {
+                raster(&bytes, rotation)?
+            }
+        } else {
+            // Existing recognized text formats retain strict CP932 on
+            // Windows. An unknown suffix is accepted only if the prefix
+            // is strict Unicode text (UTF-8 or an explicit UTF-16 BOM).
+            let allow_legacy = matches!(
                 ext.as_str(),
                 "" | "txt"
                     | "md"
@@ -472,41 +567,8 @@ fn read_matching_inner(
                     | "lock"
                     | "env"
                     | "properties"
-            )
-    );
-    let limit = if media { MEDIA } else { TEXT };
-    ensure!(!media || meta.len() <= limit as u64);
-    let capacity = meta.len().min((limit + 1) as u64) as usize;
-    let mut bytes = Vec::with_capacity(capacity);
-    (&file).take((limit + 1) as u64).read_to_end(&mut bytes)?;
-    let partial = bytes.len() > limit;
-    bytes.truncate(limit);
-    ensure!(!media || !partial);
-    // Hash the bounded bytes, not mtime/size. These attributes cannot prove
-    // equality after an in-place or same-length rewrite. Preserve the
-    // partial flag and page/rotation so only the exact prior view can reuse
-    // its rendered content.
-    let (stamp, unchanged) = match mode {
-        DecodeMode::Always => (None, false),
-        DecodeMode::Conditional(previous) => {
-            let stamp = Stamp::new(path, &id, page, rotation, partial, &bytes);
-            (Some(stamp), previous == Some(stamp))
-        }
-    };
-    let doc = if unchanged {
-        None
-    } else {
-        let doc = if media {
-            if ext == "pdf" {
-                ensure!(bytes.starts_with(b"%PDF-"));
-                pdf(&bytes, page)?
-            } else if system_image {
-                native_image(&bytes, rotation)?
-            } else {
-                raster(&bytes, rotation)?
-            }
-        } else {
-            let mut doc = text(bytes, partial)?;
+            );
+            let mut doc = text(bytes, partial, allow_legacy)?;
             if let Header::Text { syntax, .. } = &mut doc.header {
                 *syntax = Syntax::for_path(path, &ext);
             }
@@ -517,18 +579,43 @@ fn read_matching_inner(
     };
     // Re-open after decoding: an ACL revocation during rendering must hide
     // the result even when an old handle can still read it.
-    let again = open_checked(path, ReadPurpose::PreviewBytes)?;
-    let after = again.metadata()?;
-    ensure!(
-        read_identity(&again, path)? == id
-            && capture_identity(path)? == id
-            && after.len() == meta.len()
-            && after.modified()? == meta.modified()?
-    );
+    verify_file_after_read(path, &id, &meta)?;
     Ok((stamp, doc))
 }
 
-fn text(mut bytes: Vec<u8>, partial: bool) -> Result<Document> {
+fn verify_file_after_read(path: &Path, id: &FileIdentity, prior: &fs::Metadata) -> Result<()> {
+    let again = open_checked(path, ReadPurpose::PreviewBytes)?;
+    ensure!(
+        &again.id == id
+            && again.metadata.len() == prior.len()
+            && again.metadata.modified()? == prior.modified()?
+    );
+    Ok(())
+}
+
+// For lists, the newly enumerated visible names (including their kind suffix
+// and partial flag) are the exact rendering input. No old listing is treated
+// as an authorization ticket or reused without this new read.
+fn stamped_listing(
+    path: &Path,
+    id: &FileIdentity,
+    page: u32,
+    rotation: u8,
+    mode: DecodeMode,
+    doc: Document,
+) -> Result<(Option<Stamp>, Option<Document>)> {
+    doc.validate()?;
+    match mode {
+        DecodeMode::Always => Ok((None, Some(doc))),
+        DecodeMode::Conditional(previous) => {
+            let partial = matches!(doc.header, Header::Text { partial: true, .. });
+            let stamp = Stamp::new(path, id, page, rotation, partial, &doc.data, true);
+            Ok((Some(stamp), (previous != Some(stamp)).then_some(doc)))
+        }
+    }
+}
+
+fn text(mut bytes: Vec<u8>, partial: bool, _allow_legacy: bool) -> Result<Document> {
     let (encoding, body) = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         let le = bytes[0] == 0xff;
         ensure!(bytes.len().is_multiple_of(2) || partial);
@@ -565,7 +652,7 @@ fn text(mut bytes: Vec<u8>, partial: bool) -> Result<Document> {
                 ("UTF-8", String::from_utf8(bytes)?)
             }
             #[cfg(windows)]
-            Err(error) if !bom => {
+            Err(error) if !bom && _allow_legacy => {
                 use windows::Win32::Globalization::{
                     IsDBCSLeadByteEx, MB_ERR_INVALID_CHARS, MultiByteToWideChar,
                 };
@@ -845,6 +932,7 @@ mod tests {
             scope_id: crate::catalog::current_root_identity(fixture.path()).unwrap(),
             relative: "generated.pdf".into(),
             file_id: capture_identity(&file)?,
+            kind: EntryKind::File,
         };
         assert!(read_indexed(&proof, 2, 0).is_err());
         let result = read_indexed(&proof, 1, 0)?;
@@ -884,6 +972,7 @@ mod tests {
             scope_id: crate::catalog::current_root_identity(fixture.path()).unwrap(),
             relative: "generated.png".into(),
             file_id: capture_identity(&path)?,
+            kind: EntryKind::File,
         };
         let doc = read_indexed(&source, 1, 0)?;
         assert!(matches!(
@@ -936,12 +1025,126 @@ mod tests {
     }
 
     #[test]
+    fn unrecognized_suffix_is_strict_unicode_text_with_filename_syntax() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(".zshrc.local");
+        fs::write(&path, "# custom 日本語\nexport FOO=1\n")?;
+        let doc = read(&path, 0, 0)?;
+        assert_eq!(doc.data, "# custom 日本語\nexport FOO=1\n".as_bytes());
+        assert!(matches!(
+            doc.header,
+            Header::Text {
+                syntax: Syntax::Script,
+                partial: false,
+                ..
+            }
+        ));
+        fs::write(&path, b"abc\0def")?;
+        assert!(read(&path, 0, 0).is_err());
+        // A byte sequence acceptable in a legacy codepage is not sufficient
+        // to turn an unknown binary suffix into readable text.
+        fs::write(&path, [0x93, 0xfa, 0x96, 0x7b])?;
+        assert!(read(&path, 0, 0).is_err());
+        fs::write(&path, [0xff, 0xfe, 0x61, 0x00])?;
+        assert_eq!(read(&path, 0, 0)?.data, b"a");
+        Ok(())
+    }
+
+    #[test]
+    fn directory_preview_lists_only_direct_children_and_renews_verified_names() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("folder");
+        fs::create_dir(&folder)?;
+        fs::create_dir(folder.join("nested"))?;
+        fs::write(
+            folder.join("nested").join("must-not-appear.txt"),
+            b"hidden descendant",
+        )?;
+        fs::write(folder.join("hello.txt"), b"content is not read")?;
+        let root_id = crate::catalog::current_root_identity(root.path()).unwrap();
+        let first = read_in_root_update(root.path(), &root_id, &folder, 0, 0, None)?;
+        assert_eq!(first.document.unwrap().data, b"nested/\nhello.txt\n");
+        let again = read_in_root_update(root.path(), &root_id, &folder, 0, 0, Some(first.stamp))?;
+        assert!(again.document.is_none());
+
+        let identity = capture_identity(&folder)?;
+        fs::write(folder.join("new.txt"), b"")?;
+        let changed = read_in_root_update(root.path(), &root_id, &folder, 0, 0, Some(again.stamp))?;
+        assert!(changed.document.is_some());
+        let source = IndexedSource {
+            scope: root.path().to_owned(),
+            scope_id: root_id,
+            relative: "folder".into(),
+            file_id: identity.clone(),
+            kind: EntryKind::Dir,
+        };
+        assert!(read_indexed(&source, 0, 0)?.data.ends_with(b"new.txt\n"));
+
+        fs::rename(&folder, root.path().join("old"))?;
+        fs::create_dir(&folder)?;
+        assert!(read_matching(&folder, 0, 0, Some(&identity)).is_err());
+        assert!(read_indexed(&source, 0, 0).is_err());
+        assert_eq!(read(&folder, 0, 0)?.data, b"Empty directory");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_preview_never_follows_a_child_or_selected_symlink() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let selected = root.path().join("selected");
+        let target = root.path().join("target");
+        fs::create_dir(&selected)?;
+        fs::create_dir(&target)?;
+        fs::write(target.join("private-child"), b"")?;
+        let link = selected.join("link");
+        std::os::unix::fs::symlink(&target, &link)?;
+        let doc = read(&selected, 0, 0)?;
+        assert_eq!(doc.data, b"link\n");
+        assert!(read(&link, 0, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_zip_preview_does_not_extract_or_read_members() -> Result<()> {
+        use std::io::Write;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("ordinary.zip");
+        let file = fs::File::create(&path)?;
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("nested/child.txt", options)?;
+        // This archive exceeds the previous MEDIA cap. Only the central
+        // directory and bounded EOCD search are read.
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..17 {
+            zip.write_all(&chunk)?;
+        }
+        zip.start_file("nested/other.txt", options)?;
+        zip.write_all(b"never decoded")?;
+        zip.add_directory("empty/", options)?;
+        zip.start_file("top.txt", options)?;
+        zip.write_all(b"never shown")?;
+        zip.finish()?;
+        let doc = read(&path, 0, 0)?;
+        assert_eq!(doc.data, b"empty/\nnested/\ntop.txt\n");
+        assert!(!root.path().join("nested").exists());
+        assert!(!root.path().join("top.txt").exists());
+        let root_id = crate::catalog::current_root_identity(root.path()).unwrap();
+        let first = read_in_root_update(root.path(), &root_id, &path, 0, 0, None)?;
+        let next = read_in_root_update(root.path(), &root_id, &path, 0, 0, Some(first.stamp))?;
+        assert!(next.document.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn a_utf8_bom_should_not_reinterpret_invalid_payload_as_cp932() {
-        assert!(text(vec![0xef, 0xbb, 0xbf, 0x93, 0xfa], false).is_err());
+        assert!(text(vec![0xef, 0xbb, 0xbf, 0x93, 0xfa], false, true).is_err());
     }
     #[test]
     fn partial_utf8_with_bom_discards_only_a_split_trailing_character() -> Result<()> {
-        let doc = text([0xef, 0xbb, 0xbf, b'x', 0xf0, 0x9f].to_vec(), true)?;
+        let doc = text([0xef, 0xbb, 0xbf, b'x', 0xf0, 0x9f].to_vec(), true, true)?;
         assert_eq!(doc.data, b"x");
         assert!(matches!(
             doc.header,
@@ -951,17 +1154,17 @@ mod tests {
                 ..
             } if encoding == "UTF-8"
         ));
-        assert!(text([0xef, 0xbb, 0xbf, b'x', 0xff, b'y'].to_vec(), true).is_err());
+        assert!(text([0xef, 0xbb, 0xbf, b'x', 0xff, b'y'].to_vec(), true, true).is_err());
         Ok(())
     }
     #[cfg(windows)]
     #[test]
     fn cp932_partial_preview_accepts_only_the_trailing_split_lead_byte() -> Result<()> {
         let bytes = [0x93, 0xfa, 0x96, 0x7b, 0x82]; // 日本 + split lead byte
-        let doc = text(bytes.to_vec(), true)?;
+        let doc = text(bytes.to_vec(), true, true)?;
         assert_eq!(std::str::from_utf8(&doc.data)?, "日本");
         assert!(matches!(doc.header,Header::Text{partial:true,encoding,..} if encoding=="CP932"));
-        assert!(text(bytes.to_vec(), false).is_err());
+        assert!(text(bytes.to_vec(), false, true).is_err());
         Ok(())
     }
 
