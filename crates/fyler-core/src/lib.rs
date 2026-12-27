@@ -8,19 +8,21 @@
 //! - ツリー・差分・実行計画・結果の型([`tree`] / [`plan`] / [`report`] / [`validate`])
 //! - 保存処理の状態機械([`save`])
 //!
-//! 依存境界(AGENTS.md 絶対ルール2): このクレートは std / anyhow / thiserror にしか
-//! 依存しない。nvim・egui・Win32の型をここに持ち込まないこと。
+//! nvim・GUI・Win32 の型を持ち込まない。IPC の契約は serde で表現する。
 pub mod editor;
 pub mod feedback;
 pub mod fileinfo;
 pub mod gitstatus;
 pub mod grammar;
+pub mod grid;
 pub mod id;
 pub mod keymap;
+pub mod operation_host;
 pub mod options;
 pub mod pane;
 pub mod scanwarn;
 pub mod search;
+pub mod shell_menu;
 pub mod undo;
 
 pub mod path;

@@ -22,6 +22,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Design token check
+        run: python3 scripts/check-design-tokens.py --self-test
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy (deny warnings)

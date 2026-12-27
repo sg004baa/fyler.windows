@@ -7,20 +7,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, bail};
 use fyler_core::WindowGeometry;
 use fyler_core::options::{SortKey, SortOrder};
-use fyler_core::pane::{PaneId, PaneLayout, SplitDirection};
+use fyler_core::pane::{PaneId, PaneLayout, SplitDirection, Tab};
 use fyler_core::path::TreePath;
 use fyler_fsops::scan::ScanOptions;
 
 use crate::config;
+use fyler_core::pane::TabDetails;
 
 const SESSION_FILE: &str = "session.toml";
-const SESSION_TEMP_FILE: &str = "session.toml.tmp";
+const RECOVERED_SESSION_FILE: &str = "session.recovered.toml";
 const SESSION_VERSION: i64 = 1;
 pub const MAX_SESSION_PANES: usize = 4;
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionState {
@@ -28,10 +31,136 @@ pub struct SessionState {
     pub active: PaneId,
     pub panes: BTreeMap<PaneId, SessionPane>,
     pub window: Option<WindowGeometry>,
+    pub secondary: Option<Secondary>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Secondary {
+    pub members: BTreeSet<PaneId>,
+    pub geometry: Option<WindowGeometry>,
+}
+
+impl Secondary {
+    pub fn fits(&self, layout: &PaneLayout) -> bool {
+        !self.members.is_empty()
+            && self.members.len() < layout.leaves().len()
+            && self.members.iter().all(|id| {
+                layout.contains(*id)
+                    && layout
+                        .visible(*id)
+                        .leaves()
+                        .iter()
+                        .all(|p| self.members.contains(p))
+            })
+            && self.geometry.is_none_or(|geometry| geometry.is_valid())
+    }
+}
+
+// No process IDs, HWNDs, live buffers or jobs are persisted. Suspended
+// membership is used only for normal exit directly after rejoining windows.
+type Geometry = std::sync::Arc<std::sync::Mutex<Option<WindowGeometry>>>;
+#[derive(Default, Clone)]
+pub struct WindowBook {
+    pub primary: Geometry,
+    pub secondary: Geometry,
+    members: std::sync::Arc<std::sync::Mutex<(BTreeSet<PaneId>, bool)>>,
+    #[cfg(any(test, windows))]
+    visible_focus: std::sync::Arc<std::sync::Mutex<[Option<PaneId>; 2]>>,
+}
+impl WindowBook {
+    #[cfg(any(test, all(windows, target_env = "msvc")))]
+    pub fn project(&self, members: BTreeSet<PaneId>, suspended: bool) {
+        if let Ok(mut state) = self.members.lock() {
+            *state = (members, suspended)
+        }
+    }
+    #[cfg(any(windows, test))]
+    pub fn has_live_secondary(&self) -> bool {
+        self.members
+            .lock()
+            .map_or(true, |state| !state.1 && !state.0.is_empty())
+    }
+
+    #[cfg(any(test, all(windows, target_env = "msvc")))]
+    pub fn present_focus(&self, primary: PaneId, secondary: Option<PaneId>) {
+        if let Ok(mut focus) = self.visible_focus.lock() {
+            *focus = [Some(primary), secondary];
+        }
+    }
+
+    #[cfg(any(test, windows))]
+    pub fn external_focus(
+        &self,
+        layout: &PaneLayout,
+        recent: PaneId,
+        on_foreground_monitor: impl Fn(WindowGeometry) -> bool,
+    ) -> PaneId {
+        let Ok(focus) = self.visible_focus.lock().map(|f| *f) else {
+            return recent;
+        };
+        let secondary = self.has_live_secondary();
+        let same_monitor: Vec<_> = [(&self.primary, focus[0]), (&self.secondary, focus[1])]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, (geometry, id))| {
+                let id = id?;
+                if (i == 1 && !secondary) || !layout.contains(id) {
+                    return None;
+                }
+                geometry
+                    .lock()
+                    .ok()
+                    .and_then(|window| *window)
+                    .filter(|geometry| on_foreground_monitor(*geometry))
+                    .map(|_| id)
+            })
+            .collect();
+        if same_monitor.iter().any(|&id| {
+            self.tab_scope(layout, id)
+                .is_some_and(|scope| scope.contains(&recent))
+        }) {
+            recent
+        } else {
+            same_monitor.first().copied().unwrap_or(recent)
+        }
+    }
+
+    // Resolve whole tabs against the last projection. New split siblings
+    // inherit their tab's owner even before the GUI has published its layout.
+    // Saved shutdown-only membership must not affect a rejoined desktop.
+    pub fn tab_scope(&self, layout: &PaneLayout, source: PaneId) -> Option<BTreeSet<PaneId>> {
+        let membership = self.members.lock().ok()?;
+        let detached = if membership.1 {
+            BTreeSet::new()
+        } else {
+            membership.0.clone()
+        };
+        drop(membership);
+        crate::window_layout::tab_scope(layout, source, &detached)
+    }
+
+    pub fn capture(&self, mut state: SessionState, shutdown: bool) -> SessionState {
+        if let Ok(primary) = self.primary.lock() {
+            state.window = state.window.or(*primary)
+        }
+        if let Ok(membership) = self.members.lock()
+            && (shutdown || !membership.1)
+        {
+            let group = Secondary {
+                members: membership.0.clone(),
+                geometry: self.secondary.lock().ok().and_then(|g| *g),
+            };
+            if group.fits(&state.layout) {
+                state.secondary = Some(group)
+            }
+        }
+        state
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPane {
+    pub tab: TabDetails,
     pub root: PathBuf,
     pub cursor: Option<TreePath>,
     pub collapsed: Vec<TreePath>,
@@ -41,42 +170,100 @@ pub struct SessionPane {
     pub scan_options: ScanOptions,
 }
 
-pub fn load() -> anyhow::Result<Option<SessionState>> {
-    let path = config::config_dir()?.join(SESSION_FILE);
-    let source = match fs::read_to_string(&path) {
-        Ok(source) => source,
+pub struct LoadedSession {
+    pub state: Option<SessionState>,
+    pub warning: Option<String>,
+}
+
+pub fn load() -> anyhow::Result<LoadedSession> {
+    load_from(&config::config_dir()?)
+}
+
+fn load_from(directory: &Path) -> anyhow::Result<LoadedSession> {
+    let primary = directory.join(SESSION_FILE);
+    match load_session_file(&primary)? {
+        Some(Ok(state)) => Ok(LoadedSession {
+            state: Some(state),
+            warning: None,
+        }),
+        Some(Err(error)) => {
+            let recovery = directory.join(RECOVERED_SESSION_FILE);
+            match load_session_file(&recovery)? {
+                Some(Ok(state)) => Ok(LoadedSession {
+                    state: Some(state),
+                    warning: Some(format!("Restored the session from {}. The unreadable session was preserved at {}.", recovery.display(), primary.display())),
+                }),
+                Some(Err(recovery_error)) => Err(recovery_error).context(format!("Both session files were preserved. The primary session could not be read ({error:#})")),
+                None => Err(error).context(format!("The original session was preserved at {}. New sessions will use {}.", primary.display(), recovery.display())),
+            }
+        }
+        None => Ok(LoadedSession {
+            state: None,
+            warning: None,
+        }),
+    }
+}
+
+fn load_session_file(path: &Path) -> anyhow::Result<Option<anyhow::Result<SessionState>>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(error).with_context(|| format!("Failed to read {}", path.display()));
         }
     };
-    parse(&source)
-        .with_context(|| format!("Invalid session file {}", path.display()))
-        .map(Some)
+    let session = std::str::from_utf8(&bytes)
+        .context("Session is not UTF-8")
+        .and_then(parse)
+        .with_context(|| format!("Invalid session file {}", path.display()));
+    Ok(Some(session))
 }
 
 pub fn save(state: &SessionState) -> anyhow::Result<()> {
-    validate(state)?;
-    let directory = config::config_dir()?;
-    fs::create_dir_all(&directory)
-        .with_context(|| format!("Failed to create {}", directory.display()))?;
-    let destination = directory.join(SESSION_FILE);
-    let contents = encode(state)?.to_string();
-    atomic_write(&destination, &contents)
+    save_to(&config::config_dir()?, state)
 }
 
-fn atomic_write(destination: &Path, contents: &str) -> anyhow::Result<()> {
+fn save_to(directory: &Path, state: &SessionState) -> anyhow::Result<()> {
+    validate(state)?;
+    fs::create_dir_all(directory)
+        .with_context(|| format!("Failed to create {}", directory.display()))?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("session.lock"))?;
+    lock.try_lock()
+        .context("Session is busy; keeping the existing session")?;
+    let result = (|| {
+        let mut destination = directory.join(SESSION_FILE);
+        if load_session_file(&destination)?.is_some_and(|session| session.is_err()) {
+            destination = directory.join(RECOVERED_SESSION_FILE);
+            if let Some(Err(error)) = load_session_file(&destination)? {
+                return Err(error).context("Preserved both unreadable session files");
+            }
+        }
+        let contents = encode(state)?.to_string();
+        atomic_write(&destination, &contents)
+    })();
+    lock.unlock().context("Unlock session storage")?;
+    result
+}
+
+pub(super) fn atomic_write(destination: &Path, contents: &str) -> anyhow::Result<()> {
     let directory = destination
         .parent()
         .context("session destination has no parent directory")?;
-    let temporary = directory.join(SESSION_TEMP_FILE);
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = directory.join(format!("session.{}-{sequence}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&temporary)
+        .with_context(|| format!("Failed to create {}", temporary.display()))?;
     let result = (|| -> anyhow::Result<()> {
-        let mut file = fs::File::create(&temporary)
-            .with_context(|| format!("Failed to create {}", temporary.display()))?;
         file.write_all(contents.as_bytes())
             .with_context(|| format!("Failed to write {}", temporary.display()))?;
         file.sync_all()
             .with_context(|| format!("Failed to sync {}", temporary.display()))?;
+        drop(file);
         fs::rename(&temporary, destination).with_context(|| {
             format!(
                 "Failed to atomically replace {} with {}",
@@ -96,9 +283,44 @@ fn encode(state: &SessionState) -> anyhow::Result<toml::Table> {
     let mut table = toml::Table::new();
     table.insert("version".to_owned(), toml::Value::Integer(SESSION_VERSION));
     table.insert("active".to_owned(), pane_id_value(state.active)?);
-    table.insert("layout".to_owned(), encode_layout(&state.layout)?);
+    // Preserve the v1 layout for readers without tabs. The optional tab
+    // array contains only layout and focus, never buffer contents.
+    table.insert(
+        "layout".to_owned(),
+        encode_layout(state.layout.visible(state.active))?,
+    );
+    if let PaneLayout::Tabs(tabs) = &state.layout {
+        let values = tabs
+            .iter()
+            .map(|tab| -> anyhow::Result<_> {
+                let mut record = toml::Table::new();
+                record.insert("layout".into(), encode_layout(&tab.layout)?);
+                record.insert("active".into(), pane_id_value(tab.active)?);
+                Ok(toml::Value::Table(record))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        table.insert("tabs".into(), toml::Value::Array(values));
+    }
     if let Some(window) = state.window {
         table.insert("window".to_owned(), encode_window(window));
+    }
+    if let Some(group) = &state.secondary {
+        let mut second = toml::Table::new();
+        second.insert(
+            "members".to_owned(),
+            toml::Value::Array(
+                group
+                    .members
+                    .iter()
+                    .copied()
+                    .map(pane_id_value)
+                    .collect::<anyhow::Result<_>>()?,
+            ),
+        );
+        if let Some(geometry) = group.geometry {
+            second.insert("window".into(), encode_window(geometry));
+        }
+        table.insert("secondary".into(), toml::Value::Table(second));
     }
     let panes = state
         .panes
@@ -107,6 +329,12 @@ fn encode(state: &SessionState) -> anyhow::Result<toml::Table> {
             let mut value = toml::Table::new();
             value.insert("id".to_owned(), pane_id_value(*id)?);
             value.insert("root".to_owned(), path_value(&pane.root)?);
+            if !pane.tab.title.is_empty() {
+                value.insert("title".into(), pane.tab.title.clone().into());
+            }
+            if pane.tab.pinned {
+                value.insert("pinned".into(), true.into());
+            }
             if let Some(cursor) = &pane.cursor {
                 value.insert("cursor".to_owned(), tree_path_value(cursor));
             }
@@ -158,7 +386,27 @@ fn parse(source: &str) -> anyhow::Result<SessionState> {
         bail!("Unsupported session schema version: {version}");
     }
     let mut layout = parse_layout(required(&table, "layout")?)?;
-    layout = limit_layout(&layout, MAX_SESSION_PANES).context("layout contains no panes")?;
+    if let Some(values) = table.get("tabs") {
+        let tabs = values
+            .as_array()
+            .context("tabs must be an array")?
+            .iter()
+            .map(|value| -> anyhow::Result<_> {
+                let record = value.as_table().context("invalid tab record")?;
+                let layout = parse_layout(required(record, "layout")?)?;
+                let active = parse_pane_id(required(record, "active")?)?;
+                Ok(Tab { layout, active })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let grouped = PaneLayout::from_tabs(tabs).context("invalid tab focus or duplicate pane")?;
+        let active = parse_pane_id(required(&table, "active")?)?;
+        if grouped.visible(active) != &layout {
+            bail!("active tab and fallback layout disagree");
+        }
+        layout = grouped;
+    } else {
+        layout = limit_layout(&layout, MAX_SESSION_PANES).context("layout contains no panes")?;
+    }
     let retained = layout.leaves().into_iter().collect::<BTreeSet<_>>();
 
     let pane_values = required(&table, "panes")?
@@ -200,6 +448,10 @@ fn parse(source: &str) -> anyhow::Result<SessionState> {
             .insert(
                 id,
                 SessionPane {
+                    tab: TabDetails {
+                        title: optional_str(pane_table, "title", "")?.to_owned(),
+                        pinned: optional_bool(pane_table, "pinned", false)?,
+                    },
                     root,
                     cursor,
                     collapsed,
@@ -227,7 +479,30 @@ fn parse(source: &str) -> anyhow::Result<SessionState> {
         *retained.first().context("session contains no panes")?
     };
     let window = table.get("window").map(parse_window).transpose()?;
+    let secondary = table
+        .get("secondary")
+        .map(|value| -> anyhow::Result<Secondary> {
+            let data = value
+                .as_table()
+                .context("secondary window must be a table")?;
+            let ids = required(data, "members")?
+                .as_array()
+                .context("members must be a pane list")?;
+            let members = ids
+                .iter()
+                .map(parse_pane_id)
+                .collect::<anyhow::Result<BTreeSet<_>>>()?;
+            if members.len() != ids.len() {
+                bail!("duplicate secondary pane")
+            }
+            Ok(Secondary {
+                members,
+                geometry: data.get("window").map(parse_window).transpose()?,
+            })
+        })
+        .transpose()?;
     let state = SessionState {
+        secondary,
         layout,
         active,
         panes,
@@ -238,6 +513,11 @@ fn parse(source: &str) -> anyhow::Result<SessionState> {
 }
 
 fn validate(state: &SessionState) -> anyhow::Result<()> {
+    for pane in state.panes.values() {
+        if pane.tab.title.chars().count() > 80 || pane.tab.title.chars().any(char::is_control) {
+            bail!("invalid tab preferences");
+        }
+    }
     let leaves = state.layout.leaves();
     if leaves.is_empty() || leaves.len() > MAX_SESSION_PANES {
         bail!("session must contain 1 to {MAX_SESSION_PANES} panes");
@@ -251,6 +531,13 @@ fn validate(state: &SessionState) -> anyhow::Result<()> {
     }
     if !leaf_set.contains(&state.active) {
         bail!("active pane is not present in layout");
+    }
+    if state
+        .secondary
+        .as_ref()
+        .is_some_and(|s| !s.fits(&state.layout))
+    {
+        bail!("secondary window must contain complete tabs and leave a primary tab")
     }
     if state.window.is_some_and(|window| !window.is_valid()) {
         bail!("session window geometry is invalid");
@@ -316,6 +603,19 @@ pub fn retain_available_layout(
     available: &BTreeSet<PaneId>,
 ) -> Option<PaneLayout> {
     match layout {
+        PaneLayout::Tabs(tabs) => PaneLayout::from_tabs(
+            tabs.iter()
+                .filter_map(|tab| {
+                    let layout = retain_available_layout(&tab.layout, available)?;
+                    let active = if layout.contains(tab.active) {
+                        tab.active
+                    } else {
+                        *layout.leaves().first()?
+                    };
+                    Some(Tab { layout, active })
+                })
+                .collect(),
+        ),
         PaneLayout::Leaf(id) => available.contains(id).then_some(PaneLayout::Leaf(*id)),
         PaneLayout::Split {
             direction,
@@ -352,6 +652,7 @@ fn limit_layout(layout: &PaneLayout, max: usize) -> Option<PaneLayout> {
 fn encode_layout(layout: &PaneLayout) -> anyhow::Result<toml::Value> {
     let mut table = toml::Table::new();
     match layout {
+        PaneLayout::Tabs(_) => bail!("Tabs cannot be nested in a split"),
         PaneLayout::Leaf(id) => {
             table.insert("kind".to_owned(), toml::Value::String("leaf".to_owned()));
             table.insert("pane".to_owned(), pane_id_value(*id)?);
@@ -534,6 +835,7 @@ mod tests {
 
     fn pane(root: &str) -> SessionPane {
         SessionPane {
+            tab: Default::default(),
             root: PathBuf::from(root),
             cursor: Some(TreePath::from_components(["日本語", "file.txt"])),
             collapsed: vec![TreePath::parse("src/nested")],
@@ -545,6 +847,76 @@ mod tests {
                 reverse: true,
             },
         }
+    }
+
+    #[test]
+    fn legacy_side_preview_preferences_are_ignored_and_no_longer_written() {
+        let id = PaneId::new(1);
+        let state = SessionState {
+            active: id,
+            layout: PaneLayout::leaf(id),
+            panes: BTreeMap::from([(id, pane(absolute_root("alpha").to_str().unwrap()))]),
+            secondary: None,
+            window: None,
+        };
+        let mut old = encode(&state).unwrap();
+        let entries = old.get_mut("panes").unwrap().as_array_mut().unwrap();
+        let entry = entries[0].as_table_mut().unwrap();
+        entry.insert("preview".into(), true.into());
+        entry.insert("preview_width".into(), 4.into());
+        let restored = parse(&old.to_string()).unwrap();
+        assert_eq!(restored, state);
+        assert_eq!(encode(&restored).unwrap(), encode(&state).unwrap());
+    }
+
+    #[test]
+    fn tabs_roundtrip_keep_legacy_layout_and_restore_surviving_splits() {
+        let [a, b, c] = [1, 2, 3].map(PaneId::new);
+        let layout = PaneLayout::leaf(a)
+            .split(a, SplitDirection::Vertical, b)
+            .unwrap()
+            .with_tab(b, c)
+            .unwrap();
+        let state = SessionState {
+            active: c,
+            layout,
+            panes: BTreeMap::from([
+                (a, pane(absolute_root("alpha").to_str().unwrap())),
+                (b, pane(absolute_root("beta").to_str().unwrap())),
+                (c, pane(absolute_root("gamma").to_str().unwrap())),
+            ]),
+            secondary: None,
+            window: None,
+        };
+        let mut encoded = encode(&state).unwrap();
+        assert_eq!(parse(&encoded.to_string()).unwrap(), state);
+        let book = WindowBook::default();
+        *book.secondary.lock().unwrap() = WindowGeometry::new(840., 660., -900., 50., true, 1.5);
+        book.project(BTreeSet::from([a, b]), false);
+        let paired = book.capture(state.clone(), false);
+        assert_eq!(
+            paired.secondary.as_ref().unwrap().members,
+            BTreeSet::from([a, b])
+        );
+        assert_eq!(
+            parse(&encode(&paired).unwrap().to_string()).unwrap(),
+            paired
+        );
+        book.project(BTreeSet::from([a, b]), true);
+        assert_eq!(book.capture(state.clone(), false), state);
+        assert_eq!(book.capture(state.clone(), true), paired);
+        for members in [vec![a], vec![a, b, c], vec![PaneId::new(99)], vec![]] {
+            let mut invalid = paired.clone();
+            invalid.secondary.as_mut().unwrap().members = members.into_iter().collect();
+            assert!(validate(&invalid).is_err());
+            assert!(parse(&encode(&invalid).unwrap().to_string()).is_err());
+        }
+        let partial = retain_available_layout(&state.layout, &BTreeSet::from([a, c])).unwrap();
+        assert_eq!(partial.sibling_leaf(c), Some(a));
+        encoded.remove("tabs");
+        let old = parse(&encoded.to_string()).unwrap();
+        assert_eq!(old.layout, PaneLayout::leaf(c));
+        assert_eq!(old.panes.len(), 1);
     }
 
     #[test]
@@ -571,6 +943,7 @@ mod tests {
                 (two, pane("//server/share/長い path")),
                 (three, pane(absolute_root("three").to_str().unwrap())),
             ]),
+            secondary: None,
             window: WindowGeometry::new(1280.0, 720.0, 30.0, 40.0, true, 1.25),
         };
         let encoded = encode(&state).unwrap().to_string();
@@ -639,6 +1012,7 @@ root = "{root}"
                 .copied()
                 .map(|id| (id, pane(absolute_root(&id.to_string()).to_str().unwrap())))
                 .collect(),
+            secondary: None,
             window: None,
         };
         let parsed = parse(&encode(&state).unwrap().to_string()).unwrap();
@@ -665,6 +1039,7 @@ root = "{root}"
                     .copied()
                     .map(|id| (id, pane(absolute_root(&id.to_string()).to_str().unwrap())))
                     .collect(),
+                secondary: None,
                 window: None,
             };
             assert_eq!(parse(&encode(&state).unwrap().to_string()).unwrap(), state);
@@ -678,6 +1053,7 @@ root = "{root}"
             layout: PaneLayout::Leaf(id),
             active: id,
             panes: BTreeMap::from([(id, pane(absolute_root("clean").to_str().unwrap()))]),
+            secondary: None,
             window: None,
         };
         let table = encode(&state).unwrap();
@@ -702,11 +1078,66 @@ root = "{root}"
     fn failed_atomic_replace_preserves_previous_session() {
         let directory = tempdir().unwrap();
         let destination = directory.path().join(SESSION_FILE);
-        fs::write(&destination, "previous").unwrap();
-        let temporary_as_directory = directory.path().join(SESSION_TEMP_FILE);
-        fs::create_dir(&temporary_as_directory).unwrap();
+        fs::create_dir(&destination).unwrap();
+        let original = destination.join("previous");
+        fs::write(&original, b"previous").unwrap();
         let result = atomic_write(&destination, "replacement");
         assert!(result.is_err());
-        assert_eq!(fs::read_to_string(destination).unwrap(), "previous");
+        assert_eq!(fs::read(&original).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
+
+    #[test]
+    fn fallback_session_preserves_and_does_not_replace_unreadable_state() {
+        let directory = tempdir().unwrap();
+        let primary = directory.path().join(SESSION_FILE);
+        let fallback = directory.path().join(RECOVERED_SESSION_FILE);
+        let corrupt = [0xff, 0xfe, 0x00];
+        fs::write(&primary, corrupt).unwrap();
+        assert!(load_from(directory.path()).is_err());
+
+        let id = PaneId::new(1);
+        let root = absolute_root("recovered");
+        let state = SessionState {
+            layout: PaneLayout::Leaf(id),
+            active: id,
+            panes: BTreeMap::from([(id, pane(root.to_str().unwrap()))]),
+            secondary: None,
+            window: None,
+        };
+        save_to(directory.path(), &state).unwrap();
+        assert_eq!(fs::read(&primary).unwrap(), corrupt);
+        let loaded = load_from(directory.path()).unwrap();
+        assert_eq!(loaded.state, Some(state.clone()));
+        assert!(loaded.warning.unwrap().contains(RECOVERED_SESSION_FILE));
+
+        fs::write(&fallback, b"invalid as well").unwrap();
+        assert!(save_to(directory.path(), &state).is_err());
+        assert_eq!(fs::read(primary).unwrap(), corrupt);
+        assert_eq!(fs::read(fallback).unwrap(), b"invalid as well");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn external_focus_prefers_the_foreground_monitor_then_last_used_window() {
+    let [a, b, c] = [1, 2, 3].map(PaneId::new);
+    let layout = PaneLayout::leaf(a)
+        .with_tab(a, b)
+        .unwrap()
+        .with_tab(b, c)
+        .unwrap();
+    let book = WindowBook::default();
+    *book.primary.lock().unwrap() = WindowGeometry::new(400., 300., -240., 0., false, 1.25);
+    *book.secondary.lock().unwrap() = WindowGeometry::new(400., 300., 960., 0., false, 1.5);
+    book.present_focus(a, Some(c));
+    book.project(BTreeSet::from([b, c]), false);
+    let left = |geometry: WindowGeometry| geometry.physical_outer_rect().x < 0;
+    let right = |geometry: WindowGeometry| geometry.physical_outer_rect().x >= 0;
+    assert_eq!(book.external_focus(&layout, a, right), c);
+    assert_eq!(book.external_focus(&layout, b, right), b);
+    assert_eq!(book.external_focus(&layout, b, left), a);
+    assert_eq!(book.external_focus(&layout, b, |_| false), b);
+    book.project(BTreeSet::from([b, c]), true);
+    assert_eq!(book.external_focus(&layout, a, right), a);
 }

@@ -45,3 +45,34 @@ fyler-pipeline = { path = "crates/fyler-pipeline" }
 fyler-engine-nvim = { path = "crates/fyler-engine-nvim" }
 fyler-fsops = { path = "crates/fyler-fsops" }
 fyler-gui = { path = "crates/fyler-gui" }
+
+# Preview processes have a fixed read deadline even during the usual
+# `cargo run` development workflow. Optimize the CPU-heavy bounded image
+# decoders, thumbnail scaling and content-stamp hashing without optimizing
+# FYLER's own crates or the entire dependency graph (release is unaffected).
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package."zune-jpeg:0.5.15"]
+opt-level = 2
+
+[profile.dev.package."zune-core:0.5.4"]
+opt-level = 2
+
+[profile.dev.package.png]
+opt-level = 2
+
+[profile.dev.package.fdeflate]
+opt-level = 2
+
+[profile.dev.package.image-webp]
+opt-level = 2
+
+[profile.dev.package.gif]
+opt-level = 2
+
+[profile.dev.package.tiff]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2

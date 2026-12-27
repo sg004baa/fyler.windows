@@ -21,6 +21,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -28,6 +30,7 @@ use std::sync::mpsc;
 use anyhow::Context;
 use fyler_core::search::SearchCandidate;
 use fyler_core::tree::EntryKind;
+use fyler_core::undo::FileIdentity;
 use ignore::{WalkBuilder, WalkState};
 
 const BATCH_SIZE: usize = 4096;
@@ -68,6 +71,230 @@ pub fn candidate_for_path(root: &Path, path: &Path) -> anyhow::Result<Option<Sea
         super::scan::kind_from_metadata(&metadata),
         super::scan::is_hidden(file_name, &metadata),
     )))
+}
+/// Recheck a relative candidate and return the identity observed at its path.
+///
+/// Filesystem errors are expected during concurrent edits and therefore fail closed.
+pub fn current_candidate_identity(
+    root: &Path,
+    relative: &str,
+    expected_kind: EntryKind,
+    include_hidden: bool,
+) -> Option<FileIdentity> {
+    current_candidate(root, relative, expected_kind, include_hidden).map(|(id, _)| id)
+}
+
+/// Read attributes from the same handle or stat as the verified identity.
+pub fn current_candidate(
+    root: &Path,
+    relative: &str,
+    expected_kind: EntryKind,
+    include_hidden: bool,
+) -> Option<(FileIdentity, fyler_core::fileinfo::EntryMeta)> {
+    if !root.is_absolute()
+        || relative.is_empty()
+        || relative.starts_with('/')
+        || relative.split('/').any(|name| {
+            name.is_empty()
+                || matches!(name, "." | "..")
+                || (cfg!(windows) && (name.contains('\\') || name.contains(':')))
+        })
+    {
+        return None;
+    }
+
+    let mut names = relative.split('/');
+    let leaf = names.next_back()?;
+    let mut path = root.to_path_buf();
+    let _root = open_candidate_directory(&path)?;
+    #[cfg(windows)]
+    let mut parents = Vec::new();
+    for name in names {
+        path.push(name);
+        let directory = open_candidate_directory(&path)?;
+        if !include_hidden
+            && super::scan::is_hidden(std::ffi::OsStr::new(name), &directory.metadata)
+        {
+            return None;
+        }
+        #[cfg(windows)]
+        parents.push(directory._handle);
+    }
+
+    path.push(leaf);
+    #[cfg(windows)]
+    let (metadata, identity) = {
+        use std::os::windows::io::AsRawHandle;
+        let file = open_picker_metadata(&path, false)?;
+        let metadata = file.metadata().ok()?;
+        let identity = crate::identity::capture_handle_identity(
+            windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+        )
+        .ok()?;
+        (metadata, identity)
+    };
+    #[cfg(unix)]
+    let (metadata, identity) = {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(crate::long_path::to_fs(&path)).ok()?;
+        let identity = FileIdentity {
+            volume: metadata.dev(),
+            file: u128::from(metadata.ino()),
+        };
+        (metadata, identity)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let (metadata, identity) = {
+        let metadata = std::fs::symlink_metadata(crate::long_path::to_fs(&path)).ok()?;
+        let identity = crate::identity::capture_identity(&path).ok()?;
+        (metadata, identity)
+    };
+
+    (super::scan::kind_from_metadata(&metadata) == expected_kind
+        && (include_hidden || !super::scan::is_hidden(std::ffi::OsStr::new(leaf), &metadata)))
+    .then(|| {
+        (
+            identity,
+            super::scan::meta_from_metadata(std::ffi::OsStr::new(leaf), &metadata),
+        )
+    })
+}
+
+/// Identify the same directory handle that granted list access, before consulting
+/// cached names. A reused drive letter alone is never evidence of a matching root.
+pub fn current_root_identity(path: &Path) -> Option<FileIdentity> {
+    let dir = open_candidate_directory(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        crate::identity::capture_handle_identity(windows::Win32::Foundation::HANDLE(
+            dir._handle.as_raw_handle(),
+        ))
+        .ok()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            volume: dir.metadata.dev(),
+            file: dir.metadata.ino().into(),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        crate::identity::capture_identity(path).ok()
+    }
+}
+
+/// Holds validated directory handles for one index batch.
+///
+/// The caller may use `file` only for direct children of the final directory.
+#[cfg(windows)]
+pub(crate) struct IndexParent {
+    directory: PathBuf,
+    _ancestors: Vec<std::fs::File>,
+}
+
+#[cfg(windows)]
+impl IndexParent {
+    pub(crate) fn open(root: &Path, relative_directory: &str) -> Option<Self> {
+        if !root.is_absolute()
+            || relative_directory.starts_with('/')
+            || (!relative_directory.is_empty()
+                && !crate::index_io::safe_relative(relative_directory))
+        {
+            return None;
+        }
+
+        let mut directory = root.to_path_buf();
+        let mut ancestors = Vec::new();
+        let root_directory = open_candidate_directory(&directory)?;
+        ancestors.push(root_directory._handle);
+        for component in relative_directory
+            .split('/')
+            .filter(|part| !part.is_empty())
+        {
+            directory.push(component);
+            let parent = open_candidate_directory(&directory)?;
+            ancestors.push(parent._handle);
+        }
+        Some(Self {
+            directory: crate::long_path::to_fs(&directory),
+            _ancestors: ancestors,
+        })
+    }
+
+    pub(crate) fn file(&self, path: &Path) -> Option<FileIdentity> {
+        use std::os::windows::io::AsRawHandle;
+
+        let parent = path.parent()?;
+        if !parent.is_absolute()
+            || (parent != self.directory && crate::long_path::to_fs(parent) != self.directory)
+            || path.file_name().is_none()
+        {
+            return None;
+        }
+        let file = open_picker_metadata(path, false)?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || super::scan::is_link_or_reparse(&metadata) {
+            return None;
+        }
+        let entry_meta = super::scan::meta_from_metadata(path.file_name()?, &metadata);
+        if entry_meta.is_placeholder {
+            return None;
+        }
+        crate::identity::capture_handle_identity(windows::Win32::Foundation::HANDLE(
+            file.as_raw_handle(),
+        ))
+        .ok()
+    }
+}
+
+struct CandidateDirectory {
+    metadata: std::fs::Metadata,
+    #[cfg(windows)]
+    _handle: std::fs::File,
+}
+
+#[cfg(windows)]
+fn open_candidate_directory(path: &Path) -> Option<CandidateDirectory> {
+    let handle = open_picker_metadata(path, true)?;
+    let metadata = handle.metadata().ok()?;
+    (metadata.is_dir() && !super::scan::is_link_or_reparse(&metadata)).then_some(
+        CandidateDirectory {
+            metadata,
+            _handle: handle,
+        },
+    )
+}
+
+#[cfg(not(windows))]
+fn open_candidate_directory(path: &Path) -> Option<CandidateDirectory> {
+    let metadata = std::fs::symlink_metadata(crate::long_path::to_fs(path)).ok()?;
+    (metadata.is_dir() && !super::scan::is_link_or_reparse(&metadata)).then_some(())?;
+    std::fs::read_dir(crate::long_path::to_fs(path)).ok()?;
+    Some(CandidateDirectory { metadata })
+}
+
+#[cfg(windows)]
+fn open_picker_metadata(path: &Path, directory: bool) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let access = if directory {
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+    } else {
+        FILE_READ_ATTRIBUTES
+    };
+    std::fs::OpenOptions::new()
+        .access_mode(access.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(crate::long_path::to_fs(path))
+        .ok()
 }
 
 /// `root`以下を並列列挙し、候補をbatch単位で返す。
@@ -285,6 +512,138 @@ mod tests {
         assert!(!by_path["visible/file.txt"]);
         assert!(by_path[".hidden"]);
         assert!(by_path[".hidden/child.txt"]);
+    }
+
+    #[test]
+    fn candidate_identity_recheck_rejects_disappearance_kind_change_and_hidden_ancestry() {
+        let root = tempdir().unwrap();
+        let file = root.path().join("item");
+        fs::write(&file, b"x").unwrap();
+        assert!(current_candidate_identity(root.path(), "item", EntryKind::File, false).is_some());
+        fs::remove_file(&file).unwrap();
+        assert_eq!(
+            current_candidate_identity(root.path(), "item", EntryKind::File, false),
+            None
+        );
+
+        fs::write(&file, b"x").unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert_eq!(
+            current_candidate_identity(root.path(), "item", EntryKind::File, false),
+            None
+        );
+
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, b"x").unwrap();
+        let identity =
+            current_candidate_identity(root.path(), "item", EntryKind::File, false).unwrap();
+        fs::rename(&file, root.path().join("moved-aside")).unwrap();
+        fs::write(&file, b"x").unwrap();
+        let replacement =
+            current_candidate_identity(root.path(), "item", EntryKind::File, false).unwrap();
+        assert_ne!(replacement, identity);
+
+        let hidden = root.path().join(".hidden");
+        fs::create_dir(&hidden).unwrap();
+        let hidden_leaf = hidden.join("leaf");
+        fs::write(&hidden_leaf, b"x").unwrap();
+        assert_eq!(
+            current_candidate_identity(root.path(), ".hidden/leaf", EntryKind::File, false),
+            None
+        );
+        assert!(
+            current_candidate_identity(root.path(), ".hidden/leaf", EntryKind::File, true)
+                .is_some()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn index_parent_reuses_handles_for_direct_files_only() {
+        let root = tempdir().unwrap();
+        let nested = root.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let first = nested.join("first.txt");
+        let second = nested.join("second.txt");
+        fs::write(&first, b"one").unwrap();
+        fs::write(&second, b"two").unwrap();
+        let root_file = root.path().join("root.txt");
+        fs::write(&root_file, b"root").unwrap();
+
+        let parent = IndexParent::open(root.path(), "nested").unwrap();
+        assert!(parent.file(&first).is_some());
+        assert!(parent.file(&second).is_some());
+        assert!(parent.file(&root_file).is_none());
+        assert!(parent.file(&nested.join("subdir/foreign.txt")).is_none());
+
+        let root_parent = IndexParent::open(root.path(), "").unwrap();
+        assert!(root_parent.file(&root_file).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_candidate_identity_rejects_symlink_ancestry() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempdir().unwrap();
+        let nested = root.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("item"), b"x").unwrap();
+        let expected =
+            current_candidate_identity(root.path(), "nested/item", EntryKind::File, true).unwrap();
+        assert_eq!(
+            expected,
+            current_candidate_identity(root.path(), "nested/item", EntryKind::File, true).unwrap()
+        );
+
+        symlink(&nested, root.path().join("alias")).unwrap();
+        assert_eq!(
+            current_candidate_identity(root.path(), "alias/item", EntryKind::File, true),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn candidate_identity_recheck_observes_directory_list_acl_changes() {
+        use std::process::Command;
+
+        let root = tempdir().unwrap();
+        let parent = root.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join("item"), b"x").unwrap();
+        let identity =
+            current_candidate_identity(root.path(), "parent/item", EntryKind::File, true).unwrap();
+        let whoami = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .unwrap();
+        assert!(whoami.status.success());
+        let whoami = String::from_utf8_lossy(&whoami.stdout);
+        let (_, sid) = whoami.trim().rsplit_once(',').unwrap();
+        let sid = sid.trim_matches('"');
+        let deny = Command::new("icacls")
+            .arg(&parent)
+            .arg("/deny")
+            .arg(format!("*{sid}:(RD)"))
+            .status()
+            .unwrap();
+        let denied_state =
+            current_candidate_identity(root.path(), "parent/item", EntryKind::File, true);
+        let restore = Command::new("icacls")
+            .arg(&parent)
+            .args(["/remove:d"])
+            .arg(format!("*{sid}"))
+            .status()
+            .unwrap();
+        assert!(restore.success());
+        assert!(deny.success());
+        assert_eq!(denied_state, None);
+        assert_eq!(
+            current_candidate_identity(root.path(), "parent/item", EntryKind::File, true),
+            Some(identity)
+        );
     }
 
     #[test]

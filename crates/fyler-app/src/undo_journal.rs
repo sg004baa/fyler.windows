@@ -5,11 +5,13 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
+use fyler_core::report::CommitReport;
 use fyler_core::tree::EntryKind;
 use fyler_core::undo::{
     BackupRef, FileIdentity, Fingerprint, ManifestEntry, UndoStep, UndoTransaction,
@@ -17,6 +19,8 @@ use fyler_core::undo::{
 
 const MANIFEST_FILE: &str = "manifest.toml";
 const PAYLOAD_DIR: &str = "payload";
+const REVIEWED_DIR: &str = "reviewed";
+const HOST_RESULT_FILE: &str = "host-stopped";
 
 static TX_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -43,7 +47,23 @@ pub enum JournalState {
     Undone,
 }
 
+// A forked child may temporarily share the open file description before
+// exec. Closing only our descriptor can then leave flock held even after
+// this operation has stopped, spuriously blocking recovery or Undo.
+pub(crate) struct SaveHostLock(fs::File);
+
+impl Drop for SaveHostLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl UndoJournal {
+    #[cfg(test)]
+    pub(crate) fn at_dir(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
     /// undo journalを開く。存在しない場合は状態ディレクトリを作成する。
     pub fn open() -> anyhow::Result<Self> {
         let dir = undo_dir()?;
@@ -62,7 +82,7 @@ impl UndoJournal {
             )
         })?;
         let transaction_dir = self.transaction_dir(id);
-        fs::create_dir_all(&transaction_dir).with_context(|| {
+        fs::create_dir(&transaction_dir).with_context(|| {
             format!(
                 "Failed to create undo transaction directory: {}",
                 transaction_dir.display()
@@ -84,26 +104,138 @@ impl UndoJournal {
 
     /// apply完了後にtransaction全体をCommitted manifestとして保存する。
     pub fn commit(&self, transaction: &UndoTransaction) -> anyhow::Result<()> {
+        self.write_transaction(transaction, JournalState::Committed)
+    }
+
+    pub(crate) fn commit_for_root(
+        &self,
+        transaction: &UndoTransaction,
+        owner: &Path,
+    ) -> anyhow::Result<()> {
+        if owner != transaction.root {
+            let path = self
+                .transaction_dir(&transaction.id)
+                .join("visible-from.json");
+            let bytes = serde_json::to_vec(owner)?;
+            let mut file = fs::File::create(path)?;
+            std::io::Write::write_all(&mut file, &bytes)?;
+            file.sync_all()?;
+        }
+        self.commit(transaction)
+    }
+
+    pub(crate) fn checkpoint(&self, transaction: &UndoTransaction) -> anyhow::Result<()> {
+        self.write_transaction(transaction, JournalState::Preparing)
+    }
+
+    fn write_transaction(
+        &self,
+        transaction: &UndoTransaction,
+        state: JournalState,
+    ) -> anyhow::Result<()> {
         let transaction_dir = self.transaction_dir(&transaction.id);
-        fs::create_dir_all(&transaction_dir).with_context(|| {
-            format!(
-                "Failed to create undo transaction directory: {}",
-                transaction_dir.display()
-            )
-        })?;
-        let Some(table) = transaction_manifest_table(transaction, JournalState::Committed)? else {
-            return Ok(());
-        };
+        let table = transaction_manifest_table(transaction, state)?
+            .context("Undo transaction contains a path that cannot be recorded")?;
         write_manifest(&transaction_dir, table)
     }
 
-    /// undo承認直後にmanifestをUndoingへ進める。
-    pub fn mark_undoing(&self, id: &str) -> anyhow::Result<()> {
-        self.update_state(id, JournalState::Undoing)
+    pub(crate) fn lock_save_host(&self) -> anyhow::Result<SaveHostLock> {
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.dir.join("save-host.lock"))
+            .context("Open save Host lock")?;
+        lock.try_lock()
+            .context("Another process owns the save Host lock")?;
+        Ok(SaveHostLock(lock))
     }
 
-    /// undo完了後にpayloadを破棄し、transactionディレクトリを削除する。
-    pub fn finish_undone(&self, id: &str) -> anyhow::Result<()> {
+    pub(crate) fn request_safe_removal<T>(
+        &self,
+        request: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let _lock = self
+            .lock_save_host()
+            .context("Another window is using the Operation Host")?;
+        anyhow::ensure!(
+            !self.has_pending_recovery()?,
+            "Review the existing recovery records before safely removing a device"
+        );
+        request()
+    }
+
+    /// Hold the same lock as the save Host until undo has stopped and recorded its result.
+    pub(crate) fn begin_undo(&self, transaction: &UndoTransaction) -> anyhow::Result<SaveHostLock> {
+        let lock = self.lock_save_host()?;
+        anyhow::ensure!(
+            !self.has_pending_recovery()?,
+            "Review the existing recovery records before starting undo"
+        );
+        let recorded = self.latest_committed(&transaction.root)?;
+        anyhow::ensure!(
+            recorded.as_ref() == Some(transaction),
+            "Undo record changed before execution"
+        );
+        crate::save_recovery::verify_undo_root(
+            &self.transaction_dir(&transaction.id),
+            &transaction.root,
+        )?;
+        self.update_state(&transaction.id, JournalState::Undoing)?;
+        Ok(lock)
+    }
+
+    pub(crate) fn latest_for_root(&self, root: &Path) -> anyhow::Result<Option<UndoTransaction>> {
+        let _lock = self.lock_save_host()?;
+        anyhow::ensure!(
+            !self.has_pending_recovery()?,
+            "Review the existing recovery records before starting undo"
+        );
+        self.latest_committed(root)
+    }
+
+    fn latest_committed(&self, root: &Path) -> anyhow::Result<Option<UndoTransaction>> {
+        let mut latest = None;
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if entry.file_name() == REVIEWED_DIR || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let dir = entry.path();
+            let (state, transaction) = read_transaction(&dir)?;
+            if state != JournalState::Committed || transaction.steps.is_empty() {
+                continue;
+            }
+            if transaction.root != root {
+                let visible_from = match fs::read(dir.join("visible-from.json")) {
+                    Ok(bytes) => serde_json::from_slice::<PathBuf>(&bytes).ok(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error.into()),
+                };
+                if visible_from.as_deref() != Some(root) {
+                    continue;
+                }
+            }
+            let order = (
+                fs::metadata(dir.join(MANIFEST_FILE))?.modified()?,
+                transaction.id.clone(),
+            );
+            if latest
+                .as_ref()
+                .is_none_or(|(previous, _)| order > *previous)
+            {
+                latest = Some((order, transaction));
+            }
+        }
+        Ok(latest.map(|(_, transaction)| transaction))
+    }
+
+    /// Keep an incomplete undo in the recovery list with all of its remaining payload.
+    pub fn finish_undo(&self, id: &str, report: &CommitReport<UndoStep>) -> anyhow::Result<()> {
+        if report.results.is_empty() || !report.all_succeeded() {
+            return Ok(());
+        }
         self.update_state(id, JournalState::Undone)?;
         let transaction_dir = self.transaction_dir(id);
         let payload = transaction_dir.join(PAYLOAD_DIR);
@@ -121,19 +253,175 @@ impl UndoJournal {
         remove_dir_all_if_exists(&self.transaction_dir(id))
     }
 
+    pub(crate) fn discard_committed(&self, id: &str) -> anyhow::Result<()> {
+        let _lock = self.lock_save_host()?;
+        let dir = self.transaction_dir(id);
+        if !dir.try_exists()? {
+            return Ok(());
+        }
+        let (recorded, state) = read_manifest_state(&dir)?;
+        anyhow::ensure!(
+            recorded == id && state == JournalState::Committed,
+            "Undo record is no longer committed"
+        );
+        if dir.join("media-copy.jsonl").try_exists()? {
+            let archive = self.dir.join(REVIEWED_DIR);
+            fs::create_dir_all(&archive)?;
+            anyhow::ensure!(
+                fs::symlink_metadata(&archive)?.is_dir(),
+                "Reviewed path is not a directory"
+            );
+            let destination = archive.join(id);
+            anyhow::ensure!(
+                !destination.try_exists()?,
+                "Reviewed transfer already exists"
+            );
+            fs::rename(dir, destination).context("Archive the retained media transfer record")
+        } else {
+            self.discard(id)
+        }
+    }
+
     /// 起動時にjournalを走査し、手動判断が必要なPreparing/Undoingだけを返す。
     pub fn scan_on_startup(&self) -> anyhow::Result<Vec<JournalEntry>> {
+        let _lock = self.lock_save_host()?;
+        self.scan_entries(true)
+    }
+
+    pub(crate) fn is_host_busy(error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref::<fs::TryLockError>(),
+            Some(fs::TryLockError::WouldBlock)
+        )
+    }
+
+    /// Call while holding the save Host lock. Another GUI may still be using
+    /// its committed receipts, so admission only inspects the records.
+    pub(crate) fn has_pending_recovery(&self) -> anyhow::Result<bool> {
+        Ok(!self.scan_entries(false)?.is_empty())
+    }
+
+    pub(crate) fn record_host_stopped(&self, id: &str, recovery: bool) -> anyhow::Result<()> {
+        let directory = self.transaction_dir(id);
+        let temp = directory.join("host-stopped.tmp");
+        let mut file = fs::File::create_new(&temp)?;
+        file.write_all(if recovery {
+            b"recovery\n"
+        } else {
+            b"finished\n"
+        })?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(temp, directory.join(HOST_RESULT_FILE)).context("Publish stopped Host result")
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn host_status(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<(JournalEntry, &'static str)>> {
+        let components: Vec<_> = id.split('-').collect();
+        anyhow::ensure!(
+            components.len() == 3
+                && components.iter().all(|part| {
+                    !part.is_empty()
+                        && part.len() <= 20
+                        && part.bytes().all(|byte| byte.is_ascii_digit())
+                }),
+            "Invalid Operation Host request ID"
+        );
+        for (dir, archived) in [
+            (self.transaction_dir(id), false),
+            (self.dir.join(REVIEWED_DIR).join(id), true),
+        ] {
+            match fs::symlink_metadata(&dir) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => anyhow::bail!("Operation Host record is not a directory"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
+            let (recorded, state) = read_manifest_state(&dir)?;
+            anyhow::ensure!(recorded == id, "Operation Host request ID changed");
+            let result = match fs::read_to_string(dir.join(HOST_RESULT_FILE)) {
+                Ok(value) if value == "finished\n" => "finished",
+                Ok(value) if value == "recovery\n" => "recovery-required",
+                Ok(_) => anyhow::bail!("Invalid Operation Host result"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => "incomplete",
+                Err(error) => return Err(error.into()),
+            };
+            let result = if archived { "reviewed" } else { result };
+            return Ok(Some((
+                JournalEntry {
+                    id: id.to_owned(),
+                    state,
+                    dir,
+                },
+                result,
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Move reviewed records aside without deleting any receipts or payloads.
+    pub(crate) fn archive_recovery(&self, entries: &[JournalEntry]) -> anyhow::Result<()> {
+        let _lock = self.lock_save_host()?;
+        let archive = self.dir.join(REVIEWED_DIR);
+        match fs::create_dir(&archive) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("Create reviewed recovery directory"),
+        }
+        anyhow::ensure!(
+            fs::symlink_metadata(&archive)?.is_dir(),
+            "Reviewed recovery path is not a directory"
+        );
+        for entry in entries {
+            let source = &entry.dir;
+            anyhow::ensure!(
+                source.parent() == Some(self.dir.as_path())
+                    && source.file_name() == Some(std::ffi::OsStr::new(&entry.id))
+                    && entry.id != REVIEWED_DIR,
+                "Unexpected recovery record directory"
+            );
+            if let Ok((_, state)) = read_manifest_state(source) {
+                anyhow::ensure!(
+                    matches!(state, JournalState::Preparing | JournalState::Undoing)
+                        || (state == JournalState::Committed && read_transaction(source).is_err()),
+                    "Recovery record {} changed since it was reviewed",
+                    entry.id
+                );
+            }
+            let destination = archive.join(&entry.id);
+            anyhow::ensure!(
+                fs::symlink_metadata(&destination)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "A reviewed recovery record already exists for {}",
+                entry.id
+            );
+            fs::rename(source, &destination)
+                .with_context(|| format!("Archive recovery record {}", source.display()))?;
+        }
+        Ok(())
+    }
+
+    fn scan_entries(&self, purge_finished: bool) -> anyhow::Result<Vec<JournalEntry>> {
         let mut entries = Vec::new();
         for entry in fs::read_dir(&self.dir)
             .with_context(|| format!("Failed to scan undo journal: {}", self.dir.display()))?
         {
             let entry = entry?;
             let transaction_dir = entry.path();
-            if !transaction_dir.is_dir() {
+            if entry.file_name() == REVIEWED_DIR || !transaction_dir.is_dir() {
                 continue;
             }
             let fallback_id = entry.file_name().to_string_lossy().into_owned();
-            let state = match read_manifest_state(&transaction_dir) {
+            let state = match read_manifest_state(&transaction_dir).and_then(|(id, state)| {
+                anyhow::ensure!(
+                    id == fallback_id,
+                    "Undo journal ID does not match its directory"
+                );
+                Ok((id, state))
+            }) {
                 Ok((id, state)) => match state {
                     JournalState::Preparing | JournalState::Undoing => {
                         entries.push(JournalEntry {
@@ -143,7 +431,17 @@ impl UndoJournal {
                         });
                         continue;
                     }
-                    JournalState::Committed | JournalState::Undone => state,
+                    JournalState::Committed => {
+                        if read_transaction(&transaction_dir).is_err() {
+                            entries.push(JournalEntry {
+                                id,
+                                state: JournalState::Preparing,
+                                dir: transaction_dir,
+                            });
+                        }
+                        continue;
+                    }
+                    JournalState::Undone => state,
                 },
                 Err(error) => {
                     eprintln!(
@@ -158,7 +456,7 @@ impl UndoJournal {
                     continue;
                 }
             };
-            if matches!(state, JournalState::Committed | JournalState::Undone) {
+            if purge_finished && state == JournalState::Undone {
                 remove_dir_all_if_exists(&transaction_dir)?;
             }
         }
@@ -220,7 +518,7 @@ impl JournalState {
     }
 }
 
-fn undo_dir() -> anyhow::Result<PathBuf> {
+pub(crate) fn undo_dir() -> anyhow::Result<PathBuf> {
     if let Some(path) = nonempty_env("FYLER_UNDO_DIR") {
         return Ok(PathBuf::from(path));
     }
@@ -240,12 +538,20 @@ fn write_manifest(transaction_dir: &Path, table: toml::Table) -> anyhow::Result<
     })?;
     let target = transaction_dir.join(MANIFEST_FILE);
     let temporary = transaction_dir.join(format!(".{MANIFEST_FILE}.{}.tmp", std::process::id()));
-    fs::write(&temporary, table.to_string()).with_context(|| {
-        format!(
-            "Failed to write temporary undo manifest: {}",
-            temporary.display()
-        )
-    })?;
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(table.to_string().as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| {
+            format!(
+                "Failed to persist temporary undo manifest: {}",
+                temporary.display()
+            )
+        });
+    }
     if let Err(error) = fs::rename(&temporary, &target) {
         let _ = fs::remove_file(&temporary);
         return Err(error)
@@ -366,7 +672,11 @@ fn step_table(step: &UndoStep) -> anyhow::Result<Option<toml::Table>> {
             table.insert("post".to_owned(), toml::Value::Table(post));
             table.insert("case_only".to_owned(), toml::Value::Boolean(*case_only));
         }
-        UndoStep::RestoreDeleted { path, backup } => {
+        UndoStep::RestoreDeleted {
+            path,
+            backup,
+            recycled_from,
+        } => {
             let Some(path) = path_string_opt(path) else {
                 return Ok(None);
             };
@@ -375,9 +685,25 @@ fn step_table(step: &UndoStep) -> anyhow::Result<Option<toml::Table>> {
                 toml::Value::String("restore_deleted".to_owned()),
             );
             table.insert("path".to_owned(), toml::Value::String(path));
+            if let Some(staged) = recycled_from {
+                let Some(staged) = path_string_opt(staged) else {
+                    return Ok(None);
+                };
+                table.insert("recycled_from".to_owned(), toml::Value::String(staged));
+            }
             table.insert(
                 "backup".to_owned(),
                 toml::Value::Table(backup_table(backup)),
+            );
+        }
+        UndoStep::RestoreMediaTransfer(receipt) => {
+            table.insert(
+                "type".into(),
+                toml::Value::String("restore_media_transfer".into()),
+            );
+            table.insert(
+                "receipt".into(),
+                toml::Value::String(serde_json::to_string(receipt)?),
             );
         }
         UndoStep::RestoreOverwritten { path, backup } => {
@@ -495,7 +821,6 @@ fn read_manifest_state(transaction_dir: &Path) -> anyhow::Result<(String, Journa
     Ok((id, state))
 }
 
-#[cfg(test)]
 fn read_transaction(transaction_dir: &Path) -> anyhow::Result<(JournalState, UndoTransaction)> {
     let table = read_manifest_table(transaction_dir)?;
     let id = string_field(&table, "id")?.to_owned();
@@ -506,6 +831,70 @@ fn read_transaction(transaction_dir: &Path) -> anyhow::Result<(JournalState, Und
         .iter()
         .map(parse_step)
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let within_root = |path: &Path| {
+        path.strip_prefix(&root).is_ok_and(|relative| {
+            relative.components().next().is_some()
+                && relative
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+        })
+    };
+    anyhow::ensure!(
+        root.is_absolute()
+            && steps.iter().all(|step| match step {
+                UndoStep::MoveBack { from, to, .. } => within_root(from) && within_root(to),
+                UndoStep::RemoveCreated { path, .. } | UndoStep::RemoveCopied { path, .. } =>
+                    within_root(path),
+                UndoStep::RestoreDeleted {
+                    path,
+                    recycled_from,
+                    ..
+                } =>
+                    within_root(path)
+                        && backup_dir.is_some()
+                        && recycled_from
+                            .as_ref()
+                            .is_none_or(|staged| within_root(staged)),
+                UndoStep::RestoreOverwritten { path, .. } =>
+                    within_root(path) && backup_dir.is_some(),
+                UndoStep::RestoreMediaTransfer(receipt) => {
+                    let normal_absolute = |path: &Path| {
+                        path.is_absolute()
+                            && path.file_name().is_some()
+                            && !path
+                                .components()
+                                .any(|part| part == std::path::Component::ParentDir)
+                    };
+                    let retained = |entry: &fyler_core::undo::MediaFile,
+                                    original: &Path,
+                                    suffix: &str| {
+                        entry.path.parent() == original.parent()
+                            && entry
+                                .path
+                                .file_name()
+                                .and_then(std::ffi::OsStr::to_str)
+                                .is_some_and(|name| {
+                                    name.strip_prefix(&format!(".fyler-{id}-"))
+                                        .and_then(|name| name.strip_suffix(suffix))
+                                        .is_some_and(|number| {
+                                            !number.is_empty()
+                                                && number.bytes().all(|byte| byte.is_ascii_digit())
+                                        })
+                                })
+                    };
+                    within_root(&receipt.published.path)
+                        && normal_absolute(&receipt.source)
+                        && receipt
+                            .previous_source
+                            .as_ref()
+                            .is_none_or(|entry| retained(entry, &receipt.source, ".source"))
+                        && receipt.previous_target.as_ref().is_none_or(|entry| {
+                            retained(entry, &receipt.published.path, ".previous")
+                        })
+                }
+            }),
+        "Undo record contains paths outside its recorded scope"
+    );
     Ok((
         state,
         UndoTransaction {
@@ -525,7 +914,6 @@ fn read_manifest_table(transaction_dir: &Path) -> anyhow::Result<toml::Table> {
         .context("Undo manifest contains invalid TOML")
 }
 
-#[cfg(test)]
 fn parse_step(value: &toml::Value) -> anyhow::Result<UndoStep> {
     let table = value.as_table().context("Undo step must be a table")?;
     match string_field(table, "type")? {
@@ -557,7 +945,11 @@ fn parse_step(value: &toml::Value) -> anyhow::Result<UndoStep> {
         "restore_deleted" => Ok(UndoStep::RestoreDeleted {
             path: PathBuf::from(string_field(table, "path")?),
             backup: parse_backup(table_field(table, "backup")?)?,
+            recycled_from: optional_string_field(table, "recycled_from")?.map(PathBuf::from),
         }),
+        "restore_media_transfer" => Ok(UndoStep::RestoreMediaTransfer(serde_json::from_str(
+            string_field(table, "receipt")?,
+        )?)),
         "restore_overwritten" => Ok(UndoStep::RestoreOverwritten {
             path: PathBuf::from(string_field(table, "path")?),
             backup: parse_backup(table_field(table, "backup")?)?,
@@ -566,7 +958,6 @@ fn parse_step(value: &toml::Value) -> anyhow::Result<UndoStep> {
     }
 }
 
-#[cfg(test)]
 fn parse_identity(table: &toml::Table) -> anyhow::Result<Option<FileIdentity>> {
     let Some(value) = table.get("identity") else {
         return Ok(None);
@@ -578,7 +969,6 @@ fn parse_identity(table: &toml::Table) -> anyhow::Result<Option<FileIdentity>> {
     }))
 }
 
-#[cfg(test)]
 fn parse_fingerprint(table: &toml::Table) -> anyhow::Result<Fingerprint> {
     Ok(Fingerprint {
         kind: parse_kind(string_field(table, "kind")?)?,
@@ -588,7 +978,6 @@ fn parse_fingerprint(table: &toml::Table) -> anyhow::Result<Fingerprint> {
     })
 }
 
-#[cfg(test)]
 fn parse_manifest_entry(value: &toml::Value) -> anyhow::Result<ManifestEntry> {
     let table = value.as_table().context("manifest entry must be a table")?;
     Ok(ManifestEntry {
@@ -599,7 +988,6 @@ fn parse_manifest_entry(value: &toml::Value) -> anyhow::Result<ManifestEntry> {
     })
 }
 
-#[cfg(test)]
 fn parse_backup(table: &toml::Table) -> anyhow::Result<BackupRef> {
     Ok(BackupRef {
         payload_rel: string_field(table, "payload_rel")?.to_owned(),
@@ -607,7 +995,6 @@ fn parse_backup(table: &toml::Table) -> anyhow::Result<BackupRef> {
     })
 }
 
-#[cfg(test)]
 fn parse_time(table: &toml::Table, prefix: &str) -> anyhow::Result<Option<SystemTime>> {
     let Some(sec) = optional_i64_field(table, &format!("{prefix}_sec"))? else {
         return Ok(None);
@@ -615,7 +1002,12 @@ fn parse_time(table: &toml::Table, prefix: &str) -> anyhow::Result<Option<System
     let nanos = optional_i64_field(table, &format!("{prefix}_nanos"))?.unwrap_or(0);
     let secs = u64::try_from(sec).context("Negative mtime seconds are not supported")?;
     let nanos = u32::try_from(nanos).context("mtime nanos is outside the u32 range")?;
-    Ok(Some(UNIX_EPOCH + std::time::Duration::new(secs, nanos)))
+    anyhow::ensure!(nanos < 1_000_000_000, "Invalid fractional mtime");
+    Ok(Some(
+        UNIX_EPOCH
+            .checked_add(std::time::Duration::new(secs, nanos))
+            .context("mtime is out of range")?,
+    ))
 }
 
 fn string_field<'a>(table: &'a toml::Table, key: &str) -> anyhow::Result<&'a str> {
@@ -625,7 +1017,6 @@ fn string_field<'a>(table: &'a toml::Table, key: &str) -> anyhow::Result<&'a str
         .with_context(|| format!("{key} must be a string"))
 }
 
-#[cfg(test)]
 fn optional_string_field<'a>(table: &'a toml::Table, key: &str) -> anyhow::Result<Option<&'a str>> {
     table
         .get(key)
@@ -637,7 +1028,6 @@ fn optional_string_field<'a>(table: &'a toml::Table, key: &str) -> anyhow::Resul
         .transpose()
 }
 
-#[cfg(test)]
 fn table_field<'a>(table: &'a toml::Table, key: &str) -> anyhow::Result<&'a toml::Table> {
     table
         .get(key)
@@ -645,7 +1035,6 @@ fn table_field<'a>(table: &'a toml::Table, key: &str) -> anyhow::Result<&'a toml
         .with_context(|| format!("{key} must be a table"))
 }
 
-#[cfg(test)]
 fn array_field<'a>(table: &'a toml::Table, key: &str) -> anyhow::Result<&'a Vec<toml::Value>> {
     table
         .get(key)
@@ -653,7 +1042,6 @@ fn array_field<'a>(table: &'a toml::Table, key: &str) -> anyhow::Result<&'a Vec<
         .with_context(|| format!("{key} must be an array"))
 }
 
-#[cfg(test)]
 fn optional_array_field<'a>(
     table: &'a toml::Table,
     key: &str,
@@ -668,7 +1056,6 @@ fn optional_array_field<'a>(
         .transpose()
 }
 
-#[cfg(test)]
 fn bool_field(table: &toml::Table, key: &str) -> anyhow::Result<bool> {
     table
         .get(key)
@@ -676,7 +1063,6 @@ fn bool_field(table: &toml::Table, key: &str) -> anyhow::Result<bool> {
         .with_context(|| format!("{key} must be a boolean"))
 }
 
-#[cfg(test)]
 fn optional_i64_field(table: &toml::Table, key: &str) -> anyhow::Result<Option<i64>> {
     table
         .get(key)
@@ -688,7 +1074,6 @@ fn optional_i64_field(table: &toml::Table, key: &str) -> anyhow::Result<Option<i
         .transpose()
 }
 
-#[cfg(test)]
 fn optional_u64_field(table: &toml::Table, key: &str) -> anyhow::Result<Option<u64>> {
     optional_i64_field(table, key)?
         .map(|value| u64::try_from(value).with_context(|| format!("{key} is negative")))
@@ -703,7 +1088,6 @@ fn kind_to_str(kind: EntryKind) -> &'static str {
     }
 }
 
-#[cfg(test)]
 fn parse_kind(value: &str) -> anyhow::Result<EntryKind> {
     match value {
         "file" => Ok(EntryKind::File),
@@ -731,12 +1115,6 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-
-    impl UndoJournal {
-        fn at_dir(dir: PathBuf) -> Self {
-            Self { dir }
-        }
-    }
 
     struct UndoDirEnv {
         previous: Option<OsString>,
@@ -816,6 +1194,7 @@ mod tests {
                 UndoStep::RestoreDeleted {
                     path: root.join("deleted.txt"),
                     backup: backup(EntryKind::File),
+                    recycled_from: Some(root.join(".fyler-staged-test-0/deleted.txt")),
                 },
                 UndoStep::RestoreOverwritten {
                     path: root.join("overwritten.txt"),
@@ -827,6 +1206,46 @@ mod tests {
             ],
             backup_dir: Some(dir.to_path_buf()),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopped_host_releases_lock_even_while_a_child_holds_an_inherited_descriptor() {
+        let undo = tempdir().unwrap();
+        let journal = UndoJournal::at_dir(undo.path().to_owned());
+        let host = journal.lock_save_host().unwrap();
+        let _inherited = host.0.try_clone().unwrap();
+        assert!(journal.lock_save_host().is_err());
+        drop(host);
+        let _next = journal.lock_save_host().unwrap();
+    }
+
+    #[test]
+    fn safe_removal_waits_for_recovery_even_after_the_host_lock_is_released() {
+        let undo = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let journal = UndoJournal::at_dir(undo.path().to_path_buf());
+        let host = journal.lock_save_host().unwrap();
+        journal.begin("interrupted-transfer", root.path()).unwrap();
+        let eject = || panic!("The OS removal callback must not run");
+        assert!(journal.request_safe_removal::<()>(eject).is_err());
+        drop(host);
+        assert!(
+            journal
+                .request_safe_removal::<()>(eject)
+                .unwrap_err()
+                .to_string()
+                .contains("recovery")
+        );
+
+        let pending = journal.scan_on_startup().unwrap();
+        journal.archive_recovery(&pending).unwrap();
+        journal
+            .request_safe_removal(|| {
+                assert!(journal.lock_save_host().is_err());
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
@@ -848,14 +1267,40 @@ mod tests {
             ("tx-1".to_owned(), JournalState::Committed)
         );
 
-        journal.mark_undoing("tx-1").unwrap();
+        let lock = journal.begin_undo(&transaction).unwrap();
+        assert!(journal.lock_save_host().is_err());
         assert_eq!(
             read_manifest_state(&transaction_dir).unwrap(),
             ("tx-1".to_owned(), JournalState::Undoing)
         );
 
-        fs::create_dir_all(transaction_dir.join(PAYLOAD_DIR)).unwrap();
-        journal.finish_undone("tx-1").unwrap();
+        use fyler_core::report::{OpOutcome, OpResult};
+        let payload = transaction_dir.join(PAYLOAD_DIR);
+        fs::create_dir_all(&payload).unwrap();
+        fs::write(payload.join("retained.txt"), b"backup").unwrap();
+        let complete = CommitReport {
+            results: transaction
+                .steps
+                .iter()
+                .cloned()
+                .map(|op| OpResult {
+                    op,
+                    outcome: OpOutcome::Success,
+                })
+                .collect(),
+            permission_denied: false,
+        };
+        let mut partial = complete.clone();
+        partial.results[1].outcome = OpOutcome::Skipped {
+            reason: "Cancelled by user".into(),
+        };
+        journal.finish_undo("tx-1", &partial).unwrap();
+        assert_eq!(fs::read(payload.join("retained.txt")).unwrap(), b"backup");
+        drop(lock);
+        let recovery = journal.scan_on_startup().unwrap();
+        assert_eq!(recovery.len(), 1);
+        assert_eq!(recovery[0].state, JournalState::Undoing);
+        journal.finish_undo("tx-1", &complete).unwrap();
         assert!(!transaction_dir.exists());
     }
 
@@ -872,7 +1317,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_on_startup_purges_committed_and_returns_preparing() {
+    fn scan_on_startup_preserves_committed_and_returns_preparing() {
         let undo = tempdir().unwrap();
         let root = tempdir().unwrap();
         let journal = UndoJournal::at_dir(undo.path().to_path_buf());
@@ -884,7 +1329,8 @@ mod tests {
 
         let entries = journal.scan_on_startup().unwrap();
 
-        assert!(!committed_dir.exists());
+        assert!(committed_dir.exists());
+        assert!(journal.latest_for_root(root.path()).is_err());
         assert_eq!(
             entries,
             vec![JournalEntry {
@@ -893,6 +1339,12 @@ mod tests {
                 dir: preparing_dir
             }]
         );
+        journal.archive_recovery(&entries).unwrap();
+        let reopened = UndoJournal::at_dir(undo.path().to_path_buf());
+        assert_eq!(
+            reopened.latest_for_root(root.path()).unwrap(),
+            Some(committed)
+        );
     }
 
     #[test]
@@ -900,6 +1352,84 @@ mod tests {
         let undo = tempdir().unwrap();
         let journal = UndoJournal::at_dir(undo.path().to_path_buf());
 
+        assert!(journal.scan_on_startup().unwrap().is_empty());
+    }
+
+    #[test]
+    fn committed_file_move_can_be_undone_after_reopening_the_journal() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("files");
+        let undo = temp.path().join("undo");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("before.txt"), b"original").unwrap();
+        let journal = UndoJournal::at_dir(undo.clone());
+        fs::create_dir(&undo).unwrap();
+        let transaction_dir = journal.begin("move", &root).unwrap();
+        let mut recorder =
+            fyler_fsops::UndoRecorder::new("move".into(), root.clone(), transaction_dir);
+        let plan = fyler_core::plan::OperationPlan {
+            ops: vec![fyler_core::plan::FsOperation::Move {
+                id: fyler_core::id::EntryId(1),
+                from: fyler_core::path::TreePath::parse("before.txt"),
+                to: fyler_core::path::TreePath::parse("after.txt"),
+            }],
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let apply = fyler_fsops::apply::apply_plan_cancellable(
+            &root,
+            &plan,
+            &Default::default(),
+            &cancel,
+            &mut |_| {},
+            Some(&mut recorder),
+        );
+        assert!(apply.all_succeeded());
+        let owner = root.join("destination-pane");
+        journal
+            .commit_for_root(&recorder.into_transaction(), &owner)
+            .unwrap();
+        drop(journal);
+
+        let journal = UndoJournal::at_dir(undo);
+        assert!(journal.scan_on_startup().unwrap().is_empty());
+        let transaction = journal.latest_for_root(&owner).unwrap().unwrap();
+        assert_eq!(
+            journal.latest_for_root(&root).unwrap().as_ref(),
+            Some(&transaction)
+        );
+        let _lock = journal.begin_undo(&transaction).unwrap();
+        let undo = fyler_fsops::apply_undo_cancellable(&transaction, &cancel, &mut |_| {});
+        assert!(undo.all_succeeded());
+        journal.finish_undo(&transaction.id, &undo).unwrap();
+        assert_eq!(fs::read(root.join("before.txt")).unwrap(), b"original");
+        assert!(!root.join("after.txt").exists());
+    }
+
+    #[test]
+    fn reviewed_recovery_is_removed_from_admission_checks_and_keeps_its_files() {
+        let undo = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let journal = UndoJournal::at_dir(undo.path().to_path_buf());
+        let dir = journal.begin("interrupted", root.path()).unwrap();
+        fs::create_dir(dir.join(PAYLOAD_DIR)).unwrap();
+        fs::write(dir.join(PAYLOAD_DIR).join("copy"), b"recovery data").unwrap();
+        fs::write(dir.join("save-items.jsonl"), b"interrupted log").unwrap();
+
+        let pending = journal.scan_on_startup().unwrap();
+        assert_eq!(pending.len(), 1);
+        journal.archive_recovery(&pending).unwrap();
+
+        let archived = undo.path().join(REVIEWED_DIR).join("interrupted");
+        assert!(archived.join(MANIFEST_FILE).is_file());
+        assert_eq!(
+            fs::read(archived.join(PAYLOAD_DIR).join("copy")).unwrap(),
+            b"recovery data"
+        );
+        assert_eq!(
+            fs::read(archived.join("save-items.jsonl")).unwrap(),
+            b"interrupted log"
+        );
+        assert!(!dir.exists());
         assert!(journal.scan_on_startup().unwrap().is_empty());
     }
 

@@ -3,12 +3,17 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::grid::RedrawGrid;
+use crate::guard;
+use crate::spawn::{NVIM_ARGS, NvimConfig};
+use crate::translate;
 use arc_swap::ArcSwap;
 use fyler_core::editor::{
     BlockSelectionPoint, BlockSelectionSpan, CmdlineState, Cursor, EditorCommand, EditorEngine,
     EditorEvent, EditorLine, EditorMessage, EditorSnapshot, FoldOp, MessageKind, Mode,
     PopupmenuItem, PopupmenuState, SearchHighlight,
 };
+use fyler_core::grid::{Grid, ListedMarks};
 use fyler_core::pane::PaneAction;
 use fyler_core::transfer::TransferKind;
 use nvim_rs::compat::tokio::Compat;
@@ -16,11 +21,7 @@ use nvim_rs::create::tokio::new_child_cmd;
 use nvim_rs::{Buffer, Handler, Neovim, UiAttachOptions};
 use rmpv::Value;
 use tokio::process::{ChildStdin, Command};
-use tokio::sync::mpsc;
-
-use crate::guard;
-use crate::spawn::{NVIM_ARGS, NvimConfig};
-use crate::translate;
+use tokio::sync::{mpsc, oneshot};
 
 type NvimWriter = Compat<ChildStdin>;
 type Nvim = Neovim<NvimWriter>;
@@ -48,6 +49,16 @@ impl Handler for NvimHandler {
 enum EngineCommand {
     Editor(EditorCommand),
     SetInitialLines(Vec<EditorLine>),
+    StageUndoChecked {
+        changedtick: u64,
+        expected: Vec<EditorLine>,
+        edited: Vec<EditorLine>,
+        reply: oneshot::Sender<anyhow::Result<bool>>,
+    },
+    LockForCommit {
+        changedtick: u64,
+        reply: oneshot::Sender<anyhow::Result<bool>>,
+    },
 }
 
 /// `EditorEngine` のNeovim実装。
@@ -57,7 +68,9 @@ enum EngineCommand {
 /// - snapshotは [`ArcSwap`] で原子的に差し替える(GUIはロックなしで読む)
 pub struct NvimEngine {
     snapshot: Arc<ArcSwap<EditorSnapshot>>,
+    grid: Option<Arc<ArcSwap<Grid>>>,
     snapshot_notice: Arc<AtomicBool>,
+    grid_notice: Arc<AtomicBool>,
     cmd_tx: mpsc::UnboundedSender<EngineCommand>,
 }
 
@@ -72,12 +85,69 @@ impl EditorEngine for NvimEngine {
         self.snapshot.load_full()
     }
 
+    fn grid(&self) -> Option<Arc<Grid>> {
+        self.grid.as_ref().map(|grid| grid.load_full())
+    }
+
     fn acknowledge_snapshot_update(&self) {
         self.snapshot_notice.store(false, Ordering::Release);
+    }
+
+    fn acknowledge_grid_update(&self) {
+        self.grid_notice.store(false, Ordering::Release);
     }
 }
 
 impl NvimEngine {
+    pub async fn start_with_grid(
+        config: NvimConfig,
+        columns: i64,
+        rows: i64,
+    ) -> anyhow::Result<(Arc<Self>, mpsc::UnboundedReceiver<EditorEvent>)> {
+        anyhow::ensure!(
+            (12..=512).contains(&columns) && (4..=256).contains(&rows),
+            "unsupported Neovim grid size"
+        );
+        Self::start_inner(config, Some((columns, rows))).await
+    }
+
+    /// Queue the lock behind earlier input and verify the live buffer revision.
+    pub async fn lock_for_commit(&self, changedtick: u64) -> anyhow::Result<bool> {
+        let (reply, result) = oneshot::channel();
+        self.cmd_tx
+            .send(EngineCommand::LockForCommit { changedtick, reply })
+            .map_err(|_| anyhow::anyhow!("NvimEngine task has stopped"))?;
+        result.await?
+    }
+
+    /// Atomically compare the clean buffer and stage one undoable edit.
+    /// A false result means no buffer mutation occurred.
+    pub async fn stage_undo_checked(
+        &self,
+        changedtick: u64,
+        expected: Vec<EditorLine>,
+        edited: Vec<EditorLine>,
+    ) -> anyhow::Result<bool> {
+        let (reply, result) = oneshot::channel();
+        self.cmd_tx
+            .send(EngineCommand::StageUndoChecked {
+                changedtick,
+                expected,
+                edited,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("NvimEngine task has stopped"))?;
+        let applied = result.await??;
+        if applied {
+            // Wait for the normal snapshot publisher to observe a newer
+            // revision before the runtime resumes processing pane actions.
+            while self.snapshot().changedtick == changedtick {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        Ok(applied)
+    }
+
     /// 初回スキャンで生成した行をバッファへ設定する。
     ///
     /// 初期投入は通常のPasteと異なり、投入後に`dirty=false`へ戻す。RPC自体は
@@ -121,6 +191,13 @@ impl NvimEngine {
     /// 戻り値: エンジン本体と、GUI/app層が受けるイベントストリーム。
     pub async fn start(
         config: NvimConfig,
+    ) -> anyhow::Result<(Arc<Self>, mpsc::UnboundedReceiver<EditorEvent>)> {
+        Self::start_inner(config, None).await
+    }
+
+    async fn start_inner(
+        config: NvimConfig,
+        grid_size: Option<(i64, i64)>,
     ) -> anyhow::Result<(Arc<Self>, mpsc::UnboundedReceiver<EditorEvent>)> {
         let (notification_tx, mut notification_rx) = mpsc::unbounded_channel();
         let handler = NvimHandler { notification_tx };
@@ -184,7 +261,20 @@ impl NvimEngine {
         // nvim-rs 0.9.2ではこのメソッド名が`messages_externa`になっている。
         ui_options.set_messages_externa(true);
         ui_options.set_popupmenu_external(true);
-        nvim.ui_attach(80, 24, &ui_options)
+        let (columns, rows) = grid_size.unwrap_or((80, 24));
+        if grid_size.is_some() {
+            ui_options.set_linegrid_external(true);
+            buffer
+                .set_var("fyler_grid_file_marks", Value::Boolean(true))
+                .await
+                .map_err(|error| anyhow::anyhow!("Set up native grid marks: {error}"))?;
+            nvim.command(
+                r"setlocal conceallevel=2 concealcursor=nvic nowrap | set laststatus=0 noshowmode | syntax match FylerEntryId /^\/[0-9]\+ / conceal",
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("Set up grid buffer: {error}"))?;
+        }
+        nvim.ui_attach(columns, rows, &ui_options)
             .await
             .map_err(|error| anyhow::anyhow!("Failed to attach Neovim UI: {error}"))?;
 
@@ -222,23 +312,30 @@ impl NvimEngine {
         let mut lines_arc = lines_to_arc(&lines);
         let status = query_status(&nvim).await?;
         let mut revision = 1;
+        let initial_changedtick = status.changedtick;
         let initial_snapshot = build_snapshot(revision, &lines_arc, status, None);
         let shared_snapshot = Arc::new(ArcSwap::from_pointee(initial_snapshot));
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let task_snapshot = Arc::clone(&shared_snapshot);
+        let grid = grid_size.map(|_| Arc::new(ArcSwap::from_pointee(Grid::default())));
+        let task_grid = grid.clone();
+        let grid_notice = Arc::new(AtomicBool::new(false));
+        let task_grid_notice = Arc::clone(&grid_notice);
         let snapshot_notice = Arc::new(AtomicBool::new(false));
         let task_snapshot_notice = Arc::clone(&snapshot_notice);
 
         tokio::spawn(async move {
+            let mut pending_grid = grid_size.map(|_| RedrawGrid::default());
             let mut cmdline_state = None;
             let mut snapshot_pending = false;
+            let mut commit_pending = false;
             // ミラーが反映済みのbuffer changedtick。全再同期(get_lines)が
             // 処理中に進んだ後続編集を先取りした場合、キューに残った古い
             // buf_lines_eventを二重適用しないためのゲート(0 = 未確定)。
             let mut mirror_tick: u64 = 0;
-            let mut commit_pending = false;
+            let mut raw_changedtick = initial_changedtick;
             let crash_reason = loop {
                 tokio::select! {
                     child_status = child.wait() => {
@@ -304,6 +401,9 @@ impl NvimEngine {
 
                         match notification.name.as_str() {
                             "nvim_buf_lines_event" => {
+                                if let Some(tick) = notification.args.get(1).and_then(Value::as_u64) {
+                                    raw_changedtick = tick;
+                                }
                                 match apply_lines_notification(
                                     &notification.args,
                                     &mut lines,
@@ -339,10 +439,26 @@ impl NvimEngine {
                                 }
                                 snapshot_pending = true;
                             }
+                            "changedtick_event" | "nvim_buf_changedtick_event" => {
+                                if let Some(tick) = notification.args.get(1).and_then(Value::as_u64) {
+                                    raw_changedtick = tick;
+                                }
+                            }
                             "nvim_buf_detach_event" => {
                                 break "fyler buffer was detached from Neovim".to_owned();
                             }
                             "redraw" => {
+                                if let Some(task_grid) = &task_grid
+                                    && let Some(pending_grid) = pending_grid.as_mut()
+                                {
+                                    pending_grid.changedtick = Some(raw_changedtick);
+                                    if let Some(frame) = pending_grid.apply(&notification.args) {
+                                        task_grid.store(Arc::new(frame));
+                                        if !task_grid_notice.swap(true, Ordering::AcqRel) {
+                                            let _ = event_tx.send(EditorEvent::GridUpdated);
+                                        }
+                                    }
+                                }
                                 // cmdline系イベントが来たら検索パターンが変わりうるので
                                 // snapshotを再発行する(incsearchプレビュー追従)。
                                 let outcome = handle_redraw(
@@ -398,6 +514,20 @@ impl NvimEngine {
                                         MessageKind::Error,
                                         "Failed to get the line number for open-with".to_owned(),
                                     ),
+                                }
+                            }
+                            "fyler_eject" => {
+                                let _ = event_tx.send(EditorEvent::EjectRequested);
+                            }
+                            "fyler_root_properties" => {
+                                let _ = event_tx.send(EditorEvent::RootProperties);
+                            }
+                            "fyler_properties" => {
+                                let mut lines = notification.args.iter().map(|value| {
+                                    value_as_u64(value).and_then(|line| usize::try_from(line).ok())
+                                });
+                                if let (Some(Some(first)), Some(Some(last))) = (lines.next(), lines.next()) {
+                                    let _ = event_tx.send(EditorEvent::Properties { first, last });
                                 }
                             }
                             "fyler_parent" => {
@@ -478,6 +608,36 @@ impl NvimEngine {
                                     ),
                                 }
                             }
+                            "fyler_compress" => {
+                                let first = notification.args.first()
+                                    .and_then(value_as_u64)
+                                    .and_then(|line| usize::try_from(line).ok());
+                                let last = notification.args.get(1)
+                                    .and_then(value_as_u64)
+                                    .and_then(|line| usize::try_from(line).ok());
+                                let destination = match notification.args.get(2) {
+                                    Some(Value::Nil) => Some(None),
+                                    Some(Value::String(value)) => value.as_str().map(|path| Some(path.to_owned())),
+                                    _ => None,
+                                };
+                                match (first, last, destination) {
+                                    (Some(first), Some(last), Some(destination))
+                                        if notification.args.len() == 3
+                                            && first <= last
+                                            && last < lines.len() =>
+                                    {
+                                        let _ = event_tx.send(EditorEvent::CompressArchive {
+                                            lines: (first..=last).collect(),
+                                            destination,
+                                        });
+                                    }
+                                    _ => send_message(
+                                        &event_tx,
+                                        MessageKind::Error,
+                                        "Invalid line range or destination for ZIP compression".to_owned(),
+                                    ),
+                                }
+                            }
                             "fyler_extract" => {
                                 let line = notification.args.first()
                                     .and_then(value_as_u64)
@@ -526,8 +686,45 @@ impl NvimEngine {
                             "fyler_open_picker" => {
                                 let _ = event_tx.send(EditorEvent::OpenFilePicker);
                             }
+                            "fyler_recycle_bin" => {
+                                let drive = match notification.args.as_slice() {
+                                    [] => Some(None),
+                                    [Value::String(value)] => value.as_str().and_then(|arg| {
+                                        let arg = arg.trim();
+                                        if arg.is_empty() {
+                                            Some(None)
+                                        } else {
+                                            let bytes = arg.as_bytes();
+                                            (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+                                                .then(|| Some((bytes[0] as char).to_ascii_uppercase()))
+                                        }
+                                    }),
+                                    _ => None,
+                                };
+                                match drive {
+                                    Some(drive) => {
+                                        let _ = event_tx.send(EditorEvent::OpenRecycleBin { drive });
+                                    }
+                                    None => send_message(
+                                        &event_tx,
+                                        MessageKind::Error,
+                                        "Recycle Bin drive must use X: syntax".to_owned(),
+                                    ),
+                                }
+                            }
+                            "fyler_anchor" => {
+                                let _ = event_tx.send(EditorEvent::ToggleAnchor);
+                            }
                             "fyler_dock_focus" => {
                                 let _ = event_tx.send(EditorEvent::ToggleDockFocus);
+                            }
+                            "fyler_preview" => {
+                                if let Some("popup") = notification.args.first().and_then(Value::as_str) {
+                                    let _ = event_tx.send(EditorEvent::Preview { line: None });
+                                }
+                            }
+                            "fyler_explorer_status" => {
+                                let _ = event_tx.send(EditorEvent::ExplorerSettings);
                             }
                             "fyler_help" => {
                                 let _ = event_tx.send(EditorEvent::ShowHelp);
@@ -601,6 +798,15 @@ impl NvimEngine {
                             "fyler_close" => {
                                 let _ = event_tx.send(EditorEvent::WindowCloseRequested);
                             }
+                            "fyler_tab" => {
+                                if let [Value::String(value)]=notification.args.as_slice()
+                                    && let Some(command)=value.as_str(){
+                                    let _=event_tx.send(EditorEvent::TabCommand{command:command.into()});
+                                }
+                            }
+                            "fyler_move_tab_window" => {
+                                let _ = event_tx.send(EditorEvent::MoveTabWindow);
+                            }
                             "fyler_maximize" => {
                                 let _ = event_tx.send(EditorEvent::WindowMaximizeRequested);
                             }
@@ -620,6 +826,27 @@ impl NvimEngine {
                                         MessageKind::Error,
                                         "Failed to get the line number for directory size".to_owned(),
                                     ),
+                                }
+                            }
+                            "fyler_listed_marks" => {
+                                if let Some(task_grid) = &task_grid
+                                    && let Some(pending_grid) = pending_grid.as_mut()
+                                {
+                                    let marks = listed_marks(&notification.args).map(Arc::new);
+                                    pending_grid.listed_marks = marks.clone();
+                                    // A metadata-only repaint may not generate a grid flush.
+                                    // Keep the last known immutable cells and viewport.
+                                    let mut published = (*task_grid.load_full()).clone();
+                                    published.listed_marks = marks;
+                                    task_grid.store(Arc::new(published));
+                                    if !task_grid_notice.swap(true, Ordering::AcqRel) {
+                                        let _ = event_tx.send(EditorEvent::GridUpdated);
+                                    }
+                                }
+                            }
+                            "fyler_selected_files" => {
+                                if let Some(event) = selected_files_event(&notification.args) {
+                                    let _ = event_tx.send(event);
                                 }
                             }
                             "fyler_transfer" => {
@@ -697,6 +924,11 @@ impl NvimEngine {
                                     .map(str::to_owned);
                                 let _ = event_tx.send(EditorEvent::ChangeDirectory { query });
                             }
+                            "fyler_filter" => {
+                                if let Some(query) = notification.args.first().and_then(Value::as_str) {
+                                    let _ = event_tx.send(EditorEvent::Filter(query.trim().to_owned()));
+                                }
+                            }
                             "fyler_sort" => {
                                 let query = notification
                                     .args
@@ -717,8 +949,19 @@ impl NvimEngine {
                                     .map(str::to_owned);
                                 let _ = event_tx.send(EditorEvent::JumpBookmark { query });
                             }
+                            "fyler_stage_undo" => {
+                                if let Some(changedtick) = notification.args.first().and_then(value_as_u64) {
+                                    let _ = event_tx.send(EditorEvent::UndoStageRequested { changedtick });
+                                }
+                            }
                             "fyler_undo" => {
                                 let _ = event_tx.send(EditorEvent::UndoRequested);
+                            }
+                            "fyler_recover_edits" => {
+                                let _ = event_tx.send(EditorEvent::RecoverEditsRequested);
+                            }
+                            "fyler_save_and_close" => {
+                                let _ = event_tx.send(EditorEvent::SaveAndCloseRequested);
                             }
                             "fyler_feedback" => {
                                 let _ = event_tx.send(EditorEvent::FeedbackRequested);
@@ -804,7 +1047,9 @@ impl NvimEngine {
 
         let engine = Arc::new(Self {
             snapshot: shared_snapshot,
+            grid,
             snapshot_notice,
+            grid_notice,
             cmd_tx,
         });
         Ok((engine, event_rx))
@@ -817,7 +1062,61 @@ async fn handle_command(
     channel_id: i64,
     command: EngineCommand,
 ) -> anyhow::Result<()> {
+    if matches!(
+        &command,
+        EngineCommand::Editor(EditorCommand::SetCursorLine(_) | EditorCommand::SelectLines { .. })
+    ) {
+        nvim.exec_lua(
+            "if _G.__fyler_clear_files then _G.__fyler_clear_files() end",
+            vec![],
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("Clear file selection: {e}"))?;
+    }
     match command {
+        EngineCommand::Editor(EditorCommand::ResizeGrid { columns, rows }) => {
+            anyhow::ensure!(
+                (12..=512).contains(&columns) && (1..=256).contains(&rows),
+                "unsupported Neovim grid size"
+            );
+            nvim.ui_try_resize(i64::from(columns), i64::from(rows))
+                .await
+                .map_err(|error| anyhow::anyhow!("Grid resize RPC failed: {error}"))?;
+        }
+        EngineCommand::Editor(EditorCommand::ScrollViewport { lines }) => {
+            let max = fyler_core::editor::MAX_VIEWPORT_SCROLL_LINES;
+            if lines != 0 && (-max..=max).contains(&lines) {
+                let expected = buffer
+                    .get_number()
+                    .await
+                    .map_err(|error| anyhow::anyhow!("Read scroll buffer identity: {error}"))?;
+                nvim.exec_lua(
+                    r#"local buffer, lines = ...
+                    local mode = vim.api.nvim_get_mode()
+                    if mode.blocking or vim.fn.pumvisible() ~= 0
+                        or vim.api.nvim_get_current_buf() ~= buffer then return end
+                    if mode.mode == 'n' then
+                        local key = lines > 0 and '<C-e>' or '<C-y>'
+                        local keys = vim.api.nvim_replace_termcodes(key, true, false, true)
+                        vim.cmd.normal({args={tostring(math.abs(lines))..keys}, bang=true})
+                    elseif not vim.wo.wrap and (mode.mode == 'i' or mode.mode == 'R'
+                        or mode.mode == 'v' or mode.mode == 'V' or mode.mode == string.char(22)) then
+                        -- Do not leave Insert/Visual or change the edit location/anchor.
+                        -- Scroll only as far as the current cursor can remain on screen.
+                        local view = vim.fn.winsaveview()
+                        local first = math.max(1, view.lnum - vim.api.nvim_win_get_height(0) + 1)
+                        local top = math.max(first, math.min(view.lnum, view.topline + lines))
+                        if top ~= view.topline then
+                            view.topline, view.topfill, view.skipcol = top, 0, 0
+                            vim.fn.winrestview(view)
+                        end
+                    end"#,
+                    vec![Value::from(expected), Value::from(i64::from(lines))],
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("Scroll editor viewport: {error}"))?;
+            }
+        }
         EngineCommand::Editor(EditorCommand::ConfigureBindings(bindings)) => {
             guard::install_guards(nvim, buffer, channel_id, &bindings).await?;
         }
@@ -827,6 +1126,21 @@ async fn handle_command(
                 .await
                 .map_err(|error| anyhow::anyhow!("Key input RPC failed: {error}"))?;
         }
+        EngineCommand::Editor(EditorCommand::ImeCommit(text)) => {
+            // GUI's mode snapshot can lag an Esc. Test and paste in one RPC;
+            // never interpret committed text as a Normal-mode command.
+            if !text.is_empty() && !text.chars().any(char::is_control) {
+                nvim.exec_lua(
+                    r#"local s=...
+                    local m=vim.fn.mode():sub(1,1)
+                    if m=='i' or m=='R' or m=='c' then return vim.api.nvim_paste(s,false,-1) end
+                    return false"#,
+                    vec![Value::from(text)],
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("IME commit RPC failed: {error}"))?;
+            }
+        }
         EngineCommand::Editor(EditorCommand::Text(text))
         | EngineCommand::Editor(EditorCommand::Paste(text)) => {
             nvim.paste(&text, false, -1)
@@ -834,13 +1148,58 @@ async fn handle_command(
                 .map_err(|error| anyhow::anyhow!("Text input RPC failed: {error}"))?;
         }
         EngineCommand::Editor(EditorCommand::SetLines { lines, cursor_line }) => {
-            replace_buffer_lines(nvim, buffer, lines, cursor_line, "reconcile").await?;
+            replace_buffer_lines(nvim, buffer, lines, None, cursor_line, "reconcile").await?;
+        }
+        EngineCommand::Editor(EditorCommand::ReconcileWithEdits {
+            baseline,
+            edited,
+            cursor_line,
+        }) => {
+            replace_buffer_lines(
+                nvim,
+                buffer,
+                baseline,
+                Some(edited),
+                cursor_line,
+                "partial save",
+            )
+            .await?;
+        }
+        EngineCommand::Editor(EditorCommand::StageUndo {
+            changedtick,
+            expected,
+            edited,
+        }) => {
+            let _ = stage_undo_checked(nvim, changedtick, expected, edited).await?;
+        }
+        EngineCommand::StageUndoChecked {
+            changedtick,
+            expected,
+            edited,
+            reply,
+        } => {
+            let _ = reply.send(stage_undo_checked(nvim, changedtick, expected, edited).await);
         }
         EngineCommand::Editor(EditorCommand::SetCursorLine(line)) => {
             set_cursor_line(nvim, buffer, line).await?;
         }
         EngineCommand::Editor(EditorCommand::SetModifiable(value)) => {
             set_buffer_modifiable(nvim, buffer, value, "save flow").await?;
+        }
+        EngineCommand::LockForCommit { changedtick, reply } => {
+            let result = async {
+                set_buffer_modifiable(nvim, buffer, false, "confirm save").await?;
+                let tick = buffer
+                    .get_changedtick()
+                    .await
+                    .map_err(|error| anyhow::anyhow!("Read edit revision: {error}"))?;
+                Ok(tick as u64 == changedtick)
+            }
+            .await;
+            if !matches!(&result, Ok(true)) {
+                set_buffer_modifiable(nvim, buffer, true, "release stale save").await?;
+            }
+            let _ = reply.send(result);
         }
         EngineCommand::Editor(EditorCommand::RequestCommit) => {
             nvim.command("write")
@@ -857,20 +1216,88 @@ async fn handle_command(
                 .await
                 .map_err(|error| anyhow::anyhow!("Redo RPC failed: {error}"))?;
         }
+        EngineCommand::Editor(EditorCommand::SelectFiles(rows)) => {
+            let rows = rows
+                .into_iter()
+                .map(|(row, name)| Value::Array(vec![Value::from(row as u64), Value::from(name)]))
+                .collect();
+            nvim.exec_lua(
+                r#"if not _G.__fyler_select_files(...) then
+                     vim.api.nvim_echo({{"Selection changed; files not selected", "WarningMsg"}}, true, {})
+                   end"#, vec![Value::Array(rows)])
+                .await.map_err(|e| anyhow::anyhow!("Select requested files: {e}"))?;
+        }
         EngineCommand::Editor(EditorCommand::SelectLines { anchor, head }) => {
             select_lines(nvim, buffer, anchor, head).await?;
         }
         EngineCommand::Editor(EditorCommand::BeginNameEdit { line }) => {
             begin_name_edit(nvim, buffer, line).await?;
         }
+        EngineCommand::Editor(EditorCommand::EditCheckedRow {
+            line,
+            expected,
+            edit,
+        }) => {
+            let column = name_start_column(&expected);
+            let delete = edit == fyler_core::editor::IndexedEdit::MarkDeletion;
+            nvim.exec_lua(
+                r#"local row, expected, col, delete = ...
+                    local b = vim.api.nvim_get_current_buf()
+                    if vim.api.nvim_get_mode().mode ~= 'n'
+                       or vim.bo[b].modified or not vim.bo[b].modifiable
+                       or vim.api.nvim_buf_get_lines(b, row, row + 1, false)[1] ~= expected then
+                      vim.api.nvim_echo({{"Indexed edit refused: the reviewed row or buffer changed", "WarningMsg"}}, true, {})
+                      return
+                    end
+                    if delete then vim.api.nvim_buf_set_lines(b, row, row + 1, true, {})
+                    else
+                      vim.api.nvim_win_set_cursor(0, {row + 1, col})
+                      vim.cmd.startinsert()
+                    end"#,
+                vec![Value::from(line as u64), Value::from(expected), Value::from(column), Value::from(delete)],
+            ).await.map_err(|e| anyhow::anyhow!("Apply expected indexed row edit: {e}"))?;
+        }
         EngineCommand::Editor(EditorCommand::DeleteLine { line }) => {
             delete_line(nvim, buffer, line).await?;
         }
         EngineCommand::SetInitialLines(editor_lines) => {
-            replace_buffer_lines(nvim, buffer, editor_lines, None, "initialization").await?;
+            replace_buffer_lines(nvim, buffer, editor_lines, None, None, "initialization").await?;
         }
     }
     Ok(())
+}
+
+async fn stage_undo_checked(
+    nvim: &Nvim,
+    changedtick: u64,
+    expected: Vec<EditorLine>,
+    edited: Vec<EditorLine>,
+) -> anyhow::Result<bool> {
+    let encode = |lines: Vec<EditorLine>| {
+        Value::Array(if lines.is_empty() {
+            vec![Value::from("")]
+        } else {
+            lines
+                .into_iter()
+                .map(|line| Value::from(line.text.as_ref()))
+                .collect()
+        })
+    };
+    let result = nvim.exec_lua(
+                r#"local tick, expected, edited = ...
+                    local b = vim.api.nvim_get_current_buf()
+                    if vim.api.nvim_buf_get_changedtick(b) ~= tick
+                        or vim.bo[b].modified or not vim.bo[b].modifiable
+                        or vim.api.nvim_get_mode().mode ~= "n"
+                        or not vim.deep_equal(vim.api.nvim_buf_get_lines(b, 0, -1, false), expected) then
+                        vim.api.nvim_echo({{"Undo draft refused: the buffer changed", "WarningMsg"}}, true, {})
+                        return false
+                    end
+                    vim.api.nvim_buf_set_lines(b, 0, -1, false, edited)
+                    return true"#,
+                vec![Value::from(changedtick), encode(expected), encode(edited)],
+            ).await.map_err(|e| anyhow::anyhow!("Stage file operation undo: {e}"))?;
+    Ok(result.as_bool().unwrap_or(false))
 }
 
 /// バッファを変更せず、指定行へカーソルだけを移動する。
@@ -1027,39 +1454,37 @@ async fn replace_buffer_lines(
     nvim: &Nvim,
     buffer: &Buffer<NvimWriter>,
     editor_lines: Vec<EditorLine>,
+    edited_lines: Option<Vec<EditorLine>>,
     cursor_line: Option<usize>,
     purpose: &str,
 ) -> anyhow::Result<()> {
     set_buffer_modifiable(nvim, buffer, true, purpose).await?;
 
-    let new_lines: Vec<String> = if editor_lines.is_empty() {
-        vec![String::new()]
-    } else {
-        editor_lines
-            .into_iter()
-            .map(|line| line.text.to_string())
-            .collect()
-    };
+    let displayed_lines = edited_lines.as_ref().unwrap_or(&editor_lines);
     let target_line = cursor_line
         .unwrap_or(0)
-        .min(new_lines.len().saturating_sub(1));
-    let target_column = new_lines
+        .min(displayed_lines.len().saturating_sub(1));
+    let target_column = displayed_lines
         .get(target_line)
-        .map(|line| fyler_core::grammar::id_prefix_len(line))
+        .map(|line| fyler_core::grammar::id_prefix_len(&line.text))
         .unwrap_or_default();
 
     let buffer_number = buffer.get_number().await.map_err(|error| {
         anyhow::anyhow!("Failed to get fyler buffer number for {purpose}: {error}")
     })?;
-    let lines_value = Value::Array(
-        new_lines
-            .iter()
-            .map(|line| Value::from(line.as_str()))
-            .collect(),
-    );
+    let encode_lines = |lines: Vec<EditorLine>| {
+        Value::Array(if lines.is_empty() {
+            vec![Value::from("")]
+        } else {
+            lines
+                .into_iter()
+                .map(|line| Value::from(line.text.as_ref()))
+                .collect()
+        })
+    };
     nvim.exec_lua(
         r#"
-local buf, lines = ...
+local buf, lines, edited = ...
 local ul = vim.bo[buf].undolevels
 vim.bo[buf].undolevels = -1
 local ok, err = pcall(vim.api.nvim_buf_set_lines, buf, 0, -1, false, lines)
@@ -1068,8 +1493,15 @@ if not ok then
   error(err)
 end
 vim.bo[buf].modified = false
+if type(edited) == "table" then
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, edited)
+end
 "#,
-        vec![Value::from(buffer_number), lines_value],
+        vec![
+            Value::from(buffer_number),
+            encode_lines(editor_lines),
+            edited_lines.map_or(Value::Nil, encode_lines),
+        ],
     )
     .await
     .map_err(|error| {
@@ -1816,6 +2248,49 @@ fn map_string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     })
 }
 
+fn listed_marks(args: &[Value]) -> Option<ListedMarks> {
+    let [tick, rows] = args else { return None };
+    let changedtick = tick.as_u64()?;
+    let rows = rows.as_array()?;
+    if !(2..=256).contains(&rows.len()) {
+        return None;
+    }
+    let mut lines = rows
+        .iter()
+        .map(|row| usize::try_from(row.as_u64()?).ok())
+        .collect::<Option<Vec<_>>>()?;
+    lines.sort_unstable();
+    lines.dedup();
+    (lines.len() >= 2).then_some(ListedMarks { changedtick, lines })
+}
+
+fn selected_files_event(args: &[Value]) -> Option<EditorEvent> {
+    use fyler_core::keymap::EditorAction;
+    let action = match args.first()?.as_str()? {
+        "transfer_move" => EditorAction::TransferMove,
+        "transfer_copy" => EditorAction::TransferCopy,
+        "clipboard_copy" => EditorAction::ClipboardCopy,
+        "clipboard_cut" => EditorAction::ClipboardCut,
+        _ => return None,
+    };
+    let changedtick = value_as_u64(args.get(1)?)?;
+    let rows = args.get(2)?.as_array()?;
+    if !(2..=256).contains(&rows.len()) {
+        return None;
+    }
+    let mut lines = rows
+        .iter()
+        .map(|v| usize::try_from(value_as_u64(v)?).ok())
+        .collect::<Option<Vec<_>>>()?;
+    lines.sort_unstable();
+    lines.dedup();
+    (lines.len() == rows.len()).then_some(EditorEvent::SelectedFiles {
+        changedtick,
+        action,
+        lines,
+    })
+}
+
 fn value_as_u64(value: &Value) -> Option<u64> {
     value
         .as_u64()
@@ -1846,6 +2321,13 @@ fn parse_pane_action(action: &str) -> Option<PaneAction> {
         "focus_next" => Some(PaneAction::FocusNext),
         "focus_previous" => Some(PaneAction::FocusPrevious),
         "close" => Some(PaneAction::Close),
+        "tab_new" => Some(PaneAction::TabNew),
+        "tab_next" => Some(PaneAction::TabNext),
+        "tab_previous" => Some(PaneAction::TabPrevious),
+        "tab_move_left" => Some(PaneAction::TabMoveLeft),
+        "tab_move_right" => Some(PaneAction::TabMoveRight),
+        "tab_close" => Some(PaneAction::TabClose),
+
         _ => None,
     }
 }
@@ -2281,6 +2763,12 @@ mod tests {
             ("focus_next", PaneAction::FocusNext),
             ("focus_previous", PaneAction::FocusPrevious),
             ("close", PaneAction::Close),
+            ("tab_new", PaneAction::TabNew),
+            ("tab_next", PaneAction::TabNext),
+            ("tab_previous", PaneAction::TabPrevious),
+            ("tab_move_left", PaneAction::TabMoveLeft),
+            ("tab_move_right", PaneAction::TabMoveRight),
+            ("tab_close", PaneAction::TabClose),
         ] {
             assert_eq!(parse_pane_action(raw), Some(expected));
         }

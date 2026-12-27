@@ -26,6 +26,8 @@ OutputDir=..\dist
 OutputBaseFilename=fyler-v{#AppVersion}-windows-x64-setup
 WizardStyle=modern
 ChangesAssociations=yes
+; Keep existing registration when upgrading, but never reselect the opt-in task.
+UsePreviousTasks=no
 
 [Tasks]
 Name: "contextmenu"; Description: "Add 'Open in fyler' to context menu"; GroupDescription: "Add:"; Flags: unchecked
@@ -36,95 +38,69 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 [Icons]
 Name: "{userprograms}\fyler"; Filename: "{app}\fyler.exe"; WorkingDir: "{app}"; IconFilename: "{app}\fyler.exe"
 
-[Registry]
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\fyler"; ValueType: string; ValueName: ""; ValueData: "Open in fyler"; Flags: uninsdeletekey; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\fyler"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\fyler.exe"; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\fyler\command"; ValueType: string; ValueName: ""; ValueData: """{app}\fyler.exe"" ""%1"""; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\fyler"; ValueType: string; ValueName: ""; ValueData: "Open in fyler"; Flags: uninsdeletekey; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\fyler"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\fyler.exe"; Tasks: contextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\fyler\command"; ValueType: string; ValueName: ""; ValueData: """{app}\fyler.exe"" ""%V"""; Tasks: contextmenu
-
 [Code]
 var
-  // Flag controlling whether user data is deleted in usPostUninstall.
-  // Pascal Script globals default to False, but InitializeUninstall always
-  // assigns this explicitly, so that implicit default is not relied upon.
-  DeleteUserData: Boolean;
+  PreviousIntegrationExe: String;
 
-// Check whether /KEEPDATA (case-insensitive) is present on the command line.
-// ParamCount / ParamStr are built-in functions available to Setup and Uninstall.
-function HasKeepDataParam: Boolean;
-var
-  I: Integer;
+function InitializeSetup: Boolean;
 begin
-  Result := False;
-  for I := 1 to ParamCount do
+  PreviousIntegrationExe := GetPreviousData('FylerIntegrationExe', '');
+  Result := True;
+end;
+
+procedure RegisterPreviousData(PreviousDataKey: Integer);
+begin
+  SetPreviousData(PreviousDataKey, 'FylerIntegrationExe', ExpandConstant('{app}\fyler.exe'));
+end;
+
+// The executable owns the recovery record and restores individual values.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and (PreviousIntegrationExe <> '') and
+      (CompareText(PreviousIntegrationExe, ExpandConstant('{app}\fyler.exe')) <> 0) then
   begin
-    if CompareText(ParamStr(I), '/KEEPDATA') = 0 then
+    if not Exec(ExpandConstant('{app}\fyler.exe'),
+        '--retarget-registrations-from "' + PreviousIntegrationExe + '"',
+        '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
     begin
-      Result := True;
+      Log('fyler: previous integrations were not fully moved; recovery has been preserved');
+      if not WizardSilent then
+        MsgBox('An existing integration could not be moved. Its recovery information has been kept. See Local AppData\fyler\explorer-integration.', mbError, MB_OK);
       Exit;
     end;
   end;
-end;
-
-// Decide once, at uninstall start, whether user data should be deleted.
-// The default is always to delete (opt-out).
-//   - /KEEPDATA keeps data without prompting (argument takes precedence).
-//   - Silent uninstall without /KEEPDATA deletes data.
-//   - Interactive uninstall without /KEEPDATA prompts via MsgBox(MB_YESNO),
-//     with the first button (Yes) as the default.
-function InitializeUninstall: Boolean;
-begin
-  Result := True;
-  if HasKeepDataParam then
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('contextmenu') then
   begin
-    DeleteUserData := False;
-  end
-  else if UninstallSilent then
-  begin
-    DeleteUserData := True;
-  end
-  else
-  begin
-    DeleteUserData :=
-      MsgBox(
-        'Also delete fyler settings and undo data (' + ExpandConstant('{userappdata}') + '\fyler, ' +
-        ExpandConstant('{localappdata}') + '\fyler)? (Default: Yes)' + #13#10 +
-        'Choose No to keep these folders.',
-        mbConfirmation, MB_YESNO) = IDYES;
-  end;
-end;
-
-// Recursively delete the specified directory. Missing directories are normal.
-// On failure, record it in the log and notify interactive users with a message.
-// Inno Setup's uninstaller cannot return an arbitrary exit code, so in silent
-// mode the log is the only way to report failure to the caller.
-procedure DeleteDataDir(const Dir: String);
-begin
-  if not DirExists(Dir) then
-    Exit;
-
-  if not DelTree(Dir, True, True, True) then
-  begin
-    Log('fyler: failed to delete user data directory: ' + Dir);
-    if not UninstallSilent then
+    if not Exec(ExpandConstant('{app}\fyler.exe'), '--register-explorer',
+        '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
     begin
-      MsgBox(
-        'Failed to delete user data: ' + Dir + #13#10 +
-        'Please delete it manually.',
-        mbError, MB_OK);
+      Log('fyler: could not register Explorer integration; see explorer-integration\last-error.txt');
+      if not WizardSilent then
+        MsgBox('Explorer integration could not be enabled. See Local AppData\fyler\explorer-integration.', mbError, MB_OK);
     end;
   end;
 end;
 
-// Delete user data after application files have been removed (usPostUninstall).
-// Never touch %LOCALAPPDATA%\Programs\fyler (the installation directory).
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+function RestoreExplorerRegistration: Boolean;
+var
+  ResultCode: Integer;
 begin
-  if (CurUninstallStep = usPostUninstall) and DeleteUserData then
+  Result := Exec(ExpandConstant('{app}\fyler.exe'), '--restore-explorer-for-uninstall',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+  if not Result then
   begin
-    DeleteDataDir(ExpandConstant('{userappdata}\fyler'));
-    DeleteDataDir(ExpandConstant('{localappdata}\fyler'));
+    Log('fyler: Explorer restoration needs attention; keeping the executable and recovery record');
+    if not UninstallSilent then
+      MsgBox('Explorer integration could not be checked or restored. fyler and its recovery record have been kept. See Local AppData\fyler\explorer-integration.', mbError, MB_OK);
   end;
+end;
+
+// D-08: removing the app never opts into deleting the profile. This applies
+// equally to interactive, silent and legacy /KEEPDATA uninstalls. Only the
+// Explorer registration owner may retire its own record after restoration.
+function InitializeUninstall: Boolean;
+begin
+  Result := RestoreExplorerRegistration;
 end;

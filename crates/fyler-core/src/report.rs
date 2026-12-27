@@ -3,7 +3,7 @@
 use crate::plan::FsOperation;
 
 /// apply実行中の進捗(操作単位)。workerスレッドからGUIへ通知する。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ApplyProgress<Operation = FsOperation> {
     /// 完了済み操作数(現在実行を開始する操作は含まない)。
     pub completed: usize,
@@ -15,7 +15,7 @@ pub struct ApplyProgress<Operation = FsOperation> {
 
 /// planの実行結果。**全体ロールバックはしない**。部分成功を明示し、
 /// 成功した操作のみbaselineへ反映する(DESIGN.md「保存処理の状態機械」)。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommitReport<Operation = FsOperation> {
     /// planの `ops` と同順・同数。
     pub results: Vec<OpResult<Operation>>,
@@ -54,13 +54,13 @@ impl<Operation> CommitReport<Operation> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OpResult<Operation = FsOperation> {
     pub op: Operation,
     pub outcome: OpOutcome,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OpOutcome {
     Success,
     /// 失敗。ロック中ファイル等もここ(操作単位で報告、全体ロールバックなし)。

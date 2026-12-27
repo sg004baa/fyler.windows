@@ -1,7 +1,7 @@
 //! fyler自身の設定・状態ファイルと、その置き場所の決定。
 //!
 //! - `config.toml`: ユーザー所有。読み取り専用(fylerは書かない)
-//! - `recent.toml`: fylerが書く唯一の永続ファイル(最近使ったルート)
+//! - `recent.toml`: 最近使ったルート。読取不能な状態を上書きしない。
 //! - 設定ディレクトリ: `$XDG_CONFIG_HOME/fyler/`。未設定ならWindows `%APPDATA%\fyler\`、
 //!   それ以外は `~/.config/fyler/`
 //! - 状態ディレクトリ(undoジャーナル・起動エラーログ): `$XDG_STATE_HOME/fyler/`。
@@ -22,6 +22,22 @@ const CONFIG_FILE: &str = "config.toml";
 const RECENT_FILE: &str = "recent.toml";
 const MAX_RECENT_ROOTS: usize = 10;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalOpen {
+    #[default]
+    Tab,
+    Pane,
+    Window,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum WinEOpen {
+    #[default]
+    Activate,
+    Tab,
+    Window,
+}
+
 /// ユーザー設定。無指定または不正な項目には安全な既定値を使う。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -35,6 +51,11 @@ pub struct Config {
     pub sort_reverse: bool,
     /// 正常終了した前回セッションのpane配置と表示状態を復元するか。
     pub restore_session: bool,
+    pub picker_prefix: &'static str,
+    pub external_open: ExternalOpen,
+    pub win_e_while_running: bool,
+    pub win_e_open: WinEOpen,
+    pub keep_running: bool,
     /// 外部terminal emulatorの起動方法。
     pub terminal: TerminalKind,
     /// 匿名フィードバック送信endpoint。空文字列は明示的無効化を表す。
@@ -60,7 +81,12 @@ impl Default for Config {
             sort: SortOrder::DirsFirst,
             sort_key: SortKey::Name,
             sort_reverse: false,
-            restore_session: true,
+            restore_session: false,
+            picker_prefix: "",
+            external_open: ExternalOpen::Tab,
+            win_e_while_running: false,
+            win_e_open: WinEOpen::Activate,
+            keep_running: false,
             terminal: TerminalKind::Auto,
             feedback_url: None,
             confirm_detail: ConfirmDetail::Full,
@@ -88,8 +114,12 @@ pub fn load() -> (Config, Vec<String>) {
             return (Config::default(), warnings);
         }
     };
-    let path = config_file_path(&directory);
-    let source = match fs::read_to_string(&path) {
+    load_file(&config_file_path(&directory))
+}
+
+pub(crate) fn load_file(path: &Path) -> (Config, Vec<String>) {
+    let mut warnings = Vec::new();
+    let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return (Config::default(), warnings);
@@ -114,12 +144,12 @@ pub fn load() -> (Config, Vec<String>) {
             Some(value) => match keymap::parse_leader(value) {
                 Ok(leader) => leader,
                 Err(error) => {
-                    warnings.push(format!("Invalid leader; using Space: {error}"));
+                    warnings.push(format!("Invalid leader; using the default: {error}"));
                     default_leader
                 }
             },
             None => {
-                warnings.push("leader must be a string; using Space".to_owned());
+                warnings.push("leader must be a string; using the default".to_owned());
                 default_leader
             }
         },
@@ -159,6 +189,42 @@ pub fn load() -> (Config, Vec<String>) {
         match value.as_bool() {
             Some(restore_session) => config.restore_session = restore_session,
             None => warnings.push("restore_session must be true or false".to_owned()),
+        }
+    }
+    if let Some(value) = table.get("picker_scope") {
+        match value.as_str() {
+            Some("root") => config.picker_prefix = "",
+            Some("direct") => config.picker_prefix = "in:. ",
+            Some("workspace") => config.picker_prefix = "workspace: ",
+            _ => warnings.push("picker_scope must be root, direct or workspace".to_owned()),
+        }
+    }
+    if let Some(value) = table.get("external_open") {
+        match value.as_str() {
+            Some("pane") => config.external_open = ExternalOpen::Pane,
+            Some("window") => config.external_open = ExternalOpen::Window,
+            Some("tab") => config.external_open = ExternalOpen::Tab,
+            _ => warnings.push("external_open must be tab, pane or window".to_owned()),
+        }
+    }
+    if let Some(value) = table.get("win_e_while_running") {
+        match value.as_bool() {
+            Some(enabled) => config.win_e_while_running = enabled,
+            None => warnings.push("win_e_while_running must be true or false".into()),
+        }
+    }
+    if let Some(value) = table.get("win_e_open") {
+        match value.as_str() {
+            Some("activate") => config.win_e_open = WinEOpen::Activate,
+            Some("tab") => config.win_e_open = WinEOpen::Tab,
+            Some("window") => config.win_e_open = WinEOpen::Window,
+            _ => warnings.push("win_e_open must be activate, tab or window".into()),
+        }
+    }
+    if let Some(value) = table.get("keep_running") {
+        match value.as_bool() {
+            Some(enabled) => config.keep_running = enabled,
+            None => warnings.push("keep_running must be true or false".into()),
         }
     }
     if let Some(value) = table.get("terminal") {
@@ -297,6 +363,11 @@ pub fn load() -> (Config, Vec<String>) {
                 | "sort_key"
                 | "sort_reverse"
                 | "restore_session"
+                | "picker_scope"
+                | "external_open"
+                | "win_e_while_running"
+                | "win_e_open"
+                | "keep_running"
                 | "terminal"
                 | "feedback_url"
                 | "confirm_detail"
@@ -342,25 +413,46 @@ pub fn load_recent_roots() -> Vec<PathBuf> {
     let Ok(directory) = config_dir() else {
         return Vec::new();
     };
-    let Ok(source) = fs::read_to_string(directory.join(RECENT_FILE)) else {
-        return Vec::new();
-    };
-    let Ok(table) = source.parse::<toml::Table>() else {
-        return Vec::new();
-    };
-    let Some(roots) = table.get("roots").and_then(toml::Value::as_array) else {
-        return Vec::new();
-    };
+    read_recent(&directory.join(RECENT_FILE)).unwrap_or_default()
+}
 
+// The picker may omit unavailable history, but a failed read is never an
+// empty history for the next write. Reject future shapes instead of losing
+// fields written by another version.
+fn read_recent(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    use std::io::Read;
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let mut source = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut source)?;
+    anyhow::ensure!(source.len() as u64 <= LIMIT, "Recent history is too large");
+    let table = source.parse::<toml::Table>()?;
+    anyhow::ensure!(table.len() == 1, "Unknown recent history format");
+    let list = table
+        .get("roots")
+        .and_then(toml::Value::as_array)
+        .context("Missing recent roots")?;
+    anyhow::ensure!(
+        list.len() <= MAX_RECENT_ROOTS,
+        "Unknown recent history format"
+    );
     let mut seen = HashSet::new();
-    roots
-        .iter()
-        .filter_map(toml::Value::as_str)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .filter(|path| seen.insert(path.clone()))
-        .take(MAX_RECENT_ROOTS)
-        .collect()
+    let mut result = Vec::new();
+    for item in list {
+        let path = PathBuf::from(item.as_str().context("Invalid recent root")?);
+        anyhow::ensure!(
+            path.is_absolute(),
+            "Recent history contains a relative path"
+        );
+        if seen.insert(path.clone()) {
+            result.push(path);
+        }
+    }
+    Ok(result)
 }
 
 /// ルートを最近使った一覧の先頭へ追加し、`recent.toml`へ保存する。
@@ -368,47 +460,44 @@ pub fn load_recent_roots() -> Vec<PathBuf> {
 /// 既存の重複は取り除いて先頭へ移動し、最大10件に切り詰める。保存は同じ
 /// ディレクトリの一時ファイルへ完全なTOMLを書いてからrenameする。
 pub fn record_recent_root(root: &Path) -> anyhow::Result<()> {
-    if !root.is_absolute() {
-        anyhow::bail!("Recent root must be an absolute path: {}", root.display());
-    }
+    record_recent_in(&config_dir()?, root)
+}
 
-    let directory = config_dir()?;
-    fs::create_dir_all(&directory).with_context(|| {
-        format!(
-            "Failed to create configuration directory: {}",
-            directory.display()
-        )
-    })?;
-
-    let mut roots = load_recent_roots();
-    roots.retain(|recent| recent != root);
-    roots.insert(0, root.to_path_buf());
-    roots.truncate(MAX_RECENT_ROOTS);
-
-    let mut table = toml::Table::new();
-    table.insert(
-        "roots".to_owned(),
-        toml::Value::Array(
-            roots
-                .into_iter()
-                .map(|path| toml::Value::String(path.to_string_lossy().into_owned()))
-                .collect(),
-        ),
+fn record_recent_in(directory: &Path, root: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        root.is_absolute(),
+        "Recent root must be an absolute path: {}",
+        root.display()
     );
-    let contents = table.to_string();
-    let target = directory.join(RECENT_FILE);
-    let temporary = directory.join(format!(".{RECENT_FILE}.{}.tmp", std::process::id()));
-    fs::write(&temporary, contents).with_context(|| {
-        format!(
-            "Failed to write temporary configuration file: {}",
-            temporary.display()
-        )
-    })?;
-    if let Err(error) = fs::rename(&temporary, &target) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).with_context(|| format!("Failed to replace {}", target.display()));
-    }
-    Ok(())
+    let name = root.to_str().context("Recent root is not Unicode")?;
+    fs::create_dir_all(directory)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("recent.lock"))?;
+    lock.try_lock()
+        .context("Recent history is busy; keeping it unchanged")?;
+    let result = (|| {
+        let path = directory.join(RECENT_FILE);
+        let mut roots = read_recent(&path)
+            .with_context(|| format!("Preserved unreadable history at {}", path.display()))?;
+        roots.retain(|recent| recent != root);
+        let values = std::iter::once(toml::Value::String(name.to_owned()))
+            .chain(
+                roots
+                    .into_iter()
+                    .map(|p| toml::Value::String(p.to_string_lossy().into_owned())),
+            )
+            .take(MAX_RECENT_ROOTS)
+            .collect();
+        let mut table = toml::Table::new();
+        table.insert("roots".into(), toml::Value::Array(values));
+        super::session::atomic_write(&path, &table.to_string())
+    })();
+    lock.unlock().context("Unlock recent history")?;
+    result
 }
 
 /// Path to the user-owned configuration file. The application never creates or writes it.
@@ -516,6 +605,36 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn recent_history_never_replaces_an_unreadable_or_busy_profile() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let dir = fixture.path();
+        let path = dir.join(RECENT_FILE);
+        for invalid in [
+            &[255u8, 254][..],
+            b"roots = [",
+            b"roots = [3]",
+            b"roots = ['relative']",
+            b"roots = []\nversion = 2",
+        ] {
+            fs::write(&path, invalid)?;
+            assert!(record_recent_in(dir, dir).is_err());
+            assert_eq!(fs::read(&path)?, invalid);
+        }
+        fs::write(&path, "roots = []")?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("recent.lock"))?;
+        lock.try_lock()?;
+        assert!(record_recent_in(dir, dir).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "roots = []");
+        lock.unlock()?;
+        record_recent_in(dir, dir)?;
+        assert_eq!(read_recent(&path)?, [dir]);
+        Ok(())
+    }
 
     #[test]
     fn config_directory_prefers_the_override_then_xdg_then_the_platform_default() {
@@ -654,6 +773,42 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("sort_reverse"))
         );
+        for (value, expected) in [
+            ("pane", ExternalOpen::Pane),
+            ("window", ExternalOpen::Window),
+            ("tab", ExternalOpen::Tab),
+            ("invalid", ExternalOpen::Tab),
+        ] {
+            fs::write(&path, format!("external_open = '{value}'")).unwrap();
+            let (config, warnings) = load();
+            assert_eq!(config.external_open, expected);
+            assert_eq!(warnings.is_empty(), value != "invalid");
+        }
+        for (value, expected) in [
+            ("root", ""),
+            ("direct", "in:. "),
+            ("workspace", "workspace: "),
+            ("invalid", ""),
+        ] {
+            fs::write(&path, format!("picker_scope = '{value}'")).unwrap();
+            let (config, warnings) = load();
+            assert_eq!(config.picker_prefix, expected);
+            assert_eq!(warnings.is_empty(), value != "invalid");
+        }
+        assert!(!Config::default().restore_session);
+        fs::write(&path, "restore_session = true").unwrap();
+        let (config, warnings) = load();
+        assert!(config.restore_session);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        fs::write(&path, "startup_workspace = ' bad '").unwrap();
+        let (config, warnings) = load();
+        assert!(!config.restore_session);
+        assert!(
+            warnings
+                .iter()
+                .any(|message| message.contains("startup_workspace"))
+        );
+
         fs::write(&path, "restore_session = false\n").unwrap();
         let (config, warnings) = load();
         assert!(!config.restore_session);
@@ -661,7 +816,7 @@ mod tests {
 
         fs::write(&path, "restore_session = 'no'\n").unwrap();
         let (config, warnings) = load();
-        assert!(config.restore_session);
+        assert!(!config.restore_session);
         assert!(
             warnings
                 .iter()
@@ -892,4 +1047,26 @@ mod tests {
             10
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn win_e_requires_explicit_enable_and_is_independent_of_external_open() {
+    let fixture = tempfile::tempdir().unwrap();
+    let config = fixture.path().join("config.toml");
+    fs::write(&config, "external_open = 'window'\nwin_e_open = 'tab'").unwrap();
+    let (loaded, warnings) = load_file(&config);
+    assert!(warnings.is_empty());
+    assert!(!loaded.win_e_while_running);
+    assert_eq!(loaded.win_e_open, WinEOpen::Tab);
+    assert_eq!(loaded.external_open, ExternalOpen::Window);
+    fs::write(&config, "win_e_while_running = true").unwrap();
+    let (loaded, warnings) = load_file(&config);
+    assert!(warnings.is_empty());
+    assert!(loaded.win_e_while_running);
+    assert_eq!(loaded.win_e_open, WinEOpen::Activate);
+    fs::write(&config, "win_e_while_running = 'yes'").unwrap();
+    let (loaded, warnings) = load_file(&config);
+    assert!(!loaded.win_e_while_running);
+    assert_eq!(warnings.len(), 1);
 }

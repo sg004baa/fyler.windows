@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 ///
 /// - 各コンポーネントは空文字列でない名前(区切り文字を含まない)
 /// - `Display` は `/` 区切り(ログ・テスト・ダイアログ表示用)
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct TreePath(Vec<String>);
 
 impl TreePath {

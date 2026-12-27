@@ -47,7 +47,10 @@ fn binding_payload(action: EditorAction) -> BindingPayload {
         ClipboardCut => ("clipboard", Some("cut"), &["n", "x"]),
         ClipboardPaste => ("clipboard", Some("paste"), &["n", "x"]),
         ToggleDockFocus => ("dock_focus", None, &["n"]),
+        ToggleAnchor => ("anchor", None, &["n"]),
+        MoveTabWindow => ("move_tab_window", None, &["n"]),
         Help => ("help", None, &["n"]),
+        PreviewPopup => ("preview", Some("popup"), &["n"]),
         PaneSplitHorizontal => ("pane", Some("split_horizontal"), &["n"]),
         PaneSplitVertical => ("pane", Some("split_vertical"), &["n"]),
         PaneFocusLeft => ("pane", Some("focus_left"), &["n"]),
@@ -57,6 +60,13 @@ fn binding_payload(action: EditorAction) -> BindingPayload {
         PaneFocusNext => ("pane", Some("focus_next"), &["n"]),
         PaneFocusPrevious => ("pane", Some("focus_previous"), &["n"]),
         PaneClose => ("pane", Some("close"), &["n"]),
+        TabNew => ("pane", Some("tab_new"), &["n"]),
+        TabNext => ("pane", Some("tab_next"), &["n"]),
+        TabPrevious => ("pane", Some("tab_previous"), &["n"]),
+        TabMoveLeft => ("pane", Some("tab_move_left"), &["n"]),
+        TabMoveRight => ("pane", Some("tab_move_right"), &["n"]),
+        TabClose => ("pane", Some("tab_close"), &["n"]),
+
         HistoryBack => ("history", Some("back"), &["n"]),
         HistoryForward => ("history", Some("forward"), &["n"]),
         Refresh => ("refresh", None, &["n"]),
@@ -226,7 +236,7 @@ vim.bo[buffer].cindent = false
 vim.bo[buffer].indentexpr = ""
 
 local group = vim.api.nvim_create_augroup("fyler_guards", { clear = true })
-for _, name in ipairs({ "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract" }) do
+for _, name in ipairs({ "FylerExplorer", "FylerConfig", "FylerRefresh", "FylerReload", "FylerQuit", "FylerMax", "FylerMin", "FylerBookmark", "FylerUndo", "FylerRecover", "FylerFeedback", "FylerCd", "FylerBack", "FylerForward", "FylerSort", "FylerFilter", "FylerTerminal", "FylerAdmin", "FylerShortcut", "FylerExtract", "FylerCompress", "FylerRecycleBin", "FylerPreview", "FylerMoveWindow", "FylerTab" }) do
   pcall(vim.api.nvim_buf_del_user_command, buffer, name)
 end
 
@@ -245,7 +255,17 @@ end
 local function open_line_with_current_depth(command)
   local row = vim.api.nvim_win_get_cursor(0)[1] - 1
   local line = vim.api.nvim_buf_get_lines(buffer, row, row + 1, false)[1] or ""
-  return command .. string.rep("\t", line_depth(line))
+  local depth = line_depth(line)
+  local name = line:sub(name_start_col(line) + 1)
+  if command == "o" and #name > 1 and name:sub(-1) == "/" then
+    local next_line = vim.fn.nextnonblank(row + 2)
+    if next_line > 0 then
+      local child = vim.api.nvim_buf_get_lines(buffer, next_line - 1, next_line, false)[1] or ""
+      -- Inserting a sibling before visible children would orphan them.
+      if line_depth(child) == depth + 1 then depth = depth + 1 end
+    end
+  end
+  return command .. string.rep("\t", depth)
 end
 
 local function continue_line_with_current_depth()
@@ -327,7 +347,75 @@ for lhs, delta in pairs({ [">"] = 1, ["<"] = -1 }) do
   end, { buffer = buffer, silent = true })
 end
 
+-- A Visual range cannot represent a sparse Shell selection. Keep the
+-- selected names out of editable text, and never carry them across edits.
+local ns = vim.api.nvim_create_namespace("fyler.exact_files")
+vim.api.nvim_buf_clear_namespace(buffer, ns, 0, -1)
+local selected
+local draws_marks = vim.b[buffer].fyler_grid_file_marks == true
+local function present_files()
+  if draws_marks then
+    vim.rpcnotify(channel, "fyler_listed_marks", vim.api.nvim_buf_get_changedtick(buffer), selected and selected.rows or {})
+  end
+end
+-- Replacing guards (including :FylerReload) invalidates old visual marks.
+present_files()
+local function clear_files()
+  if not selected then return end
+  selected = nil
+  vim.api.nvim_buf_clear_namespace(buffer, ns, 0, -1)
+  present_files()
+end
+_G.__fyler_clear_files = clear_files
+-- Never make a synchronous RPC before sending Esc: Neovim can be blocked
+-- waiting for precisely that key (for example, after a native f command).
+vim.on_key(function(key)
+  if selected and key == string.char(27) then clear_files() end
+end, ns)
+_G.__fyler_select_files = function(wanted)
+  clear_files()
+  if vim.fn.mode() ~= "n" or vim.bo[buffer].modified or #wanted < 2 then return false end
+  local rows = {}
+  local column
+  for _, item in ipairs(wanted) do
+    local row, name = item[1], item[2]
+    local line = vim.api.nvim_buf_get_lines(buffer, row, row + 1, false)[1]
+    if not line or line:match("^/%d+ (.*)$") ~= name then return false end
+    column = column or name_start_col(line)
+    table.insert(rows, row)
+  end
+  vim.api.nvim_win_set_cursor(0, {rows[1] + 1, column})
+  for _, row in ipairs(rows) do
+    -- GPUI uses a typed, separate decoration. Keep the legacy Vim Visual
+    -- fallback for clients that do not consume the native line grid.
+    local options = {priority=200}
+    if not draws_marks then options.line_hl_group = "Visual" end
+    vim.api.nvim_buf_set_extmark(buffer, ns, row, 0, options)
+  end
+  selected = { rows=rows, tick=vim.api.nvim_buf_get_changedtick(buffer) }
+  present_files()
+  return true
+end
+local function valid_files()
+  return selected and vim.fn.mode() == "n"
+    and vim.api.nvim_buf_get_changedtick(buffer) == selected.tick
+    and vim.api.nvim_win_get_cursor(0)[1] == selected.rows[1] + 1
+end
+vim.api.nvim_create_autocmd({"CursorMoved","ModeChanged","TextChanged","TextChangedI"}, {
+  group = group, buffer = buffer,
+  callback = function() if selected and not valid_files() then clear_files() end end,
+})
+local function send_files(action)
+  if not selected then return false end
+  if valid_files() then
+    vim.rpcnotify(channel, "fyler_selected_files", action, selected.tick, selected.rows)
+  else
+    clear_files()
+  end
+  return true
+end
 local function request_transfer(kind, visual)
+  if not visual and send_files("transfer_" .. kind) then return end
   local cursor = vim.api.nvim_win_get_cursor(0)[1] - 1
   local first, last = cursor, cursor
   if visual then
@@ -344,6 +432,7 @@ local function request_clipboard(kind, visual)
     vim.rpcnotify(channel, "fyler_clipboard_paste", cursor)
     return
   end
+  if not visual and send_files("clipboard_" .. kind) then return end
   local first, last = cursor, cursor
   if visual then
     local anchor = vim.fn.line("v") - 1
@@ -375,8 +464,14 @@ local function dispatch(binding)
     request_transfer(binding.arg, vim.fn.mode():sub(1, 1) ~= "n")
   elseif binding.kind == "clipboard" then
     request_clipboard(binding.arg, vim.fn.mode():sub(1, 1) ~= "n")
+  elseif binding.kind == "anchor" then
+    vim.rpcnotify(channel, "fyler_anchor")
   elseif binding.kind == "dock_focus" then
     vim.rpcnotify(channel, "fyler_dock_focus")
+  elseif binding.kind == "preview" then
+    vim.rpcnotify(channel, "fyler_preview", binding.arg)
+  elseif binding.kind == "move_tab_window" then
+    vim.rpcnotify(channel, "fyler_move_tab_window")
   elseif binding.kind == "help" then
     vim.rpcnotify(channel, "fyler_help")
   elseif binding.kind == "pane" then
@@ -389,7 +484,7 @@ local function dispatch(binding)
     if vim.bo[buffer].modified then
       vim.cmd("silent! undo")
     else
-      vim.rpcnotify(channel, "fyler_undo")
+      vim.rpcnotify(channel, "fyler_stage_undo", vim.api.nvim_buf_get_changedtick(buffer))
     end
   elseif binding.kind == "dir_size" then
     vim.rpcnotify(channel, "fyler_dir_size", line)
@@ -412,7 +507,10 @@ for _, key in ipairs({ "n", "N" }) do
   vim.keymap.set("n", key, function() repeat_search(key) end, { buffer = buffer, silent = true })
 end
 for _, binding in ipairs(bindings) do
-  vim.keymap.set(binding.modes, binding.lhs, make_callback(binding), { buffer = buffer, silent = true, nowait = true })
+  -- If Space is a custom leader or prefix, let longer mappings win over
+  -- the standalone normal Space action.
+  vim.keymap.set(binding.modes, binding.lhs, make_callback(binding),
+    { buffer = buffer, silent = true, nowait = binding.lhs ~= "<Space>" })
   for _, mode in ipairs(binding.modes) do table.insert(installed[buffer], { mode = mode, lhs = binding.lhs }) end
 end
 
@@ -426,6 +524,10 @@ end
 
 vim.keymap.set("n", "<C-w>", function()
   local node = ctrlw_trie
+  if next(node) == nil then
+    vim.rpcnotify(channel, "fyler_action_blocked", "<C-w>")
+    return
+  end
   while true do
     local key = vim.fn.getcharstr()
     local next_node = nil
@@ -451,8 +553,54 @@ vim.api.nvim_buf_create_user_command(buffer, "FylerBookmark", function(opts)
   vim.rpcnotify(channel, "fyler_bookmark", opts.args)
 end, { nargs = "?" })
 
+for name, action in pairs({
+  FylerPaneSplit = "split_horizontal",
+  FylerPaneVSplit = "split_vertical",
+  FylerPaneClose = "close",
+  FylerPaneNext = "focus_next",
+  FylerPanePrevious = "focus_previous",
+  FylerPaneLeft = "focus_left",
+  FylerPaneRight = "focus_right",
+  FylerPaneUp = "focus_up",
+  FylerPaneDown = "focus_down",
+}) do
+  vim.api.nvim_buf_create_user_command(buffer, name, function()
+    vim.rpcnotify(channel, "fyler_pane", action)
+  end, { force = true })
+end
+
 vim.api.nvim_buf_create_user_command(buffer, "FylerUndo", function()
   vim.rpcnotify(channel, "fyler_undo")
+end, {})
+
+vim.api.nvim_buf_create_user_command(buffer, "FylerOpenWith", function()
+  vim.rpcnotify(channel, "fyler_open_with", vim.api.nvim_win_get_cursor(0)[1] - 1)
+end, {})
+
+vim.api.nvim_buf_create_user_command(buffer, "FylerProperties", function(opts)
+  vim.rpcnotify(channel, "fyler_properties", opts.line1 - 1, opts.line2 - 1)
+end, { range = true })
+
+vim.keymap.set({"n", "x"}, "<A-CR>", function()
+  local cursor = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local anchor = vim.fn.mode() == "n" and cursor or vim.fn.line("v") - 1
+  vim.rpcnotify(channel, "fyler_properties", math.min(cursor, anchor), math.max(cursor, anchor))
+end, { buffer = buffer, silent = true })
+
+vim.api.nvim_buf_create_user_command(buffer, "FylerEject", function()
+  vim.rpcnotify(channel, "fyler_eject")
+end, {})
+
+vim.api.nvim_buf_create_user_command(buffer, "FylerRootProperties", function()
+  vim.rpcnotify(channel, "fyler_root_properties")
+end, {})
+
+vim.api.nvim_buf_create_user_command(buffer, "FylerRecover", function()
+  vim.rpcnotify(channel, "fyler_recover_edits")
+end, {})
+
+vim.api.nvim_buf_create_user_command(buffer, "FylerSaveAndClose", function()
+  vim.rpcnotify(channel, "fyler_save_and_close")
 end, {})
 
 vim.api.nvim_buf_create_user_command(buffer, "FylerFeedback", function()
@@ -490,6 +638,9 @@ vim.api.nvim_buf_create_user_command(buffer, "FylerMin", function()
   vim.rpcnotify(channel, "fyler_minimize")
 end, {})
 
+vim.api.nvim_buf_create_user_command(buffer, "FylerFilter", function(opts)
+  vim.rpcnotify(channel, "fyler_filter", opts.args)
+end, { nargs = "*" })
 local sort_keys = { "name", "date", "size", "ext" }
 vim.api.nvim_buf_create_user_command(buffer, "FylerSort", function(opts)
   local arg = opts.args
@@ -525,25 +676,62 @@ vim.api.nvim_buf_create_user_command(buffer, "FylerExtract", function()
   vim.rpcnotify(channel, "fyler_extract", line)
 end, {})
 
+vim.api.nvim_buf_create_user_command(buffer, "FylerCompress", function(opts)
+  -- opts.fargs preserves a sole filesystem path containing spaces as one argument.
+  local destination = opts.fargs[1]
+  vim.rpcnotify(channel, "fyler_compress", opts.line1 - 1, opts.line2 - 1, destination)
+end, { range = true, nargs = "?", complete = "file" })
+vim.api.nvim_buf_create_user_command(buffer, "FylerTab", function(opts)
+  vim.rpcnotify(channel, "fyler_tab", "tab " .. opts.args)
+end, { nargs = "*" })
+vim.api.nvim_buf_create_user_command(buffer, "FylerMoveWindow", function()
+  vim.rpcnotify(channel, "fyler_move_tab_window")
+end, {})
+vim.api.nvim_buf_create_user_command(buffer, "FylerExplorer", function()
+  vim.rpcnotify(channel, "fyler_explorer_status")
+end, {})
+vim.api.nvim_buf_create_user_command(buffer, "FylerPreview", function()
+  vim.rpcnotify(channel, "fyler_preview", "popup")
+end, { bang = true })
+vim.api.nvim_buf_create_user_command(buffer, "FylerRecycleBin", function(opts)
+  vim.rpcnotify(channel, "fyler_recycle_bin", opts.args)
+end, { nargs = "?" })
+
+
 vim.o.wildcharm = 26
-local command_aliases = { b = "FylerBookmark", cd = "FylerCd", feedback = "FylerFeedback", sort = "FylerSort", terminal = "FylerTerminal", back = "FylerBack", forward = "FylerForward", config = "FylerConfig", refresh = "FylerRefresh", reload = "FylerReload", q = "FylerQuit", max = "FylerMax", min = "FylerMin", admin = "FylerAdmin", shortcut = "FylerShortcut", extract = "FylerExtract" }
+local command_aliases = { Filter = "FylerFilter", preview = "FylerPreview", b = "FylerBookmark", cd = "FylerCd", feedback = "FylerFeedback", RecycleBin = "FylerRecycleBin", recyclebin = "FylerRecycleBin", sort = "FylerSort", terminal = "FylerTerminal", back = "FylerBack", forward = "FylerForward", config = "FylerConfig", refresh = "FylerRefresh", reload = "FylerReload", q = "FylerQuit", max = "FylerMax", min = "FylerMin", admin = "FylerAdmin", shortcut = "FylerShortcut", extract = "FylerExtract", compress = "FylerCompress" }
 -- nvim_paste経由ではcnoreabbrevが展開されないため、実行/補完直前に先頭語を正式コマンドへ書き換える。
-local function rewrite_command_alias()
+local function rewrite_command_alias(executing)
   if vim.fn.getcmdtype() ~= ":" then return end
   local line = vim.fn.getcmdline()
-  local head, bang, rest = line:match("^(%a+)(!?)(.*)$")
+  -- This is an application-owned acwrite listing, not a file to re-read.
+  -- Use the same dirty/operation guards as the other Fyler refresh routes.
+  -- Never reinterpret :edit! or :edit {path} as a normal refresh.
+  local bare = vim.trim(line)
+  if executing and (bare == "e" or bare == "edit") then
+    vim.fn.setcmdline("FylerRefresh")
+    return
+  end
+  local address, head, bang, rest = line:match("^('<,'>%s*)(%a+)(!?)(.*)$")
+  if not address then
+    address, head, bang, rest = line:match("^(%d+[,;]%d+%s*)(%a+)(!?)(.*)$")
+  end
+  if not address then
+    head, bang, rest = line:match("^(%a+)(!?)(.*)$")
+    address = ""
+  end
   local target = head and command_aliases[head]
   if target and (rest == "" or rest:match("^%s")) then
     local pos = vim.fn.getcmdpos()
-    vim.fn.setcmdline(target .. bang .. rest, pos + #target - #head)
+    vim.fn.setcmdline(address .. target .. bang .. rest, pos + #target - #head)
   end
 end
 vim.keymap.set("c", "<Tab>", function()
-  rewrite_command_alias()
+  rewrite_command_alias(false)
   return "<C-Z>"
 end, { buffer = buffer, expr = true })
 vim.keymap.set("c", "<CR>", function()
-  rewrite_command_alias()
+  rewrite_command_alias(true)
   return "<CR>"
 end, { buffer = buffer, expr = true })
 
@@ -674,7 +862,10 @@ mod tests {
             (ClipboardCut, "clipboard", Some("cut"), &["n", "x"][..]),
             (ClipboardPaste, "clipboard", Some("paste"), &["n", "x"][..]),
             (ToggleDockFocus, "dock_focus", None, &["n"][..]),
+            (ToggleAnchor, "anchor", None, &["n"][..]),
+            (MoveTabWindow, "move_tab_window", None, &["n"][..]),
             (Help, "help", None, &["n"][..]),
+            (PreviewPopup, "preview", Some("popup"), &["n"][..]),
             (
                 PaneSplitHorizontal,
                 "pane",
@@ -699,6 +890,12 @@ mod tests {
                 &["n"][..],
             ),
             (PaneClose, "pane", Some("close"), &["n"][..]),
+            (TabNew, "pane", Some("tab_new"), &["n"][..]),
+            (TabNext, "pane", Some("tab_next"), &["n"][..]),
+            (TabPrevious, "pane", Some("tab_previous"), &["n"][..]),
+            (TabMoveLeft, "pane", Some("tab_move_left"), &["n"][..]),
+            (TabMoveRight, "pane", Some("tab_move_right"), &["n"][..]),
+            (TabClose, "pane", Some("tab_close"), &["n"][..]),
             (HistoryBack, "history", Some("back"), &["n"][..]),
             (HistoryForward, "history", Some("forward"), &["n"][..]),
             (Refresh, "refresh", None, &["n"][..]),
@@ -716,13 +913,11 @@ mod tests {
     }
 
     #[test]
-    fn defaults_split_into_normal_maps_and_ctrl_w_trie() {
+    fn defaults_keep_only_normal_maps_until_ctrl_w_is_customized() {
         let bindings = fyler_core::keymap::default_bindings(fyler_core::keymap::default_leader());
         let (normal, _keys, trie) = binding_values(&bindings);
-        assert_eq!(normal.as_array().unwrap().len(), 26);
-        let trie = trie.as_map().unwrap();
-        assert_eq!(trie.len(), 12);
-        assert!(trie.iter().any(|(key, _)| key.as_str() == Some("<C-w>")));
+        assert_eq!(normal.as_array().unwrap().len(), 36);
+        assert!(trie.as_map().unwrap().is_empty());
     }
 
     #[test]

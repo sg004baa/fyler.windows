@@ -18,6 +18,217 @@ static NVIM_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
+async fn edit_command_requests_refresh_without_reloading_the_virtual_buffer() -> anyhow::Result<()>
+{
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start_with_grid(NvimConfig::new(exe, std::env::current_dir()?), 38, 8).await?;
+    engine.set_initial_lines(vec![EditorLine::new("/001 a.txt")])?;
+    wait_for(&engine, |line| line == "/001 a.txt").await?;
+
+    for (command, expected, dirty) in [("e", "/001 a.txt", false), ("edit  ", "/001 a.txtx", true)]
+    {
+        if dirty {
+            for key in [Key::Char('A'), Key::Char('x'), Key::Esc] {
+                engine.send(key_command(key))?;
+            }
+            wait_for(&engine, |line| line == expected).await?;
+        }
+        engine.send(key_command(Key::Char(':')))?;
+        engine.send(EditorCommand::Text(command.to_owned()))?;
+        engine.send(key_command(Key::Enter))?;
+        wait_for_event(&mut events, |event| {
+            matches!(event, EditorEvent::RefreshRequested)
+        })
+        .await
+        .with_context(|| {
+            format!(":{command} did not leave the command line via the Refresh route")
+        })?;
+        assert_eq!(engine.snapshot().lines[0].text.as_ref(), expected);
+        assert_eq!(engine.snapshot().dirty, dirty);
+    }
+    engine.send(key_command(Key::Char('u')))?;
+    wait_for(&engine, |line| line == "/001 a.txt").await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn undo_after_partial_save_keeps_successes_and_reverts_only_pending_edits()
+-> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![
+        EditorLine::new("/001 a.txt"),
+        EditorLine::new("/002 c.txt"),
+    ])?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .first()
+            .is_some_and(|line| line.text.as_ref() == "/001 a.txt")
+    })
+    .await?;
+    engine.send(EditorCommand::ReconcileWithEdits {
+        baseline: vec![EditorLine::new("/001 b.txt"), EditorLine::new("/002 c.txt")],
+        edited: vec![EditorLine::new("/001 b.txt"), EditorLine::new("/002 d.txt")],
+        cursor_line: Some(1),
+    })?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .get(1)
+            .is_some_and(|line| line.text.as_ref() == "/002 d.txt")
+    })
+    .await?;
+    assert!(engine.snapshot().dirty);
+    engine.send(key_command(Key::Char('u')))?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .get(1)
+            .is_some_and(|line| line.text.as_ref() == "/002 c.txt")
+    })
+    .await?;
+    assert_eq!(engine.snapshot().lines[0].text.as_ref(), "/001 b.txt");
+    assert!(!engine.snapshot().dirty);
+    assert_no_event(&mut events, |event| {
+        matches!(event, EditorEvent::UndoRequested)
+            || matches!(event, EditorEvent::Message(message) if message.kind == MessageKind::Error)
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn commit_lock_checks_the_live_revision_and_leaves_the_other_pane_editable()
+-> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let config = NvimConfig::new(nvim_exe, std::env::current_dir()?);
+    let (files, mut events) = NvimEngine::start_with_grid(config.clone(), 38, 8).await?;
+    let (scratch, _scratch_events) = NvimEngine::start_with_grid(config, 38, 8).await?;
+    files.set_initial_lines(vec![EditorLine::new("/001 a.txt")])?;
+    scratch.set_initial_lines(vec![EditorLine::new("/001 scratch")])?;
+    wait_for(&files, |line| line == "/001 a.txt").await?;
+    wait_for(&scratch, |line| line == "/001 scratch").await?;
+
+    let initial_tick = files.snapshot().changedtick;
+    for key in ['0', 'f', 'a', 'r', 'b', ':', 'w'] {
+        files.send(key_command(Key::Char(key)))?;
+    }
+    files.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::CommitRequested { lines, .. } if lines[0].text.as_ref() == "/001 b.txt")
+    }).await?;
+    let changedtick = files.snapshot().changedtick;
+    assert!(!files.lock_for_commit(initial_tick).await?);
+    assert!(files.lock_for_commit(changedtick).await?);
+
+    scratch.send(key_command(Key::Char('A')))?;
+    scratch.send(key_command(Key::Char('x')))?;
+    scratch.send(key_command(Key::Esc))?;
+    wait_for(&scratch, |line| line == "/001 scratchx").await?;
+    assert_eq!(files.snapshot().lines[0].text.as_ref(), "/001 b.txt");
+    for (engine, expected) in [(&files, "b.txt"), (&scratch, "scratchx")] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let grid = engine.grid().expect("grid attached");
+                if grid.frame > 0
+                    && grid.rows[0]
+                        .iter()
+                        .map(|cell| cell.text.as_ref())
+                        .collect::<String>()
+                        .starts_with(expected)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("visible grid did not show {expected}"))?;
+    }
+    files.acknowledge_grid_update();
+    let files_snapshot = files.snapshot();
+    let scratch_snapshot = scratch.snapshot();
+    files.send(EditorCommand::ResizeGrid {
+        columns: 24,
+        rows: 6,
+    })?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::GridUpdated)
+    })
+    .await?;
+    files.acknowledge_grid_update();
+    let files_grid = files.grid().expect("grid attached");
+    assert_eq!(files_grid.rows.len(), 6);
+    assert!(files_grid.rows.iter().all(|row| row.len() == 24));
+    assert_eq!(scratch.grid().expect("grid attached").rows.len(), 8);
+    assert_eq!(files.snapshot().lines[0].text, files_snapshot.lines[0].text);
+    assert_eq!(
+        scratch.snapshot().lines[0].text,
+        scratch_snapshot.lines[0].text
+    );
+    files.send(EditorCommand::SetModifiable(true))?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn windows_properties_requests_include_the_visual_range() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![
+        EditorLine::new("/001 alpha"),
+        EditorLine::new("/002 beta"),
+    ])?;
+    wait_for(&engine, |line| line == "/001 alpha").await?;
+
+    engine.send(key_command(Key::Char('V')))?;
+    engine.send(key_command(Key::Char('j')))?;
+    engine.send(EditorCommand::Key(KeyInput {
+        key: Key::Enter,
+        mods: Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        },
+    }))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::Properties { first: 0, last: 1 })
+    })
+    .await
+    .context("Alt+Enter did not request properties for the selection")?;
+
+    engine.send(key_command(Key::Esc))?;
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::CmdlineShow(_))
+    })
+    .await?;
+    engine.send(EditorCommand::Text("1,2FylerProperties".to_owned()))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::Properties { first: 0, last: 1 })
+    })
+    .await
+    .context(":FylerProperties did not pass its range")?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
 async fn spawn_attach_and_edit_updates_snapshot() -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;
     let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
@@ -119,21 +330,22 @@ async fn spawn_attach_and_edit_updates_snapshot() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
-async fn pane_keymap_emits_split_action() -> anyhow::Result<()> {
+async fn custom_leader_pane_keymap_emits_split_action() -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;
     let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("nvim"));
     let root = std::env::current_dir()?;
-    let (engine, mut events) = NvimEngine::start(NvimConfig::new(nvim_exe, root)).await?;
+    let (bindings, warnings) = resolve_bindings(
+        default_leader(),
+        &[("<leader>s".into(), "pane_split_horizontal".into())],
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut config = NvimConfig::new(nvim_exe, root);
+    config.bindings = bindings;
+    let (engine, mut events) = NvimEngine::start(config).await?;
 
-    engine.send(EditorCommand::Key(KeyInput {
-        key: Key::Char('w'),
-        mods: Modifiers {
-            ctrl: true,
-            ..Modifiers::default()
-        },
-    }))?;
+    engine.send(key_command(Key::Char(',')))?;
     engine.send(key_command(Key::Char('s')))?;
     wait_for_event(&mut events, |event| {
         matches!(event, EditorEvent::PaneAction(PaneAction::SplitHorizontal))
@@ -167,7 +379,7 @@ async fn file_picker_keymap_emits_open_request() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
-async fn dock_focus_keymap_emits_toggle_request() -> anyhow::Result<()> {
+async fn recycle_bin_command_emits_request_for_optional_drive() -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;
     let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
         .map(PathBuf::from)
@@ -175,13 +387,54 @@ async fn dock_focus_keymap_emits_toggle_request() -> anyhow::Result<()> {
     let root = std::env::current_dir()?;
     let (engine, mut events) = NvimEngine::start(NvimConfig::new(nvim_exe, root)).await?;
 
-    engine.send(key_command(Key::Char(' ')))?;
+    for (command, drive) in [("RecycleBin", None), ("recyclebin d:", Some('D'))] {
+        engine.send(key_command(Key::Char(':')))?;
+        wait_for_mode(&engine, Mode::Cmdline).await?;
+        engine.send(EditorCommand::Text(command.to_owned()))?;
+        engine.send(key_command(Key::Enter))?;
+        wait_for_event(&mut events, |event| {
+            matches!(
+                event,
+                EditorEvent::OpenRecycleBin { drive: actual } if *actual == drive
+            )
+        })
+        .await?;
+    }
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_mode(&engine, Mode::Cmdline).await?;
+    engine.send(EditorCommand::Text("recyclebin C:/".to_owned()))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::Message(message) if message.kind == fyler_core::editor::MessageKind::Error && message.text.contains("X:"))
+    }).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn dock_focus_and_anchor_keymaps_emit_distinct_requests() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let root = std::env::current_dir()?;
+    let (engine, mut events) = NvimEngine::start(NvimConfig::new(nvim_exe, root)).await?;
+
+    engine.send(key_command(Key::Char(',')))?;
     engine.send(key_command(Key::Char('e')))?;
     wait_for_event(&mut events, |event| {
         matches!(event, EditorEvent::ToggleDockFocus)
     })
     .await
     .context("<leader>e did not emit ToggleDockFocus")?;
+
+    engine.send(key_command(Key::Char(',')))?;
+    engine.send(key_command(Key::Char('a')))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::ToggleAnchor)
+    })
+    .await
+    .context("<leader>a did not emit ToggleAnchor")?;
 
     Ok(())
 }
@@ -271,6 +524,84 @@ async fn custom_ctrl_w_trie_dispatches_and_blocks_unknown_keys() -> anyhow::Resu
         )
     })
     .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn space_preview_preserves_leader_chords_and_insert_text() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![EditorLine::new("/1 日本語.txt")])?;
+    wait_for(&engine, |line| line == "/1 日本語.txt").await?;
+    let preview = |event: &EditorEvent| matches!(event, EditorEvent::Preview { line: None });
+
+    engine.send(key_command(Key::Char(' ')))?;
+    wait_for_event(&mut events, preview)
+        .await
+        .context("plain Space did not open popup preview")?;
+    for key in [',', 'p'] {
+        engine.send(key_command(Key::Char(key)))?;
+    }
+    wait_for_event(&mut events, preview)
+        .await
+        .context(",p preview chord did not fire")?;
+    for key in [',', 'w'] {
+        engine.send(key_command(Key::Char(key)))?;
+    }
+    let accidental_preview = std::cell::Cell::new(false);
+    wait_for_event(&mut events, |event| {
+        accidental_preview.set(accidental_preview.get() || preview(event));
+        matches!(event, EditorEvent::MoveTabWindow)
+    })
+    .await
+    .context(",w did not move the tab")?;
+    assert!(!accidental_preview.get());
+
+    for key in [Key::Char('A'), Key::Char(' '), Key::Char('X'), Key::Esc] {
+        engine.send(key_command(key))?;
+    }
+    wait_for(&engine, |line| line == "/1 日本語.txt X").await?;
+    assert_no_event(&mut events, preview).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn pane_commands_use_the_existing_lifecycle_actions_without_native_windows()
+-> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+
+    for (name, expected) in [
+        ("FylerPaneSplit", PaneAction::SplitHorizontal),
+        ("FylerPaneVSplit", PaneAction::SplitVertical),
+        ("FylerPaneClose", PaneAction::Close),
+        ("FylerPaneNext", PaneAction::FocusNext),
+        ("FylerPanePrevious", PaneAction::FocusPrevious),
+        ("FylerPaneLeft", PaneAction::FocusLeft),
+        ("FylerPaneRight", PaneAction::FocusRight),
+        ("FylerPaneUp", PaneAction::FocusUp),
+        ("FylerPaneDown", PaneAction::FocusDown),
+    ] {
+        engine.send(key_command(Key::Char(':')))?;
+        engine.send(EditorCommand::Text(name.into()))?;
+        engine.send(key_command(Key::Enter))?;
+        wait_for_event(
+            &mut events,
+            |event| matches!(event, EditorEvent::PaneAction(action) if *action == expected),
+        )
+        .await
+        .with_context(|| format!(":{name} did not emit {expected:?}"))?;
+    }
     Ok(())
 }
 
@@ -635,7 +966,7 @@ async fn u_key_emits_undo_request_when_buffer_is_clean() -> anyhow::Result<()> {
 
     engine.send(key_command(Key::Char('u')))?;
     wait_for_event(&mut events, |event| {
-        matches!(event, EditorEvent::UndoRequested)
+        matches!(event, EditorEvent::UndoStageRequested { .. })
     })
     .await
     .context("`u` on a clean buffer did not emit UndoRequested")?;
@@ -681,7 +1012,7 @@ async fn u_key_performs_text_undo_without_undo_request_when_buffer_is_dirty() ->
 
     // ファイル操作undoへは流れない: 拒否メッセージすら出さず、テキストundoのみ効く。
     assert_no_event(&mut events, |event| {
-        matches!(event, EditorEvent::UndoRequested)
+        matches!(event, EditorEvent::UndoStageRequested { .. })
     })
     .await
     .context("`u` on a dirty buffer must not emit UndoRequested")?;
@@ -919,7 +1250,7 @@ async fn reconfiguring_bindings_removes_stale_maps_and_preserves_fixed_defaults(
     let mut config = NvimConfig::new(nvim_exe, root);
     config.bindings = first;
     let (engine, mut events) = NvimEngine::start(config).await?;
-    engine.send(key_command(Key::Char(' ')))?;
+    engine.send(key_command(Key::Char(',')))?;
     engine.send(key_command(Key::Char('f')))?;
     wait_for_event(&mut events, |e| matches!(e, EditorEvent::OpenFilePicker)).await?;
 
@@ -929,12 +1260,12 @@ async fn reconfiguring_bindings_removes_stale_maps_and_preserves_fixed_defaults(
     );
     assert!(warnings.is_empty(), "{warnings:?}");
     engine.send(EditorCommand::ConfigureBindings(second))?;
-    engine.send(key_command(Key::Char(' ')))?;
+    engine.send(key_command(Key::Char(',')))?;
     engine.send(key_command(Key::Char('f')))?;
     assert_no_event(&mut events, |e| matches!(e, EditorEvent::OpenFilePicker)).await?;
     // The unmapped `f` is now native find-character input; cancel that pending command.
     engine.send(key_command(Key::Esc))?;
-    engine.send(key_command(Key::Char(' ')))?;
+    engine.send(key_command(Key::Char(',')))?;
     engine.send(key_command(Key::Char('g')))?;
     wait_for_event(&mut events, |e| matches!(e, EditorEvent::ToggleHidden))
         .await
@@ -1548,6 +1879,63 @@ async fn extract_alias_fires_extract_archive_event() -> anyhow::Result<()> {
     .context(":extract did not emit ExtractArchive")?;
     wait_for(&engine, |line| line == "/001 alpha.zip").await?;
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn compress_command_emits_cursor_and_explicit_range_with_destination() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let root = std::env::current_dir()?;
+    let (engine, mut events) = NvimEngine::start(NvimConfig::new(nvim_exe, root)).await?;
+    engine.set_initial_lines(vec![
+        EditorLine::new("/001 alpha"),
+        EditorLine::new("/002 beta"),
+        EditorLine::new("/003 gamma"),
+    ])?;
+    wait_for(&engine, |line| line == "/001 alpha").await?;
+
+    engine.send(key_command(Key::Char('j')))?;
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::CmdlineShow(_))
+    })
+    .await?;
+    engine.send(EditorCommand::Text("compress".to_owned()))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |event| {
+        matches!(
+            event,
+            EditorEvent::CompressArchive { lines, destination: None } if lines == &[1]
+        )
+    })
+    .await
+    .context(":compress did not use the cursor line")?;
+
+    engine.send(key_command(Key::Char('k')))?;
+    engine.send(key_command(Key::Char('V')))?;
+    engine.send(key_command(Key::Char('j')))?;
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::CmdlineShow(_))
+    })
+    .await?;
+    engine.send(EditorCommand::Text(
+        "compress archive\\ with\\ spaces.zip".to_owned(),
+    ))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |event| {
+        matches!(
+            event,
+            EditorEvent::CompressArchive { lines, destination: Some(path) }
+                if lines == &[0, 1] && path == "archive with spaces.zip"
+        )
+    })
+    .await
+    .context(":compress did not preserve the explicit range and escaped path")?;
     Ok(())
 }
 
@@ -2263,6 +2651,70 @@ async fn begin_name_edit_starts_insert_at_name_start_and_is_undoable() -> anyhow
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a compatible nvim executable"]
+async fn indexed_row_edit_rejects_stale_and_marks_only_the_reviewed_row() -> anyhow::Result<()> {
+    use fyler_core::editor::IndexedEdit;
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let nvim = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "nvim".into());
+    let (engine, _events) =
+        NvimEngine::start(NvimConfig::new(nvim, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![
+        EditorLine::new("/001 control"),
+        EditorLine::new("/002 同名"),
+    ])?;
+    wait_for_lines(&engine, |lines| lines.len() == 2).await?;
+    engine.send(EditorCommand::EditCheckedRow {
+        line: 0,
+        expected: "/100 wrong identity".into(),
+        edit: IndexedEdit::MarkDeletion,
+    })?;
+    engine.send(EditorCommand::EditCheckedRow {
+        line: 1,
+        expected: "/002 同名".into(),
+        edit: IndexedEdit::Rename,
+    })?;
+    wait_for_mode(&engine, Mode::Insert).await?;
+    wait_for_cursor(&engine, |line, col| line == 1 && col == 5).await?;
+    engine.send(EditorCommand::Text("X".into()))?;
+    wait_for_lines(&engine, |lines| {
+        lines.len() == 2
+            && lines[0].text.as_ref() == "/001 control"
+            && lines[1].text.as_ref() == "/002 X同名"
+    })
+    .await?;
+    engine.send(key_command(Key::Esc))?;
+    wait_for_mode(&engine, Mode::Normal).await?;
+    engine.send(EditorCommand::EditCheckedRow {
+        line: 1,
+        expected: "/002 X同名".into(),
+        edit: IndexedEdit::MarkDeletion,
+    })?;
+    engine.send(EditorCommand::SetCursorLine(0))?;
+    wait_for_cursor(&engine, |line, _| line == 0).await?;
+    assert_eq!(engine.snapshot().lines[1].text.as_ref(), "/002 X同名");
+    engine.send(EditorCommand::SetLines {
+        lines: vec![
+            EditorLine::new("/001 control"),
+            EditorLine::new("/002 同名"),
+        ],
+        cursor_line: None,
+    })?;
+    engine.send(EditorCommand::EditCheckedRow {
+        line: 1,
+        expected: "/002 同名".into(),
+        edit: IndexedEdit::MarkDeletion,
+    })?;
+    wait_for_lines(&engine, |lines| {
+        lines.len() == 1 && lines[0].text.as_ref() == "/001 control"
+    })
+    .await?;
+    assert!(engine.snapshot().dirty);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
 async fn delete_line_removes_only_the_target_line() -> anyhow::Result<()> {
     let _serial = NVIM_TEST_SERIAL.lock().await;
     let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
@@ -2374,5 +2826,646 @@ async fn reconcile_redraw_does_not_pollute_undo_history() -> anyhow::Result<()> 
     })
     .await?;
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn headless_grid_reports_scrolled_visible_line_range() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let nvim_exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let config = NvimConfig::new(nvim_exe, std::env::current_dir()?);
+    let (engine, _events) = NvimEngine::start_with_grid(config, 30, 8).await?;
+    engine.set_initial_lines(vec![EditorLine::new("/001 one-entry.txt")])?;
+    wait_for_lines(&engine, |lines| {
+        lines.len() == 1 && lines[0].text.as_ref() == "/001 one-entry.txt"
+    })
+    .await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let tick = engine.snapshot().changedtick;
+            if engine.grid().is_some_and(|grid| {
+                grid.changedtick == Some(tick) && grid.visible_lines == Some(0..1)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("headless grid did not map the single entry at EOF")?;
+    engine.set_initial_lines(
+        (0..100)
+            .map(|line| EditorLine::new(format!("/{line:03} entry")))
+            .collect(),
+    )?;
+    wait_for_lines(&engine, |lines| lines.len() == 100).await?;
+    engine.send(key_command(Key::Char('G')))?;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if engine.grid().is_some_and(|grid| {
+                grid.visible_lines
+                    .as_ref()
+                    .is_some_and(|range| range.start > 0 && range.end == 100)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("headless grid did not report the scrolled viewport")?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn tab_requests_are_pane_actions_not_neovim_buffer_changes() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![EditorLine::new("/001 first.txt")])?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .first()
+            .is_some_and(|line| line.text.as_ref() == "/001 first.txt")
+    })
+    .await?;
+    engine.send(EditorCommand::Key(KeyInput {
+        key: Key::Char('t'),
+        mods: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    }))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::PaneAction(PaneAction::TabNew))
+    })
+    .await?;
+    for (c, action) in [('t', PaneAction::TabNext), ('T', PaneAction::TabPrevious)] {
+        engine.send(key_command(Key::Char('g')))?;
+        engine.send(key_command(Key::Char(c)))?;
+        wait_for_event(
+            &mut events,
+            |event| matches!(event,EditorEvent::PaneAction(actual) if *actual==action),
+        )
+        .await?;
+    }
+    assert!(!engine.snapshot().dirty);
+    assert_eq!(engine.snapshot().lines[0].text.as_ref(), "/001 first.txt");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn ime_commit_is_literal_and_delayed_result_after_escape_is_ignored() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, _events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![EditorLine::new("/001 first")])?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .first()
+            .is_some_and(|l| l.text.as_ref() == "/001 first")
+    })
+    .await?;
+    engine.send(key_command(Key::Char('A')))?;
+    wait_for_mode(&engine, Mode::Insert).await?;
+    engine.send(EditorCommand::ImeCommit("日本<CR>".into()))?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .first()
+            .is_some_and(|l| l.text.as_ref() == "/001 first日本<CR>")
+    })
+    .await?;
+    engine.send(key_command(Key::Esc))?;
+    wait_for_mode(&engine, Mode::Normal).await?;
+    engine.send(EditorCommand::ImeCommit("遅延".into()))?;
+    engine.send(key_command(Key::Char('A')))?;
+    wait_for_mode(&engine, Mode::Insert).await?;
+    engine.send(EditorCommand::ImeCommit("🌸".into()))?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .first()
+            .is_some_and(|l| l.text.as_ref() == "/001 first日本<CR>🌸")
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn preview_key_and_popup_command_only_request_read_only_views() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.send(key_command(Key::Char(' ')))?;
+    wait_for_event(&mut events, |e| {
+        matches!(e, EditorEvent::Preview { line: None })
+    })
+    .await?;
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_mode(&engine, Mode::Cmdline).await?;
+    engine.send(EditorCommand::Text("FylerPreview".into()))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |e| {
+        matches!(e, EditorEvent::Preview { line: None })
+    })
+    .await?;
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_mode(&engine, Mode::Cmdline).await?;
+    engine.send(EditorCommand::Text("FylerExplorer".into()))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |e| matches!(e, EditorEvent::ExplorerSettings)).await?;
+    assert!(!engine.snapshot().dirty);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn moving_a_tab_requests_the_same_live_dirty_editor() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![EditorLine::new("/001 first")])?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .first()
+            .is_some_and(|l| l.text.as_ref() == "/001 first")
+    })
+    .await?;
+    engine.send(key_command(Key::Char('A')))?;
+    wait_for_mode(&engine, Mode::Insert).await?;
+    engine.send(EditorCommand::Text("★".into()))?;
+    engine.send(key_command(Key::Esc))?;
+    wait_for_mode(&engine, Mode::Normal).await?;
+    let tick = engine.snapshot().changedtick;
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_mode(&engine, Mode::Cmdline).await?;
+    engine.send(EditorCommand::Text("FylerMoveWindow".into()))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |e| matches!(e, EditorEvent::MoveTabWindow)).await?;
+    assert!(engine.snapshot().dirty);
+    assert_eq!(engine.snapshot().changedtick, tick);
+    assert_eq!(engine.snapshot().lines[0].text.as_ref(), "/001 first★");
+    engine.send(key_command(Key::Char('u')))?;
+    wait_for_lines(&engine, |lines| {
+        lines
+            .first()
+            .is_some_and(|l| l.text.as_ref() == "/001 first")
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn tab_commands_preserve_unicode_names() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    for (cmd, expected) in [
+        ("FylerTab name 作業 1", "tab name 作業 1"),
+        ("FylerTab pin", "tab pin"),
+    ] {
+        engine.send(key_command(Key::Char(':')))?;
+        wait_for_mode(&engine, Mode::Cmdline).await?;
+        engine.send(EditorCommand::Text(cmd.into()))?;
+        engine.send(key_command(Key::Enter))?;
+        wait_for_event(
+            &mut events,
+            |e| matches!(e,EditorEvent::TabCommand{command} if command==expected),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn exact_launch_selection_does_not_capture_the_in_between_file() -> anyhow::Result<()> {
+    use fyler_core::keymap::EditorAction;
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "nvim".into());
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![
+        EditorLine::new("/001 a.txt"),
+        EditorLine::new("/002 excluded"),
+        EditorLine::new("/003 作業.txt"),
+    ])?;
+    wait_for_lines(&engine, |lines| lines.len() == 3).await?;
+    let tick = engine.snapshot().changedtick;
+    let select = || {
+        engine.send(EditorCommand::SelectFiles(vec![
+            (2, "作業.txt".into()),
+            (0, "a.txt".into()),
+        ]))
+    };
+    select()?;
+    wait_for_cursor(&engine, |row, _| row == 2).await?;
+    engine.send(key_command(Key::Char('g')))?;
+    engine.send(key_command(Key::Char('c')))?;
+    wait_for_event(&mut events, |event| matches!(event, EditorEvent::SelectedFiles { action: EditorAction::TransferCopy, lines, changedtick } if lines == &[0, 2] && *changedtick == tick)).await.context("sparse transfer")?;
+    let copy = || {
+        engine.send(EditorCommand::Key(KeyInput {
+            key: Key::Char('c'),
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        }))
+    };
+    copy()?;
+    wait_for_event(&mut events, |event| matches!(event, EditorEvent::SelectedFiles { action: EditorAction::ClipboardCopy, lines, .. } if lines == &[0, 2])).await.context("sparse clipboard")?;
+    engine.send(key_command(Key::Esc))?;
+    copy()?;
+    wait_for_event(
+        &mut events,
+        |event| matches!(event, EditorEvent::ClipboardCopyRequested{lines} if lines == &[2]),
+    )
+    .await
+    .context("escape cleared sparse selection")?;
+    select()?;
+    engine.send(key_command(Key::Up))?;
+    wait_for_cursor(&engine, |row, _| row == 1).await?;
+    copy()?;
+    wait_for_event(
+        &mut events,
+        |event| matches!(event, EditorEvent::ClipboardCopyRequested{lines} if lines == &[1]),
+    )
+    .await
+    .context("movement cleared sparse selection")?;
+    assert!(!engine.snapshot().dirty);
+    assert_eq!(engine.snapshot().changedtick, tick);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn filter_command_passes_conditions_without_mutating_the_buffer() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "nvim".into());
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    engine.set_initial_lines(vec![EditorLine::new("/001 日本語.txt")])?;
+    wait_for(&engine, |line| line.contains("日本語")).await?;
+    for (cmd, expected) in [
+        ("Filter ext:txt,rs size:>1KB", "ext:txt,rs size:>1KB"),
+        ("FylerFilter", ""),
+    ] {
+        engine.send(key_command(Key::Char(':')))?;
+        engine.send(EditorCommand::Text(cmd.into()))?;
+        engine.send(key_command(Key::Enter))?;
+        wait_for_event(
+            &mut events,
+            |e| matches!(e,EditorEvent::Filter(q) if q==expected),
+        )
+        .await?;
+    }
+    assert!(!engine.snapshot().dirty);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Neovim; exercises the actual GPUI line-grid protocol without a native window"]
+async fn grid_marks_use_the_exact_files_not_visual_highlight() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let fixture = std::env::temp_dir().join("fyler-quiet-grid-fixture");
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "nvim".into());
+    let (engine, _events) =
+        NvimEngine::start_with_grid(NvimConfig::new(exe, fixture), 40, 8).await?;
+    engine.set_initial_lines(vec![
+        EditorLine::new("/001 a.txt"),
+        EditorLine::new("/002 neighbor.txt"),
+        EditorLine::new("/003 確認.txt"),
+    ])?;
+    wait_for_lines(&engine, |lines| lines.len() == 3).await?;
+    let tick = engine.snapshot().changedtick;
+    let select = || {
+        engine.send(EditorCommand::SelectFiles(vec![
+            (2, "確認.txt".into()),
+            (0, "a.txt".into()),
+        ]))
+    };
+    let until_render = |marked| {
+        let engine = engine.clone();
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    if let Some(grid) = engine.grid()
+                        && grid.changedtick == Some(tick)
+                        && grid
+                            .visible_lines
+                            .as_ref()
+                            .is_some_and(|lines| lines.start == 0 && lines.end >= 3)
+                        && grid.visible_listed_marks(tick).is_some() == marked
+                    {
+                        return grid;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+        }
+    };
+    select()?;
+    let grid = until_render(true)
+        .await
+        .context("exact-file marks not painted")?;
+    let marks = grid.visible_listed_marks(tick).unwrap();
+    assert!(marks.contains(0) && marks.contains(2));
+    assert!(!marks.contains(1) && !marks.contains(3));
+    assert!(grid.visible_listed_marks(tick + 1).is_none());
+    for (row, filename) in [(0, "a.txt"), (2, "確認.txt")] {
+        let drawn: String = grid.rows[row]
+            .iter()
+            .map(|cell| cell.text.as_ref())
+            .collect();
+        assert_eq!(drawn.trim_matches(' '), filename);
+    }
+    // A marked line is still drawn with the ordinary Neovim cell colors;
+    // the GPUI palette now owns the distinct role without touching Vim Visual.
+    assert_eq!(
+        grid.colors(grid.rows[0][0].highlight),
+        grid.colors(grid.rows[1][0].highlight)
+    );
+    assert_eq!(
+        grid.colors(grid.rows[2][0].highlight),
+        grid.colors(grid.rows[1][0].highlight)
+    );
+
+    engine.send(key_command(Key::Esc))?;
+    until_render(false)
+        .await
+        .context("Esc left stale mark geometry")?;
+    engine.send(key_command(Key::Char(':')))?;
+    wait_for_mode(&engine, Mode::Cmdline).await?;
+    engine.send(EditorCommand::Text("highlight Visual guibg=#345678".into()))?;
+    engine.send(key_command(Key::Enter))?;
+    wait_for_mode(&engine, Mode::Normal).await?;
+    select()?;
+    until_render(true)
+        .await
+        .context("could not reselect exact items")?;
+    engine.send(key_command(Key::Char('V')))?;
+    wait_for_mode(&engine, Mode::VisualLine).await?;
+    until_render(false)
+        .await
+        .context("Vim Visual inherited sparse marks")?;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(grid) = engine.grid()
+                && grid
+                    .rows
+                    .iter()
+                    .flatten()
+                    .any(|cell| grid.colors(cell.highlight).background == Some(0x345678))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("Vim Visual lost its native highlight")?;
+    assert!(!engine.snapshot().dirty);
+    assert_eq!(engine.snapshot().changedtick, tick);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Neovim; GPUI fold indentation fixture"]
+async fn grid_fold_draws_saved_child_indent_without_changing_buffer_tabs() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let fixture = std::env::temp_dir().join("fyler-grid-fold-fixture");
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "nvim".into());
+    let (engine, mut events) =
+        NvimEngine::start_with_grid(NvimConfig::new(exe, fixture), 48, 12).await?;
+    let directory = EditorLine::new("/001 src/");
+    engine.set_initial_lines(vec![directory.clone()])?;
+    wait_for_lines(&engine, |lines| {
+        lines.len() == 1 && lines[0].text.as_ref() == "/001 src/"
+    })
+    .await?;
+    // Enter is the default activate operation on the real listing buffer,
+    // not a GUI shortcut. The runtime toggles directories and opens files.
+    engine.send(key_command(Key::Enter))?;
+    wait_for_event(&mut events, |event| {
+        matches!(event, EditorEvent::ActivateLine { line: 0 })
+    })
+    .await?;
+    engine.send(key_command(Key::Char('z')))?;
+    engine.send(key_command(Key::Char('a')))?;
+    wait_for_event(&mut events, |event| {
+        matches!(
+            event,
+            EditorEvent::Fold {
+                op: fyler_core::editor::FoldOp::Toggle,
+                line: 0
+            }
+        )
+    })
+    .await?;
+    let expected = vec![
+        directory.clone(),
+        EditorLine::new("/002 	確認/"),
+        EditorLine::new("/6543 		 file.txt"),
+        EditorLine::new("/7 peer.txt"),
+    ];
+    engine.send(EditorCommand::SetLines {
+        lines: expected.clone(),
+        cursor_line: Some(0),
+    })?;
+    wait_for_lines(&engine, |lines| lines == expected).await?;
+    let tick = engine.snapshot().changedtick;
+    let grid = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(grid) = engine.grid()
+                && grid.changedtick == Some(tick)
+                && grid
+                    .visible_lines
+                    .as_ref()
+                    .is_some_and(|range| range.end >= 4)
+            {
+                break grid;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    // Even with multi-byte names and another identifier width, native
+    // indent starts with verified 8-cell blocks and literal spaces stay in the name.
+    for (row, whitespace, name) in [
+        (0, 0, "src/"),
+        (1, 8, "確認/"),
+        (2, 17, "file.txt"),
+        (3, 0, "peer.txt"),
+    ] {
+        let drawn: String = grid.rows[row]
+            .iter()
+            .map(|cell| cell.text.as_ref())
+            .collect();
+        assert_eq!(
+            drawn.len() - drawn.trim_start_matches(' ').len(),
+            whitespace
+        );
+        assert_eq!(drawn.trim(), name);
+    }
+    assert_eq!(engine.snapshot().lines.as_ref(), expected);
+    assert!(!engine.snapshot().dirty);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn listing_wheel_scrolls_only_its_pane_and_keeps_edit_context() -> anyhow::Result<()> {
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let fixture = std::env::temp_dir().join("fyler-listing-wheel-fixture");
+    let (left, _left_events) =
+        NvimEngine::start_with_grid(NvimConfig::new(exe.clone(), fixture.clone()), 40, 8).await?;
+    let (right, _right_events) =
+        NvimEngine::start_with_grid(NvimConfig::new(exe, fixture), 40, 8).await?;
+    let entries = (1..=40)
+        .map(|i| EditorLine::new(format!("/{i:03} 行-{i:02}.txt")))
+        .collect::<Vec<_>>();
+    for pane in [&left, &right] {
+        // A deliberate remapping of Neovim's native keys must not fire.
+        for command in ["nnoremap <C-e> x", "nnoremap <C-y> dd"] {
+            pane.send(key_command(Key::Char(':')))?;
+            pane.send(EditorCommand::Text(command.into()))?;
+            pane.send(key_command(Key::Enter))?;
+        }
+        pane.set_initial_lines(entries.clone())?;
+        wait_for_lines(pane, |lines| lines == entries).await?;
+    }
+
+    async fn wait_top(pane: &NvimEngine, expected: usize) -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(grid) = pane.grid()
+                    && grid.changedtick == Some(pane.snapshot().changedtick)
+                    && grid
+                        .visible_lines
+                        .as_ref()
+                        .is_some_and(|view| view.start == expected)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "wanted top row {expected}, got {:?}",
+                pane.grid().and_then(|grid| grid.visible_lines.clone())
+            )
+        })
+    }
+
+    wait_top(&left, 0).await?;
+    wait_top(&right, 0).await?;
+    let baseline = left.snapshot();
+    let other = right.snapshot();
+    let other_view = right.grid().unwrap().visible_lines.clone();
+    left.send(EditorCommand::ScrollViewport { lines: 3 })?;
+    wait_top(&left, 3).await?;
+    left.send(EditorCommand::ScrollViewport { lines: -2 })?;
+    wait_top(&left, 1).await?;
+    assert_eq!(right.snapshot().cursor, other.cursor);
+    assert_eq!(right.grid().unwrap().visible_lines, other_view);
+
+    left.send(EditorCommand::SetCursorLine(6))?;
+    wait_for_cursor(&left, |line, _| line == 6).await?;
+    left.send(key_command(Key::Char('i')))?;
+    wait_for_mode(&left, Mode::Insert).await?;
+    let inserted = left.snapshot();
+    left.send(EditorCommand::ScrollViewport { lines: 2 })?;
+    wait_top(&left, 3).await?;
+    assert_eq!(left.snapshot().mode, Mode::Insert);
+    assert_eq!(left.snapshot().cursor, inserted.cursor);
+    left.send(key_command(Key::Esc))?;
+    wait_for_mode(&left, Mode::Normal).await?;
+    left.send(key_command(Key::Char('V')))?;
+    left.send(key_command(Key::Char('j')))?;
+    wait_for_mode(&left, Mode::VisualLine).await?;
+    wait_for_cursor(&left, |line, _| line == 7).await?;
+    let selected = left.snapshot();
+    left.send(EditorCommand::ScrollViewport { lines: -2 })?;
+    wait_top(&left, 1).await?;
+    assert_eq!(left.snapshot().mode, Mode::VisualLine);
+    assert_eq!(left.snapshot().cursor, selected.cursor);
+    assert_eq!(left.snapshot().visual_start, selected.visual_start);
+    left.send(key_command(Key::Esc))?;
+    wait_for_mode(&left, Mode::Normal).await?;
+
+    left.send(key_command(Key::Char(':')))?;
+    wait_for_mode(&left, Mode::Cmdline).await?;
+    left.send(EditorCommand::ScrollViewport { lines: 20 })?;
+    left.send(key_command(Key::Esc))?;
+    wait_for_mode(&left, Mode::Normal).await?;
+    wait_top(&left, 1).await?;
+
+    // ext_messages/cmdline leave the entire measured grid to the listing.
+    // An unusually short split can request fewer than the old 4-row minimum.
+    left.send(EditorCommand::ResizeGrid {
+        columns: 40,
+        rows: 2,
+    })?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(grid) = left.grid()
+                && grid.rows.len() == 2
+                && grid
+                    .visible_lines
+                    .as_ref()
+                    .is_some_and(|view| view.len() >= 2)
+                && grid
+                    .rows
+                    .iter()
+                    .all(|row| row.first().is_some_and(|cell| cell.text.as_ref() == "行"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("a resized short split uses both rows for files")?;
+    assert_eq!(right.grid().unwrap().rows.len(), 8);
+    let after = left.snapshot();
+    assert_eq!(after.lines, baseline.lines);
+    assert_eq!(after.changedtick, baseline.changedtick);
+    assert!(!after.dirty);
     Ok(())
 }

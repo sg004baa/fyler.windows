@@ -14,6 +14,8 @@ use fyler_core::report::CommitReport;
 use fyler_core::transfer::{DropEffect, ImportOp, ImportPlan};
 use fyler_gui::confirm::ConfirmChoice;
 
+use crate::transfer_approval::TransferApproval;
+
 use crate::transfer_flow::TransferPaneState;
 
 /// clipboard copy/cut/paste・inbound dropを開始してよいかを判定する。
@@ -44,6 +46,7 @@ enum ImportState {
         pane: PaneId,
         plan: ImportPlan,
         overwrites: Vec<PathBuf>,
+        approval: TransferApproval,
     },
     Running {
         pane: PaneId,
@@ -58,6 +61,7 @@ pub(super) enum ImportFlowResult {
         pane: PaneId,
         plan: ImportPlan,
         overwrites: std::collections::HashSet<PathBuf>,
+        approval: TransferApproval,
         cancel: Arc<AtomicBool>,
     },
     Cancelled,
@@ -82,12 +86,25 @@ impl ImportController {
         }
     }
 
+    #[cfg(test)]
     pub fn begin(&mut self, pane: PaneId, plan: ImportPlan, overwrites: Vec<PathBuf>) {
+        let approval = TransferApproval::for_import(&plan, &overwrites);
+        self.begin_prepared(pane, plan, overwrites, approval);
+    }
+
+    pub fn begin_prepared(
+        &mut self,
+        pane: PaneId,
+        plan: ImportPlan,
+        overwrites: Vec<PathBuf>,
+        approval: TransferApproval,
+    ) {
         debug_assert!(matches!(self.state, ImportState::Idle));
         self.state = ImportState::Awaiting {
             pane,
             plan,
             overwrites,
+            approval,
         };
     }
 
@@ -104,6 +121,7 @@ impl ImportController {
             pane,
             plan,
             overwrites,
+            approval,
         } = state
         else {
             return ImportFlowResult::Ignored;
@@ -122,6 +140,7 @@ impl ImportController {
             pane,
             plan,
             overwrites: overwrites.into_iter().collect(),
+            approval,
             cancel,
         }
     }

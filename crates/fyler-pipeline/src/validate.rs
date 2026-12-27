@@ -145,7 +145,7 @@ pub fn validate(
 
 /// Windowsのcase-insensitive比較の近似(Unicode simple case fold相当の小文字化)。
 /// FILE_CASE_SENSITIVE_DIRの実測はfsops層の責務のため、純粋層では保守側に倒す。
-fn case_fold_path(path: &TreePath) -> Vec<String> {
+pub(crate) fn case_fold_path(path: &TreePath) -> Vec<String> {
     path.components()
         .iter()
         .map(|component| component.to_lowercase())

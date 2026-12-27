@@ -48,6 +48,10 @@ impl UndoRecorder {
         }
     }
 
+    pub(crate) fn steps(&self) -> &[UndoStep] {
+        &self.steps
+    }
+
     pub(crate) fn backup_for_next_step(&self, source: &Path) -> anyhow::Result<BackupRef> {
         crate::backup::backup_entry(source, &self.backup_dir, self.steps.len())
     }
@@ -87,12 +91,20 @@ impl UndoRecorder {
         kind: EntryKind,
         case_only: bool,
     ) {
-        let from = absolute_path(from);
-        let to = absolute_path(to);
-        let (identity, post) = capture_post(&to, kind);
+        let evidence = capture_post(to, kind);
+        self.record_move_receipt(from, to, evidence, case_only);
+    }
+
+    pub(crate) fn record_move_receipt(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        (identity, post): (Option<FileIdentity>, Fingerprint),
+        case_only: bool,
+    ) {
         self.steps.push(UndoStep::MoveBack {
-            from,
-            to,
+            from: absolute_path(from),
+            to: absolute_path(to),
             identity,
             post,
             case_only,
@@ -100,10 +112,30 @@ impl UndoRecorder {
     }
 
     pub(crate) fn record_deleted(&mut self, path: &Path, backup: BackupRef) {
+        self.record_delete_receipt(path, backup, None);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn record_staged_delete(
+        &mut self,
+        path: &Path,
+        backup: BackupRef,
+        location: PathBuf,
+    ) {
+        self.record_delete_receipt(path, backup, Some(location));
+    }
+
+    fn record_delete_receipt(
+        &mut self,
+        path: &Path,
+        backup: BackupRef,
+        recycled_from: Option<PathBuf>,
+    ) {
         self.used_backup = true;
         self.steps.push(UndoStep::RestoreDeleted {
             path: absolute_path(path),
             backup,
+            recycled_from,
         });
     }
 
@@ -221,6 +253,12 @@ pub fn apply_undo_cancellable(
 fn execute_undo_step(transaction: &UndoTransaction, step: &UndoStep) -> anyhow::Result<()> {
     validate_undo_step(transaction, step)?;
     match step {
+        UndoStep::RestoreMediaTransfer(_receipt) => {
+            #[cfg(windows)]
+            return crate::copy_to_new_file::execute_transfer_undo(_receipt);
+            #[cfg(not(windows))]
+            anyhow::bail!("This transfer can only be reversed on Windows");
+        }
         UndoStep::RemoveCreated { path, .. } | UndoStep::RemoveCopied { path, .. } => {
             crate::recycle::delete_to_recycle_bin(&crate::long_path::to_fs(path))
                 .context("Failed to move undo target to the recycle bin")
@@ -232,10 +270,14 @@ fn execute_undo_step(transaction: &UndoTransaction, step: &UndoStep) -> anyhow::
             case_only,
             ..
         } => execute_move_back(from, to, post.kind, *case_only),
-        UndoStep::RestoreDeleted { path, backup } if backup.kind == EntryKind::Symlink => {
-            execute_restore_deleted_symlink(transaction, path, backup)
+        UndoStep::RestoreDeleted {
+            path,
+            backup,
+            recycled_from,
+        } if backup.kind == EntryKind::Symlink => {
+            execute_restore_deleted_symlink(transaction, path, backup, recycled_from.as_deref())
         }
-        UndoStep::RestoreDeleted { path, backup }
+        UndoStep::RestoreDeleted { path, backup, .. }
         | UndoStep::RestoreOverwritten { path, backup } => {
             let backup_dir = transaction
                 .backup_dir
@@ -300,6 +342,12 @@ fn move_back_requires_vacancy(
 
 fn validate_undo_step(transaction: &UndoTransaction, step: &UndoStep) -> anyhow::Result<()> {
     match step {
+        UndoStep::RestoreMediaTransfer(_receipt) => {
+            #[cfg(windows)]
+            return crate::copy_to_new_file::check_transfer_undo(_receipt);
+            #[cfg(not(windows))]
+            anyhow::bail!("This transfer can only be reversed on Windows");
+        }
         UndoStep::RemoveCreated {
             path,
             identity,
@@ -318,10 +366,14 @@ fn validate_undo_step(transaction: &UndoTransaction, step: &UndoStep) -> anyhow:
             post,
             case_only,
         } => validate_move_back(from, to, identity.as_ref(), post, *case_only),
-        UndoStep::RestoreDeleted { path, backup } if backup.kind == EntryKind::Symlink => {
-            validate_restore_deleted_symlink(transaction, path)
+        UndoStep::RestoreDeleted {
+            path,
+            backup,
+            recycled_from,
+        } if backup.kind == EntryKind::Symlink => {
+            validate_restore_deleted_symlink(transaction, path, recycled_from.as_deref())
         }
-        UndoStep::RestoreDeleted { path, backup }
+        UndoStep::RestoreDeleted { path, backup, .. }
         | UndoStep::RestoreOverwritten { path, backup } => {
             validate_restore(transaction, path, backup)
         }
@@ -524,12 +576,16 @@ fn validate_restore(
 fn validate_restore_deleted_symlink(
     transaction: &UndoTransaction,
     path: &Path,
+    recycled_from: Option<&Path>,
 ) -> anyhow::Result<()> {
     ensure_path_vacant(path, "Another entry exists at the restore destination")?;
     if transaction.backup_dir.is_none() {
         return Err(anyhow!("Backup directory was not recorded"));
     }
-    match crate::recycle::has_restore_candidate(path) {
+    if let Some(staged) = recycled_from {
+        validate_staging_location(path, staged)?;
+    }
+    match crate::recycle::has_restore_candidate(recycled_from.unwrap_or(path)) {
         Ok(false) => Err(anyhow!("The deleted link is no longer in the recycle bin")),
         Ok(true) | Err(_) => Ok(()),
     }
@@ -545,14 +601,54 @@ fn execute_restore_deleted_symlink(
     transaction: &UndoTransaction,
     path: &Path,
     backup: &BackupRef,
+    recycled_from: Option<&Path>,
 ) -> anyhow::Result<()> {
-    crate::recycle::restore_from_recycle_bin(path)
-        .context("Failed to restore link from the recycle bin")?;
     let backup_dir = transaction
         .backup_dir
         .as_deref()
         .ok_or_else(|| anyhow!("Backup directory was not recorded"))?;
-    verify_restored_symlink_matches_backup(backup_dir, backup, path)
+    let Some(staged) = recycled_from else {
+        crate::recycle::restore_from_recycle_bin(path)
+            .context("Failed to restore link from the recycle bin")?;
+        return verify_restored_symlink_matches_backup(backup_dir, backup, path);
+    };
+    validate_staging_location(path, staged)?;
+    let directory = staged.parent().context("Missing link recovery directory")?;
+    fs::create_dir(crate::long_path::to_fs(directory))
+        .context("Recreate the reserved link recovery directory")?;
+    #[cfg(windows)]
+    let pin =
+        crate::apply::fixture_rename::LocalDirectory::open(&crate::long_path::from_fs(directory))?;
+    let restored = (|| {
+        crate::recycle::restore_from_recycle_bin(staged)?;
+        verify_restored_symlink_matches_backup(backup_dir, backup, staged)?;
+        crate::apply::rename_vacant_entry(staged, path)
+    })();
+    #[cfg(windows)]
+    drop(pin);
+    let _ = fs::remove_dir(crate::long_path::to_fs(directory));
+    restored.with_context(|| {
+        format!(
+            "Could not restore the link to {}; check the staging location {}",
+            path.display(),
+            staged.display()
+        )
+    })
+}
+
+fn validate_staging_location(original: &Path, staged: &Path) -> anyhow::Result<()> {
+    let directory = staged.parent().context("Missing staged parent")?;
+    anyhow::ensure!(
+        directory.parent().is_some()
+            && directory.parent() == original.parent()
+            && original.file_name() == staged.file_name()
+            && directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".fyler-staged-")),
+        "Invalid recycle staging location"
+    );
+    Ok(())
 }
 
 /// ごみ箱から復元されたリンクが、backup記述子に記録されたリンク先と一致するかを検証する。
@@ -878,7 +974,7 @@ mod tests {
         assert_eq!(transaction.backup_dir, Some(backup.path().to_path_buf()));
         assert!(matches!(
             &transaction.steps[0],
-            UndoStep::RestoreDeleted { path, backup }
+            UndoStep::RestoreDeleted { path, backup, .. }
                 if path == &absolute_path(&deleted) && backup.payload_rel == "payload/0/deleted.txt"
         ));
     }

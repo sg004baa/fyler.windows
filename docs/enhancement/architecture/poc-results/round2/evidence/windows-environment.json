@@ -1,0 +1,17 @@
+{
+  "os": "Microsoft Windows 11 Home",
+  "build": "26300",
+  "cpu": [
+    "AMD Ryzen 7 5825U with Radeon Graphics         "
+  ],
+  "ramBytes": 16475271168,
+  "gpu": [
+    {
+      "Name": "AMD Radeon (TM) Graphics",
+      "DriverVersion": "31.0.21925.1001",
+      "CurrentRefreshRate": 75,
+      "CurrentHorizontalResolution": 1920,
+      "CurrentVerticalResolution": 1080
+    }
+  ]
+}

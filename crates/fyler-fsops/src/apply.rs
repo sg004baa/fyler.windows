@@ -18,9 +18,13 @@ use fyler_core::transfer::{
     DropEffect, ImportOp, ImportPlan, TransferKind, TransferOp, TransferPlan,
 };
 use fyler_core::tree::EntryKind;
+use fyler_core::undo::UndoStep;
 
 use crate::classify::MoveClass;
 use crate::undo::UndoRecorder;
+
+#[cfg(windows)]
+pub mod fixture_rename;
 
 #[derive(Debug)]
 pub(crate) struct OpFailure {
@@ -32,17 +36,24 @@ pub(crate) struct OpFailure {
 
 #[derive(Debug)]
 enum RecoveryDisposition {
-    RollBackDestination,
-    RetainCopiedDestination,
+    Rollback,
+    KeepDestination,
 }
 
 impl OpFailure {
+    fn occupied(error: anyhow::Error) -> Self {
+        Self {
+            recovery: RecoveryDisposition::KeepDestination,
+            ..Self::from(error)
+        }
+    }
+
     pub(crate) fn with_progress(error: anyhow::Error, progress: impl Into<String>) -> Self {
         Self {
             permission_denied: crate::privilege::is_permission_denied(&error),
             error,
             progress: Some(progress.into()),
-            recovery: RecoveryDisposition::RollBackDestination,
+            recovery: RecoveryDisposition::Rollback,
         }
     }
 }
@@ -53,7 +64,7 @@ impl From<anyhow::Error> for OpFailure {
             permission_denied: crate::privilege::is_permission_denied(&error),
             error,
             progress: None,
-            recovery: RecoveryDisposition::RollBackDestination,
+            recovery: RecoveryDisposition::Rollback,
         }
     }
 }
@@ -89,11 +100,20 @@ struct StagedTarget {
     staged_path: PathBuf,
     staging_dir: PathBuf,
     original: PathBuf,
+    #[cfg(windows)]
+    protection: Option<fixture_rename::PinnedStage>,
 }
 
 impl StagedTarget {
     fn commit_to_trash(self) -> anyhow::Result<()> {
         fault_point("commit_to_trash", &self.staged_path)?;
+        #[cfg(windows)]
+        if let Some(protection) = self.protection {
+            protection.recycle(&self.staged_path)?;
+        } else {
+            crate::recycle::delete_to_recycle_bin(&self.staged_path)?;
+        }
+        #[cfg(not(windows))]
         crate::recycle::delete_to_recycle_bin(&self.staged_path)?;
         let _ = fs::remove_dir(crate::long_path::to_fs(&self.staging_dir));
         Ok(())
@@ -101,11 +121,15 @@ impl StagedTarget {
 
     fn restore(self) -> anyhow::Result<()> {
         fault_point("restore", &self.staged_path)?;
-        fs::rename(
-            crate::long_path::to_fs(&self.staged_path),
-            crate::long_path::to_fs(&self.original),
-        )
-        .with_context(|| {
+        let restored = || rename_vacant_entry(&self.staged_path, &self.original);
+        #[cfg(windows)]
+        let result = match self.protection {
+            Some(protection) => protection.restore(&self.original),
+            None => restored(),
+        };
+        #[cfg(not(windows))]
+        let result = restored();
+        result.with_context(|| {
             format!(
                 "Failed to restore staged old entry to its original location: {} → {}",
                 self.staged_path.display(),
@@ -115,6 +139,34 @@ impl StagedTarget {
         let _ = fs::remove_dir(crate::long_path::to_fs(&self.staging_dir));
         Ok(())
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn rename_vacant_entry(from: &Path, to: &Path) -> anyhow::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{Win32::Storage::FileSystem::MoveFileW, core::PCWSTR};
+
+    let wide = |path: &Path| {
+        crate::long_path::to_fs(path)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let (from, to) = (wide(from), wide(to));
+    // MoveFileW refuses an occupied destination. Restoring the old object must
+    // preserve an unrelated entry that appeared after the failed operation.
+    unsafe {
+        MoveFileW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn rename_vacant_entry(from: &Path, to: &Path) -> anyhow::Result<()> {
+    ensure_target_vacant(to).map_err(|failure| failure.error)?;
+    fs::rename(from, to)?;
+    Ok(())
 }
 
 fn stage_target_aside(target: &Path) -> Result<Option<StagedTarget>, OpFailure> {
@@ -177,6 +229,8 @@ fn stage_target_aside(target: &Path) -> Result<Option<StagedTarget>, OpFailure> 
                     staged_path,
                     staging_dir,
                     original: target.to_path_buf(),
+                    #[cfg(windows)]
+                    protection: None,
                 }));
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -202,7 +256,50 @@ fn stage_target_aside(target: &Path) -> Result<Option<StagedTarget>, OpFailure> 
 fn execute_with_staged_overwrite(
     target: &Path,
     approved: bool,
+    recorder: Option<&mut UndoRecorder>,
+    execute: impl FnOnce() -> Result<(), OpFailure>,
+) -> Result<(), OpFailure> {
+    execute_overwrite(target, approved, recorder, None, execute)
+}
+
+#[cfg(windows)]
+pub struct PinnedRemoval {
+    pub entry: fixture_rename::PinnedRead,
+    pub staging_path: PathBuf,
+}
+
+#[cfg(not(windows))]
+struct PinnedRemoval;
+
+#[cfg(windows)]
+fn stage_pinned(target: &Path, pin: PinnedRemoval) -> Result<StagedTarget, OpFailure> {
+    let directory = pin
+        .staging_path
+        .parent()
+        .context("Missing staging directory")?
+        .to_path_buf();
+    fs::create_dir(crate::long_path::to_fs(&directory))
+        .context("Create the reserved staging directory")?;
+    let protection = match pin.entry.stage(&pin.staging_path) {
+        Ok(protection) => protection,
+        Err(error) => {
+            let _ = fs::remove_dir(crate::long_path::to_fs(&directory));
+            return Err(error.into());
+        }
+    };
+    Ok(StagedTarget {
+        staged_path: pin.staging_path,
+        staging_dir: directory,
+        original: target.to_path_buf(),
+        protection: Some(protection),
+    })
+}
+
+fn execute_overwrite(
+    target: &Path,
+    approved: bool,
     mut recorder: Option<&mut UndoRecorder>,
+    pin: Option<PinnedRemoval>,
     execute: impl FnOnce() -> Result<(), OpFailure>,
 ) -> Result<(), OpFailure> {
     if !approved {
@@ -214,7 +311,15 @@ fn execute_with_staged_overwrite(
         .map(|recorder| recorder.backup_for_next_step(target))
         .transpose()
         .map_err(OpFailure::from)?;
-    let staged = match stage_target_aside(target) {
+    let guarded = pin.is_some();
+    #[cfg(windows)]
+    let staged = match pin {
+        Some(pin) => stage_pinned(target, pin).map(Some),
+        None => stage_target_aside(target),
+    };
+    #[cfg(not(windows))]
+    let staged = stage_target_aside(target);
+    let staged = match staged {
         Ok(staged) => staged,
         Err(error) => {
             if let (Some(recorder), Some(backup)) = (recorder.as_deref(), backup.as_ref()) {
@@ -242,7 +347,9 @@ fn execute_with_staged_overwrite(
                 Ok(())
             }
             Err(error) => {
-                if let (Some(recorder), Some(backup)) = (recorder.as_deref(), backup.as_ref()) {
+                if !guarded
+                    && let (Some(recorder), Some(backup)) = (recorder.as_deref(), backup.as_ref())
+                {
                     recorder.discard_backup(backup);
                 }
                 Err(OpFailure::with_progress(
@@ -257,12 +364,12 @@ fn execute_with_staged_overwrite(
         Err(mut operation_error)
             if matches!(
                 operation_error.recovery,
-                RecoveryDisposition::RetainCopiedDestination
-            ) =>
+                RecoveryDisposition::KeepDestination
+            ) || is_destination_conflict(&operation_error.error) =>
         {
             let progress = operation_error.progress.get_or_insert_with(String::new);
             progress.push_str(&format!(
-                " The completed destination at {} and the old entry staged at {} are retained. Recover manually; the old entry's original location is {}.",
+                " The destination at {} and the old entry staged at {} are retained. Recover manually; the old entry's original location is {}.",
                 target.display(),
                 staged_path.display(),
                 original.display()
@@ -276,7 +383,13 @@ fn execute_with_staged_overwrite(
             Err(operation_error)
         }
         Err(mut operation_error) => {
-            let cleanup = cleanup_staged_operation_target(target);
+            // A guarded operation can only restore into a vacant destination.
+            // It cannot infer ownership of an entry left by a failed mutation.
+            let cleanup = if guarded {
+                Ok(())
+            } else {
+                cleanup_staged_operation_target(target)
+            };
             let restore = if cleanup.is_ok() {
                 staged.restore()
             } else {
@@ -320,6 +433,25 @@ fn execute_with_staged_overwrite(
             }
         }
     }
+}
+
+fn is_destination_conflict(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let occupied = cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists);
+        #[cfg(windows)]
+        let occupied = occupied
+            || cause
+                .downcast_ref::<windows::core::Error>()
+                .is_some_and(|error| {
+                    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+                    [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]
+                        .into_iter()
+                        .any(|code| error.code() == code.to_hresult())
+                });
+        occupied
+    })
 }
 
 fn cleanup_staged_operation_target(target: &Path) -> anyhow::Result<()> {
@@ -399,6 +531,55 @@ pub fn apply_plan_cancellable(
     overwrites: &HashSet<TreePath>,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(ApplyProgress),
+    recorder: Option<&mut UndoRecorder>,
+) -> CommitReport {
+    apply_plan_guarded(
+        root,
+        plan,
+        overwrites,
+        cancel,
+        &mut |event| {
+            if let ApplyEvent::Progress(progress) = event {
+                on_progress(progress);
+            }
+            Ok(())
+        },
+        recorder,
+    )
+}
+
+pub enum ApplyEvent<'a> {
+    Progress(ApplyProgress),
+    /// Final check after start has been recorded, just before file I/O.
+    BeforeChange {
+        index: usize,
+        #[cfg(windows)]
+        protection: &'a mut ChangeProtection,
+    },
+    Result {
+        index: usize,
+        result: &'a OpResult,
+        undo_steps: &'a [UndoStep],
+    },
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+pub struct ChangeProtection {
+    pub rename: Option<fixture_rename::PinnedRename>,
+    pub reading: Option<fixture_rename::PinnedRead>,
+    pub destination_parent: Option<fixture_rename::LocalDirectory>,
+    pub removal: Option<PinnedRemoval>,
+}
+
+/// Progress and result callbacks can stop the remaining plan. A failed final
+/// check skips that item, then passes its outcome to the result callback.
+pub fn apply_plan_guarded(
+    root: &Path,
+    plan: &OperationPlan,
+    overwrites: &HashSet<TreePath>,
+    cancel: &AtomicBool,
+    observe: &mut dyn FnMut(ApplyEvent<'_>) -> Result<(), String>,
     mut recorder: Option<&mut UndoRecorder>,
 ) -> CommitReport {
     let mut results = Vec::with_capacity(plan.ops.len());
@@ -418,54 +599,91 @@ pub fn apply_plan_cancellable(
             break;
         }
 
-        on_progress(ApplyProgress {
+        if let Err(reason) = observe(ApplyEvent::Progress(ApplyProgress {
             completed: index,
             total,
             current: Some(operation.clone()),
-        });
-
-        if let Some(failed_parent) = failed_parent(operation, &failed_directories) {
-            results.push(OpResult {
-                op: operation.clone(),
+        })) {
+            results.extend(plan.ops[index..].iter().cloned().map(|op| OpResult {
+                op,
                 outcome: OpOutcome::Skipped {
-                    reason: format!(
-                        "A preceding parent directory creation failed: {failed_parent}"
-                    ),
+                    reason: reason.clone(),
                 },
-            });
-            continue;
+            }));
+            break;
         }
 
-        attempted += 1;
-        let outcome = match execute_operation(root, operation, overwrites, recorder.as_deref_mut())
-        {
-            Ok(()) => OpOutcome::Success,
-            Err(failure) => {
-                permission_denied |= failure.permission_denied;
-                if let FsOperation::Create {
-                    path,
-                    kind: EntryKind::Dir,
-                } = operation
-                {
-                    failed_directories.push(path.clone());
-                }
-                OpOutcome::Failed {
-                    error: failure.error.to_string(),
-                    progress: failure.progress,
+        let first_step = recorder
+            .as_ref()
+            .map_or(0, |recorder| recorder.steps().len());
+        #[cfg(windows)]
+        let mut protection = ChangeProtection::default();
+        let outcome = if let Some(failed_parent) = failed_parent(operation, &failed_directories) {
+            OpOutcome::Skipped {
+                reason: format!("A preceding parent directory creation failed: {failed_parent}"),
+            }
+        } else if let Err(reason) = observe(ApplyEvent::BeforeChange {
+            index,
+            #[cfg(windows)]
+            protection: &mut protection,
+        }) {
+            OpOutcome::Skipped { reason }
+        } else {
+            attempted += 1;
+            match execute_operation(
+                root,
+                operation,
+                overwrites,
+                recorder.as_deref_mut(),
+                #[cfg(windows)]
+                protection,
+            ) {
+                Ok(()) => OpOutcome::Success,
+                Err(failure) => {
+                    permission_denied |= failure.permission_denied;
+                    if let FsOperation::Create {
+                        path,
+                        kind: EntryKind::Dir,
+                    } = operation
+                    {
+                        failed_directories.push(path.clone());
+                    }
+                    OpOutcome::Failed {
+                        error: failure.error.to_string(),
+                        progress: failure.progress,
+                    }
                 }
             }
         };
-        results.push(OpResult {
+        let result = OpResult {
             op: operation.clone(),
             outcome,
+        };
+        let undo_steps = recorder
+            .as_ref()
+            .map_or(&[][..], |value| &value.steps()[first_step..]);
+        let checkpoint = observe(ApplyEvent::Result {
+            index,
+            result: &result,
+            undo_steps,
         });
+        results.push(result);
+        if let Err(reason) = checkpoint {
+            results.extend(plan.ops[index + 1..].iter().cloned().map(|op| OpResult {
+                op,
+                outcome: OpOutcome::Skipped {
+                    reason: reason.clone(),
+                },
+            }));
+            break;
+        }
     }
 
-    on_progress(ApplyProgress {
+    let _ = observe(ApplyEvent::Progress(ApplyProgress {
         completed: attempted,
         total,
         current: None,
-    });
+    }));
 
     CommitReport {
         results,
@@ -490,6 +708,16 @@ pub fn apply_transfer_plan_cancellable(
     overwrites: &HashSet<PathBuf>,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(ApplyProgress<TransferOp>),
+) -> CommitReport<TransferOp> {
+    apply_transfer_plan_guarded(plan, overwrites, cancel, on_progress, |_| Ok(()))
+}
+
+pub fn apply_transfer_plan_guarded(
+    plan: &TransferPlan,
+    overwrites: &HashSet<PathBuf>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(ApplyProgress<TransferOp>),
+    mut verify: impl FnMut(usize) -> anyhow::Result<()>,
 ) -> CommitReport<TransferOp> {
     let from_root = absolute_path(&plan.from_root);
     let to_root = absolute_path(&plan.to_root);
@@ -516,8 +744,10 @@ pub fn apply_transfer_plan_cancellable(
         });
         attempted += 1;
 
-        let outcome = match execute_transfer_operation(&from_root, &to_root, operation, overwrites)
-        {
+        let result = verify(index)
+            .map_err(OpFailure::from)
+            .and_then(|()| execute_transfer_operation(&from_root, &to_root, operation, overwrites));
+        let outcome = match result {
             Ok(()) => OpOutcome::Success,
             Err(failure) => {
                 permission_denied |= failure.permission_denied;
@@ -687,6 +917,16 @@ pub fn apply_import_plan_cancellable(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(ApplyProgress<ImportOp>),
 ) -> CommitReport<ImportOp> {
+    apply_import_plan_guarded(plan, overwrites, cancel, on_progress, |_| Ok(()))
+}
+
+pub fn apply_import_plan_guarded(
+    plan: &ImportPlan,
+    overwrites: &HashSet<PathBuf>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(ApplyProgress<ImportOp>),
+    mut verify: impl FnMut(usize) -> anyhow::Result<()>,
+) -> CommitReport<ImportOp> {
     let mut results = Vec::with_capacity(plan.ops.len());
     let mut permission_denied = false;
     let mut attempted = 0;
@@ -710,7 +950,10 @@ pub fn apply_import_plan_cancellable(
         });
         attempted += 1;
 
-        let outcome = match execute_import_operation(plan.effect, operation, overwrites) {
+        let result = verify(index)
+            .map_err(OpFailure::from)
+            .and_then(|()| execute_import_operation(plan.effect, operation, overwrites));
+        let outcome = match result {
             Ok(()) => OpOutcome::Success,
             Err(failure) => {
                 permission_denied |= failure.permission_denied;
@@ -813,7 +1056,17 @@ fn execute_operation(
     operation: &FsOperation,
     overwrites: &HashSet<TreePath>,
     mut recorder: Option<&mut UndoRecorder>,
+    #[cfg(windows)] protection: ChangeProtection,
 ) -> Result<(), OpFailure> {
+    #[cfg(windows)]
+    let ChangeProtection {
+        rename,
+        reading: _reading,
+        destination_parent: _destination_parent,
+        removal,
+    } = protection;
+    #[cfg(not(windows))]
+    let removal = None;
     match operation {
         FsOperation::Create { path, kind } => {
             let target = path.to_fs_path(root);
@@ -822,10 +1075,11 @@ fn execute_operation(
                 // create_dir / create_new(true) は既存パスで必ず失敗する
                 // (fs::File::createの黙った切り詰めを防ぐ)。
                 EntryKind::Dir => {
-                    execute_with_staged_overwrite(
+                    execute_overwrite(
                         &target,
                         overwrites.contains(path),
                         recorder.as_deref_mut(),
+                        removal,
                         || {
                             fault_point("create_dir", &target).map_err(OpFailure::from)?;
                             fs::create_dir(&fs_target)
@@ -841,10 +1095,11 @@ fn execute_operation(
                     Ok(())
                 }
                 EntryKind::File => {
-                    execute_with_staged_overwrite(
+                    execute_overwrite(
                         &target,
                         overwrites.contains(path),
                         recorder.as_deref_mut(),
+                        removal,
                         || {
                             fault_point("create_file", &target).map_err(OpFailure::from)?;
                             fs::OpenOptions::new()
@@ -871,8 +1126,33 @@ fn execute_operation(
         FsOperation::Move { from, to, .. } => {
             let source = from.to_fs_path(root);
             let target = to.to_fs_path(root);
+            #[cfg(windows)]
+            if let Some(rename) = rename {
+                let case_only = rename.is_case_only();
+                let mut evidence = None;
+                execute_overwrite(
+                    &target,
+                    overwrites.contains(to),
+                    recorder.as_deref_mut(),
+                    removal,
+                    || {
+                        fault_point("rename", &target).map_err(OpFailure::from)?;
+                        let (identity, attributes) = rename.execute().map_err(OpFailure::from)?;
+                        evidence = Some((Some(identity), attributes));
+                        Ok(())
+                    },
+                )?;
+                if let Some(recorder) = recorder {
+                    recorder.record_move_receipt(
+                        &source,
+                        &target,
+                        evidence.expect("A successful pinned rename produces evidence"),
+                        case_only,
+                    );
+                }
+                return Ok(());
+            }
             let fs_source = crate::long_path::to_fs(&source);
-            let fs_target = crate::long_path::to_fs(&target);
             let metadata = fs::symlink_metadata(&fs_source)
                 .with_context(|| format!("Failed to get source metadata: {}", source.display()))
                 .map_err(OpFailure::from)?;
@@ -890,10 +1170,11 @@ fn execute_operation(
             if case_only_rename && !case_sensitive_directory {
                 crate::case::case_only_rename(&source, &target).map_err(OpFailure::from)?;
             } else {
-                execute_with_staged_overwrite(
+                execute_overwrite(
                     &target,
                     overwrites.contains(to),
                     recorder.as_deref_mut(),
+                    removal,
                     || {
                         // fs::renameはWindows(MOVEFILE_REPLACE_EXISTING)でもUnixでも
                         // 既存の移動先ファイルを黙って上書きする。baseline取得後の外部変更
@@ -904,7 +1185,7 @@ fn execute_operation(
                         {
                             MoveClass::SameVolumeRename => {
                                 fault_point("rename", &target).map_err(OpFailure::from)?;
-                                fs::rename(&fs_source, &fs_target)
+                                rename_vacant_entry(&source, &target)
                                     .with_context(|| {
                                         format!(
                                             "Failed to rename: {} → {}",
@@ -942,10 +1223,11 @@ fn execute_operation(
                 })
                 .map_err(OpFailure::from)?;
             let kind = crate::scan::kind_from_metadata(&metadata);
-            execute_with_staged_overwrite(
+            execute_overwrite(
                 &target,
                 overwrites.contains(to),
                 recorder.as_deref_mut(),
+                removal,
                 || {
                     // fs::copyも既存の移動先を黙って上書きするため、同様に存在確認する。
                     ensure_target_vacant(&target)?;
@@ -956,11 +1238,15 @@ fn execute_operation(
                         }
                         kind @ (EntryKind::File | EntryKind::Symlink) => {
                             fault_point("copy_single", &target).map_err(OpFailure::from)?;
-                            copy_single_entry(&source, &target, kind).map_err(|error| {
-                                OpFailure::with_progress(
-                                    error,
-                                    "Copy complete: 0/1 entries; an incomplete file may remain at the destination",
-                                )
+                            copy_single_into_vacant_path(&source, &target, kind).map_err(|error| {
+                                if is_destination_conflict(&error) {
+                                    OpFailure::occupied(error)
+                                } else {
+                                    OpFailure::with_progress(
+                                        error,
+                                        "Copy complete: 0/1 entries; an incomplete file may remain at the destination",
+                                    )
+                                }
                             })
                         }
                     }
@@ -972,9 +1258,43 @@ fn execute_operation(
             Ok(())
         }
         FsOperation::Delete { path, .. } => {
+            #[cfg(windows)]
+            if let Some(pin) = removal {
+                return recycle_pinned_target(&path.to_fs_path(root), recorder, pin);
+            }
             recycle_deleted_target(&path.to_fs_path(root), recorder)
         }
     }
+}
+
+#[cfg(windows)]
+fn recycle_pinned_target(
+    target: &Path,
+    mut recorder: Option<&mut UndoRecorder>,
+    pin: PinnedRemoval,
+) -> Result<(), OpFailure> {
+    let backup = recorder
+        .as_deref()
+        .map(|recorder| recorder.backup_for_next_step(target))
+        .transpose()
+        .map_err(OpFailure::from)?;
+    let staged = match stage_pinned(target, pin) {
+        Ok(staged) => staged,
+        Err(error) => {
+            if let (Some(recorder), Some(backup)) = (recorder, backup.as_ref()) {
+                recorder.discard_backup(backup);
+            }
+            return Err(error);
+        }
+    };
+    let location = staged.staged_path.clone();
+    staged.commit_to_trash().map_err(|error| OpFailure::with_progress(
+        error, format!("The approved entry was staged at {}; check the staging path, Recycle Bin and undo payload", location.display()),
+    ))?;
+    if let (Some(recorder), Some(backup)) = (recorder.as_mut(), backup) {
+        recorder.record_staged_delete(target, backup, location);
+    }
+    Ok(())
 }
 
 fn recycle_deleted_target(
@@ -1013,7 +1333,7 @@ fn recycle_with_optional_backup(
 /// baseline取得後の外部変更(TOCTOU)による黙った上書きへの最終防衛線。
 pub(crate) fn ensure_target_vacant(target: &Path) -> Result<(), OpFailure> {
     match fs::symlink_metadata(crate::long_path::to_fs(target)) {
-        Ok(_) => Err(OpFailure::from(anyhow!(
+        Ok(_) => Err(OpFailure::occupied(anyhow!(
             "Another entry already exists at the destination, possibly due to an external change: {}",
             target.display()
         ))),
@@ -1099,7 +1419,7 @@ pub(crate) fn move_directory_across_volumes(source: &Path, target: &Path) -> Res
                 target.display()
             ),
         );
-        failure.recovery = RecoveryDisposition::RetainCopiedDestination;
+        failure.recovery = RecoveryDisposition::KeepDestination;
         failure
     })
 }
@@ -1128,6 +1448,37 @@ pub(crate) fn copy_single_entry(
             source.display()
         ),
     }
+}
+
+fn copy_single_into_vacant_path(
+    source: &Path,
+    target: &Path,
+    kind: EntryKind,
+) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if kind == EntryKind::File {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{Win32::Storage::FileSystem::CopyFileW, core::PCWSTR};
+
+        let wide = |path: &Path| {
+            crate::long_path::to_fs(path)
+                .as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect::<Vec<_>>()
+        };
+        let (from, to) = (wide(source), wide(target));
+        // Preserve a destination created between the preflight and the copy.
+        return unsafe { CopyFileW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), true) }
+            .with_context(|| {
+                format!(
+                    "Failed to copy file: {} → {}",
+                    source.display(),
+                    target.display()
+                )
+            });
+    }
+    copy_single_entry(source, target, kind)
 }
 
 #[derive(Debug)]
@@ -1395,7 +1746,7 @@ fn remove_symlink(path: &Path) -> std::io::Result<()> {
     }
 }
 
-pub(crate) fn is_case_only_rename(from: &TreePath, to: &TreePath) -> bool {
+pub fn is_case_only_rename(from: &TreePath, to: &TreePath) -> bool {
     let (Some(from_name), Some(to_name)) = (from.name(), to.name()) else {
         return false;
     };
@@ -1587,6 +1938,47 @@ mod tests {
             outcome => panic!("expected failed overwrite, got {outcome:?}"),
         }
         assert!(matches!(report.results[1].outcome, OpOutcome::Success));
+    }
+
+    #[test]
+    fn a_destination_created_after_staging_and_the_original_are_both_preserved() {
+        let temp = tempdir().unwrap();
+        let target = temp.path().join("target.txt");
+        fs::write(&target, b"approved old file").unwrap();
+        let error = execute_with_staged_overwrite(&target, true, None, || {
+            fs::write(&target, b"external new file").unwrap();
+            ensure_target_vacant(&target)
+        })
+        .unwrap_err();
+        assert!(error.progress.is_some());
+        assert_eq!(fs::read(&target).unwrap(), b"external new file");
+        let staged = fs::read_dir(temp.path())
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.file_type().unwrap().is_dir())
+            .unwrap();
+        assert_eq!(
+            fs::read(staged.path().join("target.txt")).unwrap(),
+            b"approved old file"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_copy_and_rename_refuse_a_late_destination() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("source.txt");
+        let target = temp.path().join("target.txt");
+        fs::write(&source, b"source file").unwrap();
+        fs::write(&target, b"external new file").unwrap();
+        for failure in [
+            copy_single_into_vacant_path(&source, &target, EntryKind::File).unwrap_err(),
+            rename_vacant_entry(&source, &target).unwrap_err(),
+        ] {
+            assert!(is_destination_conflict(&failure));
+            assert_eq!(fs::read(&source).unwrap(), b"source file");
+            assert_eq!(fs::read(&target).unwrap(), b"external new file");
+        }
     }
 
     fn assert_compensation_error_reports(compensation_kind: std::io::ErrorKind) {
@@ -2447,6 +2839,7 @@ mod tests {
         let UndoStep::RestoreDeleted {
             path,
             backup: reference,
+            ..
         } = &transaction.steps[3]
         else {
             panic!("delete step should record RestoreDeleted");

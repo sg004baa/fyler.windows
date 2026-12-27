@@ -45,6 +45,7 @@ pub struct ClipboardFiles {
     pub paths: Vec<PathBuf>,
     /// `Preferred DropEffect` 形式が無ければ [`DropEffect::Copy`] を既定とする。
     pub effect: DropEffect,
+    pub sequence: u32,
 }
 
 // ---------------------------------------------------------------------
@@ -135,6 +136,7 @@ pub fn encode_drop_effect(effect: DropEffect) -> [u8; 4] {
 }
 
 /// `Preferred DropEffect` 形式のDWORD payloadを`DropEffect`へdecodeする。
+/// Explorer の COPY | LINK (5) はファイルのコピーとして扱う。
 pub fn decode_drop_effect(bytes: &[u8]) -> anyhow::Result<DropEffect> {
     let raw: [u8; 4] = bytes.try_into().map_err(|_| {
         anyhow::anyhow!(
@@ -143,7 +145,7 @@ pub fn decode_drop_effect(bytes: &[u8]) -> anyhow::Result<DropEffect> {
         )
     })?;
     match u32::from_le_bytes(raw) {
-        1 => Ok(DropEffect::Copy),
+        1 | 5 => Ok(DropEffect::Copy),
         2 => Ok(DropEffect::Move),
         other => bail!("Unsupported DROPEFFECT value: {other}"),
     }
@@ -157,6 +159,16 @@ pub fn decode_drop_effect(bytes: &[u8]) -> anyhow::Result<DropEffect> {
 /// 実FSは一切変更しない。
 #[cfg(windows)]
 pub fn write(paths: &[PathBuf], effect: DropEffect) -> anyhow::Result<()> {
+    write_if_current(paths, effect, || true)
+}
+
+/// Check authorization after acquiring the clipboard but before overwriting it.
+#[cfg(windows)]
+pub fn write_if_current(
+    paths: &[PathBuf],
+    effect: DropEffect,
+    current: impl FnOnce() -> bool,
+) -> anyhow::Result<()> {
     if paths.is_empty() {
         bail!("Cannot write an empty file list to the clipboard");
     }
@@ -165,12 +177,21 @@ pub fn write(paths: &[PathBuf], effect: DropEffect) -> anyhow::Result<()> {
     let effect_format = win::register_preferred_dropeffect_format()?;
 
     let _clipboard = win::ClipboardGuard::open_with_retry()?;
+    anyhow::ensure!(
+        current(),
+        "File selection changed; clipboard was not modified"
+    );
     // SAFETY: 直前に`ClipboardGuard`でclipboardを開いている。
     unsafe { windows::Win32::System::DataExchange::EmptyClipboard() }
         .map_err(|error| anyhow::anyhow!("Failed to clear the clipboard: {error}"))?;
     win::set_clipboard_global(CF_HDROP, &hdrop_payload)?;
     win::set_clipboard_global(effect_format, &effect_payload)?;
     Ok(())
+}
+
+#[cfg(windows)]
+pub fn sequence() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
 }
 
 /// clipboardから `CF_HDROP` + `Preferred DropEffect` を読み取る。
@@ -204,7 +225,59 @@ pub fn read() -> anyhow::Result<Option<ClipboardFiles>> {
     } else {
         DropEffect::Copy
     };
-    Ok(Some(ClipboardFiles { paths, effect }))
+    let sequence = unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+    Ok(Some(ClipboardFiles {
+        paths,
+        effect,
+        sequence,
+    }))
+}
+
+/// Tell the original Shell data object that an approved cut completed as a
+/// target-side move. A newer clipboard selection is left alone.
+#[cfg(windows)]
+pub fn complete_move(sequence: u32) -> anyhow::Result<()> {
+    use windows::Win32::System::DataExchange::{
+        GetClipboardSequenceNumber, RegisterClipboardFormatW,
+    };
+    use windows::Win32::System::Ole::{DROPEFFECT_MOVE, DROPEFFECT_NONE, OleGetClipboard};
+    use windows::core::w;
+
+    if sequence == 0 || unsafe { GetClipboardSequenceNumber() } != sequence {
+        return Ok(());
+    }
+    let _apartment = crate::openwith::Apartment::new()?;
+    let object = unsafe { OleGetClipboard() }?;
+    if unsafe { GetClipboardSequenceNumber() } != sequence {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        crate::drop_target::set_effect(
+            &object,
+            unsafe { RegisterClipboardFormatW(w!("Performed DropEffect")) },
+            DROPEFFECT_NONE
+        ),
+        "The clipboard provider did not accept the performed effect"
+    );
+    let _ = crate::drop_target::set_effect(
+        &object,
+        unsafe { RegisterClipboardFormatW(w!("Logical Performed DropEffect")) },
+        DROPEFFECT_MOVE,
+    );
+    anyhow::ensure!(
+        crate::drop_target::set_effect(
+            &object,
+            unsafe { RegisterClipboardFormatW(w!("Paste Succeeded")) },
+            DROPEFFECT_MOVE
+        ),
+        "The clipboard provider did not accept the completed cut"
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn complete_move(_sequence: u32) -> anyhow::Result<()> {
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -436,9 +509,18 @@ mod tests {
     }
 
     #[test]
+    fn explorer_copy_with_link_effect_still_copies_files() {
+        assert_eq!(
+            decode_drop_effect(&5u32.to_le_bytes()).unwrap(),
+            DropEffect::Copy
+        );
+    }
+
+    #[test]
     fn drop_effect_decode_rejects_bad_length_and_unknown_value() {
         assert!(decode_drop_effect(&[1, 0, 0]).is_err());
-        assert!(decode_drop_effect(&5u32.to_le_bytes()).is_err());
+        assert!(decode_drop_effect(&3u32.to_le_bytes()).is_err());
+        assert!(decode_drop_effect(&4u32.to_le_bytes()).is_err());
         assert!(decode_drop_effect(&0u32.to_le_bytes()).is_err());
     }
 

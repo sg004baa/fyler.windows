@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::save_host::Approval;
 use anyhow::Context;
 use fyler_core::editor::{EditorCommand, EditorEngine, EditorLine, FoldOp};
 use fyler_core::fileinfo::{FileInfo, human_readable_size};
@@ -18,10 +19,14 @@ use fyler_core::plan::{FsOperation, OperationPlan};
 use fyler_core::report::{CommitReport, OpOutcome};
 use fyler_core::save::{self, SaveEffect, SaveEvent, SaveState};
 use fyler_core::tree::{BaselineEntry, BaselineTree, EditContext, EntryKind};
-use fyler_core::undo::{UndoStep, UndoStepStatus, UndoTransaction};
+use fyler_core::undo::{FileIdentity, UndoStep, UndoStepStatus, UndoTransaction};
 use fyler_core::validate::ValidateError;
 use fyler_fsops::scan::ScanOptions;
 use fyler_gui::confirm::ConfirmChoice;
+
+pub(crate) mod filter;
+mod retry;
+pub(super) mod undo_draft;
 
 /// 保存フローから配線層へ返す結果。
 #[derive(Debug, Clone)]
@@ -41,6 +46,7 @@ pub enum SaveFlowResult {
         plan: OperationPlan,
         /// ユーザーが承認した上書き対象。
         overwrites: HashSet<TreePath>,
+        approval: Approval,
         /// 操作間キャンセルをworkerへ通知する共有フラグ。
         cancel: Arc<AtomicBool>,
     },
@@ -121,15 +127,18 @@ impl PartialEq for SaveFlowResult {
                     plan: left_plan,
                     overwrites: left_overwrites,
                     cancel: left_cancel,
+                    approval: left_approval,
                 },
                 Self::StartApply {
                     plan: right_plan,
                     overwrites: right_overwrites,
                     cancel: right_cancel,
+                    approval: right_approval,
                 },
             ) => {
                 left_plan == right_plan
                     && left_overwrites == right_overwrites
+                    && left_approval == right_approval
                     && Arc::ptr_eq(left_cancel, right_cancel)
             }
             (
@@ -271,22 +280,232 @@ pub enum RevealResult {
     Busy,
 }
 
+pub(super) struct OfflineScan {
+    root: PathBuf,
+    identity: Option<FileIdentity>,
+    #[cfg(windows)]
+    volume: Option<fyler_fsops::drives::VolumeLocation>,
+    baseline: BaselineTree,
+    options: ScanOptions,
+    ids: Arc<Mutex<IdAllocator>>,
+}
+
+impl OfflineScan {
+    // A session stores locations and expansion hints, never a trusted listing.
+    // An explicit retry on a missing startup path is a new open, not automatic
+    // reconnection of a prior device and never a replay of a pending mutation.
+    pub(super) fn retry_missing(
+        self,
+        mut expanded: Vec<TreePath>,
+    ) -> anyhow::Result<(FileIdentity, BaselineTree)> {
+        let identity = super::save_recovery::capture_root(&self.root);
+        #[cfg(windows)]
+        let identity = identity.or_else(|error| {
+            if fyler_fsops::network::requires_credentials(&error)
+                && fyler_fsops::network::reconnect(&self.root)?
+            {
+                return super::save_recovery::capture_root(&self.root);
+            }
+            Err(error)
+        });
+        let identity = identity?;
+        let mut ids = self
+            .ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut baseline =
+            fyler_fsops::scan::scan_baseline_shallow_with(&self.root, &mut ids, &self.options)?;
+        expanded.sort_by_key(TreePath::depth);
+        for dir in expanded {
+            if baseline.is_unloaded(&dir)
+                && let Ok(tree) = fyler_fsops::scan::load_directory(
+                    &self.root,
+                    &dir,
+                    &mut ids,
+                    &baseline,
+                    &self.options,
+                )
+            {
+                baseline = tree;
+            }
+        }
+        verify_root_identity(&self.root, Some(&identity))?;
+        Ok((identity, baseline))
+    }
+
+    pub(super) fn run(self, interactive: bool) -> anyhow::Result<BaselineTree> {
+        let resolved = self.resolve_root();
+        #[cfg(windows)]
+        let resolved = resolved.or_else(|error| {
+            if !fyler_fsops::network::requires_credentials(&error) {
+                return Err(error);
+            }
+            if !interactive {
+                return Err(error.context("Network authentication required. Refresh to sign in"));
+            }
+            if fyler_fsops::network::reconnect(&self.root)? {
+                return self.resolve_root();
+            }
+            Err(error)
+        });
+        #[cfg(not(windows))]
+        let _ = interactive;
+        let root = resolved?;
+        let baseline =
+            fyler_fsops::scan::rescan_with_allocator(&root, &self.baseline, &self.options, || {
+                self.ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .allocate()
+            })?;
+        verify_root_identity(&root, self.identity.as_ref())?;
+        Ok(baseline)
+    }
+
+    fn resolve_root(&self) -> anyhow::Result<PathBuf> {
+        let identity = self
+            .identity
+            .as_ref()
+            .context("The original folder identity was not available")?;
+        let original = verify_root_identity(&self.root, Some(identity));
+        if original.is_ok() {
+            return Ok(self.root.clone());
+        }
+        #[cfg(windows)]
+        if let Some(volume) = &self.volume {
+            for candidate in volume.mounted_paths().unwrap_or_default() {
+                if verify_root_identity(&candidate, Some(identity)).is_ok() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        original.map(|()| self.root.clone())
+    }
+}
+
+fn verify_root_identity(root: &Path, expected: Option<&FileIdentity>) -> anyhow::Result<()> {
+    if let Some(expected) = expected {
+        let actual = super::save_recovery::capture_root(root)
+            .context("The original folder is offline or unreachable")?;
+        anyhow::ensure!(
+            &actual == expected,
+            "The mounted folder has a different identity"
+        );
+    }
+    Ok(())
+}
+
 pub struct SaveController {
     state: SaveState,
     root: PathBuf,
+    root_identity: Option<FileIdentity>,
+    #[cfg(windows)]
+    volume: Option<fyler_fsops::drives::VolumeLocation>,
     ids: Arc<Mutex<IdAllocator>>,
     baseline: BaselineTree,
     context: EditContext,
     scan_options: ScanOptions,
     pending_cursor: Option<(TreePath, usize, u64)>,
     pending_overwrites: HashSet<TreePath>,
+    pending_approval: Approval,
+    indexed_edit: Option<(TreePath, FileIdentity, FileIdentity)>,
+    retained_overwrites: Vec<retry::VisibleOverwrite>,
+    pending_edits: retry::PendingEdits,
     apply_cancel: Option<Arc<AtomicBool>>,
+    undo_draft: Option<undo_draft::Draft>,
     offline: Option<String>,
+    transfer_rescan_pending: bool,
     reported_incomplete: BTreeSet<TreePath>,
     engine: Arc<dyn EditorEngine>,
 }
 
 impl SaveController {
+    pub(super) fn checkpoint_snapshot(
+        &self,
+        lines: Arc<[EditorLine]>,
+    ) -> super::dirty_checkpoint::Snapshot {
+        if let Some(scope) = &self.context.projection {
+            return self.filtered_checkpoint(scope, &lines);
+        }
+        super::dirty_checkpoint::Snapshot {
+            root: self.root.clone(),
+            rows: checkpoint_rows(&self.baseline, &self.context),
+            expanded: visible_entries(&self.baseline, &self.context)
+                .into_iter()
+                .filter(|entry| {
+                    entry.kind == EntryKind::Dir && !self.context.collapsed_dirs.contains(&entry.id)
+                })
+                .map(|entry| entry.path.clone())
+                .collect(),
+            lines,
+        }
+    }
+
+    pub(super) fn restore_checkpoint(
+        &mut self,
+        store: &super::dirty_checkpoint::Store,
+        pane: u64,
+        recovery: &super::dirty_checkpoint::Recovery,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.is_idle() && !self.is_offline() && !self.engine.snapshot().dirty,
+            "Restore needs a clean, idle folder"
+        );
+        let baseline = {
+            let mut ids = self
+                .ids
+                .lock()
+                .map_err(|_| anyhow::anyhow!("ID allocator lock is poisoned"))?;
+            let mut baseline = fyler_fsops::scan::rescan_preserving_ids_with(
+                &self.root,
+                &mut ids,
+                &self.baseline,
+                &self.scan_options,
+            )?;
+            let mut expanded = recovery.checkpoint.expanded.clone();
+            expanded.sort_by_key(TreePath::depth);
+            for dir in expanded {
+                if baseline.is_unloaded(&dir) {
+                    baseline = fyler_fsops::scan::load_directory(
+                        &self.root,
+                        &dir,
+                        &mut ids,
+                        &baseline,
+                        &self.scan_options,
+                    )?;
+                }
+            }
+            baseline
+        };
+        let expanded: HashSet<_> = recovery.checkpoint.expanded.iter().collect();
+        let context = EditContext {
+            projection: None,
+            collapsed_dirs: baseline
+                .entries()
+                .iter()
+                .filter(|entry| entry.kind == EntryKind::Dir && !expanded.contains(&entry.path))
+                .map(|entry| entry.id)
+                .collect(),
+        };
+        let edited = recovery
+            .checkpoint
+            .restore(&self.root, &checkpoint_rows(&baseline, &context))?;
+        let clean = visible_entries(&baseline, &context)
+            .into_iter()
+            .map(|entry| entry_to_line(entry, &entry.path))
+            .collect();
+        store.adopt(pane, recovery)?;
+        self.engine.send(EditorCommand::ReconcileWithEdits {
+            baseline: clean,
+            edited,
+            cursor_line: None,
+        })?;
+        self.baseline = baseline;
+        self.context = context;
+        self.retained_overwrites.clear();
+        Ok(())
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         root: PathBuf,
@@ -307,6 +526,9 @@ impl SaveController {
         let context = context_with_unloaded_dirs(EditContext::default(), &baseline);
         Self {
             state: SaveState::Idle,
+            root_identity: super::save_recovery::capture_root(&root).ok(),
+            #[cfg(windows)]
+            volume: fyler_fsops::drives::VolumeLocation::capture(&root).ok(),
             root,
             ids,
             baseline,
@@ -314,8 +536,14 @@ impl SaveController {
             scan_options: ScanOptions::default(),
             pending_cursor: None,
             pending_overwrites: HashSet::new(),
+            pending_approval: Approval::default(),
+            indexed_edit: None,
+            retained_overwrites: Vec::new(),
+            pending_edits: retry::PendingEdits::default(),
             apply_cancel: None,
+            undo_draft: None,
             offline: None,
+            transfer_rescan_pending: false,
             reported_incomplete: BTreeSet::new(),
             engine,
         }
@@ -356,7 +584,7 @@ impl SaveController {
     /// 確認ダイアログ表示中やapply/reconcile中のナビゲーションは、この判定で
     /// 副作用を起こす前に拒否すること。
     pub fn is_idle(&self) -> bool {
-        matches!(self.state, SaveState::Idle)
+        !self.transfer_rescan_pending && matches!(self.state, SaveState::Idle)
     }
 
     /// rootの再スキャンが失敗し、最後の成功表示を保持しているかを返す。
@@ -448,17 +676,6 @@ impl SaveController {
         )
     }
 
-    /// 実行中undo transactionのIDを返す。
-    ///
-    /// app層がundo worker完了後にjournalを消費済みへ進めるために使う。状態機械の
-    /// 所有権は移さず、`ApplyingUndo`以外では`None`を返す。
-    pub fn applying_undo_transaction_id(&self) -> Option<&str> {
-        match &self.state {
-            SaveState::ApplyingUndo { transaction } => Some(&transaction.id),
-            _ => None,
-        }
-    }
-
     /// バッファの`line`に埋め込まれたIDを現在のbaselineへ解決する。
     ///
     /// 戻り値は表示上の編集済みパスではなく、最後に実FSと同期したルート相対パスと
@@ -507,6 +724,7 @@ impl SaveController {
     /// lazy baselineで未ロードのdirectoryは常にcollapsedとし、保存時に存在したが
     /// 現在は消えているpathは無視する。
     pub fn restore_collapsed_paths(&mut self, collapsed: &[TreePath]) {
+        let collapsed: HashSet<_> = collapsed.iter().collect();
         self.context.collapsed_dirs = self
             .baseline
             .entries()
@@ -561,13 +779,14 @@ impl SaveController {
         for ancestor in collapsed_ancestors {
             self.context.collapsed_dirs.remove(&ancestor);
         }
-
         let visible = visible_entries(&self.baseline, &self.context);
         let Some(line) = visible.iter().position(|entry| entry.id == id) else {
             return RevealResult::NotFound;
         };
-        let lines = baseline_to_lines(&self.baseline, &self.context);
-        debug_assert_eq!(visible.len(), lines.len());
+        let lines = visible
+            .into_iter()
+            .map(|entry| entry_to_line(entry, &entry.path))
+            .collect();
         RevealResult::Revealed { lines, line }
     }
 
@@ -576,18 +795,15 @@ impl SaveController {
     /// 親ディレクトリへ移動した直後に、元いた子ディレクトリへカーソルを合わせる用途。
     /// 見つからない場合(隠しファイル設定で非表示等)は`None`。
     pub fn find_top_level_line(&self, name: &std::ffi::OsStr) -> Option<usize> {
-        self.visible_lines().iter().position(|line| {
-            let PrefixParse::WithId { rest, .. } = fyler_core::grammar::split_id_prefix(&line.text)
-            else {
-                return false;
-            };
-            let (indent, name_with_suffix) = fyler_core::grammar::split_indent(rest);
-            if indent != 0 {
-                return false;
-            }
-            let (entry_name, _) = fyler_core::grammar::split_dir_suffix(name_with_suffix);
-            std::ffi::OsStr::new(entry_name) == name
-        })
+        visible_entries(&self.baseline, &self.context)
+            .iter()
+            .position(|entry| {
+                entry.path.depth() == 1
+                    && entry
+                        .path
+                        .name()
+                        .is_some_and(|entry_name| std::ffi::OsStr::new(entry_name) == name)
+            })
     }
 
     /// 現在のスキャンオプションを返す。
@@ -609,8 +825,12 @@ impl SaveController {
 
     /// Update scan options and immediately reconcile the current root.
     pub fn reload_scan_options(&mut self, scan_options: ScanOptions) -> anyhow::Result<()> {
-        self.scan_options = scan_options;
-        self.reconcile_from_fs_preserving_state(None)
+        let previous = std::mem::replace(&mut self.scan_options, scan_options);
+        self.reconcile_from_fs_preserving_state(None, None)
+            .inspect_err(|_| {
+                // A failed reload must remain retryable with the same file.
+                self.scan_options = previous;
+            })
     }
 
     /// 現在のソート条件を返す。
@@ -667,6 +887,8 @@ impl SaveController {
                     (
                         entry.id,
                         FileInfo {
+                            baseline_name: entry.path.name().unwrap_or_default().to_owned(),
+                            baseline_is_directory: entry.kind == EntryKind::Dir,
                             size: meta.size,
                             modified: meta
                                 .modified
@@ -713,7 +935,7 @@ impl SaveController {
         if kind != EntryKind::Dir {
             return ToggleCollapseResult::NotADirectory;
         }
-        if !self.is_idle() {
+        if !self.is_idle() || self.filtered() {
             return ToggleCollapseResult::Busy;
         }
 
@@ -753,7 +975,7 @@ impl SaveController {
         let Some(entry) = self.resolve_line_entry(lines, line) else {
             return FoldResult::NotFound;
         };
-        if !self.is_idle() {
+        if !self.is_idle() || self.filtered() {
             return FoldResult::Busy;
         }
 
@@ -859,6 +1081,15 @@ impl SaveController {
     /// バッファの`line`に埋め込まれたIDを現在のbaselineへ解決し、`id`込みの
     /// エントリを返す。[`resolve_line`](Self::resolve_line)と異なりIDも必要な
     /// 呼び出し元(dir sizeのcursor行解決等)向け。
+    pub(super) fn icon_path(&self, id: EntryId) -> Option<PathBuf> {
+        if self.is_offline() {
+            return None;
+        }
+        self.baseline
+            .get(id)
+            .map(|entry| entry.path.to_fs_path(&self.root))
+    }
+
     pub fn resolve_line_entry(&self, lines: &[EditorLine], line: usize) -> Option<BaselineEntry> {
         let editor_line = lines.get(line)?;
         let PrefixParse::WithId { id, .. } =
@@ -871,6 +1102,10 @@ impl SaveController {
 
     /// 非同期loaderが返した同一rootのbaselineを、現在の折りたたみ状態を保って受領する。
     pub fn replace_baseline_after_load(&mut self, baseline: BaselineTree) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.filtered(),
+            "Clear :Filter before loading another level"
+        );
         if !self.is_idle() {
             anyhow::bail!("Cannot install a loaded directory while saving");
         }
@@ -1048,9 +1283,17 @@ impl SaveController {
             );
         }
         let was_offline = self.is_offline();
+        self.root_identity = super::save_recovery::capture_root(&root).ok();
+        #[cfg(windows)]
+        {
+            self.volume = fyler_fsops::drives::VolumeLocation::capture(&root).ok();
+        }
+        self.indexed_edit = None;
+        self.undo_draft = None;
         self.root = root;
         self.baseline = baseline;
         self.pending_cursor = None;
+        self.retained_overwrites.clear();
         self.context = context_with_unloaded_dirs(EditContext::default(), &self.baseline);
         self.offline = None;
         self.reported_incomplete.clear();
@@ -1060,12 +1303,58 @@ impl SaveController {
         Ok(())
     }
 
+    #[cfg(any(windows, test))]
+    pub(super) fn bind_indexed_edit(
+        &mut self,
+        name: &std::ffi::OsStr,
+        item: FileIdentity,
+        parent: FileIdentity,
+    ) -> anyhow::Result<()> {
+        let name = name.to_str().context("The selected name is not Unicode")?;
+        anyhow::ensure!(
+            fyler_fsops::index_io::safe_relative(name) && !name.contains('/'),
+            "Expected one checked source row"
+        );
+        let path = TreePath::from_components([name]);
+        self.indexed_edit = Some((path, item, parent));
+        Ok(())
+    }
+
     pub fn on_commit(&mut self, changedtick: u64, lines: &[EditorLine]) -> SaveFlowResult {
         if self.is_offline() {
             return SaveFlowResult::OfflineRejected(
                 "The folder is offline or unreachable. Reconnect and it will refresh automatically."
                     .to_owned(),
             );
+        }
+        if self.is_idle()
+            && let Err(error) = self.verify_root_identity()
+        {
+            return self.enter_offline(error.to_string());
+        }
+        if self.undo_draft.is_some() && self.is_idle() {
+            let draft = self.undo_draft.as_ref().expect("checked draft");
+            if undo_draft::same_lines(lines, &draft.clean)
+                || undo_draft::same_lines(lines, &self.visible_lines())
+            {
+                // Clear native redo history as well: the synthetic inverse must
+                // never be replayed into the ordinary create/delete planner.
+                if let Err(error) = self.engine.send(EditorCommand::SetLines {
+                    lines: self.visible_lines(),
+                    cursor_line: Some(self.engine.snapshot().cursor.line),
+                }) {
+                    return SaveFlowResult::ExternalChangeFailed(error.to_string());
+                }
+                self.undo_draft = None;
+                return SaveFlowResult::NoChanges;
+            }
+            if !undo_draft::same_lines(lines, &draft.edited) || self.root != draft.transaction.root
+            {
+                return SaveFlowResult::ExternalChangeNotified(
+                    "Save the exact undo draft first, or use u to return to the original listing and :w to discard it.".into());
+            }
+            let transaction = draft.transaction.clone();
+            return self.request_undo(transaction);
         }
         let effects = self.apply_event(SaveEvent::CommitRequested { changedtick });
         if !effects
@@ -1081,16 +1370,33 @@ impl SaveController {
             Err(errors) => return self.validation_failed(errors),
         };
 
-        let errors = fyler_pipeline::validate::validate(&self.baseline, &desired, &self.context);
-        if !errors.is_empty() {
-            return self.validation_failed(errors);
+        if self.filtered()
+            && let Some(row) = desired.entries.iter().find(|row| self.outside_filter(row))
+        {
+            return self.validation_failed(vec![ValidateError::OutsideEditableProjection {
+                path: row.path.clone(),
+            }]);
         }
-
-        let plan = match fyler_pipeline::diff::build_plan(&self.baseline, &desired, &self.context) {
+        let plan = match retry::build_plan(
+            &self.root,
+            &self.baseline,
+            &self.context,
+            &desired,
+            &self.retained_overwrites,
+        ) {
             Ok(plan) => plan,
             Err(errors) => return self.validation_failed(errors),
         };
         let conflicts = fyler_fsops::preflight::scan_plan_conflicts(&self.root, &plan);
+        if self.filtered() && !conflicts.overwritable.is_empty() {
+            return self.validation_failed(
+                conflicts
+                    .overwritable
+                    .into_iter()
+                    .map(|path| ValidateError::DuplicateName { path })
+                    .collect(),
+            );
+        }
         if !conflicts.blocked.is_empty() {
             return self.validation_failed(
                 conflicts
@@ -1102,6 +1408,26 @@ impl SaveController {
         }
         let overwrites = conflicts.overwritable;
         self.pending_overwrites = overwrites.iter().cloned().collect();
+        self.pending_approval = Approval::capture(&self.root, &plan, &self.pending_overwrites);
+        if let Some((path, item, parent)) = &self.indexed_edit
+            && plan.ops.iter().any(|op| match op {
+                fyler_core::plan::FsOperation::Move { from, .. }
+                | fyler_core::plan::FsOperation::Copy { from, .. } => from == path,
+                fyler_core::plan::FsOperation::Delete { path: deleted, .. } => deleted == path,
+                _ => false,
+            })
+            && !self.pending_approval.matches_indexed(path, item, parent)
+        {
+            return self.validation_failed(vec![ValidateError::IndexedSourceChanged {
+                path: path.clone(),
+            }]);
+        }
+        self.pending_edits = retry::PendingEdits::capture(
+            &self.root,
+            &self.baseline,
+            &plan,
+            &self.pending_overwrites,
+        );
         let display_plan = plan.clone();
         let warnings = plan_warnings(
             &self.root,
@@ -1121,8 +1447,66 @@ impl SaveController {
                 overwrites,
             }
         } else {
+            self.retained_overwrites.clear();
             SaveFlowResult::NoChanges
         }
+    }
+
+    pub(super) fn prepare_undo_draft(
+        &self,
+        transaction: &UndoTransaction,
+    ) -> anyhow::Result<undo_draft::Draft> {
+        anyhow::ensure!(
+            self.is_idle() && !self.is_offline(),
+            "Finish the current operation first"
+        );
+        self.verify_root_identity()?;
+        undo_draft::Draft::build(self, transaction)
+    }
+
+    /// Keep the receipt only if the editor accepted staging (or if the result
+    /// was uncertain, in which case normal save must remain blocked).
+    pub(super) fn install_undo_draft(
+        &mut self,
+        draft: undo_draft::Draft,
+        changedtick: u64,
+        stage: impl FnOnce(u64, Vec<EditorLine>, Vec<EditorLine>) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
+        match stage(changedtick, draft.clean.clone(), draft.edited.clone()) {
+            Ok(true) => {
+                self.undo_draft = Some(draft);
+                Ok(())
+            }
+            Ok(false) => anyhow::bail!("Buffer changed; Undo was not staged."),
+            Err(error) => {
+                // An RPC timeout does not establish whether set_lines executed.
+                // Fail closed instead of passing synthetic rows to generic save.
+                self.undo_draft = Some(draft);
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn stage_undo(
+        &mut self,
+        transaction: &UndoTransaction,
+        changedtick: u64,
+    ) -> anyhow::Result<()> {
+        let draft = self.prepare_undo_draft(transaction)?;
+        let engine = self.engine.clone();
+        self.install_undo_draft(draft, changedtick, |changedtick, expected, edited| {
+            engine.send(EditorCommand::StageUndo {
+                changedtick,
+                expected,
+                edited,
+            })?;
+            Ok(true)
+        })
+    }
+
+    pub fn has_undo_draft(&self) -> bool {
+        self.undo_draft.is_some()
     }
 
     /// `:FylerUndo` 起点。Idle以外やdirty状態は呼び出し元でゲートするが、
@@ -1141,6 +1525,14 @@ impl SaveController {
         }
 
         let statuses = fyler_fsops::preflight_undo(&transaction);
+        if self.undo_draft.is_some()
+            && !statuses
+                .iter()
+                .all(|status| matches!(status, UndoStepStatus::Ready))
+        {
+            return SaveFlowResult::ExternalChangeNotified(
+                "Undo draft is no longer valid. Return to the original listing with u and :w, then request undo again.".into());
+        }
         if !statuses
             .iter()
             .any(|status| matches!(status, UndoStepStatus::Ready))
@@ -1199,7 +1591,6 @@ impl SaveController {
                     SaveFlowResult::UndoCancelled { transaction }
                 }
                 ConfirmChoice::Approve => self.approve_and_undo(),
-                ConfirmChoice::OpenWithSelected(_) => SaveFlowResult::Ignored,
             };
         }
 
@@ -1211,10 +1602,10 @@ impl SaveController {
             ConfirmChoice::Cancel => {
                 self.apply_event(SaveEvent::Cancelled);
                 self.pending_overwrites.clear();
+                self.pending_approval = Approval::default();
                 SaveFlowResult::Cancelled
             }
             ConfirmChoice::Approve => self.approve_and_apply(),
-            ConfirmChoice::OpenWithSelected(_) => SaveFlowResult::Ignored,
         }
     }
 
@@ -1222,9 +1613,33 @@ impl SaveController {
     ///
     /// `Applying`状態以外で呼ばれた場合は状態を変更せず
     /// [`SaveFlowResult::Ignored`]を返す。
+    #[cfg(test)]
     pub fn on_apply_finished(&mut self, report: CommitReport) -> SaveFlowResult {
+        self.on_apply_finished_with_receipts(report, &[])
+    }
+
+    pub(crate) fn on_apply_finished_with_receipts(
+        &mut self,
+        report: CommitReport,
+        receipts: &[UndoStep],
+    ) -> SaveFlowResult {
         if !matches!(self.state, SaveState::Applying { .. }) {
             return SaveFlowResult::Ignored;
+        }
+
+        if let Some((path, ..)) = &self.indexed_edit
+            && report.results.iter().any(|result| {
+                matches!(result.outcome, OpOutcome::Success)
+                    && match &result.op {
+                        fyler_core::plan::FsOperation::Move { from, .. } => from == path,
+                        fyler_core::plan::FsOperation::Delete { path: deleted, .. } => {
+                            deleted == path
+                        }
+                        _ => false,
+                    }
+            })
+        {
+            self.indexed_edit = None;
         }
 
         let effects = self.apply_event(SaveEvent::ApplyFinished {
@@ -1241,7 +1656,9 @@ impl SaveController {
             .any(|effect| matches!(effect, SaveEffect::ReconcileFromFs))
         {
             let moved_cursor = self.successful_move_target(&report);
-            match self.reconcile_from_fs_with_target(moved_cursor.as_ref()) {
+            match self
+                .reconcile_from_fs_with_target(moved_cursor.as_ref(), Some((&report, receipts)))
+            {
                 Ok(()) => SaveFlowResult::ShowReport(report),
                 Err(error) => SaveFlowResult::ReconcileFailed {
                     report,
@@ -1254,6 +1671,7 @@ impl SaveController {
 
         self.apply_cancel = None;
         self.pending_overwrites.clear();
+        self.pending_edits = retry::PendingEdits::default();
         result
     }
 
@@ -1279,7 +1697,7 @@ impl SaveController {
         if effects
             .iter()
             .any(|effect| matches!(effect, SaveEffect::ReconcileFromFs))
-            && let Err(error) = self.reconcile_from_fs_with_target(undo_target.as_ref())
+            && let Err(error) = self.reconcile_from_fs_with_target(undo_target.as_ref(), None)
         {
             self.apply_cancel = None;
             return SaveFlowResult::UndoReconcileFailed {
@@ -1288,11 +1706,32 @@ impl SaveController {
             };
         }
 
+        if self.undo_draft.is_some() && matches!(self.state, SaveState::Idle) {
+            // All rejected/failed: discard the staged listing; durable recovery
+            // is still governed by the journal result.
+            if let Err(error) = self.engine.send(EditorCommand::SetLines {
+                lines: self.visible_lines(),
+                cursor_line: None,
+            }) {
+                self.apply_cancel = None;
+                return SaveFlowResult::UndoReconcileFailed {
+                    report,
+                    error: error.to_string(),
+                };
+            }
+            self.undo_draft = None;
+        }
         self.apply_cancel = None;
         SaveFlowResult::ShowUndoReport(report)
     }
 
     pub fn on_external_change(&mut self, changed_paths: &BTreeSet<PathBuf>) -> SaveFlowResult {
+        if self.is_offline() {
+            return SaveFlowResult::Ignored;
+        }
+        if let Err(error) = self.verify_root_identity() {
+            return self.enter_offline(error.to_string());
+        }
         let mut ids = match self.ids.lock() {
             Ok(ids) => ids,
             Err(_) => {
@@ -1315,6 +1754,9 @@ impl SaveController {
             Err(error) => return self.enter_offline(error.to_string()),
         };
 
+        if let Err(error) = self.verify_root_identity() {
+            return self.enter_offline(error.to_string());
+        }
         if baseline == self.baseline {
             // 構造とIDが同一なら表示中planの前提は変わらない。メタデータだけは
             // 最新スキャン結果へ差し替え、サイズ・更新日時の表示を鮮度維持する。
@@ -1331,7 +1773,7 @@ impl SaveController {
             return SaveFlowResult::UndoInvalidated {
                 transaction,
                 message:
-                    "Undo was cancelled because files changed externally. Review the changes and run :FylerUndo again."
+                    "Undo was cancelled because files changed externally. Review the changes before saving again."
                         .to_owned(),
             };
         }
@@ -1339,6 +1781,7 @@ impl SaveController {
         if matches!(self.state, SaveState::AwaitingConfirmation { .. }) {
             self.apply_event(SaveEvent::Cancelled);
             self.pending_overwrites.clear();
+            self.pending_approval = Approval::default();
             return SaveFlowResult::PlanInvalidated(
                 "Save was cancelled because files changed externally. Review the changes and run :w again."
                     .to_owned(),
@@ -1386,39 +1829,139 @@ impl SaveController {
             return SaveFlowResult::ExternalChangeFailed(error.to_string());
         }
         self.remember_pending_cursor(&baseline, &context, cursor_line, snapshot.revision);
+        self.undo_draft = None;
         self.baseline = baseline;
         self.context = context;
         SaveFlowResult::ExternalChanged
     }
 
-    /// 5秒retry tickからoffline rootをフル再スキャンする。
-    pub fn retry_offline(&mut self) -> SaveFlowResult {
-        if !self.is_offline() {
+    pub(super) fn offline_scan(&self) -> OfflineScan {
+        OfflineScan {
+            root: self.root.clone(),
+            identity: self.root_identity.clone(),
+            #[cfg(windows)]
+            volume: self.volume.clone(),
+            baseline: self.baseline.clone(),
+            options: self.scan_options,
+            ids: Arc::clone(&self.ids),
+        }
+    }
+
+    #[cfg(test)]
+    fn retry_offline(&mut self) -> SaveFlowResult {
+        self.finish_offline_scan(self.offline_scan().run(false))
+    }
+
+    pub(super) fn finish_initial_retry(
+        &mut self,
+        result: anyhow::Result<BaselineTree>,
+        identity: FileIdentity,
+        hint: &super::session::SessionPane,
+    ) -> SaveFlowResult {
+        if !self.is_offline()
+            || !self.is_idle()
+            || self.root != hint.root
+            || self.engine.snapshot().dirty
+        {
             return SaveFlowResult::Ignored;
         }
-        let mut ids = match self.ids.lock() {
-            Ok(ids) => ids,
-            Err(_) => {
-                return SaveFlowResult::ExternalChangeFailed(
-                    "ID allocator lock is poisoned".to_owned(),
-                );
-            }
+        let baseline = match result.and_then(|baseline| {
+            anyhow::ensure!(baseline.root == self.root, "Unexpected retry location");
+            verify_root_identity(&self.root, Some(&identity))?;
+            Ok(baseline)
+        }) {
+            Ok(tree) => tree,
+            Err(error) => return SaveFlowResult::OfflineRejected(error.to_string()),
         };
-        let baseline = match fyler_fsops::scan::rescan_preserving_ids_with(
-            &self.root,
-            &mut ids,
-            &self.baseline,
-            &self.scan_options,
-        ) {
+        let mut context = context_with_unloaded_dirs(EditContext::default(), &baseline);
+        for path in &hint.collapsed {
+            if let Some(entry) = baseline.get_by_path(path)
+                && entry.kind == EntryKind::Dir
+            {
+                context.collapsed_dirs.insert(entry.id);
+            }
+        }
+        let cursor_line = hint.cursor.as_ref().and_then(|path| {
+            visible_entries(&baseline, &context)
+                .iter()
+                .position(|entry| entry.path == *path)
+        });
+        if let Err(error) = self.engine.send(EditorCommand::SetLines {
+            lines: baseline_to_lines(&baseline, &context),
+            cursor_line,
+        }) {
+            return SaveFlowResult::ExternalChangeFailed(error.to_string());
+        }
+        self.root_identity = Some(identity);
+        #[cfg(windows)]
+        {
+            self.volume = fyler_fsops::drives::VolumeLocation::capture(&self.root).ok();
+        }
+        self.context = context;
+        self.baseline = baseline;
+        self.offline = None;
+        SaveFlowResult::Reconnected(format!("Opened: {}", self.root.display()))
+    }
+
+    pub(super) fn finish_offline_scan(
+        &mut self,
+        result: anyhow::Result<BaselineTree>,
+    ) -> SaveFlowResult {
+        if !self.is_offline() || !self.is_idle() {
+            return SaveFlowResult::Ignored;
+        }
+        let baseline = match result {
             Ok(baseline) => baseline,
             Err(error) => {
-                self.offline = Some(error.to_string());
+                let reason = format!("{error:#}");
+                #[cfg(windows)]
+                if self.offline.as_deref() != Some(&reason)
+                    && fyler_fsops::network::requires_credentials(&error)
+                {
+                    self.offline = Some(reason.clone());
+                    return SaveFlowResult::OfflineRejected(reason);
+                }
+                self.offline = Some(reason);
                 return SaveFlowResult::Ignored;
             }
         };
-        drop(ids);
+        self.install_rescan(baseline, true)
+    }
 
+    pub(super) fn mark_transfer_rescan_started(&mut self) {
+        debug_assert!(self.is_idle());
+        self.transfer_rescan_pending = true;
+        if let Err(error) = self.engine.send(EditorCommand::SetModifiable(false)) {
+            eprintln!("Failed to freeze the transferred buffer: {error:#}");
+        }
+    }
+
+    pub(super) fn finish_transfer_rescan(
+        &mut self,
+        result: anyhow::Result<BaselineTree>,
+    ) -> SaveFlowResult {
+        self.transfer_rescan_pending = false;
+        match result {
+            Ok(baseline) => {
+                let was_offline = self.is_offline();
+                let result = self.install_rescan(baseline, was_offline);
+                if let SaveFlowResult::ExternalChangeFailed(reason) = result {
+                    return self.enter_offline(reason);
+                }
+                result
+            }
+            Err(error) => self.enter_offline(format!("{error:#}")),
+        }
+    }
+
+    fn install_rescan(&mut self, baseline: BaselineTree, reconnected: bool) -> SaveFlowResult {
         let snapshot = self.engine.snapshot();
+        if self.filtered() && snapshot.dirty {
+            return SaveFlowResult::ExternalChangeNotified(
+                "Folder changed. Filtered edits retained; review the changes before refreshing."
+                    .into(),
+            );
+        }
         let (selected_id, snapshot_line) = self.snapshot_selection(&snapshot);
         if selected_id.is_some()
             || self
@@ -1451,14 +1994,20 @@ impl SaveController {
                 return SaveFlowResult::ExternalChangeFailed(error.to_string());
             }
             self.remember_pending_cursor(&baseline, &context, cursor_line, snapshot.revision);
+            self.undo_draft = None;
         }
+        self.root = baseline.root.clone();
         self.baseline = baseline;
         self.context = context;
         self.offline = None;
         if let Err(error) = self.engine.send(EditorCommand::SetModifiable(true)) {
             eprintln!("Failed to restore buffer modifiable setting after reconnect: {error:#}");
         }
-        SaveFlowResult::Reconnected(format!("Reconnected: {}", self.root.display()))
+        if reconnected {
+            SaveFlowResult::Reconnected(format!("Reconnected: {}", self.root.display()))
+        } else {
+            SaveFlowResult::ExternalChanged
+        }
     }
 
     #[cfg(test)]
@@ -1498,6 +2047,7 @@ impl SaveController {
         SaveFlowResult::StartApply {
             plan,
             overwrites: self.pending_overwrites.clone(),
+            approval: std::mem::take(&mut self.pending_approval),
             cancel,
         }
     }
@@ -1524,8 +2074,12 @@ impl SaveController {
         }
     }
 
-    fn reconcile_from_fs_with_target(&mut self, target: Option<&TreePath>) -> anyhow::Result<()> {
-        let result = self.reconcile_from_fs_preserving_state(target);
+    fn reconcile_from_fs_with_target(
+        &mut self,
+        target: Option<&TreePath>,
+        apply: Option<(&CommitReport, &[UndoStep])>,
+    ) -> anyhow::Result<()> {
+        let result = self.reconcile_from_fs_preserving_state(target, apply);
         let effects = self.apply_event(SaveEvent::ReconcileFinished);
         debug_assert!(matches!(self.state, SaveState::Idle));
         debug_assert!(
@@ -1545,7 +2099,7 @@ impl SaveController {
     /// pane間transfer完了後に、保存状態機械を変更せず実FSから再同期する。
     pub fn reconcile_after_transfer(&mut self) -> anyhow::Result<()> {
         debug_assert!(self.is_idle());
-        self.reconcile_from_fs_preserving_state(None)
+        self.reconcile_from_fs_preserving_state(None, None)
     }
 
     /// `:refresh`(manual refresh)向けに、rootを再スキャンして表示を更新する。
@@ -1558,13 +2112,34 @@ impl SaveController {
     pub fn refresh(&mut self, cursor_hint: Option<&TreePath>) -> anyhow::Result<()> {
         debug_assert!(self.is_idle());
         debug_assert!(!self.is_offline());
-        self.reconcile_from_fs_preserving_state(cursor_hint)
+        if let Err(error) = self.verify_root_identity() {
+            let _ = self.enter_offline(error.to_string());
+            return Err(error);
+        }
+        self.reconcile_from_fs_preserving_state(cursor_hint, None)
+    }
+
+    pub(super) fn bound_root_identity(&self) -> Option<FileIdentity> {
+        self.root_identity.clone()
+    }
+    pub(super) fn verify_root_identity(&self) -> anyhow::Result<()> {
+        verify_root_identity(&self.root, self.root_identity.as_ref())
     }
 
     fn reconcile_from_fs_preserving_state(
         &mut self,
         cursor_hint: Option<&TreePath>,
+        apply: Option<(&CommitReport, &[UndoStep])>,
     ) -> anyhow::Result<()> {
+        let creation_retry =
+            apply.map_or_else(retry::CreationRetry::default, |(report, receipts)| {
+                self.pending_edits
+                    .retry_creations(&self.root, report, receipts)
+            });
+        let moved_retry_dirs = apply.map_or_else(Default::default, |(report, receipts)| {
+            self.pending_edits
+                .moved_retry_directories(&self.root, report, receipts)
+        });
         let mut ids = self
             .ids
             .lock()
@@ -1576,14 +2151,36 @@ impl SaveController {
             &self.scan_options,
         )
         .context("Failed to rescan file system");
-        drop(ids);
-        let baseline = match baseline_result {
+        let mut baseline = match baseline_result {
             Ok(baseline) => baseline,
             Err(error) => {
+                drop(ids);
                 let _ = self.enter_offline(error.to_string());
                 return Err(error);
             }
         };
+        if let Err(error) = self.verify_root_identity() {
+            drop(ids);
+            let _ = self.enter_offline(error.to_string());
+            return Err(error);
+        }
+        for dir in creation_retry
+            .verified_directories(&self.root)
+            .chain(&moved_retry_dirs)
+        {
+            if baseline.is_unloaded(dir)
+                && let Ok(loaded) = fyler_fsops::scan::load_directory(
+                    &self.root,
+                    dir,
+                    &mut ids,
+                    &baseline,
+                    &self.scan_options,
+                )
+            {
+                baseline = loaded;
+            }
+        }
+        drop(ids);
         let snapshot = self.engine.snapshot();
         let (selected_id, snapshot_line) = self.snapshot_selection(&snapshot);
         if selected_id.is_some()
@@ -1601,7 +2198,42 @@ impl SaveController {
         };
         let cursor_target = cursor_hint.or(pending.as_ref().map(|(path, _, _)| path));
         let fallback_line = pending.as_ref().map_or(snapshot_line, |(_, line, _)| *line);
-        let context = carry_collapsed_dirs(&self.context, &self.baseline, &baseline);
+        let mut context = carry_collapsed_dirs(&self.context, &self.baseline, &baseline);
+        let edited = apply.and_then(|report_and_receipts| {
+            let mut expanded = context.clone();
+            for dir in creation_retry
+                .verified_directories(&self.root)
+                .chain(&moved_retry_dirs)
+            {
+                if !baseline.is_unloaded(dir)
+                    && let Some(entry) = baseline.get_by_path(dir)
+                {
+                    expanded.collapsed_dirs.remove(&entry.id);
+                }
+            }
+            if let Some(edited) = self.pending_edits.reconcile(
+                &self.root,
+                &baseline,
+                &expanded,
+                &visible_entries(&baseline, &expanded),
+                report_and_receipts,
+                &creation_retry,
+            ) {
+                context = expanded;
+                Some(edited)
+            } else if !creation_retry.is_empty() {
+                self.pending_edits.reconcile(
+                    &self.root,
+                    &baseline,
+                    &context,
+                    &visible_entries(&baseline, &context),
+                    report_and_receipts,
+                    &retry::CreationRetry::default(),
+                )
+            } else {
+                None
+            }
+        });
         let cursor_line = self.cursor_line_for(
             &baseline,
             &context,
@@ -1609,14 +2241,32 @@ impl SaveController {
             selected_id,
             fallback_line,
         );
-        let lines = baseline_to_lines(&baseline, &context);
+        let entries = visible_entries(&baseline, &context);
+        let lines: Vec<_> = entries
+            .iter()
+            .map(|entry| entry_to_line(entry, &entry.path))
+            .collect();
+        let (command, retained_overwrites) = if let Some((edited, retained_overwrites)) = edited {
+            (
+                EditorCommand::ReconcileWithEdits {
+                    baseline: lines,
+                    edited,
+                    cursor_line,
+                },
+                retained_overwrites,
+            )
+        } else {
+            (EditorCommand::SetLines { lines, cursor_line }, Vec::new())
+        };
         self.engine
-            .send(EditorCommand::SetLines { lines, cursor_line })
+            .send(command)
             .context("Failed to send buffer lines to the engine after reconcile")?;
         self.remember_pending_cursor(&baseline, &context, cursor_line, snapshot.revision);
+        self.undo_draft = None;
 
         self.baseline = baseline;
         self.context = context;
+        self.retained_overwrites = retained_overwrites;
         Ok(())
     }
 
@@ -1799,7 +2449,7 @@ impl SaveController {
         }
     }
 
-    fn enter_offline(&mut self, message: String) -> SaveFlowResult {
+    pub(super) fn enter_offline(&mut self, message: String) -> SaveFlowResult {
         let transitioned = self.offline.is_none();
         self.offline = Some(message.clone());
         if transitioned
@@ -1972,6 +2622,9 @@ fn carry_collapsed_dirs(
     new_baseline: &BaselineTree,
 ) -> EditContext {
     let mut context = context.clone();
+    // Filter membership is tied to its original baseline. A new, clean
+    // scan or post-apply reconciliation restores the complete listing.
+    context.projection = None;
     context.collapsed_dirs.retain(|id| {
         new_baseline
             .get(*id)
@@ -2034,6 +2687,9 @@ fn visible_entry_by_path<'a>(
 }
 
 fn entry_is_visible(baseline: &BaselineTree, context: &EditContext, entry: &BaselineEntry) -> bool {
+    if let Some(scope) = &context.projection {
+        return scope.contains(entry.id);
+    }
     let components = entry.path.components();
     for depth in 1..components.len() {
         let ancestor = TreePath::from_components(components[..depth].iter().cloned());
@@ -2072,10 +2728,27 @@ fn visible_position_by_id(
 ///
 /// baselineの表示順は親の直後に全子孫が連続するDFS順であることを前提とする。
 /// これは`fyler-fsops/src/scan.rs`の構築契約である。
+fn checkpoint_rows(
+    baseline: &BaselineTree,
+    context: &EditContext,
+) -> Vec<super::dirty_checkpoint::Row> {
+    visible_entries(baseline, context)
+        .into_iter()
+        .map(|entry| (entry.id, entry.path.clone(), entry.kind))
+        .collect()
+}
+
 fn visible_entries<'a>(
     baseline: &'a BaselineTree,
     context: &EditContext,
 ) -> Vec<&'a BaselineEntry> {
+    if let Some(scope) = &context.projection {
+        return baseline
+            .entries()
+            .iter()
+            .filter(|e| scope.contains(e.id))
+            .collect();
+    }
     let mut visible = Vec::new();
     let mut skip_prefix: Option<&TreePath> = None;
 
@@ -2101,23 +2774,24 @@ fn visible_entries<'a>(
 pub(crate) fn baseline_to_lines(baseline: &BaselineTree, context: &EditContext) -> Vec<EditorLine> {
     visible_entries(baseline, context)
         .into_iter()
-        .map(|entry| {
-            let indent =
-                fyler_core::grammar::INDENT_UNIT.repeat(entry.path.depth().saturating_sub(1));
-            let directory_suffix = if entry.kind == EntryKind::Dir {
-                fyler_core::grammar::DIR_SUFFIX.to_string()
-            } else {
-                String::new()
-            };
-            EditorLine::new(format!(
-                "{}{}{}{}",
-                fyler_core::grammar::format_id_prefix(entry.id),
-                indent,
-                entry.path.name().unwrap_or_default(),
-                directory_suffix,
-            ))
-        })
+        .map(|entry| entry_to_line(entry, &entry.path))
         .collect()
+}
+
+fn entry_to_line(entry: &BaselineEntry, path: &TreePath) -> EditorLine {
+    path_to_line(path, Some(entry.id), entry.kind)
+}
+
+fn path_to_line(path: &TreePath, id: Option<EntryId>, kind: EntryKind) -> EditorLine {
+    let prefix = id
+        .map(fyler_core::grammar::format_id_prefix)
+        .unwrap_or_default();
+    let indent = fyler_core::grammar::INDENT_UNIT.repeat(path.depth().saturating_sub(1));
+    let suffix = if kind == EntryKind::Dir { "/" } else { "" };
+    EditorLine::new(format!(
+        "{prefix}{indent}{}{suffix}",
+        path.name().unwrap_or_default()
+    ))
 }
 
 #[cfg(test)]
@@ -2140,6 +2814,169 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Neovim; exercises the actual :w to review plan without applying"]
+    async fn real_write_command_shows_legacy_review_content_before_any_changes()
+    -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use fyler_core::editor::{EditorEvent, Key, KeyInput};
+        use fyler_engine_nvim::{NvimConfig, NvimEngine};
+        use fyler_gui::confirm::{ConfirmDetail, OpKind, plan_groups};
+        use std::time::Duration;
+
+        let fixture = tempdir()?;
+        let root = fixture.path().to_path_buf();
+        fs::write(root.join("old-a.txt"), "fixture")?;
+        let exe = std::env::var_os("FYLER_NVIM_EXE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "nvim".into());
+        let mut ids = IdAllocator::new();
+        let baseline = fyler_fsops::scan::scan_baseline(&root, &mut ids)?;
+        let (engine, mut events) =
+            NvimEngine::start_with_grid(NvimConfig::new(exe, root.clone()), 48, 10).await?;
+        let mut save = SaveController::new(root.clone(), ids, baseline, engine.clone());
+        let initial = save.visible_lines();
+        engine.set_initial_lines(initial.clone())?;
+        let wait = Duration::from_secs(3);
+        tokio::time::timeout(wait, async {
+            while engine.snapshot().lines.as_ref() != initial {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let key = |key| {
+            engine.send(EditorCommand::Key(KeyInput {
+                key,
+                mods: Default::default(),
+            }))
+        };
+        for command in ["s/old-/新規-/", "w"] {
+            key(Key::Char(':'))?;
+            engine.send(EditorCommand::Text(command.into()))?;
+            key(Key::Enter)?;
+        }
+        let (tick, lines) = tokio::time::timeout(wait, async {
+            while let Some(event) = events.recv().await {
+                if let EditorEvent::CommitRequested { changedtick, lines } = event {
+                    return Some((changedtick, lines));
+                }
+            }
+            None
+        })
+        .await?
+        .context("Neovim :w commit event")?;
+        let SaveFlowResult::ShowPlan {
+            plan, overwrites, ..
+        } = save.on_commit(tick, &lines)
+        else {
+            anyhow::bail!(":w did not produce the standard review modal");
+        };
+        let groups = plan_groups(&plan, ConfirmDetail::Full);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].kind, OpKind::Rename);
+        assert_eq!(groups[0].entries, ["old-a.txt → 新規-a.txt"]);
+        assert!(overwrites.is_empty());
+        assert_eq!(fs::read_to_string(root.join("old-a.txt"))?, "fixture");
+        assert!(!root.join("新規-a.txt").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Neovim; exercises normal o and :w against the real save planner"]
+    async fn open_below_expanded_dir_keeps_children_and_reviews_only_new_file() -> anyhow::Result<()>
+    {
+        use anyhow::Context as _;
+        use fyler_core::editor::{EditorEvent, Key, KeyInput, Mode};
+        use fyler_engine_nvim::{NvimConfig, NvimEngine};
+        use std::time::Duration;
+
+        let fixture = tempdir()?;
+        let root = fixture.path().to_path_buf();
+        fs::create_dir_all(root.join("top/sub"))?;
+        fs::write(root.join("top/sub/existing.txt"), "fixture")?;
+        let exe = std::env::var_os("FYLER_NVIM_EXE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "nvim".into());
+        let mut ids = IdAllocator::new();
+        let baseline = fyler_fsops::scan::scan_baseline(&root, &mut ids)?;
+        let (engine, mut events) =
+            NvimEngine::start_with_grid(NvimConfig::new(exe, root.clone()), 48, 10).await?;
+        let mut save = SaveController::new(root.clone(), ids, baseline, engine.clone());
+        let original = save.visible_lines();
+        let initial = match save.fold(&original, 0, FoldOp::OpenRecursive) {
+            FoldResult::Applied { lines, .. } => lines,
+            FoldResult::NoOp => original,
+            _ => anyhow::bail!("Could not expand fixture directories"),
+        };
+        assert_eq!(initial.len(), 3);
+        assert!(initial[1].text.ends_with("\tsub/"));
+        assert!(initial[2].text.ends_with("\t\texisting.txt"));
+        engine.set_initial_lines(initial.clone())?;
+        let wait = Duration::from_secs(3);
+        tokio::time::timeout(wait, async {
+            while engine.snapshot().lines.as_ref() != initial {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let key = |key| {
+            engine.send(EditorCommand::Key(KeyInput {
+                key,
+                mods: Default::default(),
+            }))
+        };
+        key(Key::Char('j'))?;
+        tokio::time::timeout(wait, async {
+            while engine.snapshot().cursor.line != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        key(Key::Char('o'))?;
+        tokio::time::timeout(wait, async {
+            while engine.snapshot().mode != Mode::Insert {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        engine.send(EditorCommand::Text("new.txt".into()))?;
+        key(Key::Esc)?;
+        key(Key::Char(':'))?;
+        engine.send(EditorCommand::Text("w".into()))?;
+        key(Key::Enter)?;
+        let (tick, lines) = tokio::time::timeout(wait, async {
+            while let Some(event) = events.recv().await {
+                if let EditorEvent::CommitRequested { changedtick, lines } = event {
+                    return Some((changedtick, lines));
+                }
+            }
+            None
+        })
+        .await?
+        .context("Neovim :w commit event")?;
+        assert_eq!(lines[2].text.as_ref(), "\t\tnew.txt");
+        let SaveFlowResult::ShowPlan {
+            plan, overwrites, ..
+        } = save.on_commit(tick, &lines)
+        else {
+            anyhow::bail!("Expected :w to review a valid creation");
+        };
+        assert_eq!(
+            plan.ops,
+            [FsOperation::Create {
+                path: TreePath::parse("top/sub/new.txt"),
+                kind: EntryKind::File,
+            }]
+        );
+        assert!(overwrites.is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join("top/sub/existing.txt"))?,
+            "fixture"
+        );
+        assert!(!root.join("top/sub/new.txt").exists());
+        Ok(())
+    }
 
     #[derive(Default)]
     struct RecordingEngine {
@@ -2220,6 +3057,23 @@ mod tests {
         (controller, engine)
     }
 
+    fn shallow_controller(root: &Path) -> (SaveController, Arc<RecordingEngine>) {
+        let mut ids = IdAllocator::new();
+        let tree =
+            fyler_fsops::scan::scan_baseline_shallow_with(root, &mut ids, &ScanOptions::default())
+                .unwrap();
+        let engine = Arc::new(RecordingEngine::default());
+        (
+            SaveController::new(
+                root.to_path_buf(),
+                ids,
+                tree,
+                Arc::<RecordingEngine>::clone(&engine),
+            ),
+            engine,
+        )
+    }
+
     fn lazy_controller(root: &Path) -> (SaveController, Arc<RecordingEngine>) {
         let mut ids = IdAllocator::new();
         let shallow =
@@ -2284,6 +3138,7 @@ mod tests {
                 plan,
                 overwrites,
                 cancel,
+                ..
             } => (plan, overwrites, cancel),
             result => panic!("StartApply was not returned after approval: {result:?}"),
         }
@@ -3008,6 +3863,7 @@ mod tests {
                 size: Some(4096),
                 modified: None,
                 is_placeholder: true,
+                ..Default::default()
             },
         );
         let plan = OperationPlan {
@@ -3078,6 +3934,217 @@ mod tests {
     }
 
     #[test]
+    fn filtered_rename_and_recovery_never_implicitly_delete_a_nonmatch() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("作業.TXT"), b"source")?;
+        fs::write(root.join("keep.bin"), b"control")?;
+        fs::create_dir(root.join("folder"))?;
+        fs::write(root.join("folder/other.txt"), b"nested")?;
+        let (mut ctrl, engine) = scanned_controller(root, ScanOptions::default());
+        let before = ctrl.visible_lines();
+        assert!(ctrl.install_filter("ext:txt", |_| Ok(false)).is_err());
+        assert_eq!(ctrl.visible_lines(), before);
+        assert_eq!(
+            ctrl.install_filter("作業 ext:txt,md size:>=6B", |_| Ok(true))?,
+            1
+        );
+        let original = ctrl.visible_lines();
+        assert!(original[0].text.ends_with("作業.TXT"));
+        let renamed = EditorLine::new(original[0].text.replace("作業.TXT", "renamed.txt"));
+        engine.set_dirty(true);
+        assert!(
+            ctrl.install_filter("", |_| panic!("must reject dirty first"))
+                .is_err()
+        );
+        let checkpoint = ctrl.checkpoint_snapshot(vec![renamed.clone()].into());
+        assert_eq!(checkpoint.rows.len(), 3);
+        assert!(checkpoint.expanded.is_empty());
+        assert!(
+            checkpoint
+                .lines
+                .iter()
+                .any(|l| l.text.ends_with("keep.bin"))
+        );
+        assert!(checkpoint.lines.iter().any(|l| l.text.ends_with("folder/")));
+        let (mut restored, _) = scanned_controller(root, ScanOptions::default());
+        restored.collapse_all_dirs();
+        assert!(matches!(restored.on_commit(1,&checkpoint.lines),
+            SaveFlowResult::ShowPlan {plan,..} if matches!(&plan.ops[..],[FsOperation::Move {from,to,..}] if from.to_string()=="作業.TXT" && to.to_string()=="renamed.txt")));
+        assert!(matches!(ctrl.on_commit(1,&[renamed]),
+            SaveFlowResult::ShowPlan {plan,..} if matches!(&plan.ops[..],[FsOperation::Move{..}])));
+        assert_eq!(fs::read(root.join("作業.TXT"))?, b"source");
+        assert!(!root.join("renamed.txt").exists());
+        let SaveFlowResult::StartApply {
+            plan, overwrites, ..
+        } = ctrl.on_choice(ConfirmChoice::Approve)
+        else {
+            panic!("approval missing")
+        };
+        let report = fyler_fsops::apply::apply_plan_with_overwrites(root, &plan, &overwrites);
+        assert!(
+            matches!(ctrl.on_apply_finished(report),SaveFlowResult::ShowReport(r) if r.all_succeeded())
+        );
+        assert_eq!(fs::read(root.join("renamed.txt"))?, b"source");
+        assert_eq!(fs::read(root.join("keep.bin"))?, b"control");
+        assert_eq!(fs::read(root.join("folder/other.txt"))?, b"nested");
+        assert!(!ctrl.filtered());
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_nested_rename_rebinds_checkpoint_and_preserves_unmatched_siblings()
+    -> anyhow::Result<()> {
+        use crate::dirty_checkpoint::Store;
+        let tmp = tempdir()?;
+        let dir = tmp.path().join("files");
+        fs::create_dir_all(dir.join("docs/日本語"))?;
+        for name in [
+            "keep.bin",
+            "docs/keep.bin",
+            "docs/日本語/keep.bin",
+            "docs/日本語/report.txt",
+        ] {
+            fs::write(dir.join(name), name)?;
+        }
+        let (mut ctrl, _) = scanned_controller(&dir, ScanOptions::default());
+        assert_eq!(ctrl.install_filter("report ext:txt", |_| Ok(true))?, 3);
+        let mut shown = ctrl.visible_lines();
+        assert!(shown[0].text.ends_with("docs/"));
+        assert!(shown[1].text.ends_with("日本語/"));
+        shown[2] = EditorLine::new(shown[2].text.replace("report.txt", "new.txt"));
+        let invalid = ctrl.checkpoint_snapshot(shown[1..].to_vec().into());
+        assert!(
+            invalid
+                .lines
+                .iter()
+                .any(|s| s.text.starts_with("/! ") && s.text.contains("new.txt"))
+        );
+        assert!(matches!(
+            ctrl.on_commit(1, &invalid.lines),
+            SaveFlowResult::ShowValidationErrors(_)
+        ));
+        let mut changed = shown.clone();
+        changed[0] = EditorLine::new(changed[0].text.replace("docs/", "bad/"));
+        assert!(matches!(
+            ctrl.on_commit(2, &changed),
+            SaveFlowResult::ShowValidationErrors(_)
+        ));
+        let checkpoint = ctrl.checkpoint_snapshot(shown.clone().into());
+        assert_eq!(checkpoint.rows.len(), 6);
+        assert_eq!(checkpoint.lines.len(), 6);
+        assert_eq!(
+            checkpoint.expanded,
+            [TreePath::parse("docs"), TreePath::parse("docs/日本語")]
+        );
+        let storage = tmp.path().join("state");
+        let writer = Store::open(storage.clone())?;
+        assert!(writer.enqueue(1, checkpoint));
+        drop(writer);
+        let reader = Store::open(storage)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let recovery = loop {
+            if let Some(record) = reader.find(&dir)? {
+                break record;
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "checkpoint not released"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let (mut restored, engine) = shallow_controller(&dir);
+        restored.restore_checkpoint(&reader, 2, &recovery)?;
+        let edited = engine
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|msg| match msg {
+                EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            matches!(restored.on_commit(3,&edited),SaveFlowResult::ShowPlan{plan,..} if matches!(&plan.ops[..],[FsOperation::Move{from,to,..}] if from.to_string()=="docs/日本語/report.txt" && to.to_string()=="docs/日本語/new.txt"))
+        );
+        assert!(
+            matches!(ctrl.on_commit(4,&shown),SaveFlowResult::ShowPlan{plan,..} if matches!(&plan.ops[..],[FsOperation::Move{..}]))
+        );
+        let SaveFlowResult::StartApply {
+            plan, overwrites, ..
+        } = ctrl.on_choice(ConfirmChoice::Approve)
+        else {
+            panic!("approval missing")
+        };
+        fs::write(dir.join("docs/日本語/new-sibling.bin"), "external")?;
+        let report = fyler_fsops::apply::apply_plan_with_overwrites(&dir, &plan, &overwrites);
+        assert!(report.all_succeeded());
+        assert_eq!(
+            fs::read_to_string(dir.join("docs/日本語/new.txt"))?,
+            "docs/日本語/report.txt"
+        );
+        for name in ["keep.bin", "docs/keep.bin", "docs/日本語/keep.bin"] {
+            assert_eq!(fs::read_to_string(dir.join(name))?, name);
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("docs/日本語/new-sibling.bin"))?,
+            "external"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_closed_and_unloaded_branches_are_not_searched_or_inferred_missing()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        fs::create_dir(dir.path().join("folder"))?;
+        fs::write(dir.path().join("folder/keep.txt"), "unchanged")?;
+        for (mut ctrl, _) in [
+            scanned_controller(dir.path(), ScanOptions::default()),
+            shallow_controller(dir.path()),
+        ] {
+            ctrl.collapse_all_dirs();
+            assert_eq!(ctrl.install_filter("ext:txt", |_| Ok(true))?, 0);
+            assert!(matches!(ctrl.on_commit(1, &[]), SaveFlowResult::NoChanges));
+            assert_eq!(ctrl.install_filter("", |_| Ok(true))?, 1);
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join("folder/keep.txt"))?,
+            "unchanged"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_reserves_hidden_names_and_protects_directories() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("visible.txt"), b"source")?;
+        fs::write(root.join("keep.bin"), b"control")?;
+        fs::create_dir(root.join("protected"))?;
+        let (mut ctrl, _) = scanned_controller(root, ScanOptions::default());
+        assert_eq!(ctrl.install_filter("ext:txt", |_| Ok(true))?, 1);
+        let shown = ctrl.visible_lines();
+        let overwrite = EditorLine::new(shown[0].text.replace("visible.txt", "KEEP.BIN"));
+        assert!(matches!(
+            ctrl.on_commit(1, &[overwrite]),
+            SaveFlowResult::ShowValidationErrors(_)
+        ));
+        assert_eq!(ctrl.install_filter("kind:dir", |_| Ok(true))?, 1);
+        assert!(matches!(
+            ctrl.on_commit(2, &[]),
+            SaveFlowResult::ShowValidationErrors(_)
+        ));
+        assert_eq!(ctrl.install_filter("ext:none", |_| Ok(true))?, 0);
+        assert!(matches!(ctrl.on_commit(3, &[]), SaveFlowResult::NoChanges));
+        assert_eq!(ctrl.install_filter("", |_| Ok(true))?, 3);
+        assert!(root.join("protected").exists());
+        assert_eq!(fs::read(root.join("keep.bin"))?, b"control");
+        Ok(())
+    }
+
+    #[test]
     fn approve_applies_rename_and_reconciles_buffer_from_filesystem() {
         let temp_root = tempdir().unwrap();
         fs::write(temp_root.path().join("a.txt"), b"content").unwrap();
@@ -3105,6 +4172,7 @@ mod tests {
             plan,
             overwrites,
             cancel,
+            ..
         } = start
         else {
             panic!("StartApply was not returned after approval");
@@ -3194,6 +4262,7 @@ mod tests {
             plan,
             overwrites,
             cancel,
+            ..
         } = start
         else {
             panic!("StartApply was not returned after approval");
@@ -3347,6 +4416,7 @@ mod tests {
             plan,
             overwrites,
             cancel,
+            ..
         } = start
         else {
             panic!("StartApply was not returned after approval");
@@ -3407,6 +4477,1026 @@ mod tests {
     }
 
     #[test]
+    fn partial_rename_keeps_skipped_edit_and_does_not_replan_success() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("a.txt"), b"first").unwrap();
+        fs::write(root.join("c.txt"), b"second").unwrap();
+        let (mut controller, engine) = scanned_controller(root, ScanOptions::default());
+        let lines = controller
+            .baseline
+            .entries()
+            .iter()
+            .map(|entry| {
+                let target = if entry.path == TreePath::parse("a.txt") {
+                    "b.txt"
+                } else {
+                    "d.txt"
+                };
+                entry_to_line(entry, &TreePath::parse(target))
+            })
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            controller.on_commit(1, &lines),
+            SaveFlowResult::ShowPlan { .. }
+        ));
+        let SaveFlowResult::StartApply { plan, cancel, .. } =
+            controller.on_choice(ConfirmChoice::Approve)
+        else {
+            panic!("expected approved plan");
+        };
+        let report = fyler_fsops::apply::apply_plan_cancellable(
+            root,
+            &plan,
+            &HashSet::new(),
+            &cancel,
+            &mut |progress| {
+                if progress.current.is_some() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            None,
+        );
+        assert!(matches!(report.results[0].outcome, OpOutcome::Success));
+        assert!(matches!(
+            report.results[1].outcome,
+            OpOutcome::Skipped { .. }
+        ));
+        assert!(matches!(
+            controller.on_apply_finished(report.clone()),
+            SaveFlowResult::ShowReport(_)
+        ));
+        let edited = engine
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|command| {
+                if let EditorCommand::ReconcileWithEdits { edited, .. } = command {
+                    Some(edited.clone())
+                } else {
+                    None
+                }
+            })
+            .expect("retained edit");
+        let SaveFlowResult::ShowPlan { plan: retry, .. } = controller.on_commit(2, &edited) else {
+            panic!("expected the skipped item to be editable");
+        };
+        assert_eq!(retry.ops, [report.results[1].op.clone()]);
+        let FsOperation::Move { from, to, .. } = &report.results[0].op else {
+            unreachable!()
+        };
+        assert!(!from.to_fs_path(root).exists());
+        assert!(to.to_fs_path(root).is_file());
+    }
+
+    #[test]
+    fn partial_mixed_save_replans_only_unapplied_edits_with_current_identity() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("destination")).unwrap();
+        for name in ["copy.txt", "move.txt", "remove.txt", "replaced.txt"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let (mut controller, engine) = scanned_controller(root, ScanOptions::default());
+        let entry = |name| {
+            controller
+                .baseline
+                .get_by_path(&TreePath::parse(name))
+                .unwrap()
+        };
+        let lines = vec![
+            EditorLine::new("applied.txt"),
+            EditorLine::new("pending.txt"),
+            entry_to_line(entry("copy.txt"), &TreePath::parse("copy.txt")),
+            entry_to_line(entry("copy.txt"), &TreePath::parse("duplicate.txt")),
+            entry_to_line(entry("destination"), &TreePath::parse("destination")),
+            entry_to_line(entry("move.txt"), &TreePath::parse("destination/moved.txt")),
+        ];
+        assert!(matches!(
+            controller.on_commit(1, &lines),
+            SaveFlowResult::ShowPlan { .. }
+        ));
+        let SaveFlowResult::StartApply { plan, cancel, .. } =
+            controller.on_choice(ConfirmChoice::Approve)
+        else {
+            panic!("expected an approved plan");
+        };
+        // Execute one independent operation and make the remaining operations
+        // observe an actual cancellation without relying on plan sorting.
+        let (apply_now, pending): (Vec<_>, Vec<_>) = plan.ops.into_iter().partition(|op| {
+            matches!(op, FsOperation::Create { path, .. } if *path == TreePath::parse("applied.txt"))
+        });
+        let mut report = fyler_fsops::apply::apply_plan(root, &OperationPlan { ops: apply_now });
+        assert_eq!(report.results.len(), 1);
+        assert!(report.all_succeeded());
+        cancel.store(true, Ordering::Relaxed);
+        report.results.extend(
+            fyler_fsops::apply::apply_plan_cancellable(
+                root,
+                &OperationPlan { ops: pending },
+                &HashSet::new(),
+                &cancel,
+                &mut |_| {},
+                None,
+            )
+            .results,
+        );
+        fs::rename(root.join("replaced.txt"), root.join("external.txt")).unwrap();
+        fs::write(root.join("replaced.txt"), b"unrelated replacement").unwrap();
+
+        assert!(matches!(
+            controller.on_apply_finished(report.clone()),
+            SaveFlowResult::ShowReport(_)
+        ));
+        let edited = engine
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|command| match command {
+                EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                _ => None,
+            })
+            .expect("pending mixed edits should remain editable");
+        let SaveFlowResult::ShowPlan { plan: retry, .. } = controller.on_commit(2, &edited) else {
+            panic!("expected a retry of the unapplied operations");
+        };
+        let expected: Vec<_> = report
+            .results
+            .iter()
+            .skip(1)
+            .filter(|result| {
+                !matches!(&result.op, FsOperation::Delete { path, .. }
+                    if *path == TreePath::parse("replaced.txt"))
+            })
+            .map(|result| &result.op)
+            .collect();
+        assert_eq!(expected.len(), 4);
+        assert_eq!(retry.ops.len(), expected.len());
+        assert!(expected.into_iter().all(|op| retry.ops.contains(op)));
+        assert!(root.join("applied.txt").is_file());
+        assert_eq!(
+            fs::read(root.join("replaced.txt")).unwrap(),
+            b"unrelated replacement"
+        );
+    }
+
+    fn retained_save_lines(engine: &RecordingEngine) -> Option<Vec<EditorLine>> {
+        engine
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|command| match command {
+                EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn partial_save_keeps_pending_moves_that_share_a_path() {
+        for (move_first, replace_destination) in [(false, false), (true, false), (true, true)] {
+            let fixture = tempdir().unwrap();
+            let root = fixture.path().join("files");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("a.txt"), b"first").unwrap();
+            fs::write(root.join("b.txt"), b"second").unwrap();
+            let (mut controller, engine) = scanned_controller(&root, ScanOptions::default());
+            let a = TreePath::parse("a.txt");
+            let b = TreePath::parse("b.txt");
+            let c = TreePath::parse("c.txt");
+            let lines = [
+                EditorLine::new("done.txt"),
+                entry_to_line(controller.baseline.get_by_path(&a).unwrap(), &b),
+                entry_to_line(controller.baseline.get_by_path(&b).unwrap(), &c),
+            ];
+            assert!(matches!(
+                controller.on_commit(1, &lines),
+                SaveFlowResult::ShowPlan { .. }
+            ));
+            let SaveFlowResult::StartApply { plan, cancel, .. } =
+                controller.on_choice(ConfirmChoice::Approve)
+            else {
+                panic!("expected a move chain");
+            };
+            let stop_at = if move_first { &b } else { &c };
+            let report = fyler_fsops::apply::apply_plan_guarded(
+                &root,
+                &plan,
+                &HashSet::new(),
+                &cancel,
+                &mut |event| {
+                    if let fyler_fsops::apply::ApplyEvent::Progress(progress) = event
+                        && matches!(progress.current, Some(FsOperation::Move { to, .. }) if to == *stop_at)
+                    {
+                        return Err("Cancelled by user".into());
+                    }
+                    Ok(())
+                },
+                None,
+            );
+            assert!(root.join("done.txt").is_file());
+            assert_eq!(root.join("c.txt").is_file(), move_first);
+            if replace_destination {
+                fs::rename(root.join("c.txt"), fixture.path().join("original.txt")).unwrap();
+                fs::write(root.join("c.txt"), b"second").unwrap();
+            }
+            let wanted: Vec<_> = report
+                .results
+                .iter()
+                .filter_map(|item| {
+                    matches!(item.outcome, OpOutcome::Skipped { .. }).then_some(&item.op)
+                })
+                .collect();
+            assert_eq!(wanted.len(), if move_first { 1 } else { 2 });
+            assert!(matches!(
+                controller.on_apply_finished(report.clone()),
+                SaveFlowResult::ShowReport(_)
+            ));
+            let edited = retained_save_lines(&engine);
+            if replace_destination {
+                assert!(edited.is_none());
+            } else {
+                let SaveFlowResult::ShowPlan {
+                    plan: retry,
+                    overwrites,
+                    ..
+                } = controller.on_commit(2, &edited.expect("pending moves should remain dirty"))
+                else {
+                    panic!("expected pending moves to be replanned");
+                };
+                assert_eq!(retry.ops.iter().collect::<Vec<_>>(), wanted);
+                assert!(overwrites.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn partial_save_rebinds_a_failed_copy_to_the_confirmed_move_destination() {
+        let fixture = tempdir().unwrap();
+        let root = fixture.path().join("files");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.txt"), b"source").unwrap();
+        let (mut controller, engine) = scanned_controller(&root, ScanOptions::default());
+        let source = &controller.baseline.entries()[0];
+        let moved = TreePath::parse("b.txt");
+        let copy = TreePath::parse("copy.txt");
+        let lines = [entry_to_line(source, &moved), entry_to_line(source, &copy)];
+        assert!(matches!(
+            controller.on_commit(1, &lines),
+            SaveFlowResult::ShowPlan { .. }
+        ));
+        let SaveFlowResult::StartApply { plan, cancel, .. } =
+            controller.on_choice(ConfirmChoice::Approve)
+        else {
+            panic!("expected a copy followed by a move");
+        };
+        let report = fyler_fsops::apply::apply_plan_cancellable(
+            &root,
+            &plan,
+            &HashSet::new(),
+            &cancel,
+            &mut |progress| {
+                if matches!(progress.current, Some(FsOperation::Copy { .. })) {
+                    fs::write(copy.to_fs_path(&root), b"external collision").unwrap();
+                }
+            },
+            None,
+        );
+        assert!(matches!(
+            report.results[0].outcome,
+            OpOutcome::Failed { progress: None, .. }
+        ));
+        assert_eq!(report.results[1].outcome, OpOutcome::Success);
+        fs::rename(copy.to_fs_path(&root), fixture.path().join("external.txt")).unwrap();
+        assert!(matches!(
+            controller.on_apply_finished(report),
+            SaveFlowResult::ShowReport(_)
+        ));
+        let edited = retained_save_lines(&engine).expect("the failed copy should remain dirty");
+        let SaveFlowResult::ShowPlan {
+            plan: retry,
+            overwrites,
+            ..
+        } = controller.on_commit(2, &edited)
+        else {
+            panic!("expected a copy of the moved file");
+        };
+        assert!(
+            matches!(&retry.ops[..], [FsOperation::Copy { from, to, .. }] if *from == moved && *to == copy)
+        );
+        assert!(overwrites.is_empty());
+        assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"source");
+    }
+
+    #[test]
+    fn partial_save_keeps_a_pending_delete_and_create_with_the_same_path() {
+        let fixture = tempdir().unwrap();
+        let root = fixture.path();
+        fs::write(root.join("replace.txt"), b"source").unwrap();
+        let (mut controller, engine) = scanned_controller(root, ScanOptions::default());
+        let lines = ["done.txt", "replace.txt"].map(EditorLine::new);
+        assert!(matches!(
+            controller.on_commit(1, &lines),
+            SaveFlowResult::ShowPlan { .. }
+        ));
+        let SaveFlowResult::StartApply { plan, cancel, .. } =
+            controller.on_choice(ConfirmChoice::Approve)
+        else {
+            panic!("expected a delete and create");
+        };
+        let report = fyler_fsops::apply::apply_plan_guarded(
+            root,
+            &plan,
+            &HashSet::new(),
+            &cancel,
+            &mut |event| {
+                if let fyler_fsops::apply::ApplyEvent::Progress(progress) = event
+                    && matches!(progress.current, Some(FsOperation::Delete { .. }))
+                {
+                    return Err("Cancelled by user".into());
+                }
+                Ok(())
+            },
+            None,
+        );
+        assert!(root.join("done.txt").is_file());
+        assert_eq!(fs::read(root.join("replace.txt")).unwrap(), b"source");
+        assert!(matches!(
+            controller.on_apply_finished(report),
+            SaveFlowResult::ShowReport(_)
+        ));
+        let edited =
+            retained_save_lines(&engine).expect("both pending operations should remain dirty");
+        let SaveFlowResult::ShowPlan {
+            plan: retry,
+            overwrites,
+            ..
+        } = controller.on_commit(2, &edited)
+        else {
+            panic!("expected both operations at the same path");
+        };
+        assert!(
+            matches!(&retry.ops[..], [FsOperation::Delete { path, .. }, FsOperation::Create { path: created, .. }]
+            if *path == TreePath::parse("replace.txt") && path == created)
+        );
+        assert!(overwrites.is_empty());
+    }
+
+    #[test]
+    fn partial_save_reconfirms_an_overwrite_only_for_the_same_target() {
+        for (make_visible, replace_target) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let fixture = tempdir().unwrap();
+            let root = fixture.path().join("files");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("visible.txt"), b"source").unwrap();
+            fs::write(root.join(".hidden"), b"original target").unwrap();
+            let options = ScanOptions {
+                show_hidden: false,
+                ..ScanOptions::default()
+            };
+            let (mut controller, engine) = scanned_controller(&root, options);
+            let target = TreePath::parse(".hidden");
+            let lines = [
+                EditorLine::new("done.txt"),
+                entry_to_line(&controller.baseline.entries()[0], &target),
+            ];
+            assert!(matches!(controller.on_commit(1, &lines),
+                SaveFlowResult::ShowPlan { overwrites, .. } if overwrites == [target.clone()]));
+            let SaveFlowResult::StartApply {
+                plan,
+                cancel,
+                overwrites,
+                ..
+            } = controller.on_choice(ConfirmChoice::Approve)
+            else {
+                panic!("expected an approved overwrite");
+            };
+            let report = fyler_fsops::apply::apply_plan_guarded(
+                &root,
+                &plan,
+                &overwrites,
+                &cancel,
+                &mut |event| {
+                    if let fyler_fsops::apply::ApplyEvent::Progress(progress) = event
+                        && matches!(progress.current, Some(FsOperation::Move { .. }))
+                    {
+                        return Err("Cancelled by user".into());
+                    }
+                    Ok(())
+                },
+                None,
+            );
+            if make_visible {
+                controller.set_scan_options(ScanOptions {
+                    show_hidden: true,
+                    ..controller.scan_options()
+                });
+            }
+            if replace_target {
+                let modified = fs::metadata(root.join(".hidden"))
+                    .unwrap()
+                    .modified()
+                    .unwrap();
+                fs::rename(root.join(".hidden"), fixture.path().join("previous.txt")).unwrap();
+                fs::write(root.join(".hidden"), b"original target").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(root.join(".hidden"))
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(modified))
+                    .unwrap();
+            }
+            assert!(root.join("done.txt").is_file());
+            assert!(matches!(
+                controller.on_apply_finished(report),
+                SaveFlowResult::ShowReport(_)
+            ));
+            let edited = retained_save_lines(&engine);
+            if replace_target {
+                assert!(edited.is_none());
+            } else {
+                let edited = edited.expect("overwrite edit should remain dirty");
+                if make_visible {
+                    let target_entry = controller.baseline.get_by_path(&target).unwrap();
+                    assert!(edited.contains(&entry_to_line(target_entry, &target)));
+                }
+                let SaveFlowResult::ShowPlan {
+                    plan: retry,
+                    overwrites,
+                    ..
+                } = controller.on_commit(2, &edited)
+                else {
+                    panic!("expected a fresh overwrite prompt");
+                };
+                assert!(matches!(&retry.ops[..], [FsOperation::Move { to, .. }] if *to == target));
+                assert_eq!(overwrites, [target]);
+            }
+            assert_eq!(fs::read(root.join(".hidden")).unwrap(), b"original target");
+        }
+    }
+
+    #[test]
+    fn partial_creation_keeps_nested_edits_only_under_verified_directories() {
+        for (create_parents, replace_parent) in [(false, false), (true, false), (true, true)] {
+            let temp = tempdir().unwrap();
+            let root = temp.path().join("files");
+            fs::create_dir(&root).unwrap();
+            let mut ids = IdAllocator::new();
+            let baseline = fyler_fsops::scan::scan_baseline_shallow_with(
+                &root,
+                &mut ids,
+                &ScanOptions::default(),
+            )
+            .unwrap();
+            let engine = Arc::new(RecordingEngine::default());
+            let mut controller = SaveController::new(
+                root.clone(),
+                ids,
+                baseline,
+                Arc::<RecordingEngine>::clone(&engine),
+            );
+            let lines = ["done.txt", "project/", "\tsub/", "\t\tpending.txt"].map(EditorLine::new);
+            assert!(matches!(
+                controller.on_commit(1, &lines),
+                SaveFlowResult::ShowPlan { .. }
+            ));
+            let SaveFlowResult::StartApply { plan, cancel, .. } =
+                controller.on_choice(ConfirmChoice::Approve)
+            else {
+                panic!("expected an approved creation plan");
+            };
+            let (apply_now, pending): (Vec<_>, Vec<_>) = plan.ops.into_iter().partition(|op| {
+                matches!(op, FsOperation::Create { path, kind }
+                    if *path == TreePath::parse("done.txt") || (create_parents && *kind == EntryKind::Dir))
+            });
+            let mut recorder = fyler_fsops::UndoRecorder::new(
+                "save".into(),
+                root.clone(),
+                temp.path().join("undo"),
+            );
+            let mut report = fyler_fsops::apply::apply_plan_cancellable(
+                &root,
+                &OperationPlan { ops: apply_now },
+                &HashSet::new(),
+                &cancel,
+                &mut |_| {},
+                Some(&mut recorder),
+            );
+            assert!(report.all_succeeded());
+            cancel.store(true, Ordering::Relaxed);
+            report.results.extend(
+                fyler_fsops::apply::apply_plan_cancellable(
+                    &root,
+                    &OperationPlan {
+                        ops: pending.clone(),
+                    },
+                    &HashSet::new(),
+                    &cancel,
+                    &mut |_| {},
+                    None,
+                )
+                .results,
+            );
+            let receipts = recorder.into_transaction().steps;
+            if replace_parent {
+                fs::rename(root.join("project"), root.join("original")).unwrap();
+                fs::create_dir_all(root.join("project/sub")).unwrap();
+            }
+
+            assert!(matches!(
+                controller.on_apply_finished_with_receipts(report, &receipts),
+                SaveFlowResult::ShowReport(_)
+            ));
+            let edited = engine
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|command| match command {
+                    EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                    _ => None,
+                });
+            if replace_parent {
+                assert!(edited.is_none());
+            } else {
+                let SaveFlowResult::ShowPlan { plan: retry, .. } =
+                    controller.on_commit(2, &edited.expect("the nested edits should remain dirty"))
+                else {
+                    panic!("expected a plan containing the interrupted nested edits");
+                };
+                assert_eq!(retry.ops, pending);
+            }
+            assert!(root.join("done.txt").is_file());
+            assert!(!root.join("project/sub/pending.txt").exists());
+        }
+    }
+
+    #[test]
+    fn partial_save_retries_unchanged_recursive_edits_and_excludes_replaced_descendants() {
+        for (replace_descendant, delete_child) in [(false, false), (true, false), (false, true)] {
+            let temp = tempdir().unwrap();
+            let root = temp.path().join("files");
+            for name in ["copy-source", "move-source", "remove-source"] {
+                let directory = root.join(name).join("nested");
+                fs::create_dir_all(&directory).unwrap();
+                fs::write(directory.join("item.txt"), b"same contents").unwrap();
+            }
+            let (mut controller, engine) = scanned_controller(&root, ScanOptions::default());
+            let copy = TreePath::parse("copy-source");
+            let from = TreePath::parse("move-source");
+            let to = TreePath::parse("moved");
+            let remove = TreePath::parse("remove-source");
+            let mut lines = vec![EditorLine::new("done.txt")];
+            for entry in controller.baseline.entries() {
+                if entry.path == remove || remove.is_strict_ancestor_of(&entry.path) {
+                    continue;
+                }
+                let path = remap_descendant_path(&entry.path, &from, &to);
+                lines.push(entry_to_line(entry, &path));
+            }
+            for entry in controller.baseline.entries() {
+                if entry.path == copy || copy.is_strict_ancestor_of(&entry.path) {
+                    let path =
+                        remap_descendant_path(&entry.path, &copy, &TreePath::parse("duplicate"));
+                    lines.push(entry_to_line(entry, &path));
+                }
+            }
+            assert!(matches!(
+                controller.on_commit(1, &lines),
+                SaveFlowResult::ShowPlan { .. }
+            ));
+            let SaveFlowResult::StartApply { plan, cancel, .. } =
+                controller.on_choice(ConfirmChoice::Approve)
+            else {
+                panic!("expected an approved recursive plan");
+            };
+            let (apply_now, pending): (Vec<_>, Vec<_>) = plan.ops.into_iter().partition(|op| {
+                matches!(op, FsOperation::Create { path, .. } if *path == TreePath::parse("done.txt"))
+            });
+            assert_eq!(pending.len(), 5);
+            let mut report =
+                fyler_fsops::apply::apply_plan(&root, &OperationPlan { ops: apply_now });
+            assert!(report.all_succeeded());
+            cancel.store(true, Ordering::Relaxed);
+            report.results.extend(
+                fyler_fsops::apply::apply_plan_cancellable(
+                    &root,
+                    &OperationPlan {
+                        ops: pending.clone(),
+                    },
+                    &HashSet::new(),
+                    &cancel,
+                    &mut |_| {},
+                    None,
+                )
+                .results,
+            );
+            if replace_descendant {
+                let path = root.join("move-source/nested/item.txt");
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                fs::rename(&path, temp.path().join("original.txt")).unwrap();
+                fs::write(&path, b"same contents").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(modified))
+                    .unwrap();
+            }
+            let completed_delete = TreePath::parse("remove-source/nested/item.txt");
+            if delete_child {
+                // Reproduce the file system after a confirmed child delete
+                // without sending the generated file to the real Recycle Bin.
+                fs::rename(
+                    completed_delete.to_fs_path(&root),
+                    temp.path().join("removed-item.txt"),
+                )
+                .unwrap();
+                let result = report.results.iter_mut().find(|item| {
+                    matches!(&item.op, FsOperation::Delete { path, .. } if *path == completed_delete)
+                }).unwrap();
+                result.outcome = OpOutcome::Success;
+            }
+
+            assert!(matches!(
+                controller.on_apply_finished(report),
+                SaveFlowResult::ShowReport(_)
+            ));
+            let edited = engine
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|command| match command {
+                    EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                    _ => None,
+                })
+                .expect("unchanged recursive edits should remain dirty");
+            let SaveFlowResult::ShowPlan { plan: retry, .. } = controller.on_commit(2, &edited)
+            else {
+                panic!("expected a plan containing the unchanged recursive edits");
+            };
+            let wanted: Vec<_> = pending.into_iter().filter(|op| {
+                !matches!(op, FsOperation::Move { .. } if replace_descendant)
+                    && !matches!(op, FsOperation::Delete { path, .. } if delete_child && *path == completed_delete)
+            }).collect();
+            assert_eq!(retry.ops.len(), wanted.len());
+            assert!(wanted.iter().all(|op| retry.ops.contains(op)));
+            assert!(root.join("done.txt").is_file());
+            assert!(!root.join("duplicate").exists());
+            assert_eq!(completed_delete.to_fs_path(&root).is_file(), !delete_child);
+        }
+    }
+
+    #[test]
+    fn partial_save_retries_folder_move_and_only_unfinished_child_deletes() {
+        for completed_delete in [false, true] {
+            let temp = tempdir().unwrap();
+            let root = temp.path().join("files");
+            fs::create_dir_all(root.join("old")).unwrap();
+            fs::write(root.join("old/keep.txt"), b"keep").unwrap();
+            fs::write(root.join("old/remove.txt"), b"remove").unwrap();
+            let (mut controller, engine) = scanned_controller(&root, ScanOptions::default());
+            let from = TreePath::parse("old");
+            let to = TreePath::parse("new");
+            let child = TreePath::parse("old/remove.txt");
+            let mut lines = vec![EditorLine::new("done.txt")];
+            lines.extend(
+                controller
+                    .baseline
+                    .entries()
+                    .iter()
+                    .filter(|entry| entry.path != child)
+                    .map(|entry| {
+                        entry_to_line(entry, &remap_descendant_path(&entry.path, &from, &to))
+                    }),
+            );
+            assert!(matches!(
+                controller.on_commit(1, &lines),
+                SaveFlowResult::ShowPlan { .. }
+            ));
+            let SaveFlowResult::StartApply { plan, cancel, .. } =
+                controller.on_choice(ConfirmChoice::Approve)
+            else {
+                panic!("expected an approved mixed plan");
+            };
+            let mut recorder = fyler_fsops::UndoRecorder::new(
+                "mixed".into(),
+                root.clone(),
+                temp.path().join("undo"),
+            );
+            let report = fyler_fsops::apply::apply_plan_guarded(
+                &root,
+                &plan,
+                &HashSet::new(),
+                &cancel,
+                &mut |event| {
+                    if let fyler_fsops::apply::ApplyEvent::Progress(progress) = event
+                        && match progress.current {
+                            Some(FsOperation::Move { .. }) => true,
+                            Some(FsOperation::Delete { .. }) => !completed_delete,
+                            _ => false,
+                        }
+                    {
+                        return Err("Cancelled".into());
+                    }
+                    Ok(())
+                },
+                Some(&mut recorder),
+            );
+            assert_eq!(root.join("old/remove.txt").is_file(), !completed_delete);
+            assert!(root.join("done.txt").is_file());
+            assert!(matches!(
+                controller.on_apply_finished(report),
+                SaveFlowResult::ShowReport(_)
+            ));
+            let edited = engine
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|command| match command {
+                    EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                    _ => None,
+                })
+                .expect("the unfinished edits should remain dirty");
+            let SaveFlowResult::ShowPlan { plan: retry, .. } = controller.on_commit(2, &edited)
+            else {
+                panic!("expected the unfinished recursive move");
+            };
+            let expected: Vec<_> = plan
+                .ops
+                .into_iter()
+                .filter(|op| match op {
+                    FsOperation::Delete { .. } => !completed_delete,
+                    FsOperation::Move { .. } => true,
+                    _ => false,
+                })
+                .collect();
+            assert_eq!(retry.ops, expected);
+        }
+    }
+
+    #[test]
+    fn partial_save_retries_folder_move_and_only_unfinished_child_renames_and_copies() {
+        for (completed_children, replace_copy, omit_receipts) in [
+            (0, false, false),
+            (1, false, false),
+            (2, false, false),
+            (2, true, false),
+            (2, false, true),
+        ] {
+            let temp = tempdir().unwrap();
+            let root = temp.path().join("files");
+            fs::create_dir_all(root.join("old")).unwrap();
+            fs::write(root.join("old/a.txt"), b"rename").unwrap();
+            fs::write(root.join("old/b.txt"), b"copy").unwrap();
+            let (mut controller, engine) = scanned_controller(&root, ScanOptions::default());
+            let mut lines = vec![EditorLine::new("done.txt")];
+            for (original, desired) in [
+                ("old", "new"),
+                ("old/a.txt", "new/renamed.txt"),
+                ("old/b.txt", "new/b.txt"),
+                ("old/b.txt", "new/copied.txt"),
+            ] {
+                let entry = controller
+                    .baseline
+                    .get_by_path(&TreePath::parse(original))
+                    .unwrap();
+                lines.push(entry_to_line(entry, &TreePath::parse(desired)));
+            }
+            assert!(matches!(
+                controller.on_commit(1, &lines),
+                SaveFlowResult::ShowPlan { .. }
+            ));
+            let SaveFlowResult::StartApply { plan, cancel, .. } =
+                controller.on_choice(ConfirmChoice::Approve)
+            else {
+                panic!("expected an approved folder move with child edits");
+            };
+            assert_eq!(plan.ops.len(), 4);
+            let mut recorder = fyler_fsops::UndoRecorder::new(
+                "mixed".into(),
+                root.clone(),
+                temp.path().join("undo"),
+            );
+            let mut children_started = 0;
+            let report = fyler_fsops::apply::apply_plan_guarded(
+                &root,
+                &plan,
+                &HashSet::new(),
+                &cancel,
+                &mut |event| {
+                    if let fyler_fsops::apply::ApplyEvent::Progress(progress) = event {
+                        match progress.current {
+                            Some(FsOperation::Move { from, .. })
+                                if from == TreePath::parse("old") =>
+                            {
+                                return Err("Cancelled before folder move".into());
+                            }
+                            Some(FsOperation::Move { .. } | FsOperation::Copy { .. }) => {
+                                if children_started == completed_children {
+                                    return Err("Cancelled before child edit".into());
+                                }
+                                children_started += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                },
+                Some(&mut recorder),
+            );
+            let mut receipts = recorder.into_transaction().steps;
+            if replace_copy {
+                let copy = root.join("old/copied.txt");
+                let modified = fs::metadata(&copy).unwrap().modified().unwrap();
+                fs::rename(&copy, temp.path().join("original-copy")).unwrap();
+                fs::write(&copy, b"copy").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(copy)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+            }
+            if omit_receipts {
+                receipts.clear();
+            }
+            assert_eq!(
+                report
+                    .results
+                    .iter()
+                    .filter(|result| matches!(result.outcome, OpOutcome::Success))
+                    .count(),
+                1 + completed_children
+            );
+            let expected: Vec<_> = report
+                .results
+                .iter()
+                .filter(|result| !matches!(result.outcome, OpOutcome::Success))
+                .map(|result| result.op.clone())
+                .collect();
+            assert!(matches!(
+                controller.on_apply_finished_with_receipts(report, &receipts),
+                SaveFlowResult::ShowReport(_)
+            ));
+            let edited = engine
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|command| match command {
+                    EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                    _ => None,
+                });
+            assert!(root.join("old").is_dir());
+            assert!(!root.join("new").exists());
+            if replace_copy || omit_receipts {
+                assert!(edited.is_none());
+            } else {
+                let SaveFlowResult::ShowPlan { plan: retry, .. } = controller.on_commit(
+                    2,
+                    &edited.expect("the pending folder move should remain dirty"),
+                ) else {
+                    panic!("expected a plan for the pending edits");
+                };
+                assert_eq!(retry.ops, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_save_retries_child_edits_at_the_verified_moved_folder() {
+        for (failed_child, replace_folder, shared_source) in [
+            ("rename", false, false),
+            ("copy", false, false),
+            ("copy", true, false),
+            ("copy", false, true),
+        ] {
+            let temp = tempdir().unwrap();
+            let root = temp.path().join("files");
+            fs::create_dir_all(root.join("old/sub")).unwrap();
+            fs::write(root.join("old/sub/a.txt"), b"rename").unwrap();
+            fs::write(root.join("old/sub/b.txt"), b"copy").unwrap();
+            let (mut controller, engine) = scanned_controller(&root, ScanOptions::default());
+            let lines: Vec<_> = [
+                ("old", "new"),
+                ("old/sub", "new/sub"),
+                ("old/sub/a.txt", "new/sub/renamed.txt"),
+                ("old/sub/b.txt", "new/sub/b.txt"),
+                (
+                    if shared_source {
+                        "old/sub/a.txt"
+                    } else {
+                        "old/sub/b.txt"
+                    },
+                    "new/sub/copied.txt",
+                ),
+            ]
+            .into_iter()
+            .map(|(original, desired)| {
+                let entry = controller
+                    .baseline
+                    .get_by_path(&TreePath::parse(original))
+                    .unwrap();
+                entry_to_line(entry, &TreePath::parse(desired))
+            })
+            .collect();
+            assert!(matches!(
+                controller.on_commit(1, &lines),
+                SaveFlowResult::ShowPlan { .. }
+            ));
+            let SaveFlowResult::StartApply { plan, cancel, .. } =
+                controller.on_choice(ConfirmChoice::Approve)
+            else {
+                panic!("expected the folder move and child edits");
+            };
+            let mut recorder = fyler_fsops::UndoRecorder::new(
+                "mixed".into(),
+                root.clone(),
+                temp.path().join("undo"),
+            );
+            let report = fyler_fsops::apply::apply_plan_guarded(
+                &root,
+                &plan,
+                &HashSet::new(),
+                &cancel,
+                &mut |event| {
+                    if let fyler_fsops::apply::ApplyEvent::BeforeChange { index, .. } = event {
+                        let skipped = match &plan.ops[index] {
+                            FsOperation::Move { from, .. } => {
+                                failed_child == "rename"
+                                    && *from == TreePath::parse("old/sub/a.txt")
+                            }
+                            FsOperation::Copy { .. } => failed_child == "copy",
+                            _ => false,
+                        };
+                        if skipped {
+                            return Err("Skip one child operation".into());
+                        }
+                    }
+                    Ok(())
+                },
+                Some(&mut recorder),
+            );
+            assert_eq!(report.results.len(), 3);
+            assert!(matches!(
+                report.results.last().unwrap().outcome,
+                OpOutcome::Success
+            ));
+            assert!(!root.join("old").exists());
+            if replace_folder {
+                fs::rename(root.join("new"), temp.path().join("original")).unwrap();
+                fs::create_dir_all(root.join("new/sub")).unwrap();
+                fs::write(root.join("new/sub/b.txt"), b"copy").unwrap();
+                fs::write(root.join("new/sub/renamed.txt"), b"rename").unwrap();
+            }
+            let receipts = recorder.into_transaction().steps;
+            assert!(matches!(
+                controller.on_apply_finished_with_receipts(report, &receipts),
+                SaveFlowResult::ShowReport(_)
+            ));
+            let edited = engine
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|command| match command {
+                    EditorCommand::ReconcileWithEdits { edited, .. } => Some(edited.clone()),
+                    _ => None,
+                });
+            if replace_folder {
+                assert!(edited.is_none());
+                continue;
+            }
+            let SaveFlowResult::ShowPlan { plan: retry, .. } = controller.on_commit(
+                2,
+                &edited.expect("the skipped child should remain dirty at the new path"),
+            ) else {
+                panic!("expected one child edit to retry");
+            };
+            assert_eq!(retry.ops.len(), 1);
+            if failed_child == "rename" {
+                assert!(matches!(&retry.ops[0], FsOperation::Move { from, to, .. }
+                    if *from == TreePath::parse("new/sub/a.txt") && *to == TreePath::parse("new/sub/renamed.txt")));
+            } else {
+                let source = if shared_source {
+                    "new/sub/renamed.txt"
+                } else {
+                    "new/sub/b.txt"
+                };
+                assert!(matches!(&retry.ops[0], FsOperation::Copy { from, to, .. }
+                    if *from == TreePath::parse(source) && *to == TreePath::parse("new/sub/copied.txt")));
+            }
+        }
+    }
+
+    #[test]
     fn cancel_while_applying_sets_worker_flag_and_keeps_applying() {
         let temp_root = tempdir().unwrap();
         fs::write(temp_root.path().join("a.txt"), b"content").unwrap();
@@ -3432,6 +5522,293 @@ mod tests {
         assert_eq!(result, SaveFlowResult::Ignored);
         assert!(!cancel.load(Ordering::Relaxed));
         assert!(controller.is_applying());
+    }
+
+    #[test]
+    fn indexed_save_rejects_a_same_name_replacement_before_any_review() {
+        let root = tempdir().unwrap();
+        let selected = root.path().join("a.txt");
+        fs::write(&selected, "selected generated object").unwrap();
+        let item = fyler_fsops::identity::capture_identity(&selected).unwrap();
+        let parent = super::super::save_recovery::capture_root(root.path()).unwrap();
+        let (mut flow, _) = controller(root.path());
+        flow.bind_indexed_edit(std::ffi::OsStr::new("a.txt"), item, parent)
+            .unwrap();
+        fs::rename(&selected, root.path().join("selected-still-exists.txt")).unwrap();
+        fs::write(&selected, "same name but not the object chosen").unwrap();
+        let result = flow.on_commit(1, &lines(&["/001 renamed.txt"]));
+        assert!(
+            matches!(result, SaveFlowResult::ShowValidationErrors(errors)
+            if matches!(errors.as_slice(), [ValidateError::IndexedSourceChanged { path }] if path == &TreePath::parse("a.txt")))
+        );
+        assert_eq!(
+            fs::read_to_string(selected).unwrap(),
+            "same name but not the object chosen"
+        );
+        assert!(!root.path().join("renamed.txt").exists());
+    }
+
+    #[test]
+    fn clean_u_stages_inverse_until_write_and_cancel_keeps_draft() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("created.txt");
+        fs::write(&path, "content").unwrap();
+        let (mut flow, engine) = scanned_controller(root.path(), ScanOptions::default());
+        let transaction = undo_transaction_for_existing_file(root.path(), "created.txt");
+        let clean = flow.visible_lines();
+        flow.stage_undo(&transaction, 10).unwrap();
+        assert!(flow.has_undo_draft());
+        assert!(flow.is_idle());
+        assert!(path.exists());
+        assert!(engine.commands.lock().unwrap().iter().any(|command|
+            matches!(command, EditorCommand::StageUndo { changedtick: 10, expected, edited }
+                if *expected == clean && edited.is_empty())));
+        assert!(matches!(
+            flow.on_commit(11, &lines(&["different.txt"])),
+            SaveFlowResult::ExternalChangeNotified(_)
+        ));
+        assert!(path.exists());
+        assert!(matches!(flow.on_commit(12, &lines(&[""])),
+            SaveFlowResult::ShowUndoPlan { transaction: actual, .. } if actual == transaction));
+        assert!(path.exists());
+        assert!(matches!(
+            flow.on_choice(ConfirmChoice::Cancel),
+            SaveFlowResult::UndoCancelled { .. }
+        ));
+        assert!(flow.has_undo_draft());
+        assert_eq!(flow.on_commit(13, &clean), SaveFlowResult::NoChanges);
+        assert!(!flow.has_undo_draft());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn refused_stage_does_not_turn_a_normal_edit_into_an_undo_draft() {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("created.txt"), "content").unwrap();
+        let (mut flow, _) = scanned_controller(root.path(), ScanOptions::default());
+        let draft = flow
+            .prepare_undo_draft(&undo_transaction_for_existing_file(
+                root.path(),
+                "created.txt",
+            ))
+            .unwrap();
+        assert!(
+            flow.install_undo_draft(draft, 1, |_, _, _| Ok(false))
+                .is_err()
+        );
+        assert!(!flow.has_undo_draft());
+        assert!(matches!(
+            flow.on_commit(2, &lines(&["/001 renamed.txt"])),
+            SaveFlowResult::ShowPlan { .. }
+        ));
+    }
+
+    #[test]
+    fn undo_draft_rechecks_original_receipt_before_save() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("created.txt");
+        fs::write(&path, "content").unwrap();
+        let (mut flow, _) = scanned_controller(root.path(), ScanOptions::default());
+        flow.stage_undo(
+            &undo_transaction_for_existing_file(root.path(), "created.txt"),
+            1,
+        )
+        .unwrap();
+        fs::write(&path, "changed external contents").unwrap();
+        assert!(matches!(
+            flow.on_commit(2, &lines(&[""])),
+            SaveFlowResult::ExternalChangeNotified(_)
+        ));
+        assert!(flow.has_undo_draft());
+        assert!(flow.is_idle());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "changed external contents"
+        );
+    }
+
+    #[test]
+    fn undo_draft_rejects_partial_preflight_readiness() {
+        let root = tempdir().unwrap();
+        let stale_path = root.path().join("stale.txt");
+        let ready_path = root.path().join("ready.txt");
+        fs::write(&stale_path, "original").unwrap();
+        fs::write(&ready_path, "ready").unwrap();
+        let (mut flow, _) = scanned_controller(root.path(), ScanOptions::default());
+        let mut transaction = undo_transaction_for_existing_file(root.path(), "stale.txt");
+        transaction.steps.push(UndoStep::RemoveCreated {
+            post: fyler_fsops::identity::capture_fingerprint(&ready_path).unwrap(),
+            path: ready_path,
+            identity: None,
+        });
+        flow.stage_undo(&transaction, 1).unwrap();
+        fs::write(&stale_path, "externally changed").unwrap();
+
+        assert!(matches!(
+            flow.request_undo(transaction),
+            SaveFlowResult::ExternalChangeNotified(message)
+                if message.contains("Undo draft is no longer valid")
+        ));
+        assert!(flow.has_undo_draft());
+        assert!(flow.is_idle());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires a compatible nvim executable"]
+    async fn real_neovim_clean_u_stages_deleted_file_and_write_restores_original_bytes()
+    -> anyhow::Result<()> {
+        use fyler_core::editor::{EditorEvent, Key, KeyInput};
+        use fyler_engine_nvim::{NvimConfig, NvimEngine};
+        use std::time::Duration;
+        let root = tempdir()?;
+        let backups = tempdir()?;
+        let path = root.path().join("deleted.txt");
+        fs::write(&path, "original contents")?;
+        let backup = fyler_fsops::backup::backup_entry(&path, backups.path(), 0)?;
+        fs::remove_file(&path)?;
+        fs::write(root.path().join("kept.txt"), "kept")?;
+        let transaction = UndoTransaction {
+            id: "deleted".into(),
+            root: root.path().to_path_buf(),
+            steps: vec![UndoStep::RestoreDeleted {
+                path: path.clone(),
+                backup,
+                recycled_from: None,
+            }],
+            backup_dir: Some(backups.path().to_path_buf()),
+        };
+        let executable = std::env::var_os("FYLER_NVIM_EXE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "nvim".into());
+        let (engine, mut events) =
+            NvimEngine::start(NvimConfig::new(executable, root.path().to_path_buf())).await?;
+        let mut ids = IdAllocator::new();
+        let baseline = fyler_fsops::scan::scan_baseline(root.path(), &mut ids)?;
+        let mut flow =
+            SaveController::new(root.path().to_path_buf(), ids, baseline, engine.clone());
+        engine.set_initial_lines(flow.visible_lines())?;
+        let timeout = Duration::from_secs(4);
+        tokio::time::timeout(timeout, async {
+            while !engine
+                .snapshot()
+                .lines
+                .iter()
+                .any(|l| l.text.ends_with("kept.txt"))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let key = |key| {
+            engine.send(EditorCommand::Key(KeyInput {
+                key,
+                mods: Default::default(),
+            }))
+        };
+        key(Key::Char('u'))?;
+        let tick = tokio::time::timeout(timeout, async {
+            loop {
+                if let EditorEvent::UndoStageRequested { changedtick } =
+                    events.recv().await.unwrap()
+                {
+                    break changedtick;
+                }
+            }
+        })
+        .await?;
+        let draft = flow.prepare_undo_draft(&transaction)?;
+        flow.install_undo_draft(draft, tick, |tick, expected, edited| {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(engine.stage_undo_checked(tick, expected, edited))
+            })
+        })?;
+        tokio::time::timeout(timeout, async {
+            while !engine.snapshot().dirty
+                || !engine
+                    .snapshot()
+                    .lines
+                    .iter()
+                    .any(|l| l.text.as_ref() == "deleted.txt")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert!(flow.is_idle());
+        assert!(!path.exists());
+        key(Key::Char('u'))?;
+        tokio::time::timeout(timeout, async {
+            while engine.snapshot().dirty
+                || engine
+                    .snapshot()
+                    .lines
+                    .iter()
+                    .any(|l| l.text.as_ref() == "deleted.txt")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert!(!path.exists());
+        // Another clean u stages the same original journal, not a new empty file.
+        key(Key::Char('u'))?;
+        let tick = tokio::time::timeout(timeout, async {
+            loop {
+                if let EditorEvent::UndoStageRequested { changedtick } =
+                    events.recv().await.unwrap()
+                {
+                    break changedtick;
+                }
+            }
+        })
+        .await?;
+        let draft = flow.prepare_undo_draft(&transaction)?;
+        flow.install_undo_draft(draft, tick, |tick, expected, edited| {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(engine.stage_undo_checked(tick, expected, edited))
+            })
+        })?;
+        tokio::time::timeout(timeout, async {
+            while !engine.snapshot().dirty {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        engine.send(EditorCommand::RequestCommit)?;
+        let (tick, lines) = tokio::time::timeout(timeout, async {
+            loop {
+                if let EditorEvent::CommitRequested { changedtick, lines } =
+                    events.recv().await.unwrap()
+                {
+                    break (changedtick, lines);
+                }
+            }
+        })
+        .await?;
+        assert!(engine.lock_for_commit(tick).await?);
+        assert!(matches!(
+            flow.on_commit(tick, &lines),
+            SaveFlowResult::ShowUndoPlan { .. }
+        ));
+        assert!(!path.exists());
+        let SaveFlowResult::StartUndo {
+            transaction,
+            cancel,
+        } = flow.on_choice(ConfirmChoice::Approve)
+        else {
+            anyhow::bail!("Expected authorized journal inverse");
+        };
+        let report = fyler_fsops::apply_undo_cancellable(&transaction, &cancel, &mut |_| {});
+        assert!(report.all_succeeded(), "{report:?}");
+        assert_eq!(fs::read_to_string(&path)?, "original contents");
+        assert!(matches!(
+            flow.on_undo_finished(report),
+            SaveFlowResult::ShowUndoReport(_)
+        ));
+        assert!(!flow.has_undo_draft());
+        Ok(())
     }
 
     #[test]
@@ -3761,6 +6138,42 @@ mod tests {
             commands.last(),
             Some(EditorCommand::SetModifiable(true))
         ));
+    }
+
+    #[test]
+    fn reconnect_refuses_a_replacement_at_the_same_path() {
+        let parent = tempdir().unwrap();
+        let root = parent.path().join("root");
+        let parked = parent.path().join("parked");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.txt"), b"approved").unwrap();
+        let (mut controller, engine) = scanned_controller(&root, ScanOptions::default());
+        let before = controller.visible_lines();
+        engine.set_dirty(true);
+
+        fs::rename(&root, &parked).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.txt"), b"replacement").unwrap();
+        assert!(matches!(
+            controller.on_commit(1, &before),
+            SaveFlowResult::WentOffline(_)
+        ));
+        assert!(matches!(
+            controller.retry_offline(),
+            SaveFlowResult::Ignored
+        ));
+        assert!(controller.is_offline());
+        assert_eq!(controller.visible_lines(), before);
+        assert!(engine.snapshot().dirty);
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"replacement");
+
+        fs::rename(&root, parent.path().join("replacement")).unwrap();
+        fs::rename(&parked, &root).unwrap();
+        assert!(matches!(
+            controller.retry_offline(),
+            SaveFlowResult::Reconnected(_)
+        ));
+        assert!(engine.snapshot().dirty);
     }
 
     #[test]
@@ -4096,6 +6509,7 @@ mod tests {
             plan,
             overwrites,
             cancel,
+            ..
         } = start
         else {
             panic!("StartApply was not returned after approval");
@@ -4154,6 +6568,48 @@ mod tests {
         assert_eq!(
             controller.find_top_level_line(std::ffi::OsStr::new("missing")),
             None
+        );
+    }
+
+    #[test]
+    fn find_top_level_line_matches_visible_baseline_paths() {
+        let (mut controller, _) = hierarchy_controller("C:/test-root");
+        controller.baseline.insert(BaselineEntry {
+            id: EntryId(99),
+            path: TreePath::parse(" leading"),
+            kind: EntryKind::File,
+        });
+
+        assert_eq!(
+            controller.find_top_level_line(std::ffi::OsStr::new(" leading")),
+            Some(5)
+        );
+        assert_eq!(
+            controller.find_top_level_line(std::ffi::OsStr::new("leaf.txt")),
+            None
+        );
+        assert_eq!(
+            controller.find_top_level_line(std::ffi::OsStr::new("top.txt")),
+            Some(4)
+        );
+
+        controller.context.collapsed_dirs.insert(EntryId(1));
+        assert_eq!(
+            controller.find_top_level_line(std::ffi::OsStr::new("top.txt")),
+            Some(1)
+        );
+
+        controller.context.projection = Some(Arc::new(fyler_core::tree::Projection {
+            editable: HashSet::from([EntryId(5)]),
+            ..Default::default()
+        }));
+        assert_eq!(
+            controller.find_top_level_line(std::ffi::OsStr::new(" leading")),
+            None
+        );
+        assert_eq!(
+            controller.find_top_level_line(std::ffi::OsStr::new("top.txt")),
+            Some(0)
         );
     }
 
@@ -4449,13 +6905,14 @@ mod tests {
             baseline,
             Arc::new(RecordingEngine::default()),
         );
-        fs::remove_dir_all(&root).unwrap();
+        let parked = temp.path().join("parked");
+        fs::rename(&root, &parked).unwrap();
         assert!(matches!(
             controller.on_external_change(&BTreeSet::new()),
             SaveFlowResult::WentOffline(_)
         ));
-        fs::create_dir_all(root.join("lazy")).unwrap();
-        fs::write(root.join("lazy").join("new-child.txt"), b"child").unwrap();
+        fs::write(parked.join("lazy").join("new-child.txt"), b"child").unwrap();
+        fs::rename(&parked, &root).unwrap();
 
         assert!(matches!(
             controller.retry_offline(),
@@ -4876,6 +7333,7 @@ mod tests {
     fn visible_entries_matches_legacy_filter_for_nested_collapsed_dirs() {
         let (controller, _) = hierarchy_controller("C:/test-root");
         let context = EditContext {
+            projection: None,
             collapsed_dirs: [EntryId(1), EntryId(2)].into(),
         };
 
@@ -4889,6 +7347,7 @@ mod tests {
     fn visible_entries_matches_legacy_filter_after_parent_is_expanded() {
         let (controller, _) = hierarchy_controller("C:/test-root");
         let context = EditContext {
+            projection: None,
             collapsed_dirs: [EntryId(2)].into(),
         };
 
@@ -4923,6 +7382,7 @@ mod tests {
             });
         }
         let context = EditContext {
+            projection: None,
             collapsed_dirs: [EntryId(3)].into(),
         };
 
@@ -5330,9 +7790,17 @@ mod tests {
         let (mut controller, _) = lazy_controller(root.path());
         fs::write(root.path().join("lazy-00/transferred.txt"), b"moved").unwrap();
 
-        let (result, enumerated) = enumerate_dirs(|| controller.reconcile_after_transfer());
-
-        result.unwrap();
+        let scan = controller.offline_scan();
+        controller.mark_transfer_rescan_started();
+        assert!(!controller.is_idle());
+        assert!(!controller.is_offline());
+        let (result, enumerated) = enumerate_dirs(|| scan.run(false));
+        assert!(matches!(
+            controller.finish_transfer_rescan(result),
+            SaveFlowResult::ExternalChanged
+        ));
+        assert!(controller.is_idle());
+        assert!(!controller.is_offline());
         assert_eq!(
             enumerated,
             [root.path().to_path_buf(), root.path().join("loaded")]

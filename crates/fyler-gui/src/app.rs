@@ -21,10 +21,12 @@ use fyler_core::pane::{PaneId, PaneLayout, SplitDirection};
 use fyler_core::path::TreePath;
 use fyler_core::plan::OperationPlan;
 use fyler_core::report::{ApplyProgress, CommitReport};
+use fyler_core::shell_menu::ShellSelection;
 use fyler_core::transfer::{DropEffect, ImportOp, ImportPlan, TransferOp, TransferPlan};
 use fyler_core::validate::ValidateError;
 use fyler_core::window::{
-    NativeCaptionLayout, NativeWindowCaption, NativeWindowCaptionFactory, PhysicalRect,
+    NativeCaptionLayout, NativeFileDrop, NativeFileDropFactory, NativeWindowCaption,
+    NativeWindowCaptionFactory, PhysicalRect,
 };
 use fyler_core::{StartupWindow, WindowGeometry};
 #[cfg(windows)]
@@ -33,6 +35,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::confirm::{ConfirmChoice, ConfirmDetail};
 use crate::{chrome, cmdline, confirm, icon, input, modeline, theme, tree_view};
 
+pub const BUILTIN_FONT_BYTES: &[u8] =
+    include_bytes!("../assets/fonts/MoralerspaceArgonHW-Regular.ttf");
 const BUILTIN_FONT_NAME: &str = "fyler-builtin";
 const INITIAL_WINDOW_SCALE: f32 = 0.7;
 /// ファイルpickerで候補を確定したときの動作。
@@ -44,12 +48,19 @@ pub enum PickerAction {
     Open,
 }
 
-/// app側検索workerが返す、GUI表示に必要な情報だけを持つpicker結果。
+/// app側検索workerが返す、GUI表示と選択に必要な情報を持つpicker候補。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerTarget {
+    pub root: Arc<Path>,
+    pub path: TreePath,
+    pub kind: fyler_core::tree::EntryKind,
+    pub identity: fyler_core::undo::FileIdentity,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerHit {
-    pub path: TreePath,
     pub display: String,
-    pub kind: fyler_core::tree::EntryKind,
+    pub target: PickerTarget,
 }
 
 /// ツリー行クリックの種別(app層へ伝える語彙。エンジン非依存)。
@@ -69,6 +80,8 @@ pub enum TreeContextItem {
     /// Open / Enter directory。
     Open,
     OpenWith,
+    Properties,
+    Eject,
     /// 管理者権限(elevated)でfileを開く(UAC確認はOS側)。
     OpenAsAdmin,
     /// buffer上で名前編集を開始するだけ(実FSは変更しない)。
@@ -83,6 +96,8 @@ pub enum TreeContextItem {
     ClipboardPaste,
     /// .zipアーカイブをその場に展開する(確認後)。
     Extract,
+    /// Selected file system entries into a ZIP archive (Windows only).
+    Compress,
     /// エントリへの.lnkショートカットを同じ場所に作成する。
     CreateShortcut,
     CopyPath,
@@ -94,7 +109,10 @@ pub enum TreeContextItem {
 /// GUIからapp層へ返すユーザー操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuiAction {
+    DesktopReady,
+    ZipKeepBoth(PaneId),
     Confirm(ConfirmChoice),
+    DiscardAndClose,
     Editor {
         pane_id: PaneId,
         event: EditorEvent,
@@ -102,7 +120,7 @@ pub enum GuiAction {
     LoaderCancel,
     PickerSelect {
         pane_id: PaneId,
-        path: TreePath,
+        target: PickerTarget,
         action: PickerAction,
     },
     PickerQuery {
@@ -123,11 +141,18 @@ pub enum GuiAction {
         line: Option<usize>,
         paths: Vec<PathBuf>,
         effect: DropEffect,
+        native_id: Option<u64>,
     },
     /// ユーザーがpaneのツリー領域(行または空白部分)をクリックしてfocusを
     /// 要求した。pane_runtimeが`active`/`last_active`を更新する。
     RequestPaneFocus {
         pane_id: PaneId,
+    },
+    ResolvePreview {
+        pane_id: PaneId,
+        request: u64,
+        revision: u64,
+        line: usize,
     },
     /// ツリー行のクリック(single/double/shift)をapp層へ伝える。
     TreeRowClicked {
@@ -136,6 +161,18 @@ pub enum GuiAction {
         kind: TreeRowClickKind,
     },
     /// ツリーのcontext menu項目実行を要求する。
+    ShellIconRequest(fyler_core::shell_menu::ShellIcon),
+    TreeShellQuery {
+        pane_id: PaneId,
+        selection: fyler_core::shell_menu::ShellSelection,
+        request: u64,
+    },
+    TreeShellInvoke {
+        pane_id: PaneId,
+        selection: fyler_core::shell_menu::ShellSelection,
+        request: u64,
+        index: usize,
+    },
     TreeContextAction {
         pane_id: PaneId,
         line: usize,
@@ -179,6 +216,7 @@ pub struct GuiOptions {
     pub help_entries: Vec<HelpEntry>,
     /// ドックfocus操作へ割り当てられた解決済みキーシーケンス。
     pub dock_focus_bindings: Vec<KeySequence>,
+    pub anchor_bindings: Vec<KeySequence>,
     /// 左ドックへ表示する設定済みブックマーク。
     pub bookmarks: Vec<(String, PathBuf)>,
     /// 左ドックへ表示する最近使ったルート。
@@ -201,9 +239,40 @@ struct AppOptions {
     statusline_right: Vec<StatusItem>,
 }
 
+#[derive(Clone)]
+pub struct PreviewAddress {
+    pub path: PathBuf,
+    pub root: PathBuf,
+    pub identity: fyler_core::undo::FileIdentity,
+}
+
 /// app層からGUIへ渡す描画指示。
 #[derive(Clone)]
 pub enum GuiEvent {
+    ReviewTabs {
+        pane_id: PaneId,
+        token: u64,
+        operation: String,
+        modified: Vec<String>,
+    },
+    /// One projection update: brand-new tabs open in the issuing window.
+    LayoutChangedAlongside {
+        layout: PaneLayout,
+        active: PaneId,
+        source: PaneId,
+        added: Vec<PaneId>,
+    },
+    MoveGroup(Vec<PaneId>, Option<StartupWindow>),
+    ActivateWindow(PaneId),
+    TabDetails {
+        pane_id: PaneId,
+        tab: fyler_core::pane::TabDetails,
+    },
+    PreviewSource {
+        pane_id: PaneId,
+        request: u64,
+        source: Option<Box<PreviewAddress>>,
+    },
     /// paneをGUIの描画状態へ追加する。layout反映より先に送る。
     AddPane {
         pane_id: PaneId,
@@ -238,6 +307,7 @@ pub enum GuiEvent {
     /// paneのroot到達性と部分scan状態をmodelineへ反映する。
     PaneHealth {
         pane_id: PaneId,
+        filtered: bool,
         offline: bool,
         unreadable: usize,
     },
@@ -261,9 +331,17 @@ pub enum GuiEvent {
     /// 指定paneのファイルpickerを候補待ち状態で即座に開く。
     ShowFilePicker {
         pane_id: PaneId,
+        initial_query: &'static str,
+    },
+    /// Open the Windows Recycle Bin view.
+    ShowRecycleBin {
+        drive: Option<char>,
     },
     /// 検索workerが返した最新のpicker結果。
     PickerResults {
+        query_error: Option<Box<str>>,
+        /// None when list permission or root identity cannot be confirmed.
+        fresh_until: Option<std::time::Instant>,
         pane_id: PaneId,
         request_id: u64,
         query: String,
@@ -280,10 +358,18 @@ pub enum GuiEvent {
     },
     /// 指定された表示用パスをクリップボードへコピーする。
     CopyPath(String),
-    /// open-with候補を表示する。
-    ShowOpenWith {
-        file_name: String,
-        choices: Vec<String>,
+    NativeDropFinished {
+        id: u64,
+        success: bool,
+    },
+    ShellIcon {
+        key: fyler_core::shell_menu::ShellIcon,
+        rgba: Option<Vec<u8>>,
+    },
+    TreeShellMenu {
+        pane_id: PaneId,
+        request: u64,
+        entries: Option<Vec<fyler_core::shell_menu::ShellMenuEntry>>,
     },
     /// 保存planと実行前に確認すべき警告を表示する。
     ShowPlan {
@@ -301,10 +387,13 @@ pub enum GuiEvent {
         /// 承認済みplanに含まれる操作総数。
         total: usize,
     },
-    /// root scanまたは再帰directory loadの進捗ダイアログを表示する。
+    /// Root scan or recursive directory loader owns the pending navigation.
     ShowLoaderProgress {
         title: String,
         path: PathBuf,
+        /// Anchor navigation uses GPUI's footer rather than a modal scrim.
+        /// The loader still owns the same navigation/cancellation gates.
+        quiet: bool,
     },
     /// loaderが発見した累計entry数を表示へ反映する。
     LoaderProgress {
@@ -324,11 +413,16 @@ pub enum GuiEvent {
     TransferProgress(ApplyProgress<TransferOp>),
     /// キャンセル要求を受理済みとして進捗ダイアログの操作を無効化する。
     ApplyCancelRequested,
-    ShowReport(CommitReport),
+    ShowReport {
+        report: CommitReport,
+        /// A host or reconcile warning requires review even if each item succeeded.
+        review: Option<String>,
+    },
     /// undo結果ダイアログを表示する。行はapp層で整形済み。
     ShowUndoReport {
         lines: Vec<String>,
         any_failed: bool,
+        review: Option<String>,
     },
     ShowTransferReport(CommitReport<TransferOp>),
     /// clipboard・inbound drop取り込みplanと実行前に確認すべき上書き警告を表示する。
@@ -346,6 +440,8 @@ pub enum GuiEvent {
     /// 汎用の承認確認ダイアログを表示する(shortcut作成・zip展開の確認)。
     /// 行はapp層で整形済み。承認は`GuiAction::Confirm(Approve)`で返る。
     ShowActionConfirm {
+        /// Offer a new, independently reviewed name. This is not approval.
+        zip_keep_both: Option<PaneId>,
         /// ダイアログ見出し(英語)。
         title: String,
         /// 承認ボタンのラベル(英語、"(y)"付き)。
@@ -355,12 +451,15 @@ pub enum GuiEvent {
     /// extract applyワーカーから届いた操作単位の進捗を表示へ反映する。
     /// ラベルはapp層で整形済み。
     ExtractProgress(ApplyProgress<String>),
+    /// ZIP compression worker progress; message is already formatted for display.
+    CompressProgress(ApplyProgress<String>),
     /// 汎用の結果ダイアログを表示する(zip展開結果)。行はapp層で整形済み。
     /// `NG`で始まる行はエラー色で描画する。
     ShowActionReport {
         title: String,
         lines: Vec<String>,
         any_failed: bool,
+        review: Option<String>,
     },
     /// OLE drag-out完了後、Move報告でsourceが残存している場合の後始末
     /// (ごみ箱退避)確認ダイアログを表示する。
@@ -372,12 +471,15 @@ pub enum GuiEvent {
     ShowUndoRecovery {
         descriptions: Vec<String>,
     },
+    CloseAfterSave,
+    CloseAfterDiscard,
     FatalError(String),
     CloseDialog,
 }
 
 #[derive(Debug, Clone)]
 enum DialogState {
+    CloseUnsaved,
     Plan {
         plan: OperationPlan,
         warnings: Vec<String>,
@@ -429,11 +531,6 @@ enum DialogState {
         effect: DropEffect,
     },
     ValidationErrors(Vec<ValidateError>),
-    OpenWith {
-        file_name: String,
-        choices: Vec<String>,
-        selected: usize,
-    },
     UndoRecovery {
         descriptions: Vec<String>,
     },
@@ -458,7 +555,10 @@ enum DialogState {
     /// ツリーの右click context menu(GUI local。app層の往復を待たず即表示する)。
     TreeContext {
         pane_id: PaneId,
-        line: usize,
+        line: Option<usize>,
+        selection: ShellSelection,
+        request: u64,
+        windows: Vec<fyler_core::shell_menu::ShellMenuEntry>,
         /// 表示位置(右clickのscreen座標)。
         pos: egui::Pos2,
         has_id: bool,
@@ -607,11 +707,15 @@ pub struct FylerApp {
     /// GUI window内で進行中のtree行drag(pane間dragを含む)。
     /// windowの境界を離れたら`GuiAction::TreeDragOut`を送って`None`へ戻す。
     tree_drag: Option<TreeDragSession>,
+    next_shell_request: u64,
     pending_font: Option<Option<PathBuf>>,
     viewport_close_requested: bool,
+    close_after_discard: bool,
+    close_after_save: Option<std::time::Instant>,
     viewport_maximize_requested: bool,
     viewport_minimize_requested: bool,
     native_caption: Option<Box<dyn NativeWindowCaption>>,
+    native_drop: Option<Box<dyn NativeFileDrop>>,
     native_caption_layout: Option<NativeCaptionLayout>,
 }
 
@@ -702,16 +806,61 @@ impl FylerApp {
             window_geometry: Arc::new(Mutex::new(None)),
             position_correction: None,
             tree_drag: None,
+            next_shell_request: 0,
             pending_font: None,
             viewport_close_requested: false,
+            close_after_discard: false,
+            close_after_save: None,
             viewport_maximize_requested: false,
             viewport_minimize_requested: false,
             native_caption,
+            native_drop: None,
             native_caption_layout: None,
         })
     }
 
+    #[cfg(test)]
     fn receive_events(&mut self) {
+        self.receive_events_with_context(&egui::Context::default());
+    }
+
+    fn open_tree_context(
+        &mut self,
+        pane_id: PaneId,
+        row: Option<tree_view::RowClick>,
+        pos: egui::Pos2,
+        selection: ShellSelection,
+    ) {
+        let engine_ok = self
+            .panes
+            .get(&pane_id)
+            .is_some_and(|pane| pane.engine_error.is_none());
+        let offline = self.panes.get(&pane_id).is_some_and(|pane| pane.offline);
+        self.next_shell_request = self.next_shell_request.wrapping_add(1);
+        let request = self.next_shell_request;
+        if cfg!(windows) && engine_ok && !offline && row.is_none_or(|row| row.has_id) {
+            let _ = self.action_tx.send(GuiAction::TreeShellQuery {
+                pane_id,
+                selection,
+                request,
+            });
+        }
+        self.dialog = Some(DialogState::TreeContext {
+            pane_id,
+            line: row.map(|row| row.line),
+            selection,
+            request,
+            pos,
+            windows: Vec::new(),
+            has_id: row.is_none_or(|row| row.has_id),
+            is_dir: row.is_none_or(|row| row.is_dir),
+            is_zip: row.is_some_and(|row| row.is_zip),
+            engine_ok,
+            offline,
+        });
+    }
+
+    fn receive_events_with_context(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.event_rx.try_recv() {
             (self.event_dequeued)();
             match event {
@@ -751,7 +900,8 @@ impl FylerApp {
                         self.dialog = None;
                     }
                 }
-                GuiEvent::LayoutChanged { layout, active } => {
+                GuiEvent::LayoutChanged { layout, active }
+                | GuiEvent::LayoutChangedAlongside { layout, active, .. } => {
                     self.layout = Some(layout);
                     self.active = Some(active);
                 }
@@ -761,6 +911,7 @@ impl FylerApp {
                         font_path,
                         help_entries,
                         dock_focus_bindings,
+                        anchor_bindings: _,
                         bookmarks,
                         recent_roots: _,
                         drives,
@@ -782,8 +933,11 @@ impl FylerApp {
                             pane.engine.acknowledge_snapshot_update();
                         }
                     }
+                    EditorEvent::GridUpdated => {}
                     EditorEvent::ActivateLine { .. } => {}
                     EditorEvent::OpenConfigRequested | EditorEvent::ReloadConfigRequested => {}
+                    EditorEvent::TabCommand { .. } | EditorEvent::ReviewedTabs { .. } => {}
+                    EditorEvent::MoveTabWindow => {}
                     EditorEvent::WindowCloseRequested => self.viewport_close_requested = true,
                     EditorEvent::WindowMaximizeRequested => self.viewport_maximize_requested = true,
                     EditorEvent::WindowMinimizeRequested => self.viewport_minimize_requested = true,
@@ -792,23 +946,36 @@ impl FylerApp {
                             pane.center_line = Some(line);
                         }
                     }
-                    EditorEvent::OpenWith { .. } => {}
+                    EditorEvent::OpenWith { .. }
+                    | EditorEvent::Properties { .. }
+                    | EditorEvent::RootProperties
+                    | EditorEvent::EjectRequested => {}
                     EditorEvent::YankPath { .. } => {}
                     EditorEvent::NavigateInto { .. } => {}
                     EditorEvent::OpenTerminal { .. } => {}
                     EditorEvent::NavigateParent => {}
+                    EditorEvent::NavigateTrail { .. } => {}
                     EditorEvent::HistoryBack => {}
                     EditorEvent::HistoryForward => {}
                     EditorEvent::RefreshRequested => {}
                     EditorEvent::DirSizeRequested { .. } => {}
-                    EditorEvent::ChangeDirectory { .. } => {}
+                    EditorEvent::ChangeDirectory { .. }
+                    | EditorEvent::RevealIndexed(_)
+                    | EditorEvent::ActOnIndexed { .. }
+                    | EditorEvent::EditIndexed { .. }
+                    | EditorEvent::PlaceIndexed { .. }
+                    | EditorEvent::StageIndexedCut(_) => {}
                     EditorEvent::ChangeSort { .. } => {}
-                    EditorEvent::ToggleHidden => {}
-                    EditorEvent::ToggleDockFocus => self.navigation_dock.toggle_focus(),
+                    EditorEvent::ToggleHidden | EditorEvent::Filter(_) => {}
+                    EditorEvent::ToggleDockFocus | EditorEvent::ToggleAnchor => {
+                        self.navigation_dock.toggle_focus()
+                    }
+                    EditorEvent::NavigateAnchor { .. } => {}
                     EditorEvent::Fold { .. } => {}
                     EditorEvent::JumpBookmark { .. } => {}
-                    EditorEvent::OpenFilePicker => {}
+                    EditorEvent::OpenFilePicker | EditorEvent::OpenRecycleBin { .. } => {}
                     EditorEvent::FeedbackRequested => {}
+                    EditorEvent::Preview { .. } | EditorEvent::ExplorerSettings => {}
                     EditorEvent::ShowHelp => {
                         self.dialog = Some(DialogState::Help {
                             query: String::new(),
@@ -816,15 +983,20 @@ impl FylerApp {
                         })
                     }
                     EditorEvent::PaneAction(_) => {}
-                    EditorEvent::TransferRequested { .. } => {}
+                    EditorEvent::SelectedFiles { .. } | EditorEvent::TransferRequested { .. } => {}
                     EditorEvent::ClipboardCopyRequested { .. } => {}
                     EditorEvent::ClipboardCutRequested { .. } => {}
-                    EditorEvent::ClipboardPasteRequested { .. } => {}
+                    EditorEvent::ClipboardPasteRequested { .. }
+                    | EditorEvent::ClipboardPasteIntoRootRequested => {}
                     EditorEvent::OpenAsAdmin { .. } => {}
                     EditorEvent::CreateShortcut { .. } => {}
-                    EditorEvent::ExtractArchive { .. } => {}
-                    EditorEvent::CommitRequested { .. } => {}
-                    EditorEvent::UndoRequested => {}
+                    EditorEvent::ExtractArchive { .. } | EditorEvent::CompressArchive { .. } => {}
+                    EditorEvent::CommitRequested { .. }
+                    | EditorEvent::ShellDeleteRequested { .. } => {}
+                    EditorEvent::UndoRequested
+                    | EditorEvent::UndoStageRequested { .. }
+                    | EditorEvent::RecoverEditsRequested
+                    | EditorEvent::SaveAndCloseRequested => {}
                     EditorEvent::CmdlineShow(state) if self.active == Some(pane_id) => {
                         self.cmdline = Some(state);
                     }
@@ -887,8 +1059,14 @@ impl FylerApp {
                         pane.incomplete_dirs = dirs;
                     }
                 }
+                GuiEvent::ActivateWindow(_)
+                | GuiEvent::MoveGroup(..)
+                | GuiEvent::TabDetails { .. }
+                | GuiEvent::ReviewTabs { .. } => {}
+                GuiEvent::PreviewSource { .. } => {}
                 GuiEvent::PaneHealth {
                     pane_id,
+                    filtered: _,
                     offline,
                     unreadable,
                 } => {
@@ -917,12 +1095,16 @@ impl FylerApp {
                         pane.collapsed_dirs = dirs;
                     }
                 }
-                GuiEvent::ShowFilePicker { pane_id } => {
+                GuiEvent::ShowRecycleBin { .. } => {}
+                GuiEvent::ShowFilePicker {
+                    pane_id,
+                    initial_query,
+                } => {
                     let request_id = next_picker_request_id(&mut self.next_picker_request_id);
                     self.dialog = Some(DialogState::FilePicker {
                         pane_id,
                         request_id,
-                        query: String::new(),
+                        query: initial_query.to_owned(),
                         selected: 0,
                         results: Vec::new(),
                         indexed_count: 0,
@@ -932,10 +1114,12 @@ impl FylerApp {
                     let _ = self.action_tx.send(picker_query_action(
                         pane_id,
                         request_id,
-                        String::new(),
+                        initial_query.to_owned(),
                     ));
                 }
                 GuiEvent::PickerResults {
+                    query_error: _,
+                    fresh_until,
                     pane_id,
                     request_id,
                     query,
@@ -957,8 +1141,9 @@ impl FylerApp {
                         && *current_request_id == request_id
                         && *current_query == query
                     {
-                        *current = results;
-                        *current_count = indexed_count;
+                        let fresh = fresh_until.is_some_and(|t| t > std::time::Instant::now());
+                        *current = if fresh { results } else { Vec::new() };
+                        *current_count = if fresh { indexed_count } else { 0 };
                         *current_indexing = indexing;
                         *selected = (*selected).min(current.len().saturating_sub(1));
                     }
@@ -983,12 +1168,30 @@ impl FylerApp {
                     }
                 }
                 GuiEvent::CopyPath(path) => self.pending_copy = Some(path),
-                GuiEvent::ShowOpenWith { file_name, choices } => {
-                    self.dialog = Some(DialogState::OpenWith {
-                        file_name,
-                        choices,
-                        selected: 0,
-                    });
+                GuiEvent::NativeDropFinished { id, success } => {
+                    if let Some(drop) = &mut self.native_drop {
+                        drop.finish(id, success);
+                    }
+                }
+                GuiEvent::ShellIcon { key, rgba } => {
+                    icon::receive(ctx, key, rgba.as_deref());
+                }
+                GuiEvent::TreeShellMenu {
+                    pane_id,
+                    request,
+                    entries,
+                } => {
+                    if let Some(DialogState::TreeContext {
+                        pane_id: active,
+                        request: current,
+                        windows,
+                        ..
+                    }) = &mut self.dialog
+                        && *active == pane_id
+                        && *current == request
+                    {
+                        *windows = entries.unwrap_or_default();
+                    }
                 }
                 GuiEvent::ShowPlan {
                     plan,
@@ -1005,6 +1208,7 @@ impl FylerApp {
                     self.dialog = Some(DialogState::UndoPlan { lines });
                 }
                 GuiEvent::ShowActionConfirm {
+                    zip_keep_both: _,
                     title,
                     approve_label,
                     lines,
@@ -1041,7 +1245,7 @@ impl FylerApp {
                         cancel_requested: false,
                     });
                 }
-                GuiEvent::ShowLoaderProgress { title, path } => {
+                GuiEvent::ShowLoaderProgress { title, path, .. } => {
                     self.dialog = Some(DialogState::LoaderProgress {
                         title,
                         path,
@@ -1104,6 +1308,19 @@ impl FylerApp {
                         *current = progress.current;
                     }
                 }
+                GuiEvent::CompressProgress(progress) => {
+                    if let Some(DialogState::Progress {
+                        completed,
+                        total,
+                        current,
+                        ..
+                    }) = &mut self.dialog
+                    {
+                        *completed = progress.completed;
+                        *total = progress.total;
+                        *current = progress.current;
+                    }
+                }
                 GuiEvent::TransferProgress(progress) => {
                     if let Some(DialogState::Progress {
                         completed,
@@ -1144,16 +1361,19 @@ impl FylerApp {
                         *cancel_requested = true;
                     }
                 }
-                GuiEvent::ShowReport(report) => {
+                GuiEvent::ShowReport { report, .. } => {
                     self.dialog = Some(DialogState::Report(report));
                 }
-                GuiEvent::ShowUndoReport { lines, any_failed } => {
+                GuiEvent::ShowUndoReport {
+                    lines, any_failed, ..
+                } => {
                     self.dialog = Some(DialogState::UndoReport { lines, any_failed });
                 }
                 GuiEvent::ShowActionReport {
                     title,
                     lines,
                     any_failed,
+                    ..
                 } => {
                     self.dialog = Some(DialogState::ActionReport {
                         title,
@@ -1176,6 +1396,15 @@ impl FylerApp {
                 GuiEvent::ShowUndoRecovery { descriptions } => {
                     self.dialog = Some(DialogState::UndoRecovery { descriptions });
                 }
+                GuiEvent::CloseAfterSave => {
+                    self.close_after_save =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                }
+                GuiEvent::CloseAfterDiscard => {
+                    self.close_after_discard = true;
+                    self.viewport_close_requested = true;
+                    self.dialog = None;
+                }
                 GuiEvent::FatalError(error) => {
                     self.fatal_error = Some(error);
                 }
@@ -1187,7 +1416,7 @@ impl FylerApp {
 
 impl eframe::App for FylerApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.receive_events();
+        self.receive_events_with_context(ctx);
         if let Some(font) = self.pending_font.take() {
             if let Some(path) = font.as_deref()
                 && let Err(error) = fs::read(path)
@@ -1199,8 +1428,55 @@ impl eframe::App for FylerApp {
             }
             install_fallback_font(ctx, font.as_deref());
         }
-        if self.viewport_close_requested {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if let Some(deadline) = self.close_after_save {
+            if self
+                .panes
+                .values()
+                .all(|pane| !pane.engine.snapshot().dirty)
+            {
+                self.viewport_close_requested = true;
+                self.close_after_save = None;
+            } else if std::time::Instant::now() >= deadline {
+                self.close_after_save = None;
+                self.message = Some(EditorMessage {
+                    kind: fyler_core::editor::MessageKind::Warn,
+                    text: "Window kept open because there are unsaved edits.".to_owned(),
+                });
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            }
+        }
+        let native_close = ctx.input(|input| input.viewport().close_requested());
+        if self.viewport_close_requested || native_close {
+            let saving = matches!(
+                self.dialog,
+                Some(
+                    DialogState::Plan { .. }
+                        | DialogState::UndoPlan { .. }
+                        | DialogState::TransferPlan { .. }
+                        | DialogState::ImportPlan { .. }
+                        | DialogState::DragCleanupConfirm { .. }
+                        | DialogState::ActionConfirm { .. }
+                        | DialogState::LoaderProgress { .. }
+                        | DialogState::Progress { .. }
+                )
+            );
+            let dirty = self.panes.values().any(|pane| pane.engine.snapshot().dirty);
+            if !self.close_after_discard && (saving || dirty) {
+                if native_close {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                if saving {
+                    self.message = Some(EditorMessage {
+                        kind: fyler_core::editor::MessageKind::Warn,
+                        text: "Finish the current operation before closing the window.".to_owned(),
+                    });
+                } else {
+                    self.dialog = Some(DialogState::CloseUnsaved);
+                }
+            } else if self.viewport_close_requested && !native_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             self.viewport_close_requested = false;
         }
         if self.viewport_maximize_requested {
@@ -1423,6 +1699,22 @@ impl eframe::App for FylerApp {
         let fatal_error = self.fatal_error.clone();
 
         let dragging_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        let native_request = self
+            .native_drop
+            .as_mut()
+            .and_then(|drop| drop.take_request());
+        let native_drop_position = native_request
+            .as_ref()
+            .map(|request| request.position)
+            .or_else(|| {
+                self.native_drop
+                    .as_ref()
+                    .and_then(|drop| drop.client_position())
+            })
+            .map(|(x, y)| {
+                let scale = ui.ctx().pixels_per_point();
+                egui::pos2(x as f32 / scale, y as f32 / scale)
+            });
         let internal_drag_active = self.tree_drag.is_some();
         let mut drag_collect = DragCollect::default();
         let (ime, navigation_clicked, tree_click, drop_target_line) = egui::CentralPanel::default()
@@ -1445,6 +1737,7 @@ impl eframe::App for FylerApp {
                         &self.statusline_left,
                         &self.statusline_right,
                         dragging_files,
+                        native_drop_position,
                         internal_drag_active,
                         &mut drag_collect,
                     )
@@ -1494,22 +1787,23 @@ impl eframe::App for FylerApp {
             ime_interrupted |= self.ime.set_target(None);
             match click {
                 TreeClickEventKind::Row(row) if row.kind == tree_view::RowClickKind::Secondary => {
-                    let engine_ok = self
-                        .panes
+                    let selection = snapshots
                         .get(&pane_id)
-                        .is_some_and(|pane| pane.engine_error.is_none());
-                    let offline = self.panes.get(&pane_id).is_some_and(|pane| pane.offline);
-                    self.dialog = Some(DialogState::TreeContext {
-                        pane_id,
-                        line: row.line,
-                        pos: row.pos,
-                        has_id: row.has_id,
-                        is_dir: row.is_dir,
-                        is_zip: row.is_zip,
-                        engine_ok,
-                        offline,
-                    });
-                    if self
+                        .and_then(|snapshot| {
+                            let start = snapshot.visual_start?.line;
+                            let first = start.min(snapshot.cursor.line);
+                            let last = start.max(snapshot.cursor.line);
+                            (first <= row.line && row.line <= last && last - first < 128)
+                                .then_some(ShellSelection::Rows { first, last })
+                        })
+                        .unwrap_or(ShellSelection::Rows {
+                            first: row.line,
+                            last: row.line,
+                        });
+                    self.open_tree_context(pane_id, Some(row), row.pos, selection);
+                    if matches!(selection, ShellSelection::Rows { first, last } if first != last) {
+                        let _ = self.action_tx.send(GuiAction::RequestPaneFocus { pane_id });
+                    } else if self
                         .action_tx
                         .send(GuiAction::TreeRowClicked {
                             pane_id,
@@ -1520,6 +1814,10 @@ impl eframe::App for FylerApp {
                     {
                         self.fatal_error = Some("Failed to send tree click to app".to_owned());
                     }
+                }
+                TreeClickEventKind::BackgroundContext(pos) => {
+                    self.open_tree_context(pane_id, None, pos, ShellSelection::Background);
+                    let _ = self.action_tx.send(GuiAction::RequestPaneFocus { pane_id });
                 }
                 TreeClickEventKind::Row(row) => {
                     let kind = match row.kind {
@@ -1580,6 +1878,33 @@ impl eframe::App for FylerApp {
         } else {
             self.ime.set_target(None);
         }
+        for key in icon::take_requests(ui.ctx()) {
+            let _ = self.action_tx.send(GuiAction::ShellIconRequest(key));
+        }
+        if let Some(request) = native_request {
+            let target = native_drop_position.and_then(|position| {
+                drag_collect
+                    .rects
+                    .iter()
+                    .find(|(_, rect, _)| rect.contains(position))
+            });
+            let sent = target.is_some_and(|&(pane_id, _, line)| {
+                self.dialog.is_none()
+                    && self
+                        .action_tx
+                        .send(GuiAction::FilesDropped {
+                            pane_id,
+                            line,
+                            paths: request.paths,
+                            effect: request.effect,
+                            native_id: Some(request.id),
+                        })
+                        .is_ok()
+            });
+            if !sent && let Some(drop) = &mut self.native_drop {
+                drop.finish(request.id, false);
+            }
+        }
         let dropped_paths: Vec<PathBuf> = ui.ctx().input(|input| {
             input
                 .raw
@@ -1603,6 +1928,7 @@ impl eframe::App for FylerApp {
                     line: drop_target_line,
                     paths: dropped_paths,
                     effect,
+                    native_id: None,
                 })
                 .is_err()
             {
@@ -1667,12 +1993,18 @@ impl eframe::App for FylerApp {
         let mut cancel_loader = false;
         let mut dismiss_errors = false;
         let mut dismiss_report = false;
-        let mut open_with_choice = None;
         let mut picker_result = None;
         let mut picker_owner = None;
         let mut feedback_result = None;
         let mut tree_context_result = None;
+        let mut close_choice = None;
         match &mut self.dialog {
+            Some(DialogState::CloseUnsaved) => {
+                let can_save = !self.panes.values().any(|pane| {
+                    (pane.offline || pane.engine_error.is_some()) && pane.engine.snapshot().dirty
+                });
+                close_choice = confirm::draw_unsaved_close(ui, can_save);
+            }
             Some(DialogState::Plan {
                 plan,
                 warnings,
@@ -1768,18 +2100,6 @@ impl eframe::App for FylerApp {
                     })
                     .inner;
             }
-            Some(DialogState::OpenWith {
-                file_name,
-                choices,
-                selected,
-            }) => {
-                let (choice, next_selected) =
-                    confirm::draw_open_with(ui, file_name, choices, *selected);
-                if let Some(next_selected) = next_selected {
-                    *selected = next_selected;
-                }
-                open_with_choice = choice;
-            }
             Some(DialogState::FilePicker {
                 pane_id,
                 request_id,
@@ -1816,6 +2136,9 @@ impl eframe::App for FylerApp {
             Some(DialogState::TreeContext {
                 pane_id,
                 line,
+                selection,
+                request,
+                windows,
                 pos,
                 has_id,
                 is_dir,
@@ -1826,8 +2149,11 @@ impl eframe::App for FylerApp {
                 tree_context_result = Some((
                     *pane_id,
                     *line,
+                    *selection,
+                    *request,
                     draw_tree_context_menu(
-                        ui, *pos, *has_id, *is_dir, *is_zip, *engine_ok, *offline,
+                        ui, *pos, *has_id, *is_dir, *is_zip, *engine_ok, *offline, windows,
+                        *selection,
                     ),
                 ));
             }
@@ -1837,6 +2163,22 @@ impl eframe::App for FylerApp {
         if dismiss_errors {
             self.dialog = None;
         }
+        if let Some(choice) = close_choice {
+            self.dialog = None;
+            let action = match choice {
+                confirm::UnsavedCloseChoice::Save => self.active.map(|pane_id| GuiAction::Editor {
+                    pane_id,
+                    event: EditorEvent::SaveAndCloseRequested,
+                }),
+                confirm::UnsavedCloseChoice::Discard => Some(GuiAction::DiscardAndClose),
+                confirm::UnsavedCloseChoice::Cancel => None,
+            };
+            if let Some(action) = action
+                && self.action_tx.send(action).is_err()
+            {
+                self.fatal_error = Some("Failed to send the window close choice".to_owned());
+            }
+        }
         if dismiss_report {
             self.dialog = None;
         }
@@ -1844,12 +2186,6 @@ impl eframe::App for FylerApp {
             && self.action_tx.send(GuiAction::Confirm(choice)).is_err()
         {
             self.fatal_error = Some("Failed to send confirmation result to app".to_owned());
-        }
-        if let Some(choice) = open_with_choice {
-            self.dialog = None;
-            if self.action_tx.send(GuiAction::Confirm(choice)).is_err() {
-                self.fatal_error = Some("Failed to send open-with result to app".to_owned());
-            }
         }
         if cancel_apply
             && self
@@ -1890,21 +2226,30 @@ impl eframe::App for FylerApp {
                 }
             }
         }
-        if let Some((pane_id, line, outcome)) = tree_context_result {
+        if let Some((pane_id, line, selection, request, outcome)) = tree_context_result {
             match outcome {
                 TreeContextOutcome::Chosen(item) => {
                     self.dialog = None;
-                    if self
-                        .action_tx
-                        .send(GuiAction::TreeContextAction {
-                            pane_id,
-                            line,
-                            item,
-                        })
-                        .is_err()
+                    if let Some(action) = tree_context_action(pane_id, line, selection, item)
+                        && self.action_tx.send(action).is_err()
                     {
                         self.fatal_error =
                             Some("Failed to send context menu action to app".to_owned());
+                    }
+                }
+                TreeContextOutcome::Shell(index) => {
+                    self.dialog = None;
+                    if self
+                        .action_tx
+                        .send(GuiAction::TreeShellInvoke {
+                            pane_id,
+                            selection,
+                            request,
+                            index,
+                        })
+                        .is_err()
+                    {
+                        self.fatal_error = Some("Failed to send Windows Shell action".to_owned());
                     }
                 }
                 TreeContextOutcome::Dismissed => {
@@ -2195,6 +2540,7 @@ struct TreeClickEvent {
 
 enum TreeClickEventKind {
     Row(tree_view::RowClick),
+    BackgroundContext(egui::Pos2),
     Blank,
 }
 
@@ -2212,6 +2558,7 @@ fn draw_layout(
     statusline_left: &[StatusItem],
     statusline_right: &[StatusItem],
     drag_active: bool,
+    native_drop_position: Option<egui::Pos2>,
     internal_drag_active: bool,
     drag_collect: &mut DragCollect,
 ) -> (
@@ -2255,6 +2602,7 @@ fn draw_layout(
         statusline_left,
         statusline_right,
         drag_active,
+        native_drop_position,
         internal_drag_active,
         &mut drop_target_line,
         drag_collect,
@@ -2273,11 +2621,32 @@ fn draw_layout_in_rect(
     statusline_left: &[StatusItem],
     statusline_right: &[StatusItem],
     drag_active: bool,
+    native_drop_position: Option<egui::Pos2>,
     internal_drag_active: bool,
     drop_target_line: &mut Option<usize>,
     drag_collect: &mut DragCollect,
 ) -> (Option<ImeGeometry>, Option<TreeClickEvent>) {
     match layout {
+        PaneLayout::Tabs(tabs) => {
+            let Some(tab) = tabs.iter().find(|t| t.layout.contains(active)) else {
+                return (None, None);
+            };
+            draw_layout_in_rect(
+                ui,
+                rect,
+                &tab.layout,
+                active,
+                panes,
+                snapshots,
+                statusline_left,
+                statusline_right,
+                drag_active,
+                native_drop_position,
+                internal_drag_active,
+                drop_target_line,
+                drag_collect,
+            )
+        }
         PaneLayout::Leaf(id) => {
             let Some(pane) = panes.get_mut(id) else {
                 return (None, None);
@@ -2322,6 +2691,7 @@ fn draw_layout_in_rect(
                             *id,
                             *id == active,
                             *id == active && drag_active,
+                            native_drop_position.filter(|position| tree_rect.contains(*position)),
                             internal_drag_active,
                         ))
                     }
@@ -2352,7 +2722,7 @@ fn draw_layout_in_rect(
             if let Some(started) = output.drag_started {
                 drag_collect.started.get_or_insert((*id, started));
             }
-            if internal_drag_active {
+            if internal_drag_active || native_drop_position.is_some() {
                 drag_collect
                     .rects
                     .push((*id, output.tree_rect, output.drop_target_line));
@@ -2364,6 +2734,11 @@ fn draw_layout_in_rect(
                 Some(TreeClickEvent {
                     pane_id: *id,
                     click: TreeClickEventKind::Row(row),
+                })
+            } else if let Some(pos) = output.blank_context {
+                Some(TreeClickEvent {
+                    pane_id: *id,
+                    click: TreeClickEventKind::BackgroundContext(pos),
                 })
             } else if output.blank_clicked {
                 Some(TreeClickEvent {
@@ -2417,6 +2792,7 @@ fn draw_layout_in_rect(
                 statusline_left,
                 statusline_right,
                 drag_active,
+                native_drop_position,
                 internal_drag_active,
                 drop_target_line,
                 drag_collect,
@@ -2431,6 +2807,7 @@ fn draw_layout_in_rect(
                 statusline_left,
                 statusline_right,
                 drag_active,
+                native_drop_position,
                 internal_drag_active,
                 drop_target_line,
                 drag_collect,
@@ -2509,7 +2886,7 @@ fn apply_picker_keys(
     let candidate = results.get(*selected)?;
     Some(Some(GuiAction::PickerSelect {
         pane_id,
-        path: candidate.path.clone(),
+        target: candidate.target.clone(),
         action,
     }))
 }
@@ -2616,7 +2993,7 @@ fn draw_file_picker(
 
         ui.add_space(6.0);
         if indexing {
-            ui.weak(format!("Indexing… {indexed_count} entries"));
+            ui.weak(format!("Indexing… {indexed_count} verified matches"));
             ui.add_space(4.0);
         }
         egui::ScrollArea::vertical()
@@ -2624,7 +3001,7 @@ fn draw_file_picker(
             .max_height(360.0)
             .show(ui, |ui| {
                 for (position, candidate) in results.iter().enumerate() {
-                    let suffix = if candidate.kind == fyler_core::tree::EntryKind::Dir {
+                    let suffix = if candidate.target.kind == fyler_core::tree::EntryKind::Dir {
                         "/"
                     } else {
                         ""
@@ -2988,6 +3365,7 @@ enum TreeContextOutcome {
     Pending,
     /// 項目がクリックされた。
     Chosen(TreeContextItem),
+    Shell(usize),
     /// outside click / Escapeで閉じられた(項目は選ばれていない)。
     Dismissed,
 }
@@ -2998,6 +3376,7 @@ const TREE_CONTEXT_GROUPS: [&[TreeContextItem]; 4] = [
     &[
         TreeContextItem::Open,
         TreeContextItem::OpenWith,
+        TreeContextItem::Properties,
         TreeContextItem::OpenAsAdmin,
     ],
     &[
@@ -3009,6 +3388,8 @@ const TREE_CONTEXT_GROUPS: [&[TreeContextItem]; 4] = [
         TreeContextItem::Rename,
         TreeContextItem::MarkForDeletion,
         TreeContextItem::Extract,
+        #[cfg(windows)]
+        TreeContextItem::Compress,
         TreeContextItem::CreateShortcut,
     ],
     &[
@@ -3028,6 +3409,8 @@ fn context_item_label(item: TreeContextItem, is_dir: bool) -> &'static str {
             }
         }
         TreeContextItem::OpenWith => "Open with...",
+        TreeContextItem::Properties => "Properties",
+        TreeContextItem::Eject => "Safely remove device",
         TreeContextItem::OpenAsAdmin => "Open as administrator",
         TreeContextItem::Rename => "Rename",
         TreeContextItem::MarkForDeletion => "Mark for deletion",
@@ -3035,6 +3418,7 @@ fn context_item_label(item: TreeContextItem, is_dir: bool) -> &'static str {
         TreeContextItem::ClipboardCut => "Cut",
         TreeContextItem::ClipboardPaste => "Paste",
         TreeContextItem::Extract => "Extract here",
+        TreeContextItem::Compress => "Compress to ZIP",
         TreeContextItem::CreateShortcut => "Create shortcut",
         TreeContextItem::CopyPath => "Copy path",
         TreeContextItem::OpenTerminal => "Open terminal here",
@@ -3060,11 +3444,14 @@ fn context_item_enabled(
     }
     match item {
         TreeContextItem::Open | TreeContextItem::Rename | TreeContextItem::CopyPath => has_id,
+        TreeContextItem::Properties => has_id && !offline,
+        TreeContextItem::Eject => cfg!(windows) && !offline,
         TreeContextItem::OpenWith | TreeContextItem::OpenAsAdmin => has_id && !is_dir && !offline,
         TreeContextItem::MarkForDeletion => true,
         TreeContextItem::ClipboardCopy | TreeContextItem::ClipboardCut => has_id && !offline,
         TreeContextItem::ClipboardPaste => !offline,
         TreeContextItem::Extract => has_id && !is_dir && !offline && is_zip,
+        TreeContextItem::Compress => cfg!(windows) && has_id && !offline,
         TreeContextItem::CreateShortcut => has_id && !offline,
         TreeContextItem::OpenTerminal => has_id && !offline,
         TreeContextItem::Refresh => true,
@@ -3076,6 +3463,44 @@ fn context_item_enabled(
 /// gatingは呼び出し側がクリック時点で確定させた `has_id` / `is_dir` /
 /// `engine_ok` / `offline`(GUIが確実に知っている状態)だけで行う。
 /// dirty・保存中などの権威判定はapp層の最終防衛(rejection helper)に委ねる。
+fn tree_context_action(
+    pane_id: PaneId,
+    line: Option<usize>,
+    selection: ShellSelection,
+    item: TreeContextItem,
+) -> Option<GuiAction> {
+    let event = match (selection, item) {
+        (ShellSelection::Background, TreeContextItem::Properties) => EditorEvent::RootProperties,
+        (ShellSelection::Background, TreeContextItem::Eject) => EditorEvent::EjectRequested,
+        (ShellSelection::Background, TreeContextItem::ClipboardPaste) => {
+            EditorEvent::ClipboardPasteIntoRootRequested
+        }
+        (ShellSelection::Background, TreeContextItem::Refresh) => EditorEvent::RefreshRequested,
+        (ShellSelection::Rows { first, last }, TreeContextItem::Properties) => {
+            EditorEvent::Properties { first, last }
+        }
+        (ShellSelection::Rows { first, last }, TreeContextItem::ClipboardCopy) => {
+            EditorEvent::ClipboardCopyRequested {
+                lines: (first..=last).collect(),
+            }
+        }
+        (ShellSelection::Rows { first, last }, TreeContextItem::ClipboardCut) => {
+            EditorEvent::ClipboardCutRequested {
+                lines: (first..=last).collect(),
+            }
+        }
+        _ => {
+            return line.map(|line| GuiAction::TreeContextAction {
+                pane_id,
+                line,
+                item,
+            });
+        }
+    };
+    Some(GuiAction::Editor { pane_id, event })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_tree_context_menu(
     ui: &mut egui::Ui,
     pos: egui::Pos2,
@@ -3084,6 +3509,8 @@ fn draw_tree_context_menu(
     is_zip: bool,
     engine_ok: bool,
     offline: bool,
+    windows: &[fyler_core::shell_menu::ShellMenuEntry],
+    selection: ShellSelection,
 ) -> TreeContextOutcome {
     let mut chosen = None;
     let popup = egui::Popup::new(
@@ -3097,7 +3524,23 @@ fn draw_tree_context_menu(
     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
     .open(true)
     .show(|ui| {
-        for (group_index, group) in TREE_CONTEXT_GROUPS.iter().enumerate() {
+        const BACKGROUND: &[&[TreeContextItem]] = &[&[
+            TreeContextItem::Properties,
+            TreeContextItem::ClipboardPaste,
+            TreeContextItem::Refresh,
+            TreeContextItem::Eject,
+        ]];
+        const MULTIPLE: &[&[TreeContextItem]] = &[&[
+            TreeContextItem::Properties,
+            TreeContextItem::ClipboardCopy,
+            TreeContextItem::ClipboardCut,
+        ]];
+        let groups = match selection {
+            ShellSelection::Background => BACKGROUND,
+            ShellSelection::Rows { first, last } if first != last => MULTIPLE,
+            _ => &TREE_CONTEXT_GROUPS,
+        };
+        for (group_index, group) in groups.iter().enumerate() {
             if group_index > 0 {
                 ui.separator();
             }
@@ -3114,9 +3557,24 @@ fn draw_tree_context_menu(
                     ))
                 };
                 if response.clicked() {
-                    chosen = Some(item);
+                    chosen = Some(TreeContextOutcome::Chosen(item));
                 }
             }
+        }
+        if !windows.is_empty() {
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    for (index, action) in windows.iter().enumerate() {
+                        if ui
+                            .add_enabled(action.enabled, egui::Button::new(&action.label))
+                            .clicked()
+                        {
+                            chosen = Some(TreeContextOutcome::Shell(index));
+                        }
+                    }
+                });
         }
     });
 
@@ -3124,7 +3582,7 @@ fn draw_tree_context_menu(
         None => TreeContextOutcome::Dismissed,
         Some(response) => {
             if let Some(item) = chosen {
-                TreeContextOutcome::Chosen(item)
+                item
             } else if response.response.should_close() {
                 TreeContextOutcome::Dismissed
             } else {
@@ -3307,6 +3765,11 @@ fn native_options(window: Option<StartupWindow>) -> eframe::NativeOptions {
 /// - `eframe::run_native` で [`FylerApp`] を起動する
 /// - エンジンのイベント(`EditorEvent`)受信で `ctx.request_repaint()` を呼び、
 ///   ポーリングなしで再描画されるようにする
+pub struct NativeWindowFactories {
+    pub caption: Option<NativeWindowCaptionFactory>,
+    pub file_drop: Option<NativeFileDropFactory>,
+}
+
 pub fn run(
     event_rx: mpsc::Receiver<GuiEvent>,
     action_tx: mpsc::Sender<GuiAction>,
@@ -3314,9 +3777,16 @@ pub fn run(
     event_dequeued: Arc<dyn Fn() + Send + Sync>,
     initial_window: Option<StartupWindow>,
     window_geometry: Arc<Mutex<Option<WindowGeometry>>>,
-    native_caption_factory: Option<NativeWindowCaptionFactory>,
+    native: NativeWindowFactories,
 ) -> anyhow::Result<()> {
-    let native_options = native_options(initial_window);
+    let NativeWindowFactories {
+        caption: native_caption_factory,
+        file_drop: native_drop_factory,
+    } = native;
+    let mut native_options = native_options(initial_window);
+    if native_drop_factory.is_some() {
+        native_options.viewport = native_options.viewport.with_drag_and_drop(false);
+    }
     eframe::run_native(
         "fyler",
         native_options,
@@ -3326,6 +3796,7 @@ pub fn run(
                 font_path,
                 help_entries,
                 dock_focus_bindings,
+                anchor_bindings: _,
                 bookmarks,
                 recent_roots,
                 drives,
@@ -3371,6 +3842,36 @@ pub fn run(
                 let _ = native_caption_factory;
                 None
             };
+            let native_drop = {
+                #[cfg(windows)]
+                let drop = if let Some(factory) = native_drop_factory {
+                    let hwnd = match creation_context.window_handle()?.as_raw() {
+                        RawWindowHandle::Win32(handle) => handle.hwnd.get(),
+                        _ => {
+                            return Err(anyhow::anyhow!(
+                                "Windows GUI did not provide a drop window"
+                            )
+                            .into());
+                        }
+                    };
+                    let context = creation_context.egui_ctx.clone();
+                    match factory(hwnd, Arc::new(move || context.request_repaint())) {
+                        Ok(drop) => Some(drop),
+                        Err(error) => {
+                            eprintln!("Windows native drop target is unavailable: {error:#}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                #[cfg(not(windows))]
+                let drop = {
+                    let _ = native_drop_factory;
+                    None
+                };
+                drop
+            };
             theme::install(&creation_context.egui_ctx);
             install_fallback_font(&creation_context.egui_ctx, font_path.as_deref());
             let mut app = FylerApp::new(
@@ -3391,6 +3892,7 @@ pub fn run(
                 native_caption,
             )
             .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
+            app.native_drop = native_drop;
             app.resize_to_monitor_on_first_frame = resize_to_monitor_on_first_frame;
             app.position_correction = position_correction;
             app.window_geometry = window_geometry;
@@ -3410,9 +3912,6 @@ pub fn run(
 ///
 /// ユーザーフォントの読み込みに失敗しても起動は止めず、組み込みフォントへfallbackする。
 fn install_fallback_font(context: &egui::Context, configured: Option<&Path>) {
-    const BUILTIN_FONT_BYTES: &[u8] =
-        include_bytes!("../assets/fonts/MoralerspaceArgonHW-Regular.ttf");
-
     let mut definitions = egui::FontDefinitions::default();
     definitions.font_data.insert(
         BUILTIN_FONT_NAME.to_owned(),
@@ -3886,8 +4385,12 @@ mod tests {
 
     fn candidate(path: &str, kind: fyler_core::tree::EntryKind) -> PickerHit {
         PickerHit {
-            path: TreePath::parse(path),
-            kind,
+            target: PickerTarget {
+                root: Arc::from(Path::new("root")),
+                path: TreePath::parse(path),
+                kind,
+                identity: fyler_core::undo::FileIdentity { volume: 1, file: 2 },
+            },
             display: path.to_owned(),
         }
     }
@@ -3926,11 +4429,15 @@ mod tests {
                 window_geometry: Arc::new(Mutex::new(None)),
                 position_correction: None,
                 tree_drag: None,
+                next_shell_request: 0,
                 pending_font: None,
                 viewport_close_requested: false,
+                close_after_discard: false,
+                close_after_save: None,
                 viewport_maximize_requested: false,
                 viewport_minimize_requested: false,
                 native_caption: None,
+                native_drop: None,
                 native_caption_layout: None,
             },
             event_tx,
@@ -4687,6 +5194,7 @@ mod tests {
             font_path: Some(font_path.clone()),
             help_entries: vec![help.clone()],
             dock_focus_bindings: Vec::new(),
+            anchor_bindings: Vec::new(),
             bookmarks: vec![("bookmark".to_owned(), PathBuf::from("bookmarked"))],
             recent_roots: vec![PathBuf::from("stale-config-root")],
             drives: vec![PathBuf::from("drive")],
@@ -4788,11 +5296,15 @@ mod tests {
             window_geometry: Arc::new(Mutex::new(None)),
             position_correction: None,
             tree_drag: None,
+            next_shell_request: 0,
             pending_font: None,
             viewport_close_requested: false,
+            close_after_discard: false,
+            close_after_save: None,
             viewport_maximize_requested: false,
             viewport_minimize_requested: false,
             native_caption: None,
+            native_drop: None,
             native_caption_layout: None,
         };
         let (tx, rx) = mpsc::channel();
@@ -4815,6 +5327,7 @@ mod tests {
         .unwrap();
         tx.send(GuiEvent::PaneHealth {
             pane_id: second,
+            filtered: false,
             offline: true,
             unreadable: 2,
         })
@@ -5287,7 +5800,10 @@ mod tests {
         let pane = PaneId::new(3);
         let (mut app, event_tx, action_rx) = empty_test_app();
         event_tx
-            .send(GuiEvent::ShowFilePicker { pane_id: pane })
+            .send(GuiEvent::ShowFilePicker {
+                pane_id: pane,
+                initial_query: "",
+            })
             .unwrap();
         app.receive_events();
         assert!(matches!(
@@ -5309,6 +5825,8 @@ mod tests {
 
         event_tx
             .send(GuiEvent::PickerResults {
+                query_error: None,
+                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: 1,
                 query: String::new(),
@@ -5334,11 +5852,16 @@ mod tests {
         let pane = PaneId::new(3);
         let (mut app, event_tx, _) = empty_test_app();
         event_tx
-            .send(GuiEvent::ShowFilePicker { pane_id: pane })
+            .send(GuiEvent::ShowFilePicker {
+                pane_id: pane,
+                initial_query: "",
+            })
             .unwrap();
         app.receive_events();
         event_tx
             .send(GuiEvent::PickerResults {
+                query_error: None,
+                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: 1,
                 query: String::new(),
@@ -5439,7 +5962,10 @@ mod tests {
         let (mut app, event_tx, action_rx) = empty_test_app();
         let context = egui::Context::default();
         event_tx
-            .send(GuiEvent::ShowFilePicker { pane_id: pane })
+            .send(GuiEvent::ShowFilePicker {
+                pane_id: pane,
+                initial_query: "",
+            })
             .unwrap();
         app.receive_events();
         let GuiAction::PickerQuery {
@@ -5451,6 +5977,8 @@ mod tests {
         };
         event_tx
             .send(GuiEvent::PickerResults {
+                query_error: None,
+                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: first_id,
                 query: String::new(),
@@ -5482,7 +6010,10 @@ mod tests {
         let (mut app, event_tx, action_rx) = empty_test_app();
         let context = egui::Context::default();
         event_tx
-            .send(GuiEvent::ShowFilePicker { pane_id: pane })
+            .send(GuiEvent::ShowFilePicker {
+                pane_id: pane,
+                initial_query: "",
+            })
             .unwrap();
         app.receive_events();
         action_rx.try_recv().unwrap();
@@ -5496,6 +6027,8 @@ mod tests {
         };
         event_tx
             .send(GuiEvent::PickerResults {
+                query_error: None,
+                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: old_id,
                 query: "a".to_owned(),
@@ -5532,6 +6065,8 @@ mod tests {
         ));
         event_tx
             .send(GuiEvent::PickerResults {
+                query_error: None,
+                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: current_id,
                 query: "a".to_owned(),
@@ -5556,7 +6091,10 @@ mod tests {
         let pane = PaneId::new(3);
         let (mut app, event_tx, action_rx) = empty_test_app();
         event_tx
-            .send(GuiEvent::ShowFilePicker { pane_id: pane })
+            .send(GuiEvent::ShowFilePicker {
+                pane_id: pane,
+                initial_query: "",
+            })
             .unwrap();
         app.receive_events();
         let GuiAction::PickerQuery {
@@ -5567,10 +6105,15 @@ mod tests {
         };
         event_tx.send(GuiEvent::CloseDialog).unwrap();
         event_tx
-            .send(GuiEvent::ShowFilePicker { pane_id: pane })
+            .send(GuiEvent::ShowFilePicker {
+                pane_id: pane,
+                initial_query: "",
+            })
             .unwrap();
         event_tx
             .send(GuiEvent::PickerResults {
+                query_error: None,
+                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: old_id,
                 query: String::new(),
@@ -5641,7 +6184,7 @@ mod tests {
             ),
             Some(Some(GuiAction::PickerSelect {
                 pane_id: pane,
-                path: TreePath::parse("first"),
+                target: results[0].target.clone(),
                 action: PickerAction::Jump,
             }))
         );
@@ -5657,7 +6200,7 @@ mod tests {
             ),
             Some(Some(GuiAction::PickerSelect {
                 pane_id: pane,
-                path: TreePath::parse("first"),
+                target: results[0].target.clone(),
                 action: PickerAction::Open,
             }))
         );
@@ -5792,7 +6335,10 @@ mod tests {
                 })
                 .unwrap();
             event_tx
-                .send(GuiEvent::ShowFilePicker { pane_id: pane })
+                .send(GuiEvent::ShowFilePicker {
+                    pane_id: pane,
+                    initial_query: "",
+                })
                 .unwrap();
             app.receive_events();
             assert!(matches!(app.dialog, Some(DialogState::FilePicker { .. })));

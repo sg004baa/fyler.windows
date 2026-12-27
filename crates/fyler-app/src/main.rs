@@ -1,4 +1,8 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+// The opted-in measurement libtest runner needs redirected console output.
+#![cfg_attr(
+    all(windows, not(all(test, feature = "sqlite-index-prototype"))),
+    windows_subsystem = "windows"
+)]
 
 //! fyler — エントリポイント。各レイヤーの配線だけを行う(ロジックを書かない)。
 //!
@@ -6,20 +10,81 @@
 //! 「起動」「イベントの受け渡し」「ユーザー操作の各レイヤーへの配線」
 //! 「保存状態機械の副作用(SaveEffect)の実行」のみ。
 
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod anchor_keys;
+#[cfg(windows)]
+mod compress_flow;
 mod config;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod context_menu_model;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+#[cfg_attr(not(all(windows, target_env = "msvc")), allow(dead_code))]
+mod design_tokens;
+mod dirty_checkpoint;
 mod drag_flow;
+#[cfg(any(windows, test))]
+mod explorer_registration;
 mod extract_flow;
+mod extract_job;
 mod feedback;
+#[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
+mod fixture_window;
+#[cfg(any(
+    all(windows, target_env = "msvc"),
+    all(test, feature = "sqlite-index-prototype")
+))]
+#[cfg_attr(not(all(windows, target_env = "msvc")), allow(dead_code))]
+mod global_index;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod grid_font;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod help_model;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod ime;
 mod import_flow;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod insert_caret;
+mod launch;
+#[cfg(windows)]
+mod launch_broker;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod listing_viewport;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod location_icons;
 mod nvim_locate;
+#[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
+mod operation_host;
 mod pane_runtime;
 mod picker;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod preview;
 mod queue_stats;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod recycle_listing;
+#[cfg(any(windows, test))]
+mod resident;
 pub mod save_flow;
+mod save_host;
+mod save_recovery;
 mod session;
+mod shell_history;
+mod shell_host;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod shell_icons;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod titlebar_layout;
+mod transfer_approval;
 mod transfer_flow;
 mod undo_format;
 mod undo_journal;
+mod window_layout;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod workspace_palette;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod workspace_shortcuts;
+mod workspace_studio;
+#[cfg(all(windows, target_env = "msvc"))]
+mod workspace_window;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -41,24 +106,43 @@ use fyler_core::path::TreePath;
 use fyler_core::report::{ApplyProgress, CommitReport};
 use fyler_core::transfer::{DragOutcome, DropEffect, ImportOp, TransferOp};
 use fyler_core::tree::EntryKind;
-use fyler_core::undo::{UndoStep, UndoTransaction};
+use fyler_core::undo::{FileIdentity, UndoStep, UndoTransaction};
 use fyler_fsops::dirsize::DirSizeOutcome;
 use fyler_fsops::extract::ExtractOp;
-use fyler_fsops::openwith::OpenWithHandler;
 use fyler_fsops::watch::ExternalChange;
-use fyler_gui::app::{GuiEvent, PickerAction, TreeContextItem, TreeRowClickKind};
+use fyler_gui::app::{GuiEvent, PickerAction, PickerTarget, TreeContextItem, TreeRowClickKind};
 use fyler_gui::confirm::ConfirmChoice;
 
 use crate::queue_stats::CountingSender;
 use crate::save_flow::{RevealResult, SaveController, SaveFlowResult, ToggleCollapseResult};
 
 enum AppEvent {
+    #[cfg(windows)]
+    DesktopReady,
+    #[cfg(windows)]
+    WinE(std::sync::Arc<std::sync::atomic::AtomicBool>),
+    #[cfg(windows)]
+    IndexedPanePrepared(Box<pane_runtime::PreparedIndexedPlacement>),
+    #[cfg(windows)]
+    ExternalLaunch {
+        request: Result<launch::Request, String>,
+        foreground_monitor: Option<u64>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    },
     Editor(PaneId, EditorEvent),
     Confirm(ConfirmChoice),
     PickerSelect {
         pane_id: PaneId,
-        path: TreePath,
+        target: PickerTarget,
         action: PickerAction,
+    },
+    PickerSelectionChecked {
+        owner: PaneId,
+        include_hidden: bool,
+        pane_id: PaneId,
+        target: PickerTarget,
+        action: PickerAction,
+        result: Result<Option<FileIdentity>, String>,
     },
     PickerQuery {
         pane_id: PaneId,
@@ -67,7 +151,7 @@ enum AppEvent {
     },
     PickerClosed(PaneId),
     CatalogChanged {
-        root: PathBuf,
+        root: Arc<Path>,
         error: Option<String>,
     },
     FeedbackSubmit {
@@ -76,9 +160,36 @@ enum AppEvent {
     },
     FeedbackClosed,
     FeedbackFinished(feedback::FeedbackOutcome),
+    ShellDialogFinished {
+        pane_id: PaneId,
+        paths: BTreeSet<PathBuf>,
+        result: Result<(), String>,
+        history_error: Option<String>,
+    },
     ExternalChange(PaneId, ExternalChange),
     WatchDegraded(PaneId, String),
-    OfflineRetryTick,
+    OfflineRetryTick {
+        storage_changed: bool,
+    },
+    StartupRecoveryReady(Result<Vec<undo_journal::JournalEntry>, String>),
+    EjectPrepared {
+        owner: PaneId,
+        result: Result<pane_runtime::EjectPlan, String>,
+    },
+    EjectFinished {
+        owner: PaneId,
+        result: Result<(), String>,
+    },
+    OfflineScanFinished {
+        initial_identity: Option<fyler_core::undo::FileIdentity>,
+        pane_id: PaneId,
+        request: Arc<()>,
+        result: anyhow::Result<fyler_core::tree::BaselineTree>,
+        watcher: Option<fyler_fsops::watch::FsWatcher>,
+        reason: pane_runtime::FolderScanReason,
+    },
+    ContinueSaveAndClose,
+    DiscardAndClose,
     GitStatus {
         pane_id: PaneId,
         root: PathBuf,
@@ -103,15 +214,26 @@ enum AppEvent {
     },
     LoaderCancel,
     ApplyProgress(PaneId, ApplyProgress),
-    ApplyFinished(PaneId, CommitReport, Option<UndoTransaction>),
+    ApplyFinished(
+        PaneId,
+        CommitReport,
+        Option<UndoTransaction>,
+        Option<String>,
+    ),
     UndoProgress(PaneId, ApplyProgress<UndoStep>),
-    UndoFinished(PaneId, CommitReport<UndoStep>),
+    UndoFinished(PaneId, CommitReport<UndoStep>, Option<String>),
+    TransferPrepared(Box<pane_runtime::PreparedTransfer>),
     TransferProgress(ApplyProgress<TransferOp>),
     TransferFinished(CommitReport<TransferOp>),
     ImportProgress(ApplyProgress<ImportOp>),
     ImportFinished(CommitReport<ImportOp>),
+    ArchivePrepared(anyhow::Result<extract_flow::ArchivePlan>),
+    #[cfg(windows)]
+    ZipKeepBoth(PaneId),
     ExtractProgress(ApplyProgress<ExtractOp>),
-    ExtractFinished(CommitReport<ExtractOp>),
+    #[cfg(windows)]
+    CompressProgress(ApplyProgress<String>),
+    ArchiveFinished(extract_flow::ArchiveRun),
     OfferElevation {
         pane_id: PaneId,
         root: PathBuf,
@@ -125,6 +247,7 @@ enum AppEvent {
         line: Option<usize>,
         paths: Vec<PathBuf>,
         effect: DropEffect,
+        native_id: Option<u64>,
     },
     Shutdown {
         save_session: bool,
@@ -132,6 +255,12 @@ enum AppEvent {
     },
     /// ユーザーがpaneのツリー領域(行または空白部分)をクリックしてfocusを要求した。
     RequestPaneFocus(PaneId),
+    ResolvePreview {
+        pane_id: PaneId,
+        request: u64,
+        revision: u64,
+        line: usize,
+    },
     /// ツリー行のクリック(single/double/shift)。
     TreeRowClicked {
         pane_id: PaneId,
@@ -139,6 +268,25 @@ enum AppEvent {
         kind: TreeRowClickKind,
     },
     /// ツリーのcontext menu項目実行要求。
+    ManagedTransferReceipt(PaneId, transfer_approval::Receipt),
+    ShellIconRequest(fyler_core::shell_menu::ShellIcon),
+    TreeShellQuery {
+        pane_id: PaneId,
+        selection: fyler_core::shell_menu::ShellSelection,
+        request: u64,
+    },
+    TreeShellLoaded {
+        pane_id: PaneId,
+        request: u64,
+        paths: Vec<PathBuf>,
+        snapshot: Option<shell_host::MenuSnapshot>,
+    },
+    TreeShellInvoke {
+        pane_id: PaneId,
+        selection: fyler_core::shell_menu::ShellSelection,
+        request: u64,
+        index: usize,
+    },
     TreeContextAction {
         pane_id: PaneId,
         line: usize,
@@ -156,6 +304,7 @@ enum AppEvent {
         pane_id: PaneId,
         outcome: DragOutcome,
         existing: Vec<PathBuf>,
+        cleanup: transfer_approval::ManagedTransfer,
         /// `perform_drag`自体の失敗(OleInitialize等)。発生時のみSome。
         /// outcomeはCancelled扱いだが、silent fallbackにしないためユーザーへ表示する。
         error: Option<String>,
@@ -254,6 +403,106 @@ fn default_root() -> anyhow::Result<PathBuf> {
 }
 
 fn main() {
+    #[cfg(feature = "sqlite-index-prototype")]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(picker::sqlite_prototype::ARGUMENT))
+    {
+        if let Err(error) = picker::sqlite_prototype::run_generated() {
+            eprintln!("Generated SQLite fixture: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if save_host::transport::handle_command_line() {
+        return;
+    }
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--internal-folder-com"))
+    {
+        // No registered server is started from ordinary application startup.
+        let result = fyler_fsops::explorer_com::serve_once(|paths| {
+            let paths = launch_broker::checked_shell_paths(paths)?;
+            std::process::Command::new(std::env::current_exe()?)
+                .arg(launch_broker::SHELL_OPEN)
+                .args(paths)
+                .spawn()?;
+            Ok(())
+        });
+        if let Err(error) = result {
+            eprintln!("fyler Shell class failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--retarget-registrations-from"))
+    {
+        let result = (|| {
+            anyhow::ensure!(
+                std::env::args_os().len() == 3,
+                "Supply exactly one previous executable path"
+            );
+            let previous = std::env::args_os().nth(2).expect("checked argument count");
+            explorer_registration::retarget_from(std::path::Path::new(&previous))
+        })();
+        if let Err(error) = result {
+            eprintln!("fyler could not move integration: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(argument) = std::env::args_os().nth(1)
+        && let Some(code) = argument.to_str().and_then(explorer_registration::command)
+    {
+        std::process::exit(code);
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(shell_host::ARGUMENT)) {
+        if let Err(error) = shell_host::run() {
+            eprintln!("fyler Shell dialog: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(save_host::media_copy::ARGUMENT))
+    {
+        if let Err(error) = save_host::media_copy::run() {
+            eprintln!("fyler transfer Host: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(not(windows))]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(save_host::extract::ARGUMENT))
+    {
+        if let Err(error) = save_host::extract::run() {
+            eprintln!("fyler extract Host: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(save_host::ARGUMENT)) {
+        if let Err(error) = save_host::run() {
+            eprintln!("fyler save Host: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--internal-fixture-host"))
+    {
+        if let Err(error) = operation_host::run() {
+            let _ = write_startup_error_log(&error);
+            std::process::exit(1);
+        }
+        return;
+    }
     // `windows_subsystem = "windows"` によりコンソールが無いため、`run` が
     // GUI起動前に返す早期エラー(nvim未検出・scan失敗等)は放置すると無音で
     // 終了してしまう。ネイティブダイアログとログファイルで必ず可視化する。
@@ -289,6 +538,14 @@ fn write_startup_error_log(error: &anyhow::Error) -> Option<PathBuf> {
 }
 
 fn run() -> anyhow::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--rename-fixture")) {
+        #[cfg(all(windows, target_env = "msvc", feature = "gpui-fixture"))]
+        return fixture_window::run();
+        #[cfg(not(all(windows, target_env = "msvc", feature = "gpui-fixture")))]
+        anyhow::bail!(
+            "The rename fixture requires a Windows MSVC build with the gpui-fixture feature"
+        );
+    }
     pane_runtime::run()
 }
 
@@ -662,100 +919,6 @@ fn handle_activate_line(
         }
     }
     Ok(ActivateOutcome::Done)
-}
-
-fn handle_open_with(
-    pane_id: PaneId,
-    save_controller: &SaveController,
-    engine: &dyn EditorEngine,
-    root: &Path,
-    line: usize,
-    gui_event_tx: &CountingSender<GuiEvent>,
-) -> Result<Option<(PathBuf, Vec<OpenWithHandler>)>, mpsc::SendError<GuiEvent>> {
-    let snapshot = engine.snapshot();
-    let Some(editor_line) = snapshot.lines.get(line) else {
-        send_gui_message(
-            gui_event_tx,
-            pane_id,
-            MessageKind::Error,
-            "Line for open-with was not found",
-        )?;
-        return Ok(None);
-    };
-
-    match fyler_core::grammar::split_id_prefix(&editor_line.text) {
-        PrefixParse::NoId { .. } => {
-            send_gui_message(
-                gui_event_tx,
-                pane_id,
-                MessageKind::Info,
-                "This line has not been saved",
-            )?;
-            return Ok(None);
-        }
-        PrefixParse::Broken => {
-            send_gui_message(
-                gui_event_tx,
-                pane_id,
-                MessageKind::Error,
-                "Cannot use open-with on a line with a broken ID prefix",
-            )?;
-            return Ok(None);
-        }
-        PrefixParse::WithId { .. } => {}
-    }
-
-    let Some((path, kind)) = save_controller.resolve_line(&snapshot.lines, line) else {
-        send_gui_message(
-            gui_event_tx,
-            pane_id,
-            MessageKind::Error,
-            "File for this line was not found in the current tree",
-        )?;
-        return Ok(None);
-    };
-
-    if kind == EntryKind::Dir {
-        send_gui_message(
-            gui_event_tx,
-            pane_id,
-            MessageKind::Info,
-            "Open-with is for files only",
-        )?;
-        return Ok(None);
-    }
-
-    let path = path.to_fs_path(root);
-    let handlers = match fyler_fsops::openwith::enumerate_handlers(&path) {
-        Ok(handlers) => handlers,
-        Err(error) => {
-            send_gui_message(
-                gui_event_tx,
-                pane_id,
-                MessageKind::Error,
-                format!("Failed to enumerate open-with candidates: {error:#}"),
-            )?;
-            return Ok(None);
-        }
-    };
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
-    gui_event_tx.send(GuiEvent::ShowOpenWith {
-        file_name,
-        choices: open_with_choices(&handlers),
-    })?;
-    Ok(Some((path, handlers)))
-}
-
-fn open_with_choices(handlers: &[OpenWithHandler]) -> Vec<String> {
-    let mut choices = handlers
-        .iter()
-        .map(|handler| handler.display_name.clone())
-        .collect::<Vec<_>>();
-    choices.push("Open with... (Windows dialog)".to_owned());
-    choices
 }
 
 fn handle_yank_path(
@@ -1204,6 +1367,7 @@ fn handle_create_shortcut(
     });
     let lnk_path = parent.join(&lnk_name);
     gui_event_tx.send(GuiEvent::ShowActionConfirm {
+        zip_keep_both: None,
         title: "Create shortcut".to_owned(),
         approve_label: "Create (y)".to_owned(),
         lines: vec![format!(
@@ -1217,6 +1381,7 @@ fn handle_create_shortcut(
 #[allow(clippy::too_many_arguments)]
 fn handle_open_file_picker(
     pane_id: PaneId,
+    initial_query: &'static str,
     save_controller: &SaveController,
     crashed: bool,
     dialog_open: bool,
@@ -1236,7 +1401,10 @@ fn handle_open_file_picker(
         send_gui_message(gui_event_tx, pane_id, MessageKind::Info, message)?;
         return Ok(false);
     }
-    gui_event_tx.send(GuiEvent::ShowFilePicker { pane_id })?;
+    gui_event_tx.send(GuiEvent::ShowFilePicker {
+        pane_id,
+        initial_query,
+    })?;
     Ok(true)
 }
 
@@ -1462,6 +1630,7 @@ fn send_view_state(
     })?;
     gui_event_tx.send(GuiEvent::PaneHealth {
         pane_id,
+        filtered: save_controller.filtered(),
         offline: save_controller.is_offline(),
         unreadable: save_controller.unreadable_count(),
     })?;
@@ -1476,6 +1645,15 @@ fn send_save_result(
     pane_id: PaneId,
     result: SaveFlowResult,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
+    send_save_result_with_review(gui_event_tx, pane_id, result, None)
+}
+
+fn send_save_result_with_review(
+    gui_event_tx: &CountingSender<GuiEvent>,
+    pane_id: PaneId,
+    result: SaveFlowResult,
+    review: Option<String>,
+) -> Result<(), mpsc::SendError<GuiEvent>> {
     match result {
         SaveFlowResult::ShowPlan {
             plan,
@@ -1489,7 +1667,9 @@ fn send_save_result(
         SaveFlowResult::ShowValidationErrors(errors) => {
             gui_event_tx.send(GuiEvent::ShowValidationErrors(errors))
         }
-        SaveFlowResult::ShowReport(report) => gui_event_tx.send(GuiEvent::ShowReport(report)),
+        SaveFlowResult::ShowReport(report) => {
+            gui_event_tx.send(GuiEvent::ShowReport { report, review })
+        }
         SaveFlowResult::ShowUndoPlan {
             transaction,
             statuses,
@@ -1509,11 +1689,22 @@ fn send_save_result(
         }
         SaveFlowResult::ShowUndoReport(report) => {
             let (lines, any_failed) = undo_format::undo_report_lines(&report);
-            gui_event_tx.send(GuiEvent::ShowUndoReport { lines, any_failed })
+            gui_event_tx.send(GuiEvent::ShowUndoReport {
+                lines,
+                any_failed,
+                review,
+            })
         }
         SaveFlowResult::UndoReconcileFailed { report, error } => {
             let (lines, any_failed) = undo_format::undo_report_lines(&report);
-            gui_event_tx.send(GuiEvent::ShowUndoReport { lines, any_failed })?;
+            let issue = format!("Folder offline or unreachable after undo: {error}");
+            let review =
+                Some(review.map_or_else(|| issue.clone(), |earlier| format!("{earlier}\n{issue}")));
+            gui_event_tx.send(GuiEvent::ShowUndoReport {
+                lines,
+                any_failed,
+                review,
+            })?;
             send_gui_message(
                 gui_event_tx,
                 pane_id,
@@ -1524,7 +1715,10 @@ fn send_save_result(
             )
         }
         SaveFlowResult::ReconcileFailed { report, error } => {
-            gui_event_tx.send(GuiEvent::ShowReport(report))?;
+            let issue = format!("Folder offline or unreachable after the operation: {error}");
+            let review =
+                Some(review.map_or_else(|| issue.clone(), |earlier| format!("{earlier}\n{issue}")));
+            gui_event_tx.send(GuiEvent::ShowReport { report, review })?;
             send_gui_message(
                 gui_event_tx,
                 pane_id,
@@ -1844,31 +2038,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn open_with_choices_always_appends_system_dialog() {
-        assert_eq!(
-            open_with_choices(&[]),
-            ["Open with... (Windows dialog)".to_owned()]
-        );
-        assert_eq!(
-            open_with_choices(&[
-                OpenWithHandler {
-                    display_name: "Editor".to_owned(),
-                    key: "editor.exe".to_owned(),
-                },
-                OpenWithHandler {
-                    display_name: "Viewer".to_owned(),
-                    key: "viewer.exe".to_owned(),
-                },
-            ]),
-            [
-                "Editor".to_owned(),
-                "Viewer".to_owned(),
-                "Open with... (Windows dialog)".to_owned(),
-            ]
-        );
-    }
-
     #[cfg(windows)]
     #[test]
     fn resolve_cd_target_recognizes_windows_absolute_paths() {
@@ -1988,6 +2157,7 @@ mod tests {
         assert!(
             handle_open_file_picker(
                 PaneId::new(1),
+                "in:. ",
                 &controller,
                 false,
                 false,
@@ -1999,9 +2169,14 @@ mod tests {
             .unwrap()
         );
 
-        let GuiEvent::ShowFilePicker { pane_id } = gui_rx.recv().unwrap() else {
+        let GuiEvent::ShowFilePicker {
+            pane_id,
+            initial_query,
+        } = gui_rx.recv().unwrap()
+        else {
             panic!("expected picker event")
         };
+        assert_eq!(initial_query, "in:. ");
         assert_eq!(pane_id, PaneId::new(1));
     }
 

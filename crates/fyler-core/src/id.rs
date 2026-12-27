@@ -10,7 +10,9 @@ use std::fmt;
 ///
 /// - 永続化しない。アプリ起動中のセッション内でのみ一意であればよい
 /// - テキスト表現との変換は [`crate::grammar`] を使うこと(再実装禁止)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct EntryId(pub u64);
 
 impl fmt::Display for EntryId {

@@ -4,7 +4,7 @@ use std::{
     ffi::c_void,
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context, anyhow, bail};
@@ -13,7 +13,7 @@ use windows::Win32::{
     Foundation::{E_INVALIDARG, E_NOTIMPL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
         Dwm::{
-            DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_CAPTION_COLOR, DwmDefWindowProc,
+            DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DwmDefWindowProc,
             DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute,
         },
         Gdi::{BLACK_BRUSH, FillRect, GetStockObject, HBRUSH, InvalidateRect, ScreenToClient},
@@ -70,41 +70,6 @@ fn right_anchor_caption_rect(native: PhysicalRect, client_right: i32) -> Physica
     PhysicalRect {
         x: client_right.saturating_sub(native.width),
         ..native
-    }
-}
-
-#[cfg(test)]
-mod right_anchor_tests {
-    use super::*;
-
-    #[test]
-    fn right_anchor_preserves_dwm_width_and_flushes_to_client_edge() {
-        let native = PhysicalRect {
-            x: 692,
-            y: 3,
-            width: 100,
-            height: 40,
-        };
-        let anchored = right_anchor_caption_rect(native, 800);
-        assert_eq!(anchored, PhysicalRect { x: 700, ..native });
-        let cells = custom_button_cells(anchored);
-        assert_eq!(cells[1].x - cells[0].x, cells[2].x - cells[1].x);
-        assert_eq!(cells[2].x + cells[2].width, 800);
-        let close = BoxRect::from_physical(cells[2]);
-        assert!(close.contains(799, 3));
-        assert!(!close.contains(800, 3));
-    }
-
-    #[test]
-    fn right_anchor_handles_native_overhang_and_narrow_client() {
-        let native = PhysicalRect {
-            x: 702,
-            y: 0,
-            width: 120,
-            height: 34,
-        };
-        assert_eq!(right_anchor_caption_rect(native, 800).x, 680);
-        assert_eq!(right_anchor_caption_rect(native, 50).x, -70);
     }
 }
 
@@ -223,196 +188,52 @@ fn set_caption_color(hwnd: HWND, rgb: [u8; 3]) -> windows::core::Result<bool> {
     }
 }
 
+/// Override the class icon only in the native title-bar slot. GPUI registers
+/// a class icon and Windows can fall back to it if this slot is left empty.
+pub fn hide_native_caption_icon(hwnd: isize) -> anyhow::Result<()> {
+    static BLANK_SMALL_ICON: OnceLock<usize> = OnceLock::new();
+    let icon = *BLANK_SMALL_ICON.get_or_init(|| {
+        // A monochrome 16×16 icon with AND=1 and XOR=0 preserves every pixel.
+        // The shared handle intentionally lives until process exit.
+        unsafe { CreateIcon(None, 16, 16, 1, 1, [0xff; 32].as_ptr(), [0; 32].as_ptr()) }
+            .map_or(0, |icon| icon.0 as usize)
+    });
+    if icon == 0 {
+        bail!("could not create transparent caption icon");
+    }
+    let hwnd = HWND(hwnd as *mut c_void);
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(icon as isize)),
+        );
+    }
+    Ok(())
+}
+
+/// Best-effort on pre-Windows 11 versions without caption color attributes.
+pub fn set_native_caption_palette(hwnd: isize, background: u32, text: u32) {
+    let hwnd = HWND(hwnd as *mut c_void);
+    let color = |rgb: u32| [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8];
+    if matches!(set_caption_color(hwnd, color(background)), Ok(true)) {
+        let text = caption_color_ref(color(text));
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TEXT_COLOR,
+                (&text as *const u32).cast(),
+                std::mem::size_of_val(&text) as u32,
+            )
+        };
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn caption_background_rgb_converts_to_win32_colorref() {
     assert_eq!(caption_color_ref([17, 34, 51]), 0x0033_2211);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn custom_button_hit_uses_contiguous_client_geometry_and_metadata_availability() {
-        let buttons = PhysicalRect {
-            x: -1801,
-            y: 0,
-            width: 173,
-            height: 43,
-        };
-        let mut info = TITLEBARINFOEX::default();
-        info.rgrect[2] = RECT {
-            left: 9000,
-            top: 9000,
-            right: 9100,
-            bottom: 9100,
-        };
-        info.rgrect[3] = RECT {
-            left: 9200,
-            top: 9200,
-            right: 9300,
-            bottom: 9300,
-        };
-        info.rgrect[5] = RECT {
-            left: 9400,
-            top: 9400,
-            right: 9500,
-            bottom: 9500,
-        };
-        let cells = [
-            PhysicalRect {
-                x: -1801,
-                y: 0,
-                width: 57,
-                height: 43,
-            },
-            PhysicalRect {
-                x: -1744,
-                y: 0,
-                width: 58,
-                height: 43,
-            },
-            PhysicalRect {
-                x: -1686,
-                y: 0,
-                width: 58,
-                height: 43,
-            },
-        ];
-        let hits = [HTMINBUTTON as isize, HTMAXBUTTON as isize, HTCLOSE as isize];
-        let style = WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
-        for (cell, hit) in cells.into_iter().zip(hits) {
-            for y in [0, 42] {
-                assert_eq!(
-                    custom_button_hit(buttons, cell.x, y, style, &info),
-                    Some((hit, cell))
-                );
-            }
-        }
-        for (x, y) in [(-1802, 0), (-1801, -1), (-1801, 43), (-1628, 0)] {
-            assert_eq!(custom_button_hit(buttons, x, y, style, &info), None);
-        }
-        for state in [0x0000_8000, 0x0001_0000, 0x0000_0001] {
-            let mut unavailable = TITLEBARINFOEX::default();
-            unavailable.rgstate[2] = state;
-            assert_eq!(
-                custom_button_hit(buttons, -1800, 0, style, &unavailable),
-                None
-            );
-        }
-        assert_eq!(
-            custom_button_hit(buttons, -1800, 0, WS_MAXIMIZEBOX.0, &info),
-            None
-        );
-        assert_eq!(
-            custom_button_hit(buttons, -1743, 0, WS_MINIMIZEBOX.0, &info),
-            None
-        );
-    }
-
-    #[test]
-    fn converts_window_relative_caption_bounds_to_client_coordinates_on_moved_negative_monitor() {
-        let bounds = client_caption_rect(
-            RECT {
-                left: 1300,
-                top: 40,
-                right: 1400,
-                bottom: 80,
-            },
-            (-1250, 72),
-        );
-        assert_eq!(
-            bounds,
-            PhysicalRect {
-                x: 50,
-                y: 112,
-                width: 100,
-                height: 40
-            }
-        );
-    }
-
-    #[test]
-    fn converts_caption_bounds_with_nonzero_maximized_client_inset() {
-        let bounds = client_caption_rect(
-            RECT {
-                left: 900,
-                top: 20,
-                right: 1000,
-                bottom: 60,
-            },
-            (-900, 32),
-        );
-        assert_eq!(
-            bounds,
-            PhysicalRect {
-                x: 0,
-                y: 52,
-                width: 100,
-                height: 40
-            }
-        );
-    }
-
-    #[test]
-    fn resize_hit_uses_client_local_point_and_bounds() {
-        let client = RECT {
-            left: 0,
-            top: 0,
-            right: 800,
-            bottom: 600,
-        };
-        assert_eq!(
-            resize_hit(POINT { x: 2, y: 2 }, client, 8, 10),
-            Some(HTTOPLEFT as isize)
-        );
-        assert_eq!(
-            resize_hit(POINT { x: 400, y: 4 }, client, 8, 10),
-            Some(HTTOP as isize)
-        );
-        assert_eq!(resize_hit(POINT { x: 400, y: 300 }, client, 8, 10), None);
-    }
-
-    #[test]
-    fn toolbar_reservation_covers_requested_height_and_caption_buttons() {
-        assert_eq!(
-            effective_toolbar_height(
-                32,
-                PhysicalRect {
-                    x: 900,
-                    y: 0,
-                    width: 100,
-                    height: 44
-                }
-            ),
-            44
-        );
-        assert_eq!(
-            effective_toolbar_height(
-                48,
-                PhysicalRect {
-                    x: 900,
-                    y: 0,
-                    width: 100,
-                    height: 44
-                }
-            ),
-            48
-        );
-        assert_eq!(
-            effective_toolbar_height(
-                32,
-                PhysicalRect {
-                    x: 900,
-                    y: 20,
-                    width: 100,
-                    height: 44
-                }
-            ),
-            64
-        );
-    }
 }
 
 struct State {
@@ -1082,5 +903,226 @@ mod lifecycle_tests {
             DeleteDC(dc).unwrap();
             UnregisterClassW(name, None).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod right_anchor_tests {
+    use super::*;
+
+    #[test]
+    fn right_anchor_preserves_dwm_width_and_flushes_to_client_edge() {
+        let native = PhysicalRect {
+            x: 692,
+            y: 3,
+            width: 100,
+            height: 40,
+        };
+        let anchored = right_anchor_caption_rect(native, 800);
+        assert_eq!(anchored, PhysicalRect { x: 700, ..native });
+        let cells = custom_button_cells(anchored);
+        assert_eq!(cells[1].x - cells[0].x, cells[2].x - cells[1].x);
+        assert_eq!(cells[2].x + cells[2].width, 800);
+        let close = BoxRect::from_physical(cells[2]);
+        assert!(close.contains(799, 3));
+        assert!(!close.contains(800, 3));
+    }
+
+    #[test]
+    fn right_anchor_handles_native_overhang_and_narrow_client() {
+        let native = PhysicalRect {
+            x: 702,
+            y: 0,
+            width: 120,
+            height: 34,
+        };
+        assert_eq!(right_anchor_caption_rect(native, 800).x, 680);
+        assert_eq!(right_anchor_caption_rect(native, 50).x, -70);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_button_hit_uses_contiguous_client_geometry_and_metadata_availability() {
+        let buttons = PhysicalRect {
+            x: -1801,
+            y: 0,
+            width: 173,
+            height: 43,
+        };
+        let mut info = TITLEBARINFOEX::default();
+        info.rgrect[2] = RECT {
+            left: 9000,
+            top: 9000,
+            right: 9100,
+            bottom: 9100,
+        };
+        info.rgrect[3] = RECT {
+            left: 9200,
+            top: 9200,
+            right: 9300,
+            bottom: 9300,
+        };
+        info.rgrect[5] = RECT {
+            left: 9400,
+            top: 9400,
+            right: 9500,
+            bottom: 9500,
+        };
+        let cells = [
+            PhysicalRect {
+                x: -1801,
+                y: 0,
+                width: 57,
+                height: 43,
+            },
+            PhysicalRect {
+                x: -1744,
+                y: 0,
+                width: 58,
+                height: 43,
+            },
+            PhysicalRect {
+                x: -1686,
+                y: 0,
+                width: 58,
+                height: 43,
+            },
+        ];
+        let hits = [HTMINBUTTON as isize, HTMAXBUTTON as isize, HTCLOSE as isize];
+        let style = WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+        for (cell, hit) in cells.into_iter().zip(hits) {
+            for y in [0, 42] {
+                assert_eq!(
+                    custom_button_hit(buttons, cell.x, y, style, &info),
+                    Some((hit, cell))
+                );
+            }
+        }
+        for (x, y) in [(-1802, 0), (-1801, -1), (-1801, 43), (-1628, 0)] {
+            assert_eq!(custom_button_hit(buttons, x, y, style, &info), None);
+        }
+        for state in [0x0000_8000, 0x0001_0000, 0x0000_0001] {
+            let mut unavailable = TITLEBARINFOEX::default();
+            unavailable.rgstate[2] = state;
+            assert_eq!(
+                custom_button_hit(buttons, -1800, 0, style, &unavailable),
+                None
+            );
+        }
+        assert_eq!(
+            custom_button_hit(buttons, -1800, 0, WS_MAXIMIZEBOX.0, &info),
+            None
+        );
+        assert_eq!(
+            custom_button_hit(buttons, -1743, 0, WS_MINIMIZEBOX.0, &info),
+            None
+        );
+    }
+
+    #[test]
+    fn converts_window_relative_caption_bounds_to_client_coordinates_on_moved_negative_monitor() {
+        let bounds = client_caption_rect(
+            RECT {
+                left: 1300,
+                top: 40,
+                right: 1400,
+                bottom: 80,
+            },
+            (-1250, 72),
+        );
+        assert_eq!(
+            bounds,
+            PhysicalRect {
+                x: 50,
+                y: 112,
+                width: 100,
+                height: 40
+            }
+        );
+    }
+
+    #[test]
+    fn converts_caption_bounds_with_nonzero_maximized_client_inset() {
+        let bounds = client_caption_rect(
+            RECT {
+                left: 900,
+                top: 20,
+                right: 1000,
+                bottom: 60,
+            },
+            (-900, 32),
+        );
+        assert_eq!(
+            bounds,
+            PhysicalRect {
+                x: 0,
+                y: 52,
+                width: 100,
+                height: 40
+            }
+        );
+    }
+
+    #[test]
+    fn resize_hit_uses_client_local_point_and_bounds() {
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        assert_eq!(
+            resize_hit(POINT { x: 2, y: 2 }, client, 8, 10),
+            Some(HTTOPLEFT as isize)
+        );
+        assert_eq!(
+            resize_hit(POINT { x: 400, y: 4 }, client, 8, 10),
+            Some(HTTOP as isize)
+        );
+        assert_eq!(resize_hit(POINT { x: 400, y: 300 }, client, 8, 10), None);
+    }
+
+    #[test]
+    fn toolbar_reservation_covers_requested_height_and_caption_buttons() {
+        assert_eq!(
+            effective_toolbar_height(
+                32,
+                PhysicalRect {
+                    x: 900,
+                    y: 0,
+                    width: 100,
+                    height: 44
+                }
+            ),
+            44
+        );
+        assert_eq!(
+            effective_toolbar_height(
+                48,
+                PhysicalRect {
+                    x: 900,
+                    y: 0,
+                    width: 100,
+                    height: 44
+                }
+            ),
+            48
+        );
+        assert_eq!(
+            effective_toolbar_height(
+                32,
+                PhysicalRect {
+                    x: 900,
+                    y: 20,
+                    width: 100,
+                    height: 44
+                }
+            ),
+            64
+        );
     }
 }

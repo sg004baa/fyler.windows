@@ -22,7 +22,6 @@ use crate::widgets::{key_badge, summary_badge};
 pub enum ConfirmChoice {
     Approve,
     Cancel,
-    OpenWithSelected(usize),
 }
 
 /// 保存確認ダイアログでの操作一覧の詳細度。
@@ -398,7 +397,7 @@ pub fn draw_undo_plan(ui: &mut egui::Ui, lines: &[String]) -> Option<ConfirmChoi
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpKind {
+pub enum OpKind {
     Create,
     Rename,
     Move,
@@ -417,7 +416,7 @@ impl OpKind {
         }
     }
 
-    fn heading(self) -> &'static str {
+    pub fn heading(self) -> &'static str {
         match self {
             Self::Create => "CREATE",
             Self::Rename => "RENAME",
@@ -427,7 +426,7 @@ impl OpKind {
         }
     }
 
-    fn marker(self) -> &'static str {
+    pub fn marker(self) -> &'static str {
         match self {
             Self::Create => "+",
             Self::Rename => "~",
@@ -445,14 +444,16 @@ impl OpKind {
     }
 }
 
-struct OpGroup {
-    kind: OpKind,
-    entries: Vec<String>,
+/// Operation review content shared by both the released and GPUI renderers.
+pub struct OpGroup {
+    pub kind: OpKind,
+    pub count: usize,
+    pub entries: Vec<String>,
 }
 
 /// 操作を種別ごとにまとめ、見出し(種別)配下へ表示する内容を返す。
 /// Full か 5件以下なら各操作を1行ずつ、それ以外は種別ごとの件数へ畳む。
-fn plan_groups(plan: &OperationPlan, detail: ConfirmDetail) -> Vec<OpGroup> {
+pub fn plan_groups(plan: &OperationPlan, detail: ConfirmDetail) -> Vec<OpGroup> {
     let expanded = detail == ConfirmDetail::Full || plan.ops.len() <= 5;
     let mut groups: Vec<OpGroup> = Vec::new();
     for kind in [
@@ -476,7 +477,11 @@ fn plan_groups(plan: &OperationPlan, detail: ConfirmDetail) -> Vec<OpGroup> {
             let count = matching.len();
             vec![format!("{count} item{}", if count == 1 { "" } else { "s" })]
         };
-        groups.push(OpGroup { kind, entries });
+        groups.push(OpGroup {
+            kind,
+            count: matching.len(),
+            entries,
+        });
     }
     groups
 }
@@ -655,12 +660,12 @@ pub fn draw_import_report(
 
 /// 起動時のundo journal復旧候補を表示する。
 ///
-/// `Approve`は候補の破棄、`Cancel`は保持して閉じることを表す。
+/// `Approve` archives the reviewed records. `Cancel` keeps them pending.
 pub fn draw_undo_recovery(ui: &mut egui::Ui, descriptions: &[String]) -> Option<ConfirmChoice> {
     let key_choice = ui.ctx().input(|input| {
         plan_choice_from_keys(
             input.key_pressed(egui::Key::Y),
-            input.key_pressed(egui::Key::Enter),
+            false,
             input.key_pressed(egui::Key::N),
             input.key_pressed(egui::Key::Escape),
         )
@@ -672,21 +677,51 @@ pub fn draw_undo_recovery(ui: &mut egui::Ui, descriptions: &[String]) -> Option<
             ui.add_space(8.0);
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                "Unfinished undo journal entries were found.",
+                "Review the listed files before allowing new saves.",
             );
             ui.add_space(4.0);
-            for description in descriptions {
-                ui.monospace(description);
-            }
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for description in descriptions {
+                        ui.monospace(description);
+                    }
+                });
+            ui.label("Archiving keeps the recovery records and backups.");
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let discard_clicked = ui.button("Discard (y)").clicked();
+                let archive_clicked = ui.button("Archive and allow saves (y)").clicked();
                 let keep_clicked = ui.button("Keep and close (n / Esc)").clicked();
-                confirm_choice_from_buttons(discard_clicked, keep_clicked, key_choice)
+                confirm_choice_from_buttons(archive_clicked, keep_clicked, key_choice)
             })
             .inner
         })
         .inner
+}
+
+pub(super) enum UnsavedCloseChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+pub(super) fn draw_unsaved_close(ui: &mut egui::Ui, can_save: bool) -> Option<UnsavedCloseChoice> {
+    crate::app::caption_modal(ui.ctx(), egui::Id::new("close-unsaved"))
+        .show(ui.ctx(), |ui| {
+            ui.heading("Close with unsaved edits?");
+            if !can_save {
+                ui.label("An edited folder is unavailable. Reconnect it to save, or discard the edits to close now.");
+            }
+            ui.horizontal(|ui| {
+                let save = ui.add_enabled(can_save, egui::Button::new("Save and close"));
+                if save.clicked() { return Some(UnsavedCloseChoice::Save); }
+                if ui.button("Discard edits and close").clicked() { return Some(UnsavedCloseChoice::Discard); }
+                if ui.button("Cancel (Esc)").clicked() || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    return Some(UnsavedCloseChoice::Cancel);
+                }
+                None
+            }).inner
+        }).inner
 }
 
 /// OLE drag-out完了後、Move報告でsourceが残存している場合の後始末確認。
@@ -868,89 +903,6 @@ pub fn draw_loader_progress(
         .inner
 }
 
-/// open-with候補をモーダルで表示し、選択があれば返す。
-///
-/// `choices` はapp層が構築した表示名の一覧で、末尾にOS標準ダイアログ項目を
-/// 含めたものをそのまま描画する。選択行の更新値は戻り値の2要素目で返す。
-pub fn draw_open_with(
-    ui: &mut egui::Ui,
-    file_name: &str,
-    choices: &[String],
-    selected: usize,
-) -> (Option<ConfirmChoice>, Option<usize>) {
-    let key_input = ui.ctx().input(|input| {
-        let down = input.key_pressed(egui::Key::J) || input.key_pressed(egui::Key::ArrowDown);
-        let up = input.key_pressed(egui::Key::K) || input.key_pressed(egui::Key::ArrowUp);
-        let confirm = input.key_pressed(egui::Key::Enter);
-        let cancel = input.key_pressed(egui::Key::Escape) || input.key_pressed(egui::Key::Q);
-        (down, up, confirm, cancel)
-    });
-    let mut next_selected = None;
-    if key_input.0 {
-        next_selected = Some(open_with_selection_step(choices.len(), selected, 1));
-    } else if key_input.1 {
-        next_selected = Some(open_with_selection_step(choices.len(), selected, -1));
-    }
-    let effective_selected = next_selected.unwrap_or(selected);
-    let keyboard_choice = if key_input.2 && !choices.is_empty() {
-        Some(ConfirmChoice::OpenWithSelected(effective_selected))
-    } else if key_input.3 {
-        Some(ConfirmChoice::Cancel)
-    } else {
-        None
-    };
-
-    let choice = crate::app::caption_modal(ui.ctx(), egui::Id::new("open-with-selection"))
-        .show(ui.ctx(), |ui| {
-            ui.heading("Open with");
-            ui.add_space(4.0);
-            ui.monospace(file_name);
-            ui.add_space(8.0);
-            ui.set_width(ui.ctx().content_rect().width() * 0.3);
-
-            let mut clicked_choice = None;
-            for (index, choice) in choices.iter().enumerate() {
-                let response = ui.selectable_label(index == effective_selected, choice);
-                if response.hovered() {
-                    next_selected = Some(index);
-                }
-                if response.clicked() {
-                    clicked_choice = Some(ConfirmChoice::OpenWithSelected(index));
-                }
-            }
-
-            ui.add_space(12.0);
-            let open_clicked = ui
-                .add_enabled(!choices.is_empty(), egui::Button::new("Open (Enter)"))
-                .clicked();
-            let cancel_clicked = ui.button("Cancel (Esc / q)").clicked();
-            clicked_choice
-                .or_else(|| {
-                    open_clicked.then_some(ConfirmChoice::OpenWithSelected(effective_selected))
-                })
-                .or_else(|| cancel_clicked.then_some(ConfirmChoice::Cancel))
-                .or(keyboard_choice)
-        })
-        .inner;
-
-    (choice, next_selected)
-}
-
-/// open-with候補の選択位置を上下移動する。端では止まり、wrapしない。
-pub fn open_with_selection_step(len: usize, selected: usize, delta: i32) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let selected = selected.min(len - 1);
-    if delta < 0 {
-        selected.saturating_sub(delta.unsigned_abs() as usize)
-    } else {
-        selected
-            .saturating_add(delta as usize)
-            .min(len.saturating_sub(1))
-    }
-}
-
 /// plan確認キーの押下状態を、エンジン非依存の確認結果へ変換する。
 fn plan_choice_from_keys(y: bool, enter: bool, n: bool, esc: bool) -> Option<ConfirmChoice> {
     if y || enter {
@@ -998,7 +950,7 @@ fn outcome_label(operation: String, outcome: &OpOutcome) -> String {
 }
 
 /// transfer操作を確認・進捗・結果ダイアログで共通利用する表示ラベルへ変換する。
-pub(crate) fn transfer_operation_label(operation: &TransferOp, target: Option<PaneId>) -> String {
+pub fn transfer_operation_label(operation: &TransferOp, target: Option<PaneId>) -> String {
     let kind = match operation.kind {
         TransferKind::Move => "MOVE",
         TransferKind::Copy => "COPY",
@@ -1049,7 +1001,10 @@ fn validation_error_label(error: &ValidateError) -> String {
         | ValidateError::MoveIntoSelf { .. }
         | ValidateError::MoveCycle { .. }
         | ValidateError::TargetOccupiedByDirectory { .. }
-        | ValidateError::IncompleteDirectory { .. } => None,
+        | ValidateError::IncompleteDirectory { .. }
+        | ValidateError::IndexedSourceChanged { .. }
+        | ValidateError::OutsideEditableProjection { .. }
+        | ValidateError::HiddenDescendants { .. } => None,
     };
 
     let label = error.to_string();
@@ -1170,16 +1125,6 @@ mod tests {
     }
 
     #[test]
-    fn open_with_selection_step_saturates_without_wrapping() {
-        assert_eq!(open_with_selection_step(3, 0, -1), 0);
-        assert_eq!(open_with_selection_step(3, 2, 1), 2);
-        assert_eq!(open_with_selection_step(3, 1, 1), 2);
-        assert_eq!(open_with_selection_step(3, 1, -1), 0);
-        assert_eq!(open_with_selection_step(0, 10, 1), 0);
-        assert_eq!(open_with_selection_step(3, 10, -1), 1);
-    }
-
-    #[test]
     fn summary_detail_counts_operation_kinds() {
         let plan = OperationPlan {
             ops: vec![
@@ -1237,6 +1182,54 @@ mod tests {
                 (OpKind::Delete, vec!["1 item".to_owned()]),
             ]
         );
+    }
+
+    #[test]
+    fn grouped_review_keeps_unicode_destinations_and_distinguishes_move_from_rename() {
+        let plan = OperationPlan {
+            ops: vec![
+                FsOperation::Move {
+                    id: EntryId(1),
+                    from: TreePath::parse("before/a.txt"),
+                    to: TreePath::parse("新規/a.txt"),
+                },
+                FsOperation::Delete {
+                    id: EntryId(2),
+                    path: TreePath::parse("old.txt"),
+                },
+                FsOperation::Create {
+                    path: TreePath::parse("added"),
+                    kind: fyler_core::EntryKind::File,
+                },
+                FsOperation::Copy {
+                    src: EntryId(3),
+                    from: TreePath::parse("a.txt"),
+                    to: TreePath::parse("copies/a.txt"),
+                },
+                FsOperation::Move {
+                    id: EntryId(4),
+                    from: TreePath::parse("新規/file.txt"),
+                    to: TreePath::parse("新規/renamed.txt"),
+                },
+            ],
+        };
+        let groups = plan_groups(&plan, ConfirmDetail::Full);
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| (group.kind.heading(), group.count))
+                .collect::<Vec<_>>(),
+            [
+                ("CREATE", 1),
+                ("RENAME", 1),
+                ("MOVE", 1),
+                ("COPY", 1),
+                ("DELETE", 1)
+            ],
+        );
+        assert_eq!(groups[1].entries, ["新規/file.txt → 新規/renamed.txt"]);
+        assert_eq!(groups[2].entries, ["before/a.txt → 新規/a.txt"]);
+        assert_eq!(groups[3].entries, ["a.txt → copies/a.txt"]);
     }
 
     #[test]

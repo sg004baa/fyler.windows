@@ -20,6 +20,9 @@ pub(super) fn undo_step_label(step: &UndoStep) -> String {
         UndoStep::RestoreOverwritten { path, .. } => {
             format!("UNDO OVERWRITE {}", path.display())
         }
+        UndoStep::RestoreMediaTransfer(receipt) => {
+            format!("UNDO TRANSFER {}", receipt.published.path.display())
+        }
     }
 }
 
@@ -52,13 +55,23 @@ pub(super) fn undo_report_lines(report: &CommitReport<UndoStep>) -> (Vec<String>
 pub(super) fn recovery_descriptions(entries: &[JournalEntry]) -> Vec<String> {
     entries
         .iter()
-        .map(|entry| {
-            format!(
+        .flat_map(|entry| {
+            let header = format!(
                 "{}: {} ({})",
                 entry.id,
                 journal_state_label(entry.state),
                 entry.dir.display()
-            )
+            );
+            let descriptions = crate::save_recovery::recovery_descriptions(&entry.id, &entry.dir);
+            #[cfg(windows)]
+            let descriptions = descriptions.into_iter().chain(
+                crate::save_host::media_copy::recovery_descriptions(&entry.dir),
+            );
+            #[cfg(any(windows, test))]
+            let descriptions = descriptions
+                .into_iter()
+                .chain(crate::save_host::recycle::recovery_descriptions(&entry.dir));
+            std::iter::once(header).chain(descriptions)
         })
         .collect()
 }
@@ -146,6 +159,7 @@ mod tests {
             UndoStep::RestoreDeleted {
                 path: root.join("deleted.txt"),
                 backup: backup(),
+                recycled_from: None,
             },
             UndoStep::RestoreOverwritten {
                 path: root.join("target.txt"),
@@ -204,6 +218,7 @@ mod tests {
         let step = UndoStep::RestoreDeleted {
             path: PathBuf::from("/root/deleted.txt"),
             backup: backup(),
+            recycled_from: None,
         };
         let report = CommitReport {
             permission_denied: false,

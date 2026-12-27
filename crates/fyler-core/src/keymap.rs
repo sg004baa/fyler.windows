@@ -58,8 +58,11 @@ pub enum EditorAction {
     ClipboardPaste,
     /// 左ナビゲーションドックへfocusを移す、またはエディタへ戻す。
     ToggleDockFocus,
+    ToggleAnchor,
     /// ヘルプを表示する。
     Help,
+    PreviewPopup,
+    MoveTabWindow,
     /// paneを上下に分割する。
     PaneSplitHorizontal,
     /// paneを左右に分割する。
@@ -78,6 +81,13 @@ pub enum EditorAction {
     PaneFocusPrevious,
     /// 現在のpaneを閉じる。
     PaneClose,
+    TabNew,
+    TabNext,
+    TabPrevious,
+    TabMoveLeft,
+    TabMoveRight,
+    TabClose,
+
     /// paneのnavigation historyを1つ戻る。
     HistoryBack,
     /// paneのnavigation historyを1つ進む。
@@ -114,7 +124,10 @@ impl EditorAction {
             "clipboard_cut" => Self::ClipboardCut,
             "clipboard_paste" => Self::ClipboardPaste,
             "toggle_dock_focus" => Self::ToggleDockFocus,
+            "toggle_anchor" => Self::ToggleAnchor,
             "help" => Self::Help,
+            "move_tab_window" => Self::MoveTabWindow,
+            "preview_popup" => Self::PreviewPopup,
             "pane_split_horizontal" => Self::PaneSplitHorizontal,
             "pane_split_vertical" => Self::PaneSplitVertical,
             "pane_focus_left" => Self::PaneFocusLeft,
@@ -124,6 +137,12 @@ impl EditorAction {
             "pane_focus_next" => Self::PaneFocusNext,
             "pane_focus_previous" => Self::PaneFocusPrevious,
             "pane_close" => Self::PaneClose,
+            "tab_new" => Self::TabNew,
+            "tab_next" => Self::TabNext,
+            "tab_previous" => Self::TabPrevious,
+            "tab_move_left" => Self::TabMoveLeft,
+            "tab_move_right" => Self::TabMoveRight,
+            "tab_close" => Self::TabClose,
             "history_back" => Self::HistoryBack,
             "history_forward" => Self::HistoryForward,
             "refresh" => Self::Refresh,
@@ -156,7 +175,10 @@ impl EditorAction {
             Self::ClipboardCut => "clipboard_cut",
             Self::ClipboardPaste => "clipboard_paste",
             Self::ToggleDockFocus => "toggle_dock_focus",
+            Self::ToggleAnchor => "toggle_anchor",
             Self::Help => "help",
+            Self::MoveTabWindow => "move_tab_window",
+            Self::PreviewPopup => "preview_popup",
             Self::PaneSplitHorizontal => "pane_split_horizontal",
             Self::PaneSplitVertical => "pane_split_vertical",
             Self::PaneFocusLeft => "pane_focus_left",
@@ -166,6 +188,12 @@ impl EditorAction {
             Self::PaneFocusNext => "pane_focus_next",
             Self::PaneFocusPrevious => "pane_focus_previous",
             Self::PaneClose => "pane_close",
+            Self::TabNew => "tab_new",
+            Self::TabNext => "tab_next",
+            Self::TabPrevious => "tab_previous",
+            Self::TabMoveLeft => "tab_move_left",
+            Self::TabMoveRight => "tab_move_right",
+            Self::TabClose => "tab_close",
             Self::HistoryBack => "history_back",
             Self::HistoryForward => "history_forward",
             Self::Refresh => "refresh",
@@ -197,7 +225,10 @@ impl EditorAction {
             Self::ClipboardCut => "Cut to clipboard",
             Self::ClipboardPaste => "Paste from clipboard",
             Self::ToggleDockFocus => "Focus navigation dock / Return to editor",
+            Self::ToggleAnchor => "Toggle Anchor locations",
             Self::Help => "Show help",
+            Self::MoveTabWindow => "Move active tab to other window",
+            Self::PreviewPopup => "Open preview popup",
             Self::PaneSplitHorizontal => "Split pane horizontally",
             Self::PaneSplitVertical => "Split pane vertically",
             Self::PaneFocusLeft => "Focus left pane",
@@ -207,11 +238,17 @@ impl EditorAction {
             Self::PaneFocusNext => "Focus next pane",
             Self::PaneFocusPrevious => "Focus previous pane",
             Self::PaneClose => "Close pane",
+            Self::TabNew => "New tab at current directory",
+            Self::TabNext => "Next tab",
+            Self::TabPrevious => "Previous tab",
+            Self::TabMoveLeft => "Move tab left",
+            Self::TabMoveRight => "Move tab right",
+            Self::TabClose => "Close tab",
             Self::HistoryBack => "Go back in navigation history",
             Self::HistoryForward => "Go forward in navigation history",
             Self::Refresh => "Refresh the current root from disk",
             Self::Undo => {
-                "Undo text edits in modified buffers; undo the last file operation in clean buffers"
+                "Undo text edits; stage the last file operation in clean buffers, then save with :w"
             }
             Self::DirSize => "Compute directory size",
         }
@@ -475,7 +512,7 @@ fn write_stroke(formatter: &mut fmt::Formatter<'_>, stroke: &KeyInput) -> fmt::R
 /// 組み込みkeymapで使う既定leader。
 pub fn default_leader() -> KeyInput {
     KeyInput {
-        key: Key::Char(' '),
+        key: Key::Char(','),
         mods: Modifiers::default(),
     }
 }
@@ -504,19 +541,17 @@ pub fn default_bindings(leader: KeyInput) -> Vec<KeyBinding> {
         ("<C-x>", EditorAction::ClipboardCut),
         ("<C-v>", EditorAction::ClipboardPaste),
         ("<leader>e", EditorAction::ToggleDockFocus),
+        ("<leader>a", EditorAction::ToggleAnchor),
         ("?", EditorAction::Help),
-        ("<C-w>s", EditorAction::PaneSplitHorizontal),
-        ("<C-w>S", EditorAction::PaneSplitHorizontal),
-        ("<C-w>v", EditorAction::PaneSplitVertical),
-        ("<C-w>h", EditorAction::PaneFocusLeft),
-        ("<C-w>j", EditorAction::PaneFocusDown),
-        ("<C-w>k", EditorAction::PaneFocusUp),
-        ("<C-w>l", EditorAction::PaneFocusRight),
-        ("<C-w>w", EditorAction::PaneFocusNext),
-        ("<C-w><C-w>", EditorAction::PaneFocusNext),
-        ("<C-w>p", EditorAction::PaneFocusPrevious),
-        ("<C-w>q", EditorAction::PaneClose),
-        ("<C-w>c", EditorAction::PaneClose),
+        ("<leader>w", EditorAction::MoveTabWindow),
+        ("<leader>p", EditorAction::PreviewPopup),
+        ("<Space>", EditorAction::PreviewPopup),
+        ("<C-t>", EditorAction::TabNew),
+        ("gt", EditorAction::TabNext),
+        ("gT", EditorAction::TabPrevious),
+        ("<leader>H", EditorAction::TabMoveLeft),
+        ("<leader>L", EditorAction::TabMoveRight),
+        ("<leader>q", EditorAction::TabClose),
         ("<C-p>", EditorAction::HistoryBack),
         ("<C-n>", EditorAction::HistoryForward),
         ("<C-r>", EditorAction::Refresh),
@@ -723,6 +758,36 @@ mod tests {
     }
 
     #[test]
+    fn default_comma_leader_leaves_space_as_a_standalone_preview() {
+        assert_eq!(parse_leader(","), Ok(default_leader()));
+        let bindings = default_bindings(default_leader());
+        let space_bindings: Vec<_> = bindings
+            .iter()
+            .filter(|binding| binding.sequence.0.starts_with(&[space()]))
+            .collect();
+        assert_eq!(space_bindings.len(), 1);
+        assert_eq!(space_bindings[0].sequence.0, [space()]);
+        assert_eq!(
+            space_bindings[0].target,
+            BindingTarget::Action(EditorAction::PreviewPopup)
+        );
+    }
+
+    #[test]
+    fn removed_side_preview_actions_are_not_bindable() {
+        assert!(EditorAction::from_config_name("preview").is_none());
+        assert!(EditorAction::from_config_name("preview_focus").is_none());
+        let bindings = default_bindings(default_leader());
+        for obsolete in ["<A-p>", ",P"] {
+            assert!(
+                !bindings
+                    .iter()
+                    .any(|binding| binding.sequence.to_string() == obsolete)
+            );
+        }
+    }
+
+    #[test]
     fn default_dock_focus_binding_follows_configured_leader() {
         let leader = parse_leader("x").unwrap();
         assert!(default_bindings(leader).iter().any(|binding| {
@@ -748,6 +813,7 @@ mod tests {
             ("x".into(), "not a real action".into()),
             ("gd".into(), "activate".into()),
             ("<C-w>".into(), "help".into()),
+            ("<C-w>v".into(), "pane_split_vertical".into()),
             ("<C-w>vx".into(), "help".into()),
         ];
         let (bindings, warnings) = resolve_bindings(space(), &entries);

@@ -14,6 +14,8 @@ use fyler_core::transfer::{TransferKind, TransferOp, TransferPlan};
 use fyler_core::tree::EntryKind;
 use fyler_gui::confirm::ConfirmChoice;
 
+use crate::transfer_approval::TransferApproval;
+
 use crate::save_flow::SaveController;
 
 #[derive(Debug, Clone, Copy)]
@@ -160,6 +162,7 @@ enum TransferState {
         target: PaneId,
         plan: TransferPlan,
         overwrites: Vec<PathBuf>,
+        approval: TransferApproval,
     },
     Running {
         source: PaneId,
@@ -175,6 +178,7 @@ pub(super) enum TransferFlowResult {
         target: PaneId,
         plan: TransferPlan,
         overwrites: HashSet<PathBuf>,
+        approval: TransferApproval,
         cancel: Arc<AtomicBool>,
     },
     Cancelled,
@@ -199,6 +203,7 @@ impl TransferController {
         }
     }
 
+    #[cfg(test)]
     pub fn begin(
         &mut self,
         source: PaneId,
@@ -206,12 +211,25 @@ impl TransferController {
         plan: TransferPlan,
         overwrites: Vec<PathBuf>,
     ) {
+        let approval = TransferApproval::for_transfer(&plan, &overwrites);
+        self.begin_prepared(source, target, plan, overwrites, approval);
+    }
+
+    pub fn begin_prepared(
+        &mut self,
+        source: PaneId,
+        target: PaneId,
+        plan: TransferPlan,
+        overwrites: Vec<PathBuf>,
+        approval: TransferApproval,
+    ) {
         debug_assert!(matches!(self.state, TransferState::Idle));
         self.state = TransferState::Awaiting {
             source,
             target,
             plan,
             overwrites,
+            approval,
         };
     }
 
@@ -229,6 +247,7 @@ impl TransferController {
             target,
             plan,
             overwrites,
+            approval,
         } = state
         else {
             return TransferFlowResult::Ignored;
@@ -247,6 +266,7 @@ impl TransferController {
             target,
             plan,
             overwrites: overwrites.into_iter().collect(),
+            approval,
             cancel,
         }
     }

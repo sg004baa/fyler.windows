@@ -15,7 +15,7 @@ use fyler_core::pane::PaneId;
 use crate::{conceal, icon, theme};
 
 /// 1階層ぶんの装飾インデント。文字列のタブ幅とは独立したGUI座標。
-const INDENT_UNIT_PX: f32 = 20.0;
+pub const INDENT_UNIT_PX: f32 = 20.0;
 const TREE_LEFT_PADDING: f32 = 12.0;
 /// VisualLine選択矩形の最小幅。名前が空/極小幅の行でも1px程度は塗る
 /// (nvimのV選択が空行でも1セル分ハイライトされるのに合わせる)。
@@ -94,6 +94,7 @@ pub struct TreeViewOutput {
     /// 行の外(ツリー領域内の空白)がクリックされたか(pane focus要求のみ、
     /// カーソルは変えない)。スクロールバー領域のクリックは含まない。
     pub blank_clicked: bool,
+    pub blank_context: Option<egui::Pos2>,
 }
 
 /// egui responseフラグから行クリックの種別を決める純ロジック(unit test対象)。
@@ -153,6 +154,7 @@ pub fn draw(
     pane_id: PaneId,
     is_active: bool,
     drag_active: bool,
+    native_drop_position: Option<egui::Pos2>,
     // GUI window内で開始したtree行drag(pane間dragを含む)が進行中か。
     // trueの間、全行が`contains_pointer()`ベースでdrop先候補を判定する。
     internal_drag_active: bool,
@@ -212,25 +214,32 @@ pub fn draw(
             let indent_px = indent_offset(concealed.depth, INDENT_UNIT_PX);
             let painter = ui.painter().clone();
             let (_, is_dir) = fyler_core::grammar::split_dir_suffix(concealed.display);
-            let icon_color = if is_dir {
-                theme::BLUE
+            let expanded = line_is_expanded_dir(&line.text, collapsed_dirs);
+            let native_texture = if cfg!(windows) {
+                let entry = match fyler_core::grammar::split_id_prefix(&line.text) {
+                    PrefixParse::WithId { id, .. } => Some((pane_id, id)),
+                    _ => None,
+                };
+                icon::native_texture(ui.ctx(), concealed.display, expanded, entry)
             } else {
-                theme::TEXT_MUTED
+                None
             };
-            let icon_galley = painter.layout_no_wrap(
-                format!(
-                    "{} ",
-                    icon::for_display_name(
-                        concealed.display,
-                        line_is_expanded_dir(&line.text, collapsed_dirs),
-                    )
-                ),
-                icon_font_id.clone(),
-                icon_color,
-            );
-            let badge = badge_for_line(&line.text, git_badges);
+            let fallback = (!cfg!(windows)).then(|| {
+                let color = if is_dir {
+                    theme::BLUE
+                } else {
+                    theme::TEXT_MUTED
+                };
+                let galley = painter.layout_no_wrap(
+                    format!("{} ", icon::for_display_name(concealed.display, expanded)),
+                    icon_font_id.clone(),
+                    color,
+                );
+                (galley, color)
+            });
+            let badge = GitBadge::for_line(&line.text, git_badges);
             let badge_galley = painter.layout_no_wrap(
-                badge.map(badge_character).unwrap_or(" ").to_owned(),
+                badge.map(GitBadge::character).unwrap_or(" ").to_owned(),
                 font_id.clone(),
                 badge_color(ui.visuals(), badge),
             );
@@ -265,7 +274,9 @@ pub fn draw(
                 .unwrap_or_default();
             let size_galley =
                 painter.layout_no_wrap(size_text, egui::FontId::monospace(11.0), theme::TEXT_MUTED);
-            let icon_width = icon_galley.size().x;
+            let icon_width = fallback
+                .as_ref()
+                .map_or(22.0, |(galley, _)| galley.size().x);
             let text_width = text_galley.size().x;
             let text_offset = TREE_LEFT_PADDING + indent_px + icon_width;
             let width = ui.available_width().max(
@@ -327,7 +338,10 @@ pub fn draw(
             // GUI内tree drag中は、drag元の行がpointer/press captureを保持するため
             // 他行の`hovered()`は立たない。`contains_pointer()`はdrag中でも
             // hit-testされるため、drop先候補の判定にはこちらを使う。
-            if internal_drag_active && response.contains_pointer() {
+            if native_drop_position
+                .is_some_and(|position| rect.intersect(ui.clip_rect()).contains(position))
+                || (internal_drag_active && response.contains_pointer())
+            {
                 hovered_line = Some(line_index);
             }
             if snapshot.cursor.line == line_index {
@@ -389,12 +403,17 @@ pub fn draw(
                     text_width,
                 );
             }
-            let icon_y = rect.center().y - icon_galley.size().y / 2.0;
-            painter.galley(
-                egui::pos2(rect.left() + TREE_LEFT_PADDING + indent_px, icon_y),
-                icon_galley,
-                icon_color,
-            );
+            let icon_left = rect.left() + TREE_LEFT_PADDING + indent_px;
+            if let Some((galley, color)) = fallback {
+                let icon_y = rect.center().y - galley.size().y / 2.0;
+                painter.galley(egui::pos2(icon_left, icon_y), galley, color);
+            } else {
+                let icon_rect = egui::Rect::from_min_size(
+                    egui::pos2(icon_left, rect.center().y - 8.0),
+                    egui::vec2(16.0, 16.0),
+                );
+                icon::draw_native(&painter, icon_rect, native_texture, is_dir, expanded);
+            }
             let text_y = rect.center().y - text_galley.size().y / 2.0;
             painter.galley(
                 egui::pos2(rect.left() + text_offset, text_y),
@@ -491,6 +510,17 @@ pub fn draw(
         drag_started,
         click,
         blank_clicked,
+        blank_context: blank_clicked
+            .then(|| {
+                ui.input(|input| {
+                    input
+                        .pointer
+                        .secondary_clicked()
+                        .then(|| input.pointer.interact_pos())
+                        .flatten()
+                })
+            })
+            .flatten(),
     }
 }
 
@@ -743,13 +773,6 @@ fn translucent_selection_fill() -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(theme::BLUE.r(), theme::BLUE.g(), theme::BLUE.b(), 72)
 }
 
-fn badge_for_line(raw: &str, git_badges: &HashMap<EntryId, GitBadge>) -> Option<GitBadge> {
-    let PrefixParse::WithId { id, .. } = fyler_core::grammar::split_id_prefix(raw) else {
-        return None;
-    };
-    git_badges.get(&id).copied()
-}
-
 fn file_info_for_line<'a>(
     raw: &str,
     file_infos: &'a HashMap<EntryId, FileInfo>,
@@ -811,17 +834,6 @@ fn layout_metadata_cluster(
         incomplete_x,
         modified_x,
         size_x,
-    }
-}
-
-fn badge_character(badge: GitBadge) -> &'static str {
-    match badge {
-        GitBadge::Modified => "M",
-        GitBadge::Added => "A",
-        GitBadge::Deleted => "D",
-        GitBadge::Renamed => "R",
-        GitBadge::Untracked => "?",
-        GitBadge::Conflicted => "!",
     }
 }
 
@@ -1034,12 +1046,12 @@ mod tests {
 
     #[test]
     fn git_badge_characters_match_decoration_contract() {
-        assert_eq!(badge_character(GitBadge::Modified), "M");
-        assert_eq!(badge_character(GitBadge::Added), "A");
-        assert_eq!(badge_character(GitBadge::Deleted), "D");
-        assert_eq!(badge_character(GitBadge::Renamed), "R");
-        assert_eq!(badge_character(GitBadge::Untracked), "?");
-        assert_eq!(badge_character(GitBadge::Conflicted), "!");
+        assert_eq!(GitBadge::character(GitBadge::Modified), "M");
+        assert_eq!(GitBadge::character(GitBadge::Added), "A");
+        assert_eq!(GitBadge::character(GitBadge::Deleted), "D");
+        assert_eq!(GitBadge::character(GitBadge::Renamed), "R");
+        assert_eq!(GitBadge::character(GitBadge::Untracked), "?");
+        assert_eq!(GitBadge::character(GitBadge::Conflicted), "!");
     }
 
     #[test]
@@ -1088,11 +1100,11 @@ mod tests {
         let badges = HashMap::from([(EntryId(7), GitBadge::Modified)]);
 
         assert_eq!(
-            badge_for_line("/007 src/main.rs", &badges),
+            GitBadge::for_line("/007 src/main.rs", &badges),
             Some(GitBadge::Modified)
         );
-        assert_eq!(badge_for_line("new.txt", &badges), None);
-        assert_eq!(badge_for_line("/0", &badges), None);
+        assert_eq!(GitBadge::for_line("new.txt", &badges), None);
+        assert_eq!(GitBadge::for_line("/0", &badges), None);
     }
 
     #[test]

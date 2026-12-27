@@ -24,22 +24,45 @@ pub trait EditorEngine: Send + Sync {
     /// 現在のスナップショットを返す(ロックフリーで常に即座に返ること)。
     fn snapshot(&self) -> Arc<EditorSnapshot>;
 
+    /// Return the current immutable rendering grid when the editor has one.
+    fn grid(&self) -> Option<Arc<crate::grid::Grid>> {
+        None
+    }
+
     /// SnapshotUpdated通知の消費をエンジンへ伝える。
     ///
     /// エンジンは未消費の通知がある間、追加のSnapshotUpdatedを送らずにcoalesceしてよい。
     /// 表示側はSnapshotUpdatedを処理したら(次のsnapshot()読み出し前に)これを呼ぶ。
     /// 既定実装はno-op(coalesceしないエンジン/テストダブル用)。
     fn acknowledge_snapshot_update(&self) {}
+
+    /// GridUpdated notification acknowledgement.
+    fn acknowledge_grid_update(&self) {}
 }
+
+/// A single viewport event must stay within bounded, fixed editor work.
+pub const MAX_VIEWPORT_SCROLL_LINES: i16 = 48;
 
 /// エンジンへ送るコマンド(DESIGN.mdの `EditorCommand` そのまま)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorCommand {
+    /// Resize an attached renderer's grid.
+    ResizeGrid {
+        columns: u16,
+        rows: u16,
+    },
+    /// Scroll one editor viewport without executing user mappings.
+    /// Positive lines move toward the end of the listing.
+    ScrollViewport {
+        lines: i16,
+    },
     /// 通常のキー入力。
     Key(KeyInput),
     /// IME確定文字列・日本語入力。`Key` だけではWindows IME・デッドキーに
     /// 対応できないため、確定文字列はこちらで流す。
     Text(String),
+    /// 遅れて届いたIME確定文字列。エンジン側でも入力モードを再確認する。
+    ImeCommit(String),
     /// ペースト(NvimEngineでは `nvim_paste` 経由)。
     Paste(String),
     /// reconcile等でバッファ全体を差し替える。投入後は `dirty=false` に戻す。
@@ -51,6 +74,19 @@ pub enum EditorCommand {
         lines: Vec<EditorLine>,
         cursor_line: Option<usize>,
     },
+    /// Set the confirmed filesystem baseline, then restore pending edits as one undoable change.
+    ReconcileWithEdits {
+        baseline: Vec<EditorLine>,
+        edited: Vec<EditorLine>,
+        cursor_line: Option<usize>,
+    },
+    /// Present the exact journal inverse as one native, undoable buffer change.
+    /// The live clean buffer must still match the reviewed revision and rows.
+    StageUndo {
+        changedtick: u64,
+        expected: Vec<EditorLine>,
+        edited: Vec<EditorLine>,
+    },
     /// バッファ内容を変更せず、カーソルを0始まりの指定行へ移動する。
     /// 行数を超える指定は最終行へクランプする。
     SetCursorLine(usize),
@@ -61,6 +97,9 @@ pub enum EditorCommand {
     RequestCommit,
     Undo,
     Redo,
+    /// Exact, nonadjacent top-level files from an external launch, in request order.
+    /// Neovim must check the expected names and not widen this into a Visual range.
+    SelectFiles(Vec<(usize, String)>),
     /// Shift+click等でlinewise Visual選択を行う。`anchor`はclick前のカーソル行、
     /// `head`はclick対象行(共に0始まり)。行数を超える指定は最終行へクランプする。
     /// 前方(anchor < head)・後方(anchor > head)どちらの選択方向にも対応する。
@@ -79,6 +118,13 @@ pub enum EditorCommand {
     /// 配下ごとDELETE planになる、既存文法どおり)。`line`は0始まり。
     DeleteLine {
         line: usize,
+    },
+    /// Nested under an ordinary pane publication. Refuse a changed row or a
+    /// buffer edited since publication; only :w may create a filesystem plan.
+    EditCheckedRow {
+        line: usize,
+        expected: String,
+        edit: IndexedEdit,
     },
     /// Replace the configured buffer-local key bindings.
     ConfigureBindings(Vec<crate::keymap::KeyBinding>),
@@ -408,14 +454,127 @@ pub enum FoldOp {
     OpenAll,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabDecision {
+    Save,
+    Discard,
+    Cancel,
+}
+
+/// Volatile in-process liveness proof. Cannot be serialized, synthesized from
+/// a path or replayed after a producer drops its underlying observation.
+#[derive(Clone)]
+pub struct IndexedPermit(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
+impl IndexedPermit {
+    pub fn new(current: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(current))
+    }
+    pub fn current(&self) -> bool {
+        (self.0)()
+    }
+}
+impl std::fmt::Debug for IndexedPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexedPermit").finish_non_exhaustive()
+    }
+}
+impl PartialEq for IndexedPermit {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for IndexedPermit {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexedFileAction {
+    Open,
+    Properties,
+    ShellMenu(crate::shell_menu::ShellMenuEntry),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexedEdit {
+    Rename,
+    MarkDeletion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexedPlacement {
+    Tab,
+    Split,
+    Window,
+}
+
+/// Live identity ticket checked independently by the index and pane loader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedLocation {
+    pub scope: std::path::PathBuf,
+    pub scope_id: crate::undo::FileIdentity,
+    pub relative: String,
+    pub kind: crate::tree::EntryKind,
+    pub item_id: crate::undo::FileIdentity,
+    pub destination_id: crate::undo::FileIdentity,
+    pub select_in_parent: bool,
+    pub permit: IndexedPermit,
+}
+
+/// Stable destinations in the Anchor sidebar; not listing rows or raw shell commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum AnchorLocation {
+    System,
+    Profile,
+    Desktop,
+    Downloads,
+    Documents,
+    Pictures,
+    OneDrive,
+    Wsl,
+    RecycleBin,
+}
+
+impl AnchorLocation {
+    pub const ALL: [Self; 9] = [
+        Self::System,
+        Self::Profile,
+        Self::Desktop,
+        Self::Downloads,
+        Self::Documents,
+        Self::Pictures,
+        Self::OneDrive,
+        Self::Wsl,
+        Self::RecycleBin,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System drive",
+            Self::Profile => "User",
+            Self::Desktop => "Desktop",
+            Self::Downloads => "Downloads",
+            Self::Documents => "Documents",
+            Self::Pictures => "Pictures",
+            Self::OneDrive => "OneDrive",
+            Self::Wsl => "WSL",
+            Self::RecycleBin => "Recycle Bin",
+        }
+    }
+}
+
 /// エンジンからGUI/アプリ層へ届くイベント(エンジン非依存の語彙)。
 ///
 /// NvimEngineでは BufWriteCmd / ext_cmdline / ext_messages / プロセス監視から
 /// 生成されるが、その対応関係はエンジン実装の内部事情であり、ここには書かない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorEvent {
+    ToggleAnchor,
+    NavigateAnchor {
+        from: std::path::PathBuf,
+        location: AnchorLocation,
+    },
     /// スナップショットが更新された(GUIは再描画すればよい)。
     SnapshotUpdated,
+    /// The immutable renderer grid was published.
+    GridUpdated,
     /// ユーザーが指定行のエントリを開くよう要求した。`line` は0始まり。
     ///
     /// 行テキストの解釈と、ファイル・ディレクトリごとの動作選択はapp層が行う。
@@ -428,6 +587,18 @@ pub enum EditorEvent {
     OpenWith {
         line: usize,
     },
+    /// Delete selected filesystem rows after validating the saved snapshot generation.
+    ShellDeleteRequested {
+        first: usize,
+        last: usize,
+        changedtick: u64,
+    },
+    Properties {
+        first: usize,
+        last: usize,
+    },
+    RootProperties,
+    EjectRequested,
     /// ユーザーが指定行のエントリの絶対パスをコピーするよう要求した。
     /// `line`は0始まり。行の解釈とパス解決はapp層が行う。
     YankPath {
@@ -453,6 +624,12 @@ pub enum EditorEvent {
     CreateShortcut {
         line: usize,
     },
+    /// The user requested ZIP compression for the selected rows. `lines` are zero-based;
+    /// `destination` is an optional output path supplied to the command.
+    CompressArchive {
+        lines: Vec<usize>,
+        destination: Option<String>,
+    },
     /// ユーザーが指定行のzipアーカイブの展開を要求した。
     /// `line`は0始まり。行の解釈・展開先解決・確認はapp層が行う。
     ExtractArchive {
@@ -470,6 +647,26 @@ pub enum EditorEvent {
     ChangeDirectory {
         query: Option<String>,
     },
+    /// A Trail selection collected under the displayed pane root.
+    NavigateTrail {
+        from: std::path::PathBuf,
+        target: TrailTarget,
+    },
+    RevealIndexed(Box<IndexedLocation>),
+    ActOnIndexed {
+        target: Box<IndexedLocation>,
+        action: IndexedFileAction,
+    },
+    EditIndexed {
+        target: Box<IndexedLocation>,
+        edit: IndexedEdit,
+    },
+    StageIndexedCut(Vec<IndexedLocation>),
+    PlaceIndexed {
+        target: Box<IndexedLocation>,
+        placement: IndexedPlacement,
+    },
+
     /// ユーザーがソート条件の変更、または現在条件の表示を要求した。
     /// `query`は`date` / `date!` / `name`などの生引数文字列。
     /// `None`は現在のソート条件表示要求。
@@ -478,12 +675,18 @@ pub enum EditorEvent {
     },
     /// ユーザーが隠しファイル表示の切り替えを要求した。
     ToggleHidden,
+    Filter(String),
     /// Open the configuration file.
     OpenConfigRequested,
     /// Reload configuration from disk.
     ReloadConfigRequested,
     /// Request normal application shutdown.
     WindowCloseRequested,
+    /// Move the active tab intact between native windows.
+    MoveTabWindow,
+    TabCommand {
+        command: String,
+    },
     /// Maximize the application window.
     WindowMaximizeRequested,
     /// Minimize the application window.
@@ -513,14 +716,36 @@ pub enum EditorEvent {
     },
     /// ファイルpickerを開くよう要求した。
     OpenFilePicker,
+    /// Open the Windows Recycle Bin, optionally restricted to a drive.
+    OpenRecycleBin {
+        drive: Option<char>,
+    },
     /// 匿名フィードバックモーダルを開くよう要求した。
     FeedbackRequested,
     /// 左ナビゲーションドックへfocusを移す、またはエディタへ戻すよう要求した。
     ToggleDockFocus,
     /// ユーザーがヘルプ表示を要求した。
     ShowHelp,
+    /// Open read-only Explorer status. No Neovim input can enable registration.
+    ExplorerSettings,
+    /// Generated by the local review dialog, never decoded from Neovim.
+    ReviewedTabs {
+        token: u64,
+        decision: TabDecision,
+    },
+    /// Open the popup. A context menu may target a
+    /// specific verified row instead of the current cursor.
+    Preview {
+        line: Option<usize>,
+    },
     /// ユーザーがpaneの分割・focus移動・closeを要求した。
     PaneAction(PaneAction),
+    /// File-specific selection, not a Vim range. Reject after any buffer revision.
+    SelectedFiles {
+        changedtick: u64,
+        action: crate::keymap::EditorAction,
+        lines: Vec<usize>,
+    },
     /// ユーザーが指定行のエントリを別paneへ移動またはコピーするよう要求した。
     /// `lines`は要求時点の0始まり行番号で、visual選択では範囲内の全行を含む。
     TransferRequested {
@@ -540,6 +765,7 @@ pub enum EditorEvent {
     },
     /// ユーザーがclipboardの内容をカーソル行の位置へ貼り付けるよう要求した。
     /// `line`は0始まり。destination解決(dir/file/empty root)はapp層が行う。
+    ClipboardPasteIntoRootRequested,
     ClipboardPasteRequested {
         line: usize,
     },
@@ -550,8 +776,16 @@ pub enum EditorEvent {
         changedtick: u64,
         lines: Arc<[EditorLine]>,
     },
-    /// `:FylerUndo` — 直近のapply transactionのundo要求。バッファundoの`u`とは無関係。
+    /// Explicit journal undo command; opaque transactions retain their exact review.
     UndoRequested,
+    /// Clean-buffer u requests a reversible draft, not an immediate filesystem operation.
+    UndoStageRequested {
+        changedtick: u64,
+    },
+    /// `:FylerRecover` requests an inactive edit checkpoint for this folder.
+    RecoverEditsRequested,
+    /// Save the current file list and close the window only after success.
+    SaveAndCloseRequested,
     /// cmdline表示の更新(`:` / `/` 入力中の内容)。GUIが自前描画する。
     CmdlineShow(CmdlineState),
     CmdlineHide,
@@ -568,6 +802,19 @@ pub enum EditorEvent {
     /// エンジンプロセスのクラッシュ・異常終了(M1: GUIに通知して操作を止める)。
     EngineCrashed {
         reason: String,
+    },
+}
+
+/// Explicit pane-local folder projection, not a filesystem index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrailTarget {
+    Ancestor(std::path::PathBuf),
+    /// Immediate directory from one clean committed listing, never a
+    /// guessed name, editable line without an ID, or positional index alone.
+    Child {
+        line: usize,
+        entry: crate::EntryId,
+        changedtick: u64,
     },
 }
 

@@ -2,7 +2,7 @@
 //! drag-and-dropで渡す)。
 //!
 //! fylerは`IDataObject`(CF_HDROP + "Preferred DropEffect")と`IDropSource`を
-//! 公開するだけで、**実FSへの変更は一切行わない**(copy/moveの実行はdrop先の
+//! 公開し、非同期の受け取りにも対応する。**実FSへの変更は一切行わない**(copy/moveの実行はdrop先の
 //! アプリケーション)。Cut相当の後始末(source側のごみ箱退避)はapp層が
 //! [`fyler_core::transfer::DragOutcome`]を見て確認ダイアログ承認後に行う
 //! (絶対ルール1)。
@@ -60,6 +60,8 @@ const DVASPECT_CONTENT_BIT: u32 = 1;
 /// targetが`IDataObject::SetData`で書き込む「実際に行われた効果」の形式名。
 #[cfg(windows)]
 const PERFORMED_DROPEFFECT_FORMAT: &str = "Performed DropEffect";
+#[cfg(windows)]
+const LOGICAL_DROPEFFECT_FORMAT: &str = "Logical Performed DropEffect";
 
 // ---------------------------------------------------------------------
 // 純粋関数層(cfg非依存)
@@ -109,14 +111,16 @@ fn resolve_outcome(
     dropped: bool,
     returned_effect: u32,
     performed_effect: Option<u32>,
+    logical_effect: Option<u32>,
 ) -> DragOutcome {
     if !dropped {
         return DragOutcome::Cancelled;
     }
-    let move_reported = returned_effect & DROPEFFECT_MOVE_BIT != 0
+    let physical_move = returned_effect & DROPEFFECT_MOVE_BIT != 0
         || performed_effect.is_some_and(|effect| effect & DROPEFFECT_MOVE_BIT != 0);
+    let move_reported = physical_move && logical_effect != Some(DROPEFFECT_COPY_BIT);
     DragOutcome::Dropped {
-        effect: if move_reported {
+        effect: if move_reported || logical_effect == Some(DROPEFFECT_MOVE_BIT) {
             DropEffect::Move
         } else {
             DropEffect::Copy
@@ -142,28 +146,42 @@ pub fn perform_drag(paths: &[PathBuf]) -> anyhow::Result<DragOutcome> {
     win::do_drag_drop(paths)
 }
 
+/// Relinquish frontend mouse capture on its owning UI thread before OLE takes it.
+#[cfg(windows)]
+pub fn release_mouse_capture() -> windows::core::Result<()> {
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() }
+}
+
 #[cfg(windows)]
 mod win {
+    use std::cell::Cell;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::PathBuf;
+    use std::rc::Rc;
     use std::sync::{Arc, Mutex};
 
-    use anyhow::anyhow;
+    use anyhow::{Context, anyhow};
     use fyler_core::transfer::DragOutcome;
     use windows::Win32::Foundation::{
         DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
-        DV_E_FORMATETC, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, OLE_E_ADVISENOTSUPPORTED, S_OK,
+        DV_E_FORMATETC, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, E_UNEXPECTED, HANDLE,
+        OLE_E_ADVISENOTSUPPORTED, S_OK,
     };
     use windows::Win32::System::Com::{
-        DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
-        IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+        CoWaitForMultipleHandles, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IBindCtx,
+        IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0,
+        TYMED_HGLOBAL,
     };
     use windows::Win32::System::Ole::{
         DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DoDragDrop, IDropSource,
         IDropSource_Impl, OleInitialize, OleUninitialize, ReleaseStgMedium,
     };
     use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-    use windows::Win32::UI::Shell::SHCreateStdEnumFmtEtc;
-    use windows::core::{BOOL, HRESULT, implement};
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+    use windows::Win32::UI::Shell::{
+        IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl, SHCreateStdEnumFmtEtc,
+    };
+    use windows::core::{BOOL, HRESULT, PCWSTR, Ref, implement};
 
     use crate::clipboard::win as clip_win;
 
@@ -202,7 +220,7 @@ mod win {
     /// drag sourceが公開するデータ(CF_HDROP + "Preferred DropEffect")。
     /// targetが`SetData`で書き込む"Performed DropEffect"はMutexへ記録し、
     /// `DoDragDrop`完了後に`do_drag_drop`が回収する。
-    #[implement(IDataObject)]
+    #[implement(IDataObject, IDataObjectAsyncCapability)]
     struct DragDataObject {
         hdrop_payload: Vec<u8>,
         preferred_payload: Vec<u8>,
@@ -210,6 +228,93 @@ mod win {
         preferred_format: u16,
         performed_format: u16,
         performed_effect: Arc<Mutex<Option<u32>>>,
+        logical_format: u16,
+        logical_effect: Arc<Mutex<Option<u32>>>,
+        async_mode: Cell<bool>,
+        asynchronous: Rc<AsyncOperation>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum AsyncState {
+        Idle,
+        Running,
+        Finished { status: HRESULT, effect: u32 },
+    }
+
+    struct AsyncOperation {
+        state: Cell<AsyncState>,
+        done: OwnedHandle,
+    }
+
+    impl AsyncOperation {
+        fn wait_for_outcome(
+            &self,
+            performed: &Mutex<Option<u32>>,
+            logical: &Mutex<Option<u32>>,
+        ) -> anyhow::Result<Option<DragOutcome>> {
+            if matches!(self.state.get(), AsyncState::Running) {
+                // Keep the STA available for SetData and EndOperation. A missing
+                // completion is an error and cannot trigger source cleanup.
+                const COMPLETION_TIMEOUT_MS: u32 = 30 * 60 * 1000;
+                let event = HANDLE(self.done.as_raw_handle());
+                unsafe { CoWaitForMultipleHandles(0, COMPLETION_TIMEOUT_MS, &[event]) }
+                    .context("The drop target did not confirm the asynchronous transfer")?;
+            }
+            let AsyncState::Finished { status, effect } = self.state.get() else {
+                return Ok(None);
+            };
+            let performed = *performed.lock().expect("performed effect lock poisoned");
+            let logical = *logical.lock().expect("logical effect lock poisoned");
+            let known_effect = matches!(
+                logical,
+                Some(super::DROPEFFECT_COPY_BIT | super::DROPEFFECT_MOVE_BIT)
+            );
+            let outcome = if status.is_err() || (effect == 0 && !known_effect) {
+                DragOutcome::Cancelled
+            } else {
+                super::resolve_outcome(true, effect, performed, logical)
+            };
+            Ok(Some(outcome))
+        }
+    }
+
+    impl IDataObjectAsyncCapability_Impl for DragDataObject_Impl {
+        fn SetAsyncMode(&self, enabled: BOOL) -> windows::core::Result<()> {
+            self.async_mode.set(enabled.as_bool());
+            Ok(())
+        }
+
+        fn GetAsyncMode(&self) -> windows::core::Result<BOOL> {
+            Ok(self.async_mode.get().into())
+        }
+
+        fn StartOperation(&self, _: Ref<IBindCtx>) -> windows::core::Result<()> {
+            if !self.async_mode.get() || !matches!(self.asynchronous.state.get(), AsyncState::Idle)
+            {
+                return Err(windows::core::Error::from_hresult(E_UNEXPECTED));
+            }
+            self.asynchronous.state.set(AsyncState::Running);
+            Ok(())
+        }
+
+        fn InOperation(&self) -> windows::core::Result<BOOL> {
+            Ok(matches!(self.asynchronous.state.get(), AsyncState::Running).into())
+        }
+
+        fn EndOperation(
+            &self,
+            status: HRESULT,
+            _: Ref<IBindCtx>,
+            effect: u32,
+        ) -> windows::core::Result<()> {
+            if !matches!(self.asynchronous.state.get(), AsyncState::Running) {
+                return Err(windows::core::Error::from_hresult(E_UNEXPECTED));
+            }
+            self.asynchronous
+                .state
+                .set(AsyncState::Finished { status, effect });
+            unsafe { SetEvent(HANDLE(self.asynchronous.done.as_raw_handle())) }
+        }
     }
 
     impl IDataObject_Impl for DragDataObject_Impl {
@@ -303,11 +408,16 @@ mod win {
                     .ok_or_else(|| windows::core::Error::from_hresult(DV_E_FORMATETC))?;
                 let medium = unsafe { pmedium.as_ref() }
                     .ok_or_else(|| windows::core::Error::from_hresult(DV_E_FORMATETC))?;
-                if format.cfFormat != self.performed_format
-                    || medium.tymed != TYMED_HGLOBAL.0 as u32
-                {
+                if medium.tymed != TYMED_HGLOBAL.0 as u32 {
                     return Err(windows::core::Error::from_hresult(DV_E_FORMATETC));
                 }
+                let effect = if format.cfFormat == self.performed_format {
+                    &self.performed_effect
+                } else if format.cfFormat == self.logical_format {
+                    &self.logical_effect
+                } else {
+                    return Err(windows::core::Error::from_hresult(DV_E_FORMATETC));
+                };
                 // SAFETY: tymed=HGLOBALを確認済みのunion field。targetが確保した
                 // 有効なhandleで、所有権はここでは移らない(コピーのみ)。
                 let bytes = unsafe { clip_win::read_hglobal_bytes(medium.u.hGlobal) }
@@ -316,10 +426,7 @@ mod win {
                     .get(..4)
                     .and_then(|head| head.try_into().ok())
                     .ok_or_else(|| windows::core::Error::from_hresult(DV_E_FORMATETC))?;
-                *self
-                    .performed_effect
-                    .lock()
-                    .expect("performed effect lock poisoned") = Some(u32::from_le_bytes(raw));
+                *effect.lock().expect("drop result lock poisoned") = Some(u32::from_le_bytes(raw));
                 Ok(())
             })();
             // fRelease=TRUEで成功した場合のみ所有権が移る(MSDN IDataObject::SetData)。
@@ -388,7 +495,7 @@ mod win {
         }
     }
 
-    pub(super) fn do_drag_drop(paths: &[PathBuf]) -> anyhow::Result<DragOutcome> {
+    fn data_object(paths: &[PathBuf]) -> anyhow::Result<DragDataObject> {
         let hdrop_payload = crate::clipboard::encode_hdrop(paths)?;
         // Preferred DropEffect: sourceとして許可する効果の全bit。dragでは
         // targetは主にDoDragDropの許可effectとkey状態で効果を決めるため参考値。
@@ -401,29 +508,48 @@ mod win {
         let performed_format =
             clip_win::register_clipboard_format(super::PERFORMED_DROPEFFECT_FORMAT)?;
 
-        let _ole = OleApartment::initialize()?;
-        let performed_effect = Arc::new(Mutex::new(None));
-        let data: IDataObject = DragDataObject {
+        let logical_format = clip_win::register_clipboard_format(super::LOGICAL_DROPEFFECT_FORMAT)?;
+        let done = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }?;
+        let asynchronous = Rc::new(AsyncOperation {
+            state: Cell::new(AsyncState::Idle),
+            done: unsafe { OwnedHandle::from_raw_handle(done.0) },
+        });
+        Ok(DragDataObject {
             hdrop_payload,
             preferred_payload,
             hdrop_format: crate::clipboard::CF_HDROP as u16,
             preferred_format: preferred_format as u16,
             performed_format: performed_format as u16,
-            performed_effect: Arc::clone(&performed_effect),
-        }
-        .into();
+            performed_effect: Arc::new(Mutex::new(None)),
+            logical_format: logical_format as u16,
+            logical_effect: Arc::new(Mutex::new(None)),
+            async_mode: Cell::new(true),
+            asynchronous,
+        })
+    }
+
+    pub(super) fn do_drag_drop(paths: &[PathBuf]) -> anyhow::Result<DragOutcome> {
+        let _ole = OleApartment::initialize()?;
+        let data = data_object(paths)?;
+        let logical_effect = Arc::clone(&data.logical_effect);
+        let performed_effect = Arc::clone(&data.performed_effect);
+        let asynchronous = Rc::clone(&data.asynchronous);
+        let data: IDataObject = data.into();
         let source: IDropSource = DragDropSource.into();
 
         let mut effect = DROPEFFECT(0);
         // SAFETY: `data`/`source`はこの呼び出しの間有効なCOMオブジェクト、
         // `effect`は有効な出力先。DoDragDropはdrag完了までblockする。
-        let result = unsafe {
-            DoDragDrop(
-                &data,
-                &source,
-                DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
-                &mut effect,
-            )
+        let result = {
+            let _input_attachment = ForegroundInputAttachment::attach()?;
+            unsafe {
+                DoDragDrop(
+                    &data,
+                    &source,
+                    DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+                    &mut effect,
+                )
+            }
         };
         let dropped = if result == DRAGDROP_S_DROP {
             true
@@ -436,10 +562,110 @@ mod win {
                 windows::core::Error::from_hresult(result)
             ));
         };
+        if let Some(outcome) = asynchronous.wait_for_outcome(&performed_effect, &logical_effect)? {
+            return Ok(outcome);
+        }
         let performed = *performed_effect
             .lock()
             .expect("performed effect lock poisoned");
-        Ok(super::resolve_outcome(dropped, effect.0, performed))
+        let logical = *logical_effect.lock().expect("logical effect lock poisoned");
+        Ok(super::resolve_outcome(
+            dropped, effect.0, performed, logical,
+        ))
+    }
+
+    struct ForegroundInputAttachment {
+        current_thread: u32,
+        foreground_thread: u32,
+    }
+
+    impl ForegroundInputAttachment {
+        fn attach() -> anyhow::Result<Self> {
+            use windows::Win32::System::Threading::{
+                AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetForegroundWindow, GetWindowThreadProcessId,
+            };
+
+            let current_thread = unsafe { GetCurrentThreadId() };
+            let mut foreground_process = 0;
+            let foreground_thread = unsafe {
+                GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground_process))
+            };
+            anyhow::ensure!(foreground_thread != 0, "No foreground window for file drag");
+            anyhow::ensure!(
+                foreground_process == unsafe { GetCurrentProcessId() }
+                    && foreground_thread != current_thread,
+                "File drag must start from the foreground UI of this process"
+            );
+            // SAFETY: Both IDs identify live threads in this process; attachment is
+            // limited to the synchronous DoDragDrop call and detached by Drop.
+            if !unsafe { AttachThreadInput(current_thread, foreground_thread, true) }.as_bool() {
+                return Err(windows::core::Error::from_thread())
+                    .context("Cannot attach drag input to foreground thread");
+            }
+            Ok(Self {
+                current_thread,
+                foreground_thread,
+            })
+        }
+    }
+
+    impl Drop for ForegroundInputAttachment {
+        fn drop(&mut self) {
+            use windows::Win32::System::Threading::AttachThreadInput;
+
+            // SAFETY: This guard exists only after successful attachment and detaches
+            // the same pair before the drag worker waits for asynchronous receipt.
+            if !unsafe { AttachThreadInput(self.current_thread, self.foreground_thread, false) }
+                .as_bool()
+            {
+                eprintln!("Failed to detach drag input from foreground thread");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn async_completion_ignores_provisional_effects_after_cancellation() {
+        use fyler_core::transfer::DropEffect;
+        use windows::Win32::Foundation::E_ABORT;
+        use windows::core::Interface;
+
+        let _ole = OleApartment::initialize().unwrap();
+        let outcomes = [
+            (E_ABORT, DragOutcome::Cancelled),
+            (
+                S_OK,
+                DragOutcome::Dropped {
+                    effect: DropEffect::Copy,
+                    move_reported: false,
+                },
+            ),
+        ];
+        for (status, expected) in outcomes {
+            let data = data_object(&[PathBuf::from(r"C:\test.txt")]).unwrap();
+            let operation = Rc::clone(&data.asynchronous);
+            let logical = Arc::clone(&data.logical_effect);
+            let performed = Arc::clone(&data.performed_effect);
+            let object: IDataObject = data.into();
+            let capability = object.cast::<IDataObjectAsyncCapability>().unwrap();
+            unsafe {
+                assert!(capability.GetAsyncMode().unwrap().as_bool());
+                assert!(!capability.InOperation().unwrap().as_bool());
+                capability.StartOperation(None).unwrap();
+                assert!(capability.InOperation().unwrap().as_bool());
+                capability
+                    .EndOperation(status, None, DROPEFFECT_COPY.0)
+                    .unwrap();
+                assert!(!capability.InOperation().unwrap().as_bool());
+            }
+            assert_eq!(
+                operation.wait_for_outcome(&performed, &logical).unwrap(),
+                Some(expected)
+            );
+        }
     }
 }
 
@@ -497,7 +723,7 @@ mod tests {
     #[test]
     fn cancelled_drag_ignores_effects() {
         assert_eq!(
-            resolve_outcome(false, DROPEFFECT_MOVE_BIT, Some(DROPEFFECT_MOVE_BIT)),
+            resolve_outcome(false, DROPEFFECT_MOVE_BIT, Some(DROPEFFECT_MOVE_BIT), None),
             DragOutcome::Cancelled
         );
     }
@@ -505,7 +731,7 @@ mod tests {
     #[test]
     fn copy_drop_reports_no_move() {
         assert_eq!(
-            resolve_outcome(true, DROPEFFECT_COPY_BIT, None),
+            resolve_outcome(true, DROPEFFECT_COPY_BIT, None, None),
             DragOutcome::Dropped {
                 effect: DropEffect::Copy,
                 move_reported: false,
@@ -513,10 +739,33 @@ mod tests {
         );
         // link等、後始末不要な効果もCopyへ畳む。
         assert_eq!(
-            resolve_outcome(true, DROPEFFECT_LINK_BIT, Some(DROPEFFECT_LINK_BIT)),
+            resolve_outcome(true, DROPEFFECT_LINK_BIT, Some(DROPEFFECT_LINK_BIT), None),
             DragOutcome::Dropped {
                 effect: DropEffect::Copy,
                 move_reported: false,
+            }
+        );
+    }
+
+    #[test]
+    fn optimized_move_reports_move_without_requesting_source_cleanup() {
+        assert_eq!(
+            resolve_outcome(true, 0, Some(0), Some(DROPEFFECT_MOVE_BIT)),
+            DragOutcome::Dropped {
+                effect: DropEffect::Move,
+                move_reported: false
+            }
+        );
+        assert_eq!(
+            resolve_outcome(
+                true,
+                DROPEFFECT_MOVE_BIT,
+                Some(DROPEFFECT_MOVE_BIT),
+                Some(DROPEFFECT_COPY_BIT)
+            ),
+            DragOutcome::Dropped {
+                effect: DropEffect::Copy,
+                move_reported: false
             }
         );
     }
@@ -525,7 +774,7 @@ mod tests {
     fn move_is_reported_from_return_value_or_performed_effect() {
         // 戻り値のみで報告(unoptimized move)。
         assert_eq!(
-            resolve_outcome(true, DROPEFFECT_MOVE_BIT, None),
+            resolve_outcome(true, DROPEFFECT_MOVE_BIT, None, None),
             DragOutcome::Dropped {
                 effect: DropEffect::Move,
                 move_reported: true,
@@ -533,7 +782,7 @@ mod tests {
         );
         // 戻り値はNONEでも"Performed DropEffect"で報告(Explorerの最適化move)。
         assert_eq!(
-            resolve_outcome(true, 0, Some(DROPEFFECT_MOVE_BIT)),
+            resolve_outcome(true, 0, Some(DROPEFFECT_MOVE_BIT), None),
             DragOutcome::Dropped {
                 effect: DropEffect::Move,
                 move_reported: true,
@@ -544,7 +793,7 @@ mod tests {
     #[test]
     fn drop_without_any_effect_report_folds_to_copy() {
         assert_eq!(
-            resolve_outcome(true, 0, Some(0)),
+            resolve_outcome(true, 0, Some(0), None),
             DragOutcome::Dropped {
                 effect: DropEffect::Copy,
                 move_reported: false,

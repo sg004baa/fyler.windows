@@ -1,0 +1,1084 @@
+//! Read-only filesystem boundary for the separately scheduled filename index.
+mod continuity;
+mod notices;
+#[cfg(windows)]
+pub use continuity::PowerNotifications;
+pub use continuity::{note_discontinuity, revision};
+pub use notices::IndexLease;
+
+use std::fs::{self, ReadDir};
+use std::iter::Peekable;
+use std::path::{Path, PathBuf};
+use std::{collections::BTreeSet, sync::Arc};
+
+use anyhow::{Context, Result, ensure};
+use fyler_core::{tree::EntryKind, undo::FileIdentity};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexRoot {
+    pub path: PathBuf,
+    pub identity: FileIdentity,
+    // The volume GUID is retained in addition to the opened root/file ID
+    // for local drives. A different disk reusing a letter is not current.
+    pub volume: Option<PathBuf>,
+}
+impl IndexRoot {
+    pub fn current(&self) -> bool {
+        let current =
+            crate::catalog::current_root_identity(&self.path).as_ref() == Some(&self.identity);
+        #[cfg(windows)]
+        let current = current
+            && self.volume.as_ref().is_none_or(|expected| {
+                crate::drives::VolumeLocation::capture(&self.path)
+                    .is_ok_and(|location| &location.volume_device() == expected)
+            });
+        current
+    }
+}
+
+#[derive(Debug)]
+pub struct Entry {
+    pub relative: String,
+    pub kind: EntryKind,
+    pub identity: FileIdentity,
+}
+#[derive(Debug, Default)]
+pub struct ScanSummary {
+    pub observed: u64,
+    pub inaccessible: u64,
+}
+
+struct Level {
+    relative: String,
+    children: Peekable<ReadDir>,
+}
+
+impl Level {
+    fn new(relative: String, children: ReadDir) -> Self {
+        Self {
+            relative,
+            children: children.peekable(),
+        }
+    }
+}
+/// Bounded-depth walker, one live enumerator per ancestor, no link following,
+/// one record per callback and nothing opening files for their contents.
+pub fn walk(
+    root: &IndexRoot,
+    excluded: &[PathBuf],
+    still_current: impl FnMut() -> bool,
+    emit: impl FnMut(Entry) -> Result<()>,
+) -> Result<ScanSummary> {
+    ensure!(root.current(), "Index volume unavailable");
+    let stack = vec![Level::new(
+        String::new(),
+        fs::read_dir(crate::long_path::to_fs(&root.path))?,
+    )];
+    walk_from(
+        root,
+        excluded,
+        stack,
+        0,
+        ScanSummary::default(),
+        still_current,
+        emit,
+    )
+}
+
+fn walk_from(
+    root: &IndexRoot,
+    excluded: &[PathBuf],
+    mut stack: Vec<Level>,
+    base_depth: usize,
+    mut summary: ScanSummary,
+    mut still_current: impl FnMut() -> bool,
+    mut emit: impl FnMut(Entry) -> Result<()>,
+) -> Result<ScanSummary> {
+    while let Some(level) = stack.last_mut() {
+        ensure!(still_current(), "Index walk interrupted");
+        let Some(child) = level.children.next() else {
+            stack.pop();
+            continue;
+        };
+        let entry = match child {
+            Ok(entry) => entry,
+            Err(_) => {
+                summary.inaccessible += 1;
+                continue;
+            }
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            summary.inaccessible += 1;
+            continue;
+        };
+        let at_root = level.relative.is_empty();
+        let relative = if at_root {
+            name.to_owned()
+        } else {
+            format!("{}/{name}", level.relative)
+        };
+        let absolute = entry.path();
+        if is_excluded(&absolute, excluded) || (at_root && system_area(name)) {
+            continue;
+        }
+        if !safe_relative(&relative) {
+            summary.inaccessible += 1;
+            continue;
+        }
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                summary.inaccessible += 1;
+                continue;
+            }
+        };
+        if crate::scan::is_link_or_reparse(&metadata) {
+            continue;
+        }
+        let kind = if metadata.is_dir() {
+            EntryKind::Dir
+        } else if metadata.is_file() {
+            EntryKind::File
+        } else {
+            continue;
+        };
+        #[cfg(windows)]
+        if kind == EntryKind::File {
+            let batch = prepare_file_batch(root, level, entry, relative, excluded, &mut summary);
+            for candidate in batch {
+                ensure!(still_current(), "Index walk interrupted");
+                emit(candidate)?;
+                summary.observed += 1;
+            }
+            continue;
+        }
+        let Some((identity, attrs)) =
+            crate::catalog::current_candidate(&root.path, &relative, kind, true)
+        else {
+            summary.inaccessible += 1;
+            continue;
+        };
+        if attrs.is_placeholder || identity.volume != root.identity.volume {
+            continue;
+        }
+        if kind == EntryKind::Dir {
+            if stack.len() + base_depth >= 128
+                || crate::catalog::current_root_identity(&absolute).as_ref() != Some(&identity)
+            {
+                summary.inaccessible += 1;
+                continue;
+            }
+            match fs::read_dir(crate::long_path::to_fs(&absolute)) {
+                Ok(children) => stack.push(Level::new(relative.clone(), children)),
+                Err(_) => {
+                    summary.inaccessible += 1;
+                    continue;
+                }
+            }
+        }
+        ensure!(still_current(), "Index walk interrupted");
+        emit(Entry {
+            relative,
+            kind,
+            identity,
+        })?;
+        summary.observed += 1;
+    }
+    ensure!(
+        still_current() && root.current(),
+        "Index volume changed while enumerating"
+    );
+    Ok(summary)
+}
+#[cfg(windows)]
+fn prepare_file_batch(
+    root: &IndexRoot,
+    level: &mut Level,
+    first: fs::DirEntry,
+    first_relative: String,
+    excluded: &[PathBuf],
+    summary: &mut ScanSummary,
+) -> Vec<Entry> {
+    let Some(parent) = crate::catalog::IndexParent::open(&root.path, &level.relative) else {
+        summary.inaccessible += 1;
+        return Vec::new();
+    };
+    let mut batch = Vec::with_capacity(32);
+    let first_identity = parent.file(&first.path());
+    if let Some(identity) = first_identity.filter(|id| id.volume == root.identity.volume) {
+        batch.push(Entry {
+            relative: first_relative,
+            kind: EntryKind::File,
+            identity,
+        });
+    } else {
+        summary.inaccessible += 1;
+    }
+    let mut consumed = 1;
+    while consumed < 32 {
+        let Some(Ok(next)) = level.children.peek() else {
+            break;
+        };
+        let Ok(metadata) = next.metadata() else {
+            break;
+        };
+        if crate::scan::is_link_or_reparse(&metadata) || !metadata.is_file() {
+            break;
+        }
+        let Some(Ok(next)) = level.children.next() else {
+            unreachable!("peeked directory entry disappeared");
+        };
+        consumed += 1;
+        let Some(name) = next.file_name().to_str().map(str::to_owned) else {
+            summary.inaccessible += 1;
+            continue;
+        };
+        let absolute = next.path();
+        if is_excluded(&absolute, excluded) || (level.relative.is_empty() && system_area(&name)) {
+            continue;
+        }
+        let relative = if level.relative.is_empty() {
+            name
+        } else {
+            format!("{}/{name}", level.relative)
+        };
+        if !safe_relative(&relative) {
+            summary.inaccessible += 1;
+            continue;
+        }
+        match parent.file(&absolute) {
+            Some(identity) if identity.volume == root.identity.volume => batch.push(Entry {
+                relative,
+                kind: EntryKind::File,
+                identity,
+            }),
+            _ => summary.inaccessible += 1,
+        }
+    }
+    batch
+}
+
+pub fn safe_relative(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 32_768
+        && path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && !part.contains(['\\', ':', '\0'])
+                && !part.ends_with(['.', ' '])
+        })
+}
+
+/// Component-by-component containment, not a string prefix.
+pub fn within_path(path: &Path, prefix: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let prefix = crate::long_path::from_fs(prefix);
+        let path = crate::long_path::from_fs(path);
+        let mut parts = path.components();
+        prefix.components().all(|c| {
+            parts
+                .next()
+                .is_some_and(|a| same_component(a.as_os_str(), c.as_os_str()))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(prefix)
+    }
+}
+
+pub fn valid_exclusion_target(root: &IndexRoot, path: &Path) -> bool {
+    if !root.current() || !within_path(path, &root.path) {
+        return false;
+    }
+    let parts = path
+        .components()
+        .skip(root.path.components().count())
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        return root.current();
+    }
+    let Some(parts) = parts
+        .iter()
+        .map(|part| match part {
+            std::path::Component::Normal(p) => p.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let relative = parts.join("/");
+    if !safe_relative(&relative) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(crate::long_path::to_fs(path)) else {
+        return false;
+    };
+    if crate::scan::is_link_or_reparse(&meta) {
+        return false;
+    }
+    let kind = if meta.is_dir() {
+        EntryKind::Dir
+    } else if meta.is_file() {
+        EntryKind::File
+    } else {
+        return false;
+    };
+    crate::catalog::current_candidate(&root.path, &relative, kind, true).is_some_and(
+        |(id, attrs)| {
+            !attrs.is_placeholder
+                && id.volume == root.identity.volume
+                && (kind == EntryKind::File
+                    || crate::catalog::current_root_identity(path).as_ref() == Some(&id))
+        },
+    ) && root.current()
+}
+
+fn is_excluded(path: &Path, excluded: &[PathBuf]) -> bool {
+    excluded.iter().any(|root| within_path(path, root))
+}
+#[cfg(windows)]
+fn same_component(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+    let left: Vec<_> = left.encode_wide().collect();
+    let right: Vec<_> = right.encode_wide().collect();
+    // Both slices have explicit lengths and remain live through this call.
+    unsafe { CompareStringOrdinal(&left, &right, true) == CSTR_EQUAL }
+}
+fn system_area(name: &str) -> bool {
+    name.eq_ignore_ascii_case("$Recycle.Bin")
+        || name.eq_ignore_ascii_case("System Volume Information")
+}
+
+/// Session-only watcher. One worker atomically drains coalesced paths.
+pub struct IndexWatch {
+    _watcher: RecommendedWatcher,
+    journal: Arc<notices::Notices>,
+}
+impl IndexWatch {
+    pub fn start(root: &Path, excluded: Vec<PathBuf>) -> Result<Self> {
+        use notify::event::{CreateKind, ModifyKind, RemoveKind};
+        let journal = Arc::new(notices::Notices::default());
+        let writer = journal.clone();
+        let watch_root = root.to_owned();
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                let Ok(event) = event else {
+                    writer.record(Err("Windows filesystem watcher reported an error"));
+                    return;
+                };
+                if event.need_rescan() || event.paths.is_empty() || event.paths.len() > 4 {
+                    writer.record(Err(
+                        "watcher requested rescan or returned an invalid path count",
+                    ));
+                    return;
+                }
+                if matches!(
+                    event.kind,
+                    EventKind::Access(_) | EventKind::Modify(ModifyKind::Data(_))
+                ) {
+                    return;
+                }
+                // Windows reports FILE_ACTION_MODIFIED as Any; name events
+                // carry the path changes relevant to indexed names.
+                #[cfg(windows)]
+                if matches!(event.kind, EventKind::Modify(ModifyKind::Any)) {
+                    return;
+                }
+                let known = matches!(
+                    event.kind,
+                    EventKind::Create(CreateKind::File | CreateKind::Folder | CreateKind::Any)
+                        | EventKind::Remove(
+                            RemoveKind::File | RemoveKind::Folder | RemoveKind::Any
+                        )
+                        | EventKind::Modify(ModifyKind::Name(_))
+                );
+                if !known {
+                    writer.record(Err("unknown notification kind"));
+                    return;
+                }
+                let mut paths = Vec::with_capacity(event.paths.len());
+                for path in event.paths {
+                    if is_excluded(&path, &excluded) {
+                        continue;
+                    }
+                    let relative = match notification_leaf_from_root(&watch_root, &path) {
+                        Ok(relative) if path.as_os_str().len() <= 4_096 => relative,
+                        _ => {
+                            writer.record(Err("notification path is outside or exceeds scope"));
+                            return;
+                        }
+                    };
+                    if !relative.split('/').next().is_some_and(system_area) {
+                        paths.push(path);
+                    }
+                }
+                if !paths.is_empty() {
+                    writer.record(Ok(paths));
+                }
+            })
+            .context("Index notifications are not available")?;
+        watcher.watch(root, RecursiveMode::Recursive)?;
+        Ok(Self {
+            _watcher: watcher,
+            journal,
+        })
+    }
+
+    pub fn lease(&self) -> IndexLease {
+        self.journal.lease()
+    }
+
+    pub fn drain(&self) -> std::result::Result<(IndexLease, BTreeSet<PathBuf>), &'static str> {
+        self.journal.drain()
+    }
+
+    pub fn retire(&self) {
+        self.journal.retire();
+    }
+}
+impl Drop for IndexWatch {
+    fn drop(&mut self) {
+        self.journal.retire();
+    }
+}
+
+fn notification_leaf_from_root(root: &Path, path: &Path) -> Result<String> {
+    ensure!(
+        within_path(path, root),
+        "Index notification outside its observed scope"
+    );
+    let parts = path
+        .components()
+        .skip(root.components().count())
+        .map(|component| match component {
+            std::path::Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .context("Unknown indexed path component")?;
+    let relative = parts.join("/");
+    ensure!(safe_relative(&relative), "Unusable index notification path");
+    Ok(relative)
+}
+
+/// Turn an absolute OS notification into a scoped relative path without
+/// following anything. Ambiguity fails closed.
+pub fn notification_leaf(root: &IndexRoot, path: &Path) -> Result<String> {
+    notification_leaf_from_root(&root.path, path)
+}
+
+/// Reconcile one changed path and its descendants without enumerating siblings.
+/// A missing target has an empty post-image; unverified rows are never emitted.
+pub fn walk_change(
+    root: &IndexRoot,
+    relative: &str,
+    excluded: &[PathBuf],
+    mut still_current: impl FnMut() -> bool,
+    mut emit: impl FnMut(Entry) -> Result<()>,
+) -> Result<ScanSummary> {
+    ensure!(safe_relative(relative), "Invalid changed path");
+    ensure!(root.current() && still_current(), "Index scope retired");
+    let mut path = root.path.clone();
+    let mut kind = EntryKind::Dir;
+    let unavailable = || ScanSummary {
+        observed: 0,
+        inaccessible: 1,
+    };
+    let mut components = relative.split('/').enumerate().peekable();
+    while let Some((depth, component)) = components.next() {
+        ensure!(still_current(), "Index scope retired");
+        path.push(component);
+        if (depth == 0 && system_area(component)) || is_excluded(&path, excluded) {
+            return Ok(ScanSummary::default());
+        }
+        let metadata = match fs::symlink_metadata(crate::long_path::to_fs(&path)) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ScanSummary::default()),
+            Err(_) => return Ok(unavailable()),
+        };
+        if crate::scan::is_link_or_reparse(&metadata) {
+            return Ok(ScanSummary::default());
+        }
+        kind = if metadata.is_dir() {
+            EntryKind::Dir
+        } else if metadata.is_file() {
+            EntryKind::File
+        } else {
+            return Ok(ScanSummary::default());
+        };
+        if components.peek().is_some() && kind != EntryKind::Dir {
+            return Ok(ScanSummary::default());
+        }
+        if kind == EntryKind::Dir && depth >= 127 {
+            return Ok(unavailable());
+        }
+    }
+    let (identity, attrs) =
+        match crate::catalog::current_candidate(&root.path, relative, kind, true) {
+            Some(candidate) => candidate,
+            None => return Ok(unavailable()),
+        };
+    if attrs.is_placeholder || identity.volume != root.identity.volume {
+        return Ok(ScanSummary::default());
+    }
+    if kind == EntryKind::Dir
+        && crate::catalog::current_root_identity(&path).as_ref() != Some(&identity)
+    {
+        return Ok(unavailable());
+    }
+    #[cfg(windows)]
+    match authoritative_spelling(&path, &identity, kind == EntryKind::Dir) {
+        Ok(true) => (),
+        Ok(false) => return Ok(ScanSummary::default()),
+        Err(_) => return Ok(unavailable()),
+    }
+    let children = if kind == EntryKind::Dir {
+        match fs::read_dir(crate::long_path::to_fs(&path)) {
+            Ok(children) => Some(children),
+            Err(_) => return Ok(unavailable()),
+        }
+    } else {
+        None
+    };
+    ensure!(still_current(), "Index walk interrupted");
+    emit(Entry {
+        relative: relative.to_owned(),
+        kind,
+        identity,
+    })?;
+    if let Some(children) = children {
+        let stack = vec![Level::new(relative.to_owned(), children)];
+        walk_from(
+            root,
+            excluded,
+            stack,
+            relative.split('/').count(),
+            ScanSummary {
+                observed: 1,
+                inaccessible: 0,
+            },
+            &mut still_current,
+            &mut emit,
+        )
+    } else {
+        ensure!(
+            still_current() && root.current(),
+            "Index scope changed during reconciliation"
+        );
+        Ok(ScanSummary {
+            observed: 1,
+            inaccessible: 0,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn authoritative_spelling(path: &Path, id: &FileIdentity, directory: bool) -> Result<bool> {
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetFinalPathNameByHandleW,
+        },
+    };
+    let mut flags = FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT;
+    if directory {
+        flags |= FILE_FLAG_BACKUP_SEMANTICS;
+    }
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags(flags.0)
+        .open(crate::long_path::to_fs(path))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        (directory && metadata.is_dir() || !directory && metadata.is_file())
+            && !crate::scan::is_link_or_reparse(&metadata),
+        "Notified spelling changed to an unexpected object"
+    );
+    let handle = HANDLE(file.as_raw_handle());
+    ensure!(
+        &crate::identity::capture_handle_identity(handle)? == id,
+        "Notified path changed during spelling validation"
+    );
+    let mut name = vec![0; 32_768];
+    let len =
+        unsafe { GetFinalPathNameByHandleW(handle, &mut name, FILE_NAME_NORMALIZED) } as usize;
+    ensure!(len > 0 && len < name.len(), "Notified spelling unavailable");
+    let actual = PathBuf::from(std::ffi::OsString::from_wide(&name[..len]));
+    Ok(actual.file_name() == path.file_name())
+}
+
+/// Pin an exact ordinary local file and its parent across Shell dispatch.
+/// This does not bind later accesses made by another application or allow
+/// moving or deleting the file through this ticket.
+#[cfg(windows)]
+pub fn with_pinned_local_file<T>(
+    path: &Path,
+    parent: &FileIdentity,
+    item: &FileIdentity,
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let (observed, attrs) =
+        crate::identity::observe_move_file(path)?.context("Indexed file is unavailable")?;
+    ensure!(&observed == item, "Indexed file was replaced");
+    let _pinned = crate::apply::fixture_rename::PinnedRead::open(path, parent, (item, &attrs))?;
+    action()
+}
+
+/// Parse only literal absolute Windows drive paths or UNC share paths.
+/// Lexical admission never contacts a drive, resolves a share, or reads a directory.
+pub fn explicit_path(input: &str) -> Option<PathBuf> {
+    if input.is_empty()
+        || input.len() > 1024
+        || input.contains(['/', '\0'])
+        || input.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let tail = if let Some(unc) = input.strip_prefix(r"\\") {
+        let host_parts = unc.trim_end_matches('\\').split('\\').count();
+        if host_parts < 2 {
+            return None;
+        }
+        unc
+    } else {
+        let bytes = input.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || bytes[2] != b'\\'
+        {
+            return None;
+        }
+        &input[3..]
+    };
+    if !tail.is_empty()
+        && !tail.trim_end_matches('\\').split('\\').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && !part.contains([':', '?', '*', '"', '<', '>', '|'])
+                && !part.ends_with(['.', ' '])
+        })
+    {
+        return None;
+    }
+    Some(PathBuf::from(input))
+}
+
+#[cfg(windows)]
+mod windows_io {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::{
+        Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW},
+        System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+            THREAD_MODE_BACKGROUND_END,
+        },
+    };
+    use windows::core::PCWSTR;
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain([0]).collect()
+    }
+
+    fn confirmed_internal(volume: &Path) -> bool {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                BusTypeAta, BusTypeNvme, BusTypeSas, BusTypeSata, FILE_SHARE_DELETE,
+                FILE_SHARE_READ, FILE_SHARE_WRITE, STORAGE_BUS_TYPE,
+            },
+            System::{
+                IO::DeviceIoControl,
+                Ioctl::{
+                    IOCTL_STORAGE_GET_HOTPLUG_INFO, IOCTL_STORAGE_QUERY_PROPERTY,
+                    PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_HOTPLUG_INFO,
+                    STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
+                },
+            },
+        };
+        let Ok(open) = fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .open(volume)
+        else {
+            return false;
+        };
+        let handle = HANDLE(open.as_raw_handle());
+        let mut hotplug = [0u8; std::mem::size_of::<STORAGE_HOTPLUG_INFO>()];
+        let mut got = 0;
+        // Metadata-only FILE_ANY_ACCESS control requests on this volume. Do
+        // not infer an internal disk if either storage query is unavailable.
+        if unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_GET_HOTPLUG_INFO,
+                None,
+                0,
+                Some(hotplug.as_mut_ptr().cast()),
+                hotplug.len() as u32,
+                Some(&mut got),
+                None,
+            )
+        }
+        .is_err()
+            || (got as usize) < hotplug.len()
+            || hotplug[std::mem::offset_of!(STORAGE_HOTPLUG_INFO, MediaRemovable)] != 0
+            || hotplug[std::mem::offset_of!(STORAGE_HOTPLUG_INFO, MediaHotplug)] != 0
+            || hotplug[std::mem::offset_of!(STORAGE_HOTPLUG_INFO, DeviceHotplug)] != 0
+        {
+            return false;
+        }
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut data = [0u8; 4096];
+        let bus_offset = std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType);
+        // Parse only returned byte ranges; don't reinterpret driver data as
+        // a Rust struct containing bool or enum fields.
+        if unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some((&raw const query).cast()),
+                std::mem::size_of_val(&query) as u32,
+                Some(data.as_mut_ptr().cast()),
+                data.len() as u32,
+                Some(&mut got),
+                None,
+            )
+        }
+        .is_err()
+            || (got as usize) < bus_offset + 4
+            || data[std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, RemovableMedia)] != 0
+        {
+            return false;
+        }
+        let bus = STORAGE_BUS_TYPE(i32::from_le_bytes(
+            data[bus_offset..bus_offset + 4].try_into().unwrap(),
+        ));
+        [BusTypeAta, BusTypeSata, BusTypeNvme, BusTypeSas].contains(&bus)
+    }
+
+    pub fn explicit_root(typed: &str) -> Result<IndexRoot> {
+        let path = explicit_path(typed).context("Enter an absolute drive folder or UNC share")?;
+        let drive = path
+            .ancestors()
+            .last()
+            .context("Missing drive or share root")?;
+        frugal_ancestry(&path)?;
+        let mut input = wide(drive);
+        if !input.ends_with(&[u16::from(b'\\'), 0]) {
+            input.pop();
+            input.extend([u16::from(b'\\'), 0]);
+        }
+        // This is entered by the user, never discovered from a mapped share
+        // or inferred from names under a fixed drive.
+        let drive_type = unsafe { GetDriveTypeW(PCWSTR(input.as_ptr())) };
+        let volume = if typed.starts_with(r"\\") {
+            ensure!(drive_type == 4, "The UNC share is not available");
+            None
+        } else {
+            ensure!(
+                matches!(drive_type, 2 | 3),
+                "Choose a directly mounted drive or use the UNC share name"
+            );
+            let location = crate::drives::VolumeLocation::capture(&path)?;
+            ensure!(
+                location.mounted_paths()?.iter().any(|bound| is_excluded(
+                    &path,
+                    std::slice::from_ref(bound)
+                ) && is_excluded(
+                    bound,
+                    std::slice::from_ref(&path)
+                )),
+                "Aliased drives and redirected folders are not indexed"
+            );
+            Some(location.volume_device())
+        };
+        let identity = crate::catalog::current_root_identity(&path)
+            .context("Index source cannot be listed")?;
+        Ok(IndexRoot {
+            path,
+            identity,
+            volume,
+        })
+    }
+
+    fn frugal_ancestry(path: &Path) -> Result<()> {
+        for ancestor in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            ensure!(
+                crate::catalog::current_root_identity(ancestor).is_some(),
+                "Index directory ancestry unavailable"
+            );
+        }
+        Ok(())
+    }
+    pub fn fixed_roots() -> Vec<IndexRoot> {
+        let mut volumes = BTreeSet::new();
+        crate::drives::list_drives()
+            .into_iter()
+            .filter_map(|path| {
+                let native = wide(&path);
+                // NUL-terminated drive root owned through this call. DRIVE_FIXED=3.
+                if unsafe { GetDriveTypeW(PCWSTR(native.as_ptr())) } != 3 {
+                    return None;
+                }
+                let location = crate::drives::VolumeLocation::capture(&path).ok()?;
+                let volume = location.volume_device();
+                if !confirmed_internal(&volume) {
+                    return None;
+                }
+                // Exclude SUBST and non-mounted aliases.
+                if !location.mounted_paths().ok()?.iter().any(|p| p == &path)
+                    || !volumes.insert(volume.clone())
+                {
+                    return None;
+                }
+                let identity = crate::catalog::current_root_identity(&path)?;
+                Some(IndexRoot {
+                    path,
+                    identity,
+                    volume: Some(volume),
+                })
+            })
+            .collect()
+    }
+
+    pub fn single_cache_file(path: &Path) -> Result<bool> {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                FILE_SHARE_WRITE, GetFileInformationByHandle,
+            },
+        };
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(crate::long_path::to_fs(path))?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // This file handle and output buffer are owned by the caller.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
+        Ok(info.nNumberOfLinks == 1 && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+    }
+
+    pub fn local_cache_available(path: &Path) -> Result<u64> {
+        // Never use redirected (including junction) app-data storage.
+        for ancestor in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            ensure!(
+                crate::catalog::current_root_identity(ancestor).is_some(),
+                "Index directory ancestry unavailable"
+            );
+        }
+        let drive = path
+            .ancestors()
+            .last()
+            .filter(|p| !p.as_os_str().is_empty())
+            .context("Index cache is not on a local drive")?;
+        let root = wide(drive);
+        ensure!(
+            unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == 3,
+            "Index cache requires a fixed local disk"
+        );
+        let path = wide(&crate::long_path::to_fs(path));
+        let mut available = 0;
+        // Valid UTF-16 path and output for bytes available to this user.
+        unsafe { GetDiskFreeSpaceExW(PCWSTR(path.as_ptr()), Some(&mut available), None, None) }?;
+        Ok(available)
+    }
+
+    /// Lower this dedicated worker's I/O and CPU scheduling priority before
+    /// touching a volume. Dropping it restores priority on the same thread.
+    pub struct Background(std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Background {
+        pub fn begin() -> Result<Self> {
+            // The pseudo-handle always denotes the calling worker thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }?;
+            Ok(Self(std::marker::PhantomData))
+        }
+    }
+    impl Drop for Background {
+        fn drop(&mut self) {
+            // The guard is not Send; end on the original thread.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+        }
+    }
+}
+#[cfg(windows)]
+pub use windows_io::{
+    Background, explicit_root, fixed_roots, local_cache_available, single_cache_file,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn explicit_scope_requires_a_literal_absolute_drive_or_share() {
+        for approved in [
+            r"F:\",
+            r"F:\folder",
+            r"\\host\share",
+            r"\\host\share\directory",
+        ] {
+            assert!(explicit_path(approved).is_some(), "{approved}");
+        }
+        for rejected in [
+            r"F:",
+            r"\Windows",
+            r"\\.\PhysicalDrive0",
+            r"\\?\C:\Windows",
+            r"F:\..\x",
+            r"\\host",
+            r"x",
+            r"C:\a:stream",
+        ] {
+            assert!(explicit_path(rejected).is_none(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn index_walker_is_bounded_and_does_not_read_contents_or_excluded_data() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for folder in ["private-cache", "$Recycle.Bin", "visible"] {
+            fs::create_dir(temp.path().join(folder))?;
+            fs::write(
+                temp.path().join(folder).join("test.txt"),
+                "body not indexed",
+            )?;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("visible", temp.path().join("alias"))?;
+        let root = IndexRoot {
+            path: temp.path().to_owned(),
+            identity: crate::catalog::current_root_identity(temp.path()).unwrap(),
+            volume: None,
+        };
+        let mut seen = Vec::new();
+        let summary = walk(
+            &root,
+            &[temp.path().join("private-cache")],
+            || true,
+            |e| {
+                seen.push(e.relative);
+                Ok(())
+            },
+        )?;
+        seen.sort();
+        assert_eq!(seen, ["visible", "visible/test.txt"]);
+        assert_eq!(summary.observed, 2);
+        assert!(walk(&root, &[], || false, |_| unreachable!()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn changed_walk_is_confined_and_missing_paths_are_empty() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::create_dir(temp.path().join("scope"))?;
+        fs::write(temp.path().join("scope/inside"), "indexed")?;
+        fs::write(temp.path().join("sibling"), "not in scope")?;
+        let root = IndexRoot {
+            path: temp.path().to_owned(),
+            identity: crate::catalog::current_root_identity(temp.path()).unwrap(),
+            volume: None,
+        };
+        let mut seen = Vec::new();
+        walk_change(
+            &root,
+            "scope",
+            &[],
+            || true,
+            |entry| {
+                seen.push(entry.relative);
+                Ok(())
+            },
+        )?;
+        seen.sort();
+        assert_eq!(seen, ["scope", "scope/inside"]);
+
+        let summary = walk_change(&root, "removed/child", &[], || true, |_| unreachable!())?;
+        assert_eq!(summary.inaccessible, 0);
+        assert_eq!(summary.observed, 0);
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
+    fn index_file_callback_can_rename_after_batch_verification() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::write(temp.path().join("first.txt"), "first")?;
+        fs::write(temp.path().join("second.txt"), "second")?;
+        let root = IndexRoot {
+            path: temp.path().to_owned(),
+            identity: crate::catalog::current_root_identity(temp.path()).unwrap(),
+            volume: None,
+        };
+        let mut renamed = false;
+        walk(
+            &root,
+            &[],
+            || true,
+            |entry| {
+                if !renamed && entry.kind == EntryKind::File {
+                    fs::rename(
+                        temp.path().join(&entry.relative),
+                        temp.path().join("renamed.txt"),
+                    )?;
+                    renamed = true;
+                }
+                Ok(())
+            },
+        )?;
+        assert!(renamed);
+        assert!(temp.path().join("renamed.txt").exists());
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
+    fn index_file_batch_honors_exclusions_for_every_sibling() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for index in 0..16 {
+            fs::write(temp.path().join(format!("file-{index:02}.txt")), "indexed")?;
+        }
+        let root = IndexRoot {
+            path: temp.path().to_owned(),
+            identity: crate::catalog::current_root_identity(temp.path()).unwrap(),
+            volume: None,
+        };
+        let excluded: Vec<_> = (1..16)
+            .step_by(2)
+            .map(|index| temp.path().join(format!("file-{index:02}.txt")))
+            .collect();
+        let mut seen = Vec::new();
+        walk(
+            &root,
+            &excluded,
+            || true,
+            |entry| {
+                seen.push(entry.relative);
+                Ok(())
+            },
+        )?;
+        seen.sort();
+        let expected: Vec<_> = (0..16)
+            .step_by(2)
+            .map(|index| format!("file-{index:02}.txt"))
+            .collect();
+        assert_eq!(seen, expected);
+        Ok(())
+    }
+}

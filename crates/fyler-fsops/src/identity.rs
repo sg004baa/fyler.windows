@@ -1,9 +1,11 @@
 //! undo receipt用の実体識別子と属性fingerprint採取。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
 use anyhow::Context;
+use fyler_core::path::TreePath;
 use fyler_core::tree::EntryKind;
 use fyler_core::undo::{FileIdentity, Fingerprint, ManifestEntry};
 
@@ -13,17 +15,101 @@ pub fn capture_identity(path: &Path) -> anyhow::Result<FileIdentity> {
         .with_context(|| format!("Failed to capture object identity: {}", path.display()))
 }
 
+/// Identifies an ordinary directory for interrupted-move recovery. On Windows
+/// this uses the existing fixed NTFS check and rejects redirected ancestors.
+#[cfg(windows)]
+pub fn capture_move_parent(path: &Path) -> anyhow::Result<FileIdentity> {
+    crate::apply::fixture_rename::LocalDirectory::open(&crate::long_path::from_fs(path))?.identity()
+}
+
+#[cfg(not(windows))]
+pub fn capture_move_parent(path: &Path) -> anyhow::Result<FileIdentity> {
+    anyhow::ensure!(path.is_absolute(), "An absolute move parent is required");
+    for ancestor in path.ancestors() {
+        anyhow::ensure!(
+            fs::symlink_metadata(ancestor)?.is_dir(),
+            "The move parent path must contain ordinary directories"
+        );
+    }
+    capture_identity(path)
+}
+
+/// Reads identity and attributes from one observation. Only a missing leaf is
+/// equivalent to absence, so other file types and access errors stay unknown.
+pub fn observe_move_file(path: &Path) -> anyhow::Result<Option<(FileIdentity, Fingerprint)>> {
+    let Some((identity, metadata)) = inspect_move_leaf(path)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        metadata.is_file() && !crate::scan::is_link_or_reparse(&metadata),
+        "The move entry is not an ordinary file"
+    );
+    let mtime = metadata.modified()?;
+    // The save journal's timestamp encoding uses UNIX_EPOCH as its origin.
+    mtime.duration_since(std::time::UNIX_EPOCH)?;
+    Ok(Some((
+        identity,
+        Fingerprint {
+            kind: EntryKind::File,
+            size: Some(metadata.len()),
+            mtime: Some(mtime),
+            link_target: None,
+        },
+    )))
+}
+
+#[cfg(windows)]
+fn inspect_move_leaf(path: &Path) -> anyhow::Result<Option<(FileIdentity, fs::Metadata)>> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        },
+    };
+    let file = match fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
+        .open(crate::long_path::to_fs(path))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let identity = capture_handle_identity(HANDLE(file.as_raw_handle()))?;
+    Ok(Some((identity, file.metadata()?)))
+}
+
+#[cfg(unix)]
+fn inspect_move_leaf(path: &Path) -> anyhow::Result<Option<(FileIdentity, fs::Metadata)>> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let identity = FileIdentity {
+        volume: metadata.dev(),
+        file: u128::from(metadata.ino()),
+    };
+    Ok(Some((identity, metadata)))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn inspect_move_leaf(_path: &Path) -> anyhow::Result<Option<(FileIdentity, fs::Metadata)>> {
+    anyhow::bail!("Identifying a move entry is not supported on this platform")
+}
+
 #[cfg(windows)]
 fn capture_identity_impl(path: &Path) -> anyhow::Result<FileIdentity> {
-    use std::ffi::c_void;
-    use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
-        GetFileInformationByHandleEx, OPEN_EXISTING,
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows::core::PCWSTR;
 
@@ -54,10 +140,22 @@ fn capture_identity_impl(path: &Path) -> anyhow::Result<FileIdentity> {
     }?;
     let handle = OwnedHandle(handle);
 
+    capture_handle_identity(handle.0)
+}
+
+#[cfg(windows)]
+pub(crate) fn capture_handle_identity(
+    handle: windows::Win32::Foundation::HANDLE,
+) -> anyhow::Result<FileIdentity> {
+    use std::{ffi::c_void, mem::size_of};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
     let mut info = FILE_ID_INFO::default();
     unsafe {
         GetFileInformationByHandleEx(
-            handle.0,
+            handle,
             FileIdInfo,
             (&raw mut info).cast::<c_void>(),
             size_of::<FILE_ID_INFO>() as u32,
@@ -125,17 +223,138 @@ pub fn capture_fingerprint(path: &Path) -> anyhow::Result<Fingerprint> {
 ///
 /// `rel_path`は`/`区切り・ソート済みの決定的順序で返す。非UTF-8名はErr。
 pub fn capture_manifest(dir: &Path) -> anyhow::Result<Vec<ManifestEntry>> {
-    let root = dir.to_path_buf();
     let mut entries = Vec::new();
-    collect_manifest_entries(&root, &mut Vec::new(), &mut entries)?;
+    visit_manifest_entries(dir, &mut Vec::new(), &mut |_, entry| {
+        entries.push(entry);
+        Ok(())
+    })?;
     entries.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
     Ok(entries)
 }
 
-fn collect_manifest_entries(
+/// A read-only snapshot used to reject recursive save retries when the
+/// directory or its contents changed. Windows starts from a fixed NTFS path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveDirectorySnapshot {
+    root: FileIdentity,
+    entries: Vec<(ManifestEntry, FileIdentity)>,
+}
+
+impl SaveDirectorySnapshot {
+    /// Project a confirmed same-volume rename at paths relative to the snapshot.
+    pub fn record_file_move(&mut self, from: &TreePath, to: &TreePath) -> Option<()> {
+        let index = self.entry_index(&from.to_string()).ok()?;
+        if self.entries[index].0.kind != EntryKind::File {
+            return None;
+        }
+        let path = to.to_string();
+        let destination = self.entry_index(&path).err()?;
+        let (mut entry, identity) = self.entries.remove(index);
+        entry.rel_path = path;
+        self.entries.insert(
+            destination - usize::from(index < destination),
+            (entry, identity),
+        );
+        Some(())
+    }
+
+    /// Project a confirmed copy using the destination identity and attributes.
+    pub fn record_file_copy(
+        &mut self,
+        to: &TreePath,
+        identity: &FileIdentity,
+        post: &Fingerprint,
+    ) -> Option<()> {
+        if post.kind != EntryKind::File || identity.volume != self.root.volume {
+            return None;
+        }
+        let rel_path = to.to_string();
+        let index = self.entry_index(&rel_path).err()?;
+        let entry = ManifestEntry {
+            rel_path,
+            kind: post.kind,
+            size: post.size,
+            mtime: post.mtime,
+        };
+        self.entries.insert(index, (entry, identity.clone()));
+        Some(())
+    }
+
+    fn entry_index(&self, path: &str) -> Result<usize, usize> {
+        self.entries
+            .binary_search_by(|(entry, _)| entry.rel_path.as_str().cmp(path))
+    }
+
+    /// The current tree may lack only entries removed by confirmed deletes.
+    /// Paths are relative to this snapshot's directory.
+    pub fn matches_after_deletes(&self, current: &Self, removed: &[TreePath]) -> bool {
+        if removed.is_empty() {
+            return self == current;
+        }
+        let removed: HashSet<_> = removed.iter().map(ToString::to_string).collect();
+        self.root == current.root
+            && self
+                .entries
+                .iter()
+                .filter(|(entry, _)| {
+                    let path = &entry.rel_path;
+                    !removed.contains(path)
+                        && !path
+                            .match_indices('/')
+                            .any(|(index, _)| removed.contains(&path[..index]))
+                })
+                .eq(&current.entries)
+    }
+}
+
+pub fn capture_save_directory(dir: &Path) -> anyhow::Result<SaveDirectorySnapshot> {
+    let root = capture_move_parent(dir)?;
+    let mut entries = Vec::new();
+    visit_manifest_entries(dir, &mut Vec::new(), &mut |path, entry| {
+        let identity = match entry.kind {
+            EntryKind::Dir => {
+                let (identity, metadata) = inspect_move_leaf(path)?.with_context(|| {
+                    format!("Directory disappeared while checking {}", path.display())
+                })?;
+                anyhow::ensure!(
+                    metadata.is_dir() && !crate::scan::is_link_or_reparse(&metadata),
+                    "Directory changed type while checking {}",
+                    path.display()
+                );
+                identity
+            }
+            EntryKind::File => {
+                let (identity, fingerprint) = observe_move_file(path)?.with_context(|| {
+                    format!("File disappeared while checking {}", path.display())
+                })?;
+                anyhow::ensure!(
+                    fingerprint.size == entry.size && fingerprint.mtime == entry.mtime,
+                    "File changed while checking {}",
+                    path.display()
+                );
+                identity
+            }
+            EntryKind::Symlink => anyhow::bail!("Cannot verify recursive save across a link"),
+        };
+        anyhow::ensure!(
+            identity.volume == root.volume,
+            "Directory contains another volume"
+        );
+        entries.push((entry, identity));
+        Ok(())
+    })?;
+    anyhow::ensure!(
+        capture_move_parent(dir)? == root,
+        "Directory changed during snapshot"
+    );
+    entries.sort_by(|(left, _), (right, _)| left.rel_path.cmp(&right.rel_path));
+    Ok(SaveDirectorySnapshot { root, entries })
+}
+
+fn visit_manifest_entries(
     directory: &Path,
     relative: &mut Vec<String>,
-    entries: &mut Vec<ManifestEntry>,
+    visit: &mut impl FnMut(&Path, ManifestEntry) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let read_dir = fs::read_dir(crate::long_path::to_fs(directory)).with_context(|| {
         format!(
@@ -167,17 +386,20 @@ fn collect_manifest_entries(
         let kind = crate::scan::kind_from_metadata(&metadata);
 
         relative.push(name.to_owned());
-        entries.push(ManifestEntry {
-            rel_path: relative.join("/"),
-            kind,
-            size: (kind != EntryKind::Dir).then_some(metadata.len()),
-            mtime: (kind != EntryKind::Dir)
-                .then(|| metadata.modified().ok())
-                .flatten(),
-        });
+        visit(
+            &path,
+            ManifestEntry {
+                rel_path: relative.join("/"),
+                kind,
+                size: (kind != EntryKind::Dir).then_some(metadata.len()),
+                mtime: (kind != EntryKind::Dir)
+                    .then(|| metadata.modified().ok())
+                    .flatten(),
+            },
+        )?;
 
         if kind == EntryKind::Dir {
-            collect_manifest_entries(&path, relative, entries)?;
+            visit_manifest_entries(&path, relative, visit)?;
         }
         relative.pop();
     }

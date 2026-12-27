@@ -80,8 +80,8 @@ confirm_detail = "full"
 # TOML literal strings are convenient for Windows paths because backslashes need no escaping
 font = 'C:\Windows\Fonts\meiryo.ttc'
 
-# Leader must be a single vim-notation key. The default is <Space>.
-leader = "<Space>"
+# Leader must be a single vim-notation key. The default is a comma.
+leader = ","
 
 [bookmarks]
 home = 'C:\Users\me'
@@ -91,7 +91,7 @@ projects = 'D:\projects'
 "<leader>f" = "file_picker"
 "<leader>h" = "toggle_hidden"
 "g/" = "none"
-"<C-w>x" = "pane_focus_next"
+"gW" = "pane_focus_next"
 ";" = ":"
 ```
 
@@ -103,11 +103,12 @@ projects = 'D:\projects'
 | `sort` | string | `"dirs_first"` | `"dirs_first"` or `"mixed"` |
 | `sort_key` | string | `"name"` | `"name"`, `"date"`, `"size"`, or `"ext"` |
 | `sort_reverse` | boolean | `false` | Reverse the selected sort key |
-| `restore_session` | boolean | `true` | Restore pane layout, roots, cursor hints, folds, and per-pane display settings |
+| `restore_session` | boolean | `false` | Restore pane layout, roots, cursor hints, folds, and per-pane display settings |
+| `external_open` | string | `"tab"` | Forwarded paths: `"tab"`, `"pane"` (one clean unpinned pane) or `"window"` (second window) |
 | `terminal` | string | `"auto"` | `"auto"`, `"windows_terminal"`, `"powershell"`, or `"cmd"` |
 | `confirm_detail` | string | `"full"` | `"full"` or `"summary"` |
 | `font` | string | unset | Absolute path to a text font that overrides the built-in default; icons are unaffected |
-| `leader` | string | `"<Space>"` | One unmodified vim-notation key used to expand `<leader>` bindings |
+| `leader` | string | `","` | One unmodified vim-notation key used to expand `<leader>` bindings |
 | `[bookmarks]` | table | empty | Bookmark names mapped to absolute paths |
 | `[keymap.normal]` | table | built-in keymap | Key sequences mapped to actions or other key sequences |
 | `[statusline]` | table | see below | `left`/`right` arrays of status item names |
@@ -145,7 +146,7 @@ On non-Windows platforms there is no Downloads known folder, so this default nev
 
 ### Statusline
 
-The bottom statusline is built from two ordered clusters. `[statusline].left` fills from the left
+The legacy egui renderer uses a statusline built from two ordered clusters. The Windows MSVC GPUI renderer instead shows only the current command, non-normal mode, essential messages, and in-flight operation state; Git branch remains in each pane header. `[statusline].left` fills from the left
 and `[statusline].right` fills from the right, each listing item names in display order:
 
 ```toml
@@ -162,19 +163,20 @@ values are ignored with a warning. Pending-change and health indicators (`[offli
 
 ### Session and window restoration
 
-With `restore_session = true`, a normally closed fyler window writes `session.toml` beside
-`config.toml`; the saved session is restored on the next startup. It uses schema version 1 and
-contains only display state: the binary pane layout and split ratios, each pane's root, the active
-pane, root-relative cursor and fold hints, per-pane hidden-file and sorting settings, and native
-window size, position, and maximized state. Dirty buffer text, editor mode, dialogs, in-flight
-apply/transfer state, clipboard data, Neovim/RPC state, and undo transactions are never stored.
+The default is one tab with one pane. Set `restore_session = true` to reopen the
+last normally closed layout. A missing or damaged session warns and opens one pane.
 
-An explicit command-line root always starts one pane and bypasses `session.toml` entirely.
-`restore_session = false` also starts one pane without reading the session. When session loading
-is enabled and no command-line root was supplied, invalid TOML and unknown schema versions produce
-a warning and use the default root. If one saved root is missing or inaccessible, fyler tries its
-nearest available ancestor and then the default root without discarding other valid panes. Invalid
-data above the four-pane limit is pruned to four panes.
+Explicit command-line locations take precedence over session restoration. These
+one-off launches do not replace the last session. Window geometry can still
+be restored independently. Otherwise, normal shutdown records display state
+in `session.toml` beside `config.toml`: tab and split layouts, roots, active
+pane, root-relative cursor and fold hints, display settings, and geometry.
+Dirty buffer text, jobs, clipboard, Neovim state and Undo are not in the layout.
+
+An unavailable restored location stays at its original path in read-only mode.
+Check the destination before using `:refresh` to reopen it, or choose another
+location with `:cd`. Neither an ancestor nor a replacement drive is opened
+automatically in response to a missing startup path.
 
 Session writes use a same-directory temporary file, flush it, and atomically rename it only during
 normal shutdown. A truncated temporary write therefore does not replace the previous session.
@@ -243,21 +245,20 @@ are not summarized by `confirm_detail`.
 
 ### Fonts and icons
 
-fyler bundles **Moralerspace Argon HW** (SIL OFL 1.1) and always registers it. It covers Latin,
-Japanese, and the Nerd Font icon glyphs that fyler draws, so text and icons render without
-relying on system fonts.
-
-`font` accepts only an absolute font-file path and overrides the **text** font only. When set,
-the user font is tried first and the built-in font stays behind it as a Japanese and icon
-fallback. Relative paths are ignored with a warning, and a font file that fails to load is
-skipped in favor of the built-in font. TOML literal strings keep Windows paths readable:
+The GPUI editor and status line use the bundled **Moralerspace Argon HW**
+(SIL OFL 1.1). `font` overrides the text face; use a local fixed-pitch font
+with Japanese coverage for alignment with the Neovim grid. For example:
 
 ```toml
-font = 'C:\Windows\Fonts\meiryo.ttc'
+font = 'C:\Windows\Fonts\consola.ttf'
 ```
 
-Tree and dock icons always use the embedded font through a dedicated font family, so they render
-identically regardless of `font`. There is no icon-style setting.
+A missing or invalid file falls back to the bundled face with a notice.
+The grid is measured from the chosen font. Windows font fallback supplies
+missing glyphs. Fonts are loaded into the application only, never installed.
+Use `:reload` to switch the configured path. The two windows share a cache of
+four custom font paths (32 MiB per file); restart to replace an already loaded
+font in place or free registered faces.
 
 ### Bookmarks
 
@@ -297,10 +298,10 @@ in this order:
    An entry that fails both interpretations produces a warning and is ignored.
 
 ```toml
-leader = "<Space>"
+leader = ","
 
 [keymap.normal]
-"<leader>f" = "file_picker" # Expands to <Space>f
+"<leader>f" = "file_picker" # Expands to ,f
 "gd" = "help"               # Reassign an existing sequence
 "g." = "none"                # Remove an existing binding
 ";" = ":"                    # Feed ":" whenever ";" is pressed — bind to any key, not just an action
@@ -328,7 +329,7 @@ special key, a modified key, or `<leader>`:
 ```toml
 [keymap.normal]
 "gd" = "navigate_into"
-"<C-w>v" = "pane_split_vertical"
+"gV" = "pane_split_vertical"
 "<C-A-F5>" = "file_picker"
 "<leader>f" = "file_picker"
 ```
@@ -353,12 +354,12 @@ Rules and limitations:
 - Do not apply `<S-...>` to a printable character. Write `V`, not `<S-v>`.
 - `leader` itself must be one unmodified vim-notation key (or the special-case literal single
   space `" "`, matching the vimrc convention of `let mapleader = " "`).
-- An invalid `leader` falls back to `<Space>` when expanding `<leader>` bindings.
-- A standalone `<C-w>` cannot be bound.
-- Two `<C-w>`-prefixed action sequences cannot be configured when either is a true prefix of the
-  other.
-- A key-to-key binding (rule 3 above) cannot start with `<C-w>`; that prefix is reserved for the
-  pane-command dispatcher, which only understands actions.
+- An invalid `leader` falls back to `,` when expanding `<leader>` bindings.
+- In the GPUI listing, Ctrl+W closes the entire current tab and is reserved along with Ctrl+Tab
+  and Ctrl+Shift+Tab. Move GPUI remaps starting with `<C-w>` to another prefix, such as `gW`.
+- In other hosts that still forward Ctrl+W to Neovim, explicit `<C-w>`-prefixed action remaps
+  remain supported. A bare `<C-w>` remap, overlapping prefixes, and key-to-key mappings starting
+  with `<C-w>` are not supported.
 - Invalid keys, unknown actions or key sequences, duplicates, and `none` entries with no binding
   to remove produce warnings.
 - Use `:reload` to reload runtime settings from the configuration file across panes; restart fyler
@@ -388,20 +389,34 @@ Rules and limitations:
 | `clipboard_copy` | Copy selected entries to the Windows clipboard | `<C-c>` |
 | `clipboard_cut` | Cut selected entries to the Windows clipboard | `<C-x>` |
 | `clipboard_paste` | Paste files from the Windows clipboard | `<C-v>` |
-| `toggle_dock_focus` | Focus the navigation dock or return to the editor | `<leader>e` |
+| `toggle_dock_focus` | Open the GPUI location picker | `<leader>e` |
+| `toggle_anchor` | Toggle the Anchor sidebar and focus it when opened | `<leader>a` |
 | `help` | Show help | `?` |
-| `pane_split_horizontal` | Split the pane horizontally | `<C-w>s`, `<C-w>S` |
-| `pane_split_vertical` | Split the pane vertically | `<C-w>v` |
-| `pane_focus_left` | Focus the pane to the left | `<C-w>h` |
-| `pane_focus_down` | Focus the pane below | `<C-w>j` |
-| `pane_focus_up` | Focus the pane above | `<C-w>k` |
-| `pane_focus_right` | Focus the pane to the right | `<C-w>l` |
-| `pane_focus_next` | Focus the next pane | `<C-w>w`, `<C-w><C-w>` |
-| `pane_focus_previous` | Focus the previous pane | `<C-w>p` |
-| `pane_close` | Close the current pane | `<C-w>q`, `<C-w>c` |
+| `preview_popup` | Open a focused popup | `<Space>`, `<leader>p` |
+| `move_tab_window` | Move the current tab to the other window | `<leader>w` |
+| `tab_new` | New tab at the current directory | `<C-t>` |
+| `tab_next` | Select the next tab | `gt`, Ctrl+Tab (GPUI) |
+| `tab_previous` | Select the previous tab | `gT`, Ctrl+Shift+Tab (GPUI) |
+| `tab_move_left` | Move the tab left | `<leader>H` |
+| `tab_move_right` | Move the tab right | `<leader>L` |
+| `tab_close` | Close the current tab | `<leader>q`, Ctrl+W (GPUI) |
+| `pane_split_horizontal` | Split the pane horizontally | `:FylerPaneSplit` |
+| `pane_split_vertical` | Split the pane vertically | `:FylerPaneVSplit` |
+| `pane_focus_left` | Focus the pane to the left | `:FylerPaneLeft` |
+| `pane_focus_down` | Focus the pane below | `:FylerPaneDown` |
+| `pane_focus_up` | Focus the pane above | `:FylerPaneUp` |
+| `pane_focus_right` | Focus the pane to the right | `:FylerPaneRight` |
+| `pane_focus_next` | Focus the next pane | `:FylerPaneNext` |
+| `pane_focus_previous` | Focus the previous pane | `:FylerPanePrevious` |
+| `pane_close` | Close the current pane | `:FylerPaneClose` |
 | `history_back` | Go back in navigation history | `<C-p>` |
 | `history_forward` | Go forward in navigation history | `<C-n>` |
 | `refresh` | Re-scan the current root from disk | `<C-r>` |
+
+In Normal mode, bare Space opens the popup without a leader-key delay with the default comma
+leader. If you explicitly use Space as your leader or prefix for a longer mapping, Neovim waits
+for its usual mapping timeout before running the bare-Space fallback. This does not change
+Insert or command-line Space.
 
 `none` is not an action. It is a special value that removes the binding for the specified key
 sequence.
@@ -412,9 +427,46 @@ key-to-key binding (rule 3 above) as its own entry, described as "Feed keys: ...
 
 Operations retain the cursor position of the affected pane.
 
-While the navigation dock has focus, use `j`/`k` or the arrow keys to move and `<CR>` to change
-the active pane's root. `<Esc>` returns keyboard input to the editor without closing the dock.
-Invoke `toggle_dock_focus` again to hide the dock.
+In the GPUI location picker, type to narrow locations and use `<C-j>` / `<C-k>` or
+the arrow keys to move. `<CR>` changes the active root and `<Esc>` dismisses the picker.
+In the file picker, `workspace:` expands the search to other open, clean and available
+roots. Use `path:` to include relative paths. Uncommitted IME text is not a query.
+After selecting a result, use Ctrl+P / Ctrl+N in that pane's picker to recall
+older/newer queries. The current draft comes back after the newest entry.
+Only query text is kept for the life of that pane in the window (up to 20
+entries); results are searched again, never restored from history or saved to disk.
+
+The top-level setting `picker_scope = "root"` searches recursively below the
+active root. Alternatives are `"direct"` and `"workspace"`: these prefill
+`in:. ` and `workspace: ` respectively. The prefix is visible and editable.
+Use `:reload` and reopen the picker to apply changes.
+
+- `in:.` limits matches to immediate children. `in:"日本語 folder" ext:txt`
+  selects direct children of a folder whose name contains a space.
+- `under:src glob:*.rs` searches a subtree. Spell the relative directory as
+  displayed; either path separator works. This never opens a new root.
+  Absolute paths, parent traversal and multiple directory scopes are rejected.
+- `workspace: in:. kind:file exact:notes.txt` applies the restriction to each
+  participating root. Put `workspace:` first and use at most one explicit
+  pattern (`exact:`, `glob:`, `contains:` or `re:`) last. Otherwise the
+  picker matches fuzzy terms. This is not an index of all drives.
+
+The picker and `:Filter` share metadata predicates. For example,
+`kind:file ext:rs,toml size:<1MB modified:<7d readonly:false` uses AND
+between fields, OR within each field. `age:` is an alias for `modified:`.
+`created:`, `modified:` and `accessed:` are elapsed times in seconds, minutes,
+hours or days (`s`, `m`, `h`, `d`); last-access updates can be delayed or
+disabled by the filesystem. `cloud:`, `hidden:`, `readonly:` and `system:`
+take `true` or `false`. Unknown attributes do not match even a negative
+predicate. Hidden items still require showing hidden files first. The picker
+checks live metadata before publishing and selecting; `:Filter` works on
+scanned rows, not on unread subtrees.
+
+In a popup preview, `j` / `k` move the listing cursor to the next / previous file
+without closing the popup. Directories are skipped and the list does not wrap.
+Arrow keys still pan or scroll the preview, and `n` / `p` still turn PDF pages.
+
+Use `<Esc>` to close the popup and return to the list.
 
 ### Navigation history and manual refresh
 
@@ -446,3 +498,13 @@ is clean, `u` instead requests fyler's file-operation undo (the `:FylerUndo` beh
 prompts a confirmation dialog before restoring from the Recycle Bin or a backup. `<C-r>` is
 unaffected and stays bound to `refresh` as described above; a text redo remains available via the
 `:redo` ex command. `u` is the only key remapped here, so `:undo`/`:redo` always work directly.
+
+Use `:FylerSaveAndClose` to review and save the edited panes before closing the window. If you
+cancel a plan or a save fails, the window stays open and the unapplied edits remain available.
+The close dialog also lets you discard the edits or return to the window. Saving is unavailable
+while an edited folder is offline.
+
+While editing, fyler periodically checkpoints the file-list buffer in the local state directory.
+After a crash, open the same folder and run `:FylerRecover`. Fyler verifies the folder and its visible
+entries before restoring the editable list. Review the restored edits and use `:w` to approve and
+save them. The checkpoint contains file names and editor text.
