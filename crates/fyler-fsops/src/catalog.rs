@@ -21,6 +21,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -182,6 +184,70 @@ pub fn current_root_identity(path: &Path) -> Option<FileIdentity> {
     {
         let _ = dir;
         crate::identity::capture_identity(path).ok()
+    }
+}
+
+/// Holds validated directory handles for one index batch.
+///
+/// The caller may use `file` only for direct children of the final directory.
+#[cfg(windows)]
+pub(crate) struct IndexParent {
+    directory: PathBuf,
+    _ancestors: Vec<std::fs::File>,
+}
+
+#[cfg(windows)]
+impl IndexParent {
+    pub(crate) fn open(root: &Path, relative_directory: &str) -> Option<Self> {
+        if !root.is_absolute()
+            || relative_directory.starts_with('/')
+            || (!relative_directory.is_empty()
+                && !crate::index_io::safe_relative(relative_directory))
+        {
+            return None;
+        }
+
+        let mut directory = root.to_path_buf();
+        let mut ancestors = Vec::new();
+        let root_directory = open_candidate_directory(&directory)?;
+        ancestors.push(root_directory._handle);
+        for component in relative_directory
+            .split('/')
+            .filter(|part| !part.is_empty())
+        {
+            directory.push(component);
+            let parent = open_candidate_directory(&directory)?;
+            ancestors.push(parent._handle);
+        }
+        Some(Self {
+            directory: crate::long_path::to_fs(&directory),
+            _ancestors: ancestors,
+        })
+    }
+
+    pub(crate) fn file(&self, path: &Path) -> Option<FileIdentity> {
+        use std::os::windows::io::AsRawHandle;
+
+        let parent = path.parent()?;
+        if !parent.is_absolute()
+            || (parent != self.directory && crate::long_path::to_fs(parent) != self.directory)
+            || path.file_name().is_none()
+        {
+            return None;
+        }
+        let file = open_picker_metadata(path, false)?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || super::scan::is_link_or_reparse(&metadata) {
+            return None;
+        }
+        let entry_meta = super::scan::meta_from_metadata(path.file_name()?, &metadata);
+        if entry_meta.is_placeholder {
+            return None;
+        }
+        crate::identity::capture_handle_identity(windows::Win32::Foundation::HANDLE(
+            file.as_raw_handle(),
+        ))
+        .ok()
     }
 }
 
@@ -489,6 +555,52 @@ mod tests {
         assert!(
             current_candidate_identity(root.path(), ".hidden/leaf", EntryKind::File, true)
                 .is_some()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn index_parent_reuses_handles_for_direct_files_only() {
+        let root = tempdir().unwrap();
+        let nested = root.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let first = nested.join("first.txt");
+        let second = nested.join("second.txt");
+        fs::write(&first, b"one").unwrap();
+        fs::write(&second, b"two").unwrap();
+        let root_file = root.path().join("root.txt");
+        fs::write(&root_file, b"root").unwrap();
+
+        let parent = IndexParent::open(root.path(), "nested").unwrap();
+        assert!(parent.file(&first).is_some());
+        assert!(parent.file(&second).is_some());
+        assert!(parent.file(&root_file).is_none());
+        assert!(parent.file(&nested.join("subdir/foreign.txt")).is_none());
+
+        let root_parent = IndexParent::open(root.path(), "").unwrap();
+        assert!(root_parent.file(&root_file).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_candidate_identity_rejects_symlink_ancestry() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempdir().unwrap();
+        let nested = root.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("item"), b"x").unwrap();
+        let expected =
+            current_candidate_identity(root.path(), "nested/item", EntryKind::File, true).unwrap();
+        assert_eq!(
+            expected,
+            current_candidate_identity(root.path(), "nested/item", EntryKind::File, true).unwrap()
+        );
+
+        symlink(&nested, root.path().join("alias")).unwrap();
+        assert_eq!(
+            current_candidate_identity(root.path(), "alias/item", EntryKind::File, true),
+            None
         );
     }
 

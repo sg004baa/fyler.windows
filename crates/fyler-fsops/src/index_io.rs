@@ -7,6 +7,7 @@ pub use continuity::{note_discontinuity, revision};
 pub use notices::IndexLease;
 
 use std::fs::{self, ReadDir};
+use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -50,22 +51,50 @@ pub struct ScanSummary {
 
 struct Level {
     relative: String,
-    children: ReadDir,
+    children: Peekable<ReadDir>,
+}
+
+impl Level {
+    fn new(relative: String, children: ReadDir) -> Self {
+        Self {
+            relative,
+            children: children.peekable(),
+        }
+    }
 }
 /// Bounded-depth walker, one live enumerator per ancestor, no link following,
 /// one record per callback and nothing opening files for their contents.
 pub fn walk(
     root: &IndexRoot,
     excluded: &[PathBuf],
+    still_current: impl FnMut() -> bool,
+    emit: impl FnMut(Entry) -> Result<()>,
+) -> Result<ScanSummary> {
+    ensure!(root.current(), "Index volume unavailable");
+    let stack = vec![Level::new(
+        String::new(),
+        fs::read_dir(crate::long_path::to_fs(&root.path))?,
+    )];
+    walk_from(
+        root,
+        excluded,
+        stack,
+        0,
+        ScanSummary::default(),
+        still_current,
+        emit,
+    )
+}
+
+fn walk_from(
+    root: &IndexRoot,
+    excluded: &[PathBuf],
+    mut stack: Vec<Level>,
+    base_depth: usize,
+    mut summary: ScanSummary,
     mut still_current: impl FnMut() -> bool,
     mut emit: impl FnMut(Entry) -> Result<()>,
 ) -> Result<ScanSummary> {
-    ensure!(root.current(), "Index volume unavailable");
-    let mut summary = ScanSummary::default();
-    let mut stack = vec![Level {
-        relative: String::new(),
-        children: fs::read_dir(crate::long_path::to_fs(&root.path))?,
-    }];
     while let Some(level) = stack.last_mut() {
         ensure!(still_current(), "Index walk interrupted");
         let Some(child) = level.children.next() else {
@@ -90,9 +119,7 @@ pub fn walk(
         } else {
             format!("{}/{name}", level.relative)
         };
-        let absolute = relative
-            .split('/')
-            .fold(root.path.clone(), |base, part| base.join(part));
+        let absolute = entry.path();
         if is_excluded(&absolute, excluded) || (at_root && system_area(name)) {
             continue;
         }
@@ -100,18 +127,33 @@ pub fn walk(
             summary.inaccessible += 1;
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-            summary.inaccessible += 1;
-            continue;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                summary.inaccessible += 1;
+                continue;
+            }
         };
-        if crate::scan::is_link_or_reparse(&meta) {
+        if crate::scan::is_link_or_reparse(&metadata) {
             continue;
         }
-        let kind = match (meta.is_dir(), meta.is_file()) {
-            (true, _) => EntryKind::Dir,
-            (_, true) => EntryKind::File,
-            _ => continue,
+        let kind = if metadata.is_dir() {
+            EntryKind::Dir
+        } else if metadata.is_file() {
+            EntryKind::File
+        } else {
+            continue;
         };
+        #[cfg(windows)]
+        if kind == EntryKind::File {
+            let batch = prepare_file_batch(root, level, entry, relative, excluded, &mut summary);
+            for candidate in batch {
+                ensure!(still_current(), "Index walk interrupted");
+                emit(candidate)?;
+                summary.observed += 1;
+            }
+            continue;
+        }
         let Some((identity, attrs)) =
             crate::catalog::current_candidate(&root.path, &relative, kind, true)
         else {
@@ -122,23 +164,21 @@ pub fn walk(
             continue;
         }
         if kind == EntryKind::Dir {
-            if stack.len() >= 128
+            if stack.len() + base_depth >= 128
                 || crate::catalog::current_root_identity(&absolute).as_ref() != Some(&identity)
             {
                 summary.inaccessible += 1;
                 continue;
             }
             match fs::read_dir(crate::long_path::to_fs(&absolute)) {
-                Ok(children) => stack.push(Level {
-                    relative: relative.clone(),
-                    children,
-                }),
+                Ok(children) => stack.push(Level::new(relative.clone(), children)),
                 Err(_) => {
                     summary.inaccessible += 1;
                     continue;
                 }
             }
         }
+        ensure!(still_current(), "Index walk interrupted");
         emit(Entry {
             relative,
             kind,
@@ -151,6 +191,73 @@ pub fn walk(
         "Index volume changed while enumerating"
     );
     Ok(summary)
+}
+#[cfg(windows)]
+fn prepare_file_batch(
+    root: &IndexRoot,
+    level: &mut Level,
+    first: fs::DirEntry,
+    first_relative: String,
+    excluded: &[PathBuf],
+    summary: &mut ScanSummary,
+) -> Vec<Entry> {
+    let Some(parent) = crate::catalog::IndexParent::open(&root.path, &level.relative) else {
+        summary.inaccessible += 1;
+        return Vec::new();
+    };
+    let mut batch = Vec::with_capacity(32);
+    let first_identity = parent.file(&first.path());
+    if let Some(identity) = first_identity.filter(|id| id.volume == root.identity.volume) {
+        batch.push(Entry {
+            relative: first_relative,
+            kind: EntryKind::File,
+            identity,
+        });
+    } else {
+        summary.inaccessible += 1;
+    }
+    let mut consumed = 1;
+    while consumed < 32 {
+        let Some(Ok(next)) = level.children.peek() else {
+            break;
+        };
+        let Ok(metadata) = next.metadata() else {
+            break;
+        };
+        if crate::scan::is_link_or_reparse(&metadata) || !metadata.is_file() {
+            break;
+        }
+        let Some(Ok(next)) = level.children.next() else {
+            unreachable!("peeked directory entry disappeared");
+        };
+        consumed += 1;
+        let Some(name) = next.file_name().to_str().map(str::to_owned) else {
+            summary.inaccessible += 1;
+            continue;
+        };
+        let absolute = next.path();
+        if is_excluded(&absolute, excluded) || (level.relative.is_empty() && system_area(&name)) {
+            continue;
+        }
+        let relative = if level.relative.is_empty() {
+            name
+        } else {
+            format!("{}/{name}", level.relative)
+        };
+        if !safe_relative(&relative) {
+            summary.inaccessible += 1;
+            continue;
+        }
+        match parent.file(&absolute) {
+            Some(identity) if identity.volume == root.identity.volume => batch.push(Entry {
+                relative,
+                kind: EntryKind::File,
+                identity,
+            }),
+            _ => summary.inaccessible += 1,
+        }
+    }
+    batch
 }
 
 pub fn safe_relative(path: &str) -> bool {
@@ -247,8 +354,7 @@ fn system_area(name: &str) -> bool {
         || name.eq_ignore_ascii_case("System Volume Information")
 }
 
-/// Session-only watcher. Buffered path changes may be reconciled only if
-/// every generation since the last verified snapshot still exists in order.
+/// Session-only watcher. One worker atomically drains coalesced paths.
 pub struct IndexWatch {
     _watcher: RecommendedWatcher,
     journal: Arc<notices::Notices>,
@@ -277,44 +383,42 @@ impl IndexWatch {
                 ) {
                     return;
                 }
-                let paths = event
-                    .paths
-                    .into_iter()
-                    .filter(|p| {
-                        !is_excluded(p, &excluded)
-                            && !p
-                                .strip_prefix(&watch_root)
-                                .ok()
-                                .and_then(|p| p.components().next())
-                                .and_then(|p| p.as_os_str().to_str())
-                                .is_some_and(system_area)
-                    })
-                    .collect::<Vec<_>>();
-                if paths.is_empty() {
+                // Windows reports FILE_ACTION_MODIFIED as Any; name events
+                // carry the path changes relevant to indexed names.
+                #[cfg(windows)]
+                if matches!(event.kind, EventKind::Modify(ModifyKind::Any)) {
                     return;
                 }
                 let known = matches!(
                     event.kind,
-                    EventKind::Create(CreateKind::File | CreateKind::Any)
-                        | EventKind::Remove(RemoveKind::File | RemoveKind::Any)
+                    EventKind::Create(CreateKind::File | CreateKind::Folder | CreateKind::Any)
+                        | EventKind::Remove(
+                            RemoveKind::File | RemoveKind::Folder | RemoveKind::Any
+                        )
                         | EventKind::Modify(ModifyKind::Name(_))
                 );
-                if known
-                    && paths
-                        .iter()
-                        .all(|p| within_path(p, &watch_root) && p.as_os_str().len() <= 4_096)
-                {
+                if !known {
+                    writer.record(Err("unknown notification kind"));
+                    return;
+                }
+                let mut paths = Vec::with_capacity(event.paths.len());
+                for path in event.paths {
+                    if is_excluded(&path, &excluded) {
+                        continue;
+                    }
+                    let relative = match notification_leaf_from_root(&watch_root, &path) {
+                        Ok(relative) if path.as_os_str().len() <= 4_096 => relative,
+                        _ => {
+                            writer.record(Err("notification path is outside or exceeds scope"));
+                            return;
+                        }
+                    };
+                    if !relative.split('/').next().is_some_and(system_area) {
+                        paths.push(path);
+                    }
+                }
+                if !paths.is_empty() {
                     writer.record(Ok(paths));
-                } else {
-                    writer.record(Err(match event.kind {
-                        EventKind::Create(_) | EventKind::Remove(_) => {
-                            "unsupported create/remove notification or unverified path"
-                        }
-                        EventKind::Modify(_) => {
-                            "unsupported modify notification or unverified path"
-                        }
-                        _ => "unknown notification or unverified path",
-                    }));
                 }
             })
             .context("Index notifications are not available")?;
@@ -324,122 +428,197 @@ impl IndexWatch {
             journal,
         })
     }
+
     pub fn lease(&self) -> IndexLease {
         self.journal.lease()
     }
-    pub fn changes_since(&self, prior: &IndexLease) -> Option<(IndexLease, BTreeSet<PathBuf>)> {
-        self.checked_changes_since(prior).ok()
+
+    pub fn drain(&self) -> std::result::Result<(IndexLease, BTreeSet<PathBuf>), &'static str> {
+        self.journal.drain()
     }
 
-    /// Identical fail-closed validation, with a reason for local diagnostics.
-    pub fn checked_changes_since(
-        &self,
-        prior: &IndexLease,
-    ) -> std::result::Result<(IndexLease, BTreeSet<PathBuf>), &'static str> {
-        self.journal.since(prior)
+    pub fn retire(&self) {
+        self.journal.retire();
     }
 }
 impl Drop for IndexWatch {
     fn drop(&mut self) {
-        self.journal.record(Err("notification watcher closed"));
+        self.journal.retire();
     }
 }
 
-/// Turn an absolute OS notification into a scoped relative path without
-/// following anything. Ambiguity falls back to a fresh enumeration.
-pub fn notification_leaf(root: &IndexRoot, path: &Path) -> Result<String> {
+fn notification_leaf_from_root(root: &Path, path: &Path) -> Result<String> {
     ensure!(
-        within_path(path, &root.path),
+        within_path(path, root),
         "Index notification outside its observed scope"
     );
     let parts = path
         .components()
-        .skip(root.path.components().count())
-        .map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str(),
+        .skip(root.components().count())
+        .map(|component| match component {
+            std::path::Component::Normal(part) => part.to_str(),
             _ => None,
         })
         .collect::<Option<Vec<_>>>()
         .context("Unknown indexed path component")?;
-    let name = parts.join("/");
-    ensure!(safe_relative(&name), "Unusable index notification path");
-    Ok(name)
+    let relative = parts.join("/");
+    ensure!(safe_relative(&relative), "Unusable index notification path");
+    Ok(relative)
 }
 
-/// Only ordinary file post-images are accepted for bounded reconciliation.
-/// Parent/root access, identity and stability are checked by the caller.
-pub fn observed_leaf(root: &IndexRoot, relative: &str) -> Result<Option<FileIdentity>> {
-    ensure!(safe_relative(relative), "Invalid notified leaf");
-    let path = relative
-        .split('/')
-        .fold(root.path.clone(), |p, c| p.join(c));
-    let meta = match fs::symlink_metadata(crate::long_path::to_fs(&path)) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+/// Turn an absolute OS notification into a scoped relative path without
+/// following anything. Ambiguity fails closed.
+pub fn notification_leaf(root: &IndexRoot, path: &Path) -> Result<String> {
+    notification_leaf_from_root(&root.path, path)
+}
+
+/// Reconcile one changed path and its descendants without enumerating siblings.
+/// A missing target has an empty post-image; unverified rows are never emitted.
+pub fn walk_change(
+    root: &IndexRoot,
+    relative: &str,
+    excluded: &[PathBuf],
+    mut still_current: impl FnMut() -> bool,
+    mut emit: impl FnMut(Entry) -> Result<()>,
+) -> Result<ScanSummary> {
+    ensure!(safe_relative(relative), "Invalid changed path");
+    ensure!(root.current() && still_current(), "Index scope retired");
+    let mut path = root.path.clone();
+    let mut kind = EntryKind::Dir;
+    let unavailable = || ScanSummary {
+        observed: 0,
+        inaccessible: 1,
     };
-    ensure!(
-        meta.is_file() && !crate::scan::is_link_or_reparse(&meta),
-        "Notified object needs a full index rebuild"
-    );
-    let (id, attrs) =
-        crate::catalog::current_candidate(&root.path, relative, EntryKind::File, true)
-            .context("Notify leaf cannot be checked")?;
-    ensure!(
-        id.volume == root.identity.volume && !attrs.is_placeholder,
-        "Notified object is outside or offline"
-    );
+    let mut components = relative.split('/').enumerate().peekable();
+    while let Some((depth, component)) = components.next() {
+        ensure!(still_current(), "Index scope retired");
+        path.push(component);
+        if (depth == 0 && system_area(component)) || is_excluded(&path, excluded) {
+            return Ok(ScanSummary::default());
+        }
+        let metadata = match fs::symlink_metadata(crate::long_path::to_fs(&path)) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ScanSummary::default()),
+            Err(_) => return Ok(unavailable()),
+        };
+        if crate::scan::is_link_or_reparse(&metadata) {
+            return Ok(ScanSummary::default());
+        }
+        kind = if metadata.is_dir() {
+            EntryKind::Dir
+        } else if metadata.is_file() {
+            EntryKind::File
+        } else {
+            return Ok(ScanSummary::default());
+        };
+        if components.peek().is_some() && kind != EntryKind::Dir {
+            return Ok(ScanSummary::default());
+        }
+        if kind == EntryKind::Dir && depth >= 127 {
+            return Ok(unavailable());
+        }
+    }
+    let (identity, attrs) =
+        match crate::catalog::current_candidate(&root.path, relative, kind, true) {
+            Some(candidate) => candidate,
+            None => return Ok(unavailable()),
+        };
+    if attrs.is_placeholder || identity.volume != root.identity.volume {
+        return Ok(ScanSummary::default());
+    }
+    if kind == EntryKind::Dir
+        && crate::catalog::current_root_identity(&path).as_ref() != Some(&identity)
+    {
+        return Ok(unavailable());
+    }
     #[cfg(windows)]
-    ensure!(
-        authoritative_spelling(&path, &id)?,
-        "Notified spelling is not authoritative"
-    );
-    Ok(Some(id))
+    match authoritative_spelling(&path, &identity, kind == EntryKind::Dir) {
+        Ok(true) => (),
+        Ok(false) => return Ok(ScanSummary::default()),
+        Err(_) => return Ok(unavailable()),
+    }
+    let children = if kind == EntryKind::Dir {
+        match fs::read_dir(crate::long_path::to_fs(&path)) {
+            Ok(children) => Some(children),
+            Err(_) => return Ok(unavailable()),
+        }
+    } else {
+        None
+    };
+    ensure!(still_current(), "Index walk interrupted");
+    emit(Entry {
+        relative: relative.to_owned(),
+        kind,
+        identity,
+    })?;
+    if let Some(children) = children {
+        let stack = vec![Level::new(relative.to_owned(), children)];
+        walk_from(
+            root,
+            excluded,
+            stack,
+            relative.split('/').count(),
+            ScanSummary {
+                observed: 1,
+                inaccessible: 0,
+            },
+            &mut still_current,
+            &mut emit,
+        )
+    } else {
+        ensure!(
+            still_current() && root.current(),
+            "Index scope changed during reconciliation"
+        );
+        Ok(ScanSummary {
+            observed: 1,
+            inaccessible: 0,
+        })
+    }
 }
 
 #[cfg(windows)]
-fn authoritative_spelling(path: &Path, id: &FileIdentity) -> Result<bool> {
+fn authoritative_spelling(path: &Path, id: &FileIdentity, directory: bool) -> Result<bool> {
     use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
     use windows::Win32::{
         Foundation::HANDLE,
         Storage::FileSystem::{
-            FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetFinalPathNameByHandleW,
         },
     };
+    let mut flags = FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT;
+    if directory {
+        flags |= FILE_FLAG_BACKUP_SEMANTICS;
+    }
     let file = fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES.0)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
-        .custom_flags((FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .custom_flags(flags.0)
         .open(crate::long_path::to_fs(path))?;
     let metadata = file.metadata()?;
     ensure!(
-        metadata.is_file() && !crate::scan::is_link_or_reparse(&metadata),
-        "Notified spelling changed to a non-ordinary object"
+        (directory && metadata.is_dir() || !directory && metadata.is_file())
+            && !crate::scan::is_link_or_reparse(&metadata),
+        "Notified spelling changed to an unexpected object"
     );
     let handle = HANDLE(file.as_raw_handle());
     ensure!(
         &crate::identity::capture_handle_identity(handle)? == id,
-        "Notified file changed during spelling validation"
+        "Notified path changed during spelling validation"
     );
     let mut name = vec![0; 32_768];
-    // Query only the name of this metadata handle; do not canonicalize
-    // through a different opened file or request any content from a provider.
     let len =
         unsafe { GetFinalPathNameByHandleW(handle, &mut name, FILE_NAME_NORMALIZED) } as usize;
-    ensure!(
-        len > 0 && len < name.len(),
-        "Notified file spelling unavailable"
-    );
-    let path_from_handle = PathBuf::from(std::ffi::OsString::from_wide(&name[..len]));
-    Ok(path_from_handle.file_name() == path.file_name())
+    ensure!(len > 0 && len < name.len(), "Notified spelling unavailable");
+    let actual = PathBuf::from(std::ffi::OsString::from_wide(&name[..len]));
+    Ok(actual.file_name() == path.file_name())
 }
 
-/// Parse only literal absolute Windows paths. Lexical admission never
-/// contacts a drive, resolves a share name, or reads a directory.
-/// Pin the exact ordinary local file and every parent across Shell
-/// dispatch. This does not promise that another application keeps its own
-/// future path accesses bound, or allow a move/delete through this ticket.
+/// Pin an exact ordinary local file and its parent across Shell dispatch.
+/// This does not bind later accesses made by another application or allow
+/// moving or deleting the file through this ticket.
 #[cfg(windows)]
 pub fn with_pinned_local_file<T>(
     path: &Path,
@@ -454,6 +633,8 @@ pub fn with_pinned_local_file<T>(
     action()
 }
 
+/// Parse only literal absolute Windows drive paths or UNC share paths.
+/// Lexical admission never contacts a drive, resolves a share, or reads a directory.
 pub fn explicit_path(input: &str) -> Option<PathBuf> {
     if input.is_empty()
         || input.len() > 1024
@@ -802,6 +983,102 @@ mod tests {
         assert_eq!(seen, ["visible", "visible/test.txt"]);
         assert_eq!(summary.observed, 2);
         assert!(walk(&root, &[], || false, |_| unreachable!()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn changed_walk_is_confined_and_missing_paths_are_empty() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::create_dir(temp.path().join("scope"))?;
+        fs::write(temp.path().join("scope/inside"), "indexed")?;
+        fs::write(temp.path().join("sibling"), "not in scope")?;
+        let root = IndexRoot {
+            path: temp.path().to_owned(),
+            identity: crate::catalog::current_root_identity(temp.path()).unwrap(),
+            volume: None,
+        };
+        let mut seen = Vec::new();
+        walk_change(
+            &root,
+            "scope",
+            &[],
+            || true,
+            |entry| {
+                seen.push(entry.relative);
+                Ok(())
+            },
+        )?;
+        seen.sort();
+        assert_eq!(seen, ["scope", "scope/inside"]);
+
+        let summary = walk_change(&root, "removed/child", &[], || true, |_| unreachable!())?;
+        assert_eq!(summary.inaccessible, 0);
+        assert_eq!(summary.observed, 0);
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
+    fn index_file_callback_can_rename_after_batch_verification() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::write(temp.path().join("first.txt"), "first")?;
+        fs::write(temp.path().join("second.txt"), "second")?;
+        let root = IndexRoot {
+            path: temp.path().to_owned(),
+            identity: crate::catalog::current_root_identity(temp.path()).unwrap(),
+            volume: None,
+        };
+        let mut renamed = false;
+        walk(
+            &root,
+            &[],
+            || true,
+            |entry| {
+                if !renamed && entry.kind == EntryKind::File {
+                    fs::rename(
+                        temp.path().join(&entry.relative),
+                        temp.path().join("renamed.txt"),
+                    )?;
+                    renamed = true;
+                }
+                Ok(())
+            },
+        )?;
+        assert!(renamed);
+        assert!(temp.path().join("renamed.txt").exists());
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
+    fn index_file_batch_honors_exclusions_for_every_sibling() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for index in 0..16 {
+            fs::write(temp.path().join(format!("file-{index:02}.txt")), "indexed")?;
+        }
+        let root = IndexRoot {
+            path: temp.path().to_owned(),
+            identity: crate::catalog::current_root_identity(temp.path()).unwrap(),
+            volume: None,
+        };
+        let excluded: Vec<_> = (1..16)
+            .step_by(2)
+            .map(|index| temp.path().join(format!("file-{index:02}.txt")))
+            .collect();
+        let mut seen = Vec::new();
+        walk(
+            &root,
+            &excluded,
+            || true,
+            |entry| {
+                seen.push(entry.relative);
+                Ok(())
+            },
+        )?;
+        seen.sort();
+        let expected: Vec<_> = (0..16)
+            .step_by(2)
+            .map(|index| format!("file-{index:02}.txt"))
+            .collect();
+        assert_eq!(seen, expected);
         Ok(())
     }
 }

@@ -49,6 +49,13 @@ CREATE TABLE leaf (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX leaf_name ON leaf(generation,name_key,relative);";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Space {
+    pub(super) bytes: u64,
+    pub(super) reusable: u64,
+    pub(super) limit: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Scope {
     pub(super) path: PathBuf,
@@ -64,6 +71,7 @@ pub(super) struct Leaf {
 pub(super) struct Stamp {
     owner: Arc<()>,
     generation: i64,
+    partial: bool,
     pub(super) scope: Scope,
 }
 impl Stamp {
@@ -72,6 +80,10 @@ impl Stamp {
     }
 }
 pub(super) struct Build(Stamp);
+pub(super) enum Update<'a> {
+    Building(&'a Build),
+    Published(&'a Stamp),
+}
 pub(super) struct Store {
     db: Connection,
     policy: Connection,
@@ -112,17 +124,41 @@ impl Store {
         )
     }
 
-    /// Per-session circuit breaker, not a signed-off disk budget.
-    pub(super) fn limit_growth(&self, bytes: u64) -> Result<()> {
-        let page: u64 = u64::try_from(self.db.pragma_query_value::<i64, _>(
-            None,
-            "page_size",
-            |r| r.get(0),
-        )?)?;
-        ensure!(page != 0, "Invalid index page size");
-        self.db
-            .pragma_update(None, "max_page_count", i64::try_from(bytes / page)?)?;
-        Ok(())
+    /// Set a storage ceiling based on currently available disk space.
+    pub(super) fn configure_space(&self, available: u64, reserve: u64) -> Result<Space> {
+        let page_size = pragma_u64(&self.db, "page_size")?;
+        let page_count = pragma_u64(&self.db, "page_count")?;
+        ensure!(page_size != 0, "Invalid index page size");
+        ensure!(page_count <= 4_294_967_294, "Invalid index page count");
+        let growth_pages = available.saturating_sub(reserve) / page_size;
+        let max_pages = page_count.saturating_add(growth_pages).min(4_294_967_294);
+        let requested = i64::try_from(max_pages)?;
+        let applied: i64 =
+            self.db
+                .query_row(&format!("PRAGMA max_page_count={requested}"), [], |row| {
+                    row.get(0)
+                })?;
+        ensure!(
+            u64::try_from(applied)? == max_pages,
+            "Could not apply filename-index storage limit"
+        );
+        ensure!(
+            pragma_u64(&self.db, "max_page_count")? == max_pages,
+            "Could not verify filename-index storage limit"
+        );
+        self.space()
+    }
+
+    pub(super) fn space(&self) -> Result<Space> {
+        let page_size = pragma_u64(&self.db, "page_size")?;
+        let pages = pragma_u64(&self.db, "page_count")?;
+        let reusable_pages = pragma_u64(&self.db, "freelist_count")?;
+        let limit_pages = pragma_u64(&self.db, "max_page_count")?;
+        Ok(Space {
+            bytes: pages.saturating_mul(page_size),
+            reusable: reusable_pages.saturating_mul(page_size),
+            limit: limit_pages.saturating_mul(page_size),
+        })
     }
 
     pub(super) fn register(&mut self, root: &fyler_fsops::index_io::IndexRoot) -> Result<()> {
@@ -198,7 +234,7 @@ impl Store {
         read_exclusions(&self.policy)
     }
 
-    /// Drop at most one chunk of discarded rows per call. Only the cache is
+    /// Drop at most 8192 discarded rows per call. Only the cache is
     /// affected. The owner controls when to yield, stop or run maintenance.
     pub(super) fn trim_one(&mut self, keep: &[&Stamp]) -> Result<bool> {
         let tx = self
@@ -223,8 +259,8 @@ impl Store {
         let Some(id) = dead else { return Ok(false) };
         let n = tx.execute(
             "DELETE FROM leaf WHERE generation=?1 AND relative IN
-             (SELECT relative FROM leaf WHERE generation=?1 ORDER BY relative LIMIT ?2)",
-            params![id, i64::try_from(CHUNK)?],
+             (SELECT relative FROM leaf WHERE generation=?1 ORDER BY relative LIMIT 8192)",
+            [id],
         )?;
         if n == 0 {
             tx.execute("DELETE FROM scope WHERE generation=?", [id])?;
@@ -246,8 +282,15 @@ impl Store {
         Ok(Build(Stamp {
             owner: self.session.clone(),
             generation: self.db.last_insert_rowid(),
+            partial: false,
             scope,
         }))
+    }
+
+    pub(super) fn building_stamp(&self, build: &Build) -> Stamp {
+        let mut stamp = build.0.clone();
+        stamp.partial = true;
+        stamp
     }
 
     pub(super) fn append(&mut self, build: &Build, batch: &[Leaf]) -> Result<()> {
@@ -257,7 +300,12 @@ impl Store {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         {
-            let mut q = tx.prepare_cached("INSERT INTO leaf VALUES(?,?,?,?,?)")?;
+            // A notification may already have populated a not-yet-enumerated subtree.
+            let mut q = tx.prepare_cached(
+                "INSERT INTO leaf VALUES(?,?,?,?,?)
+                ON CONFLICT(generation,relative) DO UPDATE SET
+                directory=excluded.directory, identity=excluded.identity",
+            )?;
             for leaf in batch {
                 ensure!(
                     safe_relative(&leaf.relative),
@@ -284,6 +332,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn leaf(&self, stamp: &Stamp, relative: &str) -> Result<Option<Leaf>> {
         self.check(stamp, true)?;
         let found: Option<(bool, Vec<u8>)> = self
@@ -309,50 +358,57 @@ impl Store {
             .transpose()
     }
 
-    pub(super) fn reconcile(
+    pub(super) fn replace_subtrees<'a>(
         &mut self,
-        stamp: &Stamp,
-        changes: &[(String, Option<FileIdentity>)],
-        verify: impl FnOnce() -> Result<()>,
+        target: Update<'_>,
+        paths: impl IntoIterator<Item = &'a str>,
+        mut populate: impl FnMut(&str, &mut dyn FnMut(Leaf) -> Result<()>) -> Result<()>,
     ) -> Result<()> {
-        self.check(stamp, true)?;
-        ensure!(
-            changes.len() <= 128,
-            "Too many unverified index notifications"
-        );
+        let (stamp, sealed) = match target {
+            Update::Building(build) => (&build.0, false),
+            Update::Published(stamp) => (stamp, true),
+        };
+        self.check(stamp, sealed)?;
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        {
-            let mut remove = tx.prepare_cached(
-                "DELETE FROM leaf WHERE generation=? AND relative=? AND directory=0",
-            )?;
-            let mut add = tx.prepare_cached("INSERT INTO leaf VALUES(?,?,?,0,?)")?;
-            for (relative, id) in changes {
-                ensure!(safe_relative(relative), "Invalid incremental path");
-                let directory: Option<bool> = tx
-                    .query_row(
-                        "SELECT directory FROM leaf WHERE generation=? AND relative=?",
-                        params![stamp.generation, relative],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
+        for relative in paths {
+            ensure!(safe_relative(relative), "Invalid subtree path");
+            let child_prefix = format!("{relative}/");
+            // In BINARY order '0' immediately follows '/', so this is a prefix range.
+            let upper = format!("{relative}0");
+            tx.prepare_cached("DELETE FROM leaf WHERE generation=? AND relative=?")?
+                .execute(params![stamp.generation, relative])?;
+            tx.prepare_cached(
+                "DELETE FROM leaf WHERE generation=? AND relative>=? AND relative<?",
+            )?
+            .execute(params![stamp.generation, child_prefix, upper])?;
+            let mut insert = tx.prepare_cached("INSERT INTO leaf VALUES(?,?,?,?,?)")?;
+            let mut emit = |leaf: Leaf| -> Result<()> {
                 ensure!(
-                    directory != Some(true),
-                    "Directory notification requires a full rebuild"
+                    leaf.relative == relative || leaf.relative.starts_with(&child_prefix),
+                    "Replacement leaf escaped subtree"
                 );
-                remove.execute(params![stamp.generation, relative])?;
-                if let Some(id) = id {
-                    let key = relative
+                ensure!(safe_relative(&leaf.relative), "Invalid replacement path");
+                ensure!(
+                    matches!(leaf.kind, EntryKind::File | EntryKind::Dir),
+                    "An index cannot contain links"
+                );
+                insert.execute(params![
+                    stamp.generation,
+                    leaf.relative,
+                    leaf.relative
                         .rsplit('/')
                         .next()
                         .unwrap_or_default()
-                        .to_lowercase();
-                    add.execute(params![stamp.generation, relative, key, id_bytes(id)])?;
-                }
-            }
+                        .to_lowercase(),
+                    i64::from(leaf.kind == EntryKind::Dir),
+                    id_bytes(&leaf.id)
+                ])?;
+                Ok(())
+            };
+            populate(relative, &mut emit)?;
         }
-        verify()?;
         tx.commit()?;
         Ok(())
     }
@@ -370,7 +426,7 @@ impl Store {
     }
 
     pub(super) fn page(&self, live: &Stamp, after: &str, name: Option<&str>) -> Result<Vec<Leaf>> {
-        self.check(live, true)?;
+        self.check(live, !live.partial)?;
         let mut q = self.db.prepare_cached(if name.is_some() {
             "SELECT relative,directory,identity FROM leaf
              WHERE generation=?1 AND relative>?2 AND name_key=?4 ORDER BY relative LIMIT ?3"
@@ -414,6 +470,10 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
+        ensure!(
+            !completed || !stamp.partial,
+            "Partial index stamp is not valid for completed reads"
+        );
         ensure!(
             row.is_some_and(|(root, id, done)| stamp.scope.path.to_str() == Some(&root)
                 && id == id_bytes(&stamp.scope.id)
@@ -508,6 +568,10 @@ fn private_connection(path: &Path, create: bool, writable: bool) -> Result<Conne
         "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4096;",
     )?;
     Ok(db)
+}
+fn pragma_u64(db: &Connection, name: &str) -> Result<u64> {
+    let value: i64 = db.pragma_query_value(None, name, |row| row.get(0))?;
+    Ok(u64::try_from(value)?)
 }
 
 fn fingerprint(db: &Connection) -> Result<(i64, i64)> {
@@ -670,6 +734,12 @@ fn open_candidates(cache: &Path, path: &Path, exists: bool) -> Result<Connection
     #[cfg(not(windows))]
     let _ = cache;
     tx.commit()?;
+    let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    ensure!(
+        mode.eq_ignore_ascii_case("wal"),
+        "Could not enable candidate WAL mode"
+    );
+    db.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(db)
 }
 
@@ -747,6 +817,55 @@ mod tests {
         let id =
             fyler_fsops::catalog::current_root_identity(&path).context("Missing generated root")?;
         Ok((root, Scope { path, id }))
+    }
+
+    #[test]
+    fn space_limit_uses_disk_budget_and_reclaimed_pages_without_touching_live_generation()
+    -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let (_fixture, root) = scope()?;
+        let mut store = Store::open(cache.path())?;
+
+        let old = store.start(root.clone())?;
+        for batch in (0..8192).collect::<Vec<_>>().chunks(CHUNK) {
+            let leaves = batch
+                .iter()
+                .map(|index| Leaf {
+                    relative: format!("stale/{index:05}.txt"),
+                    kind: EntryKind::File,
+                    id: root.id.clone(),
+                })
+                .collect::<Vec<_>>();
+            store.append(&old, &leaves)?;
+        }
+        let old = store.seal(old)?;
+        let build = store.start(root.clone())?;
+        store.append(
+            &build,
+            &[Leaf {
+                relative: "live.txt".into(),
+                kind: EntryKind::File,
+                id: root.id.clone(),
+            }],
+        )?;
+        let live = store.seal(build)?;
+
+        assert!(store.trim_one(&[&live])?);
+        assert!(store.trim_one(&[&live])?);
+        assert!(store.page(&old, "", None).is_err());
+        assert_eq!(store.page(&live, "", None)?[0].relative, "live.txt");
+        let before = store.space()?;
+        assert!(before.reusable > 0);
+
+        let large = store.configure_space(1024 * 1024 * 1024, 256 * 1024 * 1024)?;
+        assert!(large.limit > 512 * 1024 * 1024);
+        assert_eq!(store.space()?, large);
+
+        let reserved = store.configure_space(1, 2)?;
+        assert_eq!(reserved.limit, reserved.bytes);
+        assert!(reserved.reusable > 0);
+        assert_eq!(store.page(&live, "", None)?[0].relative, "live.txt");
+        Ok(())
     }
 
     #[test]
@@ -932,28 +1051,85 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_delta_cannot_publish_a_partially_reconciled_database() -> Result<()> {
+    fn subtree_replacement_is_scoped_and_rolls_back_on_invalid_population() -> Result<()> {
         let cache = tempfile::tempdir()?;
-        let (_folder, root) = scope()?;
+        let (_fixture, root) = scope()?;
         let mut storage = Store::open(cache.path())?;
         let build = storage.start(root.clone())?;
+        let file = |relative: &str| Leaf {
+            relative: relative.into(),
+            kind: EntryKind::File,
+            id: root.id.clone(),
+        };
         storage.append(
             &build,
-            &[Leaf {
-                relative: "old.txt".into(),
-                kind: EntryKind::File,
-                id: root.id.clone(),
-            }],
+            &[
+                file("src"),
+                file("src/old.txt"),
+                file("src/deep/old.txt"),
+                file("src-old/keep.txt"),
+                file("src0/keep.txt"),
+                file("other.txt"),
+            ],
         )?;
         let stamp = storage.seal(build)?;
-        let changes = [("old.txt".into(), None), ("new.txt".into(), Some(root.id))];
         assert!(
             storage
-                .reconcile(&stamp, &changes, || anyhow::bail!("Interrupted evidence"))
+                .replace_subtrees(
+                    Update::Published(&stamp),
+                    ["other.txt", "src"],
+                    |path, emit| {
+                        if path == "other.txt" {
+                            return Ok(());
+                        }
+                        emit(file("src/new.txt"))?;
+                        emit(file("outside.txt"))
+                    }
+                )
                 .is_err()
         );
-        assert!(storage.leaf(&stamp, "old.txt")?.is_some());
-        assert!(storage.leaf(&stamp, "new.txt")?.is_none());
+        assert!(storage.leaf(&stamp, "src/old.txt")?.is_some());
+        assert!(storage.leaf(&stamp, "src/new.txt")?.is_none());
+
+        storage.replace_subtrees(Update::Published(&stamp), ["src"], |_, emit| {
+            emit(file("src"))?;
+            emit(file("src/new.txt"))
+        })?;
+        assert!(storage.leaf(&stamp, "src/old.txt")?.is_none());
+        assert!(storage.leaf(&stamp, "src/deep/old.txt")?.is_none());
+        assert!(storage.leaf(&stamp, "src/new.txt")?.is_some());
+        assert!(storage.leaf(&stamp, "src-old/keep.txt")?.is_some());
+        assert!(storage.leaf(&stamp, "src0/keep.txt")?.is_some());
+        assert!(storage.leaf(&stamp, "other.txt")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn partial_stamp_pages_only_until_its_build_is_sealed() -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let (_fixture, root) = scope()?;
+        let mut storage = Store::open(cache.path())?;
+        let build = storage.start(root.clone())?;
+        let partial = storage.building_stamp(&build);
+        let file = Leaf {
+            relative: "visible.txt".into(),
+            kind: EntryKind::File,
+            id: root.id.clone(),
+        };
+        storage.append(&build, std::slice::from_ref(&file))?;
+        assert_eq!(storage.page(&partial, "", None)?[0].relative, "visible.txt");
+        assert!(storage.leaf(&partial, "visible.txt").is_err());
+        assert!(
+            storage
+                .replace_subtrees(Update::Published(&partial), ["visible.txt"], |_, _| Ok(()))
+                .is_err()
+        );
+        let complete = storage.seal(build)?;
+        assert!(storage.page(&partial, "", None).is_err());
+        assert_eq!(
+            storage.page(&complete, "", None)?[0].relative,
+            "visible.txt"
+        );
         Ok(())
     }
 

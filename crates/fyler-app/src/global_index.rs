@@ -8,7 +8,7 @@ use query::Query;
 mod diagnostics;
 mod store;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
@@ -278,6 +278,7 @@ struct Shared {
     enrollment: Mutex<Option<Enrollment>>,
     exclusion: Mutex<Option<Enrollment>>,
     policy: Policy,
+    resume_requests: AtomicU64,
 }
 impl Handle {
     pub(super) fn new() -> Self {
@@ -293,6 +294,7 @@ impl Handle {
                 enrollment: Mutex::new(None),
                 exclusion: Mutex::new(None),
                 policy: Policy::default(),
+                resume_requests: AtomicU64::new(0),
             }),
         }
     }
@@ -396,7 +398,9 @@ impl Handle {
         }
         *self.shared.desired.lock().expect("index control") = control;
         self.shared.policy.invalidate();
-        self.shared.requests.fetch_add(1, Ordering::AcqRel);
+        if control == Control::Resume {
+            self.shared.resume_requests.fetch_add(1, Ordering::AcqRel);
+        }
         let mut view = self.shared.snapshot.lock().expect("index snapshot");
         view.results.clear();
         view.more = false;
@@ -509,6 +513,8 @@ struct Live {
     watcher: Option<IndexWatch>,
     policy: PolicyLease,
     ready: Option<(Stamp, IndexLease)>,
+    complete: bool,
+    excluded: Vec<PathBuf>,
     verified_at: Option<Instant>,
     inaccessible: u64,
     retry_after: Instant,
@@ -522,6 +528,8 @@ impl Live {
             watcher: None,
             policy,
             ready: None,
+            complete: false,
+            excluded: Vec::new(),
             verified_at: None,
             inaccessible: 0,
             retry_after: Instant::now(),
@@ -529,179 +537,159 @@ impl Live {
             revision: index_io::revision(),
         }
     }
+    fn identity_current(&self) -> bool {
+        self.revision == index_io::revision() && self.policy.fresh() && self.root.current()
+    }
     fn ready(&self) -> bool {
-        self.revision == index_io::revision()
-            && self.policy.fresh()
+        self.identity_current()
+            && self.complete
             && self.ready.as_ref().is_some_and(|(_, l)| l.current())
-            && self
-                .verified_at
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(30 * 60))
     }
 }
+
+fn coalesce_paths(root: &IndexRoot, paths: BTreeSet<PathBuf>) -> Result<BTreeSet<String>> {
+    let mut minimal = BTreeSet::new();
+    'path: for absolute in paths {
+        let path = index_io::notification_leaf(root, &absolute)?;
+        let mut parent = path.as_str();
+        while let Some((next, _)) = parent.rsplit_once('/') {
+            if minimal.contains(next) {
+                continue 'path;
+            }
+            parent = next;
+        }
+        minimal.insert(path);
+    }
+    Ok(minimal)
+}
+
+fn apply_changes(
+    store: &mut Store,
+    live: &mut Live,
+    build: Option<&store::Build>,
+    permit: impl Fn() -> bool,
+) -> Result<(IndexLease, bool)> {
+    let watcher = live.watcher.as_ref().context("Index watcher lost")?;
+    let (lease, paths) = watcher.drain().map_err(anyhow::Error::msg)?;
+    if paths.is_empty() {
+        return Ok((lease, false));
+    }
+    let target = match build {
+        Some(build) => store::Update::Building(build),
+        None => store::Update::Published(
+            &live
+                .ready
+                .as_ref()
+                .context("Index generation unavailable")?
+                .0,
+        ),
+    };
+    let paths = coalesce_paths(&live.root, paths)?;
+    let current = || permit() && live.revision == index_io::revision() && live.policy.fresh();
+    let mut inaccessible = 0;
+    store.replace_subtrees(
+        target,
+        paths.iter().map(String::as_str),
+        |relative, emit| {
+            let report =
+                index_io::walk_change(&live.root, relative, &live.excluded, current, |entry| {
+                    emit(Leaf {
+                        relative: entry.relative,
+                        kind: entry.kind,
+                        id: entry.identity,
+                    })
+                })?;
+            ensure!(
+                current() && live.root.current(),
+                "Index scope retired during update"
+            );
+            inaccessible += report.inaccessible;
+            Ok(())
+        },
+    )?;
+    live.inaccessible += inaccessible;
+    Ok((lease, true))
+}
+
 fn build(
     store: &mut Store,
     live: &mut Live,
     excluded: &[PathBuf],
     permit: impl Fn() -> bool,
     mut check_space: impl FnMut() -> Result<()>,
-    mut progress: impl FnMut(&Store, usize),
+    mut progress: impl FnMut(&Store, usize, &Live),
 ) -> Result<()> {
-    live.ready = None;
+    live.complete = false;
+    live.inaccessible = 0;
+    live.excluded = excluded.to_vec();
     let policy = live.policy.clone();
     let expected = live.revision;
     let permit = || expected == index_io::revision() && policy.fresh() && permit();
-    let root = &live.root;
-    let Some(watcher) = live.watcher.as_ref() else {
-        anyhow::bail!("No index notification source")
-    };
-    let lease = watcher.lease();
+    let root = live.root.clone();
+    ensure!(
+        live.watcher.is_some() && permit(),
+        "Index watcher unavailable or scope retired"
+    );
     let build = store.start(Scope {
         path: root.path.clone(),
         id: root.identity.clone(),
     })?;
     let mut batch = Vec::with_capacity(CHUNK);
-    let report = index_io::walk(root, excluded, permit, |e| {
+    let mut flush = |batch: &mut Vec<Leaf>| -> Result<()> {
+        check_space()?;
+        ensure!(
+            permit(),
+            "Index construction permission or generation retired"
+        );
+        store.append(&build, batch)?;
+        let (lease, _) = apply_changes(store, live, Some(&build), permit)?;
+        live.ready = Some((store.building_stamp(&build), lease));
+        progress(store, batch.len(), live);
+        batch.clear();
+        Ok(())
+    };
+    let report = index_io::walk(&root, excluded, permit, |e| {
         batch.push(Leaf {
             relative: e.relative,
             kind: e.kind,
             id: e.identity,
         });
         if batch.len() == CHUNK {
-            check_space()?;
-            ensure!(
-                permit(),
-                "Index construction permission or generation retired"
-            );
-            watcher
-                .checked_changes_since(&lease)
-                .map_err(anyhow::Error::msg)
-                .context("Index notifications became uncertain during construction")?;
-            store.append(&build, &batch)?;
-            progress(store, batch.len());
-            batch.clear();
-            // Rest a bounded amount even when the volume is cached.
+            flush(&mut batch)?;
             std::thread::sleep(Duration::from_millis(2));
         }
         Ok(())
     })?;
     if !batch.is_empty() {
-        check_space()?;
-        store.append(&build, &batch)?;
-        progress(store, batch.len());
+        flush(&mut batch)?;
     }
+    let (lease, _) = apply_changes(store, live, Some(&build), permit)?;
     ensure!(
-        permit(),
+        permit() && root.current(),
         "Index construction permission or generation retired before sealing"
     );
-    ensure!(root.current(), "Index root changed before sealing");
-    watcher
-        .checked_changes_since(&lease)
-        .map_err(anyhow::Error::msg)
-        .context("Index notifications became uncertain before sealing")?;
     let stamp = store.seal(build)?;
     ensure!(permit(), "Generation retired during seal");
-    live.inaccessible = report.inaccessible;
-    live.ready = Some((stamp, lease.clone()));
+    live.inaccessible += report.inaccessible;
+    live.ready = Some((stamp, lease));
+    live.complete = true;
     live.verified_at = Some(Instant::now());
-    if !lease.current() {
-        // The snapshot is confined to this worker until all known leaf
-        // changes that arrived during enumeration have been reconciled.
-        let outcome = reconcile(store, live, permit);
-        match outcome {
-            Ok(true) => (),
-            Ok(false) => {
-                live.ready = None;
-                anyhow::bail!("Index changed before the snapshot could be reconciled");
-            }
-            Err(error) => {
-                live.ready = None;
-                return Err(error.context("Index changed before the snapshot could be reconciled"));
-            }
-        }
-    }
     Ok(())
 }
 
-/// No rescan-free update unless the *same live watcher* can supply every
-/// known path and both the durable parent and current file post-image agree.
+/// Apply queued changed subtrees atomically. Newly arriving events remain in
+/// the watcher's journal for the next worker turn.
 fn reconcile(store: &mut Store, live: &mut Live, permit: impl Fn() -> bool) -> Result<bool> {
-    let Some((stamp, old)) = live.ready.as_ref() else {
+    ensure!(live.identity_current() && permit(), "Index scope retired");
+    let Some((_, lease)) = live.ready.as_ref() else {
         return Ok(false);
     };
-    ensure!(
-        live.revision == index_io::revision()
-            && live.policy.fresh()
-            && permit()
-            && live.root.current(),
-        "Index scope retired"
-    );
-    if old.current() {
+    if lease.current() {
         return Ok(false);
     }
-    let watcher = live.watcher.as_ref().context("Index watcher lost")?;
-    let (fresh, paths) = watcher
-        .checked_changes_since(old)
-        .map_err(anyhow::Error::msg)
-        .context("Index notifications missed or uncertain")?;
-    let root = &live.root;
-    let mut changes = Vec::with_capacity(paths.len());
-    let mut parents = Vec::with_capacity(paths.len());
-    for path in paths {
-        ensure!(
-            fresh.current() && permit(),
-            "Index changed during validation"
-        );
-        let rel = index_io::notification_leaf(root, &path)?;
-        let (parent_path, parent_identity) = if let Some((parent, _)) = rel.rsplit_once('/') {
-            let entry = store
-                .leaf(stamp, parent)?
-                .context("No verified indexed parent")?;
-            ensure!(
-                entry.kind == EntryKind::Dir,
-                "Indexed parent is not a directory"
-            );
-            let mut full = root.path.clone();
-            for component in parent.split('/') {
-                full.push(component);
-            }
-            (full, entry.id)
-        } else {
-            (root.path.clone(), root.identity.clone())
-        };
-        ensure!(
-            fyler_fsops::catalog::current_root_identity(&parent_path).as_ref()
-                == Some(&parent_identity),
-            "Index parent moved, disconnected or lost access"
-        );
-        let result = index_io::observed_leaf(root, &rel)?;
-        parents.push((parent_path, parent_identity));
-        changes.push((rel, result));
-    }
-    store.reconcile(stamp, &changes, || {
-        for ((rel, id), (parent, path_id)) in changes.iter().zip(&parents) {
-            ensure!(
-                fresh.current()
-                    && permit()
-                    && fyler_fsops::catalog::current_root_identity(parent).as_ref()
-                        == Some(path_id)
-                    && &index_io::observed_leaf(root, rel)? == id,
-                "Index proof changed before incremental commit"
-            );
-        }
-        ensure!(
-            fresh.current() && live.policy.fresh() && permit() && root.current(),
-            "Index scope changed before incremental commit"
-        );
-        Ok(())
-    })?;
-    ensure!(
-        fresh.current() && live.policy.fresh() && permit(),
-        "Index changed at commit"
-    );
-    live.ready = Some((stamp.clone(), fresh));
-    // Keep the original full-walk deadline. Deltas are not a substitute
-    // for periodically reconciling the whole view or rechecking after exit.
-    Ok(true)
+    let (lease, changed) = apply_changes(store, live, None, permit)?;
+    live.ready.as_mut().expect("existing generation").1 = lease;
+    Ok(changed)
 }
 
 enum NameQuery {
@@ -771,6 +759,7 @@ impl NameQuery {
 struct SearchProgress {
     cursors: BTreeMap<i64, (String, bool)>,
     hits: Vec<Hit>,
+    generations: BTreeSet<i64>,
 }
 
 fn search_step<'a>(
@@ -805,18 +794,35 @@ fn search_step<'a>(
                 truncated = true;
                 return None;
             };
-            if !live.ready() || !live.root.current() {
+            truncated |= !live.complete;
+            if !live.identity_current() || !lease.current() {
                 truncated = true;
                 return None;
             }
             Some((live, stamp, lease))
         })
         .collect::<Vec<_>>();
-    progress.cursors.retain(|generation, _| {
-        cursors
-            .iter()
-            .any(|(_, s, _)| s.generation() == *generation)
-    });
+    let generations = cursors
+        .iter()
+        .map(|(_, stamp, _)| stamp.generation())
+        .collect::<BTreeSet<_>>();
+    if progress.generations != generations {
+        progress.cursors.clear();
+        progress.hits.clear();
+        progress.generations = generations;
+    }
+    // A later batch may sort before the cursor. Finish the current pass
+    // before revisiting earlier rows, so rare matches remain reachable.
+    for (live, stamp, _) in &cursors {
+        if !live.complete
+            && progress
+                .cursors
+                .get(&stamp.generation())
+                .is_some_and(|(_, done)| *done)
+        {
+            progress.cursors.remove(&stamp.generation());
+        }
+    }
     // Re-prove already displayed hits before extending their display window.
     progress.hits.retain_mut(|hit| {
         if !current() || Instant::now() >= deadline || !hit.lease.current() {
@@ -867,6 +873,14 @@ fn search_step<'a>(
                 let candidate = if parsed.path { after.as_str() } else { name };
                 if !parsed.matcher.matches(candidate)
                     || !parsed.attributes.matches_name(name, leaf.kind)
+                {
+                    continue;
+                }
+                if !live.complete
+                    && progress
+                        .hits
+                        .iter()
+                        .any(|hit| hit.relative == *after && hit.root == live.root)
                 {
                     continue;
                 }
@@ -992,6 +1006,43 @@ impl std::fmt::Display for IndexStartup {
         f.write_str(self.0)
     }
 }
+#[cfg(all(windows, target_env = "msvc"))]
+fn log_space(
+    diagnostics: &mut diagnostics::IndexDiagnostics,
+    stage: &str,
+    reason: &str,
+    available: Option<u64>,
+    space: Result<store::Space>,
+) {
+    match space {
+        Ok(space) => diagnostics.record(format_args!(
+            "space {stage}: reason={reason} bytes={} free={} reusable={} limit={}",
+            space.bytes,
+            available.map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+            space.reusable,
+            space.limit
+        )),
+        Err(error) => diagnostics.record(format_args!(
+            "space {stage}: reason={reason} free={} unavailable={error:#}",
+            available.map_or_else(|| "unknown".to_owned(), |value| value.to_string())
+        )),
+    }
+}
+
+#[cfg(all(windows, target_env = "msvc"))]
+fn space_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(|e| matches!(e, rusqlite::Error::SqliteFailure(code, _) if code.code == rusqlite::ErrorCode::DiskFull))
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull)
+    })
+}
+fn space_recovered(previous_free: u64, free: u64, reserve: u64, explicit_retry: bool) -> bool {
+    free >= reserve && (explicit_retry || free > previous_free.saturating_add(1024 * 1024))
+}
 
 #[cfg(all(windows, target_env = "msvc"))]
 fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
@@ -1010,34 +1061,49 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
     let mut diagnostics = diagnostics::IndexDiagnostics::open(&cache);
     diagnostics.record(format_args!("worker started"));
     let disabled = cache.join("disabled");
-    // Until an isolated Windows run establishes disk budgets, this is only
-    // an emergency reserve that protects the volume from being filled.
     const FREE_RESERVE: u64 = 256 * 1024 * 1024;
-    let capacity = || -> Result<()> {
-        ensure!(
-            index_io::local_cache_available(&cache)? >= FREE_RESERVE,
-            "Index paused: low disk space"
-        );
-        Ok(())
-    };
-    capacity().context(IndexStartup(
+    let available = index_io::local_cache_available(&cache).context(IndexStartup(
         "Could not verify free disk space for the filename index (256 MiB minimum).",
     ))?;
+    if available < FREE_RESERVE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "filename-index reserve unavailable",
+        )
+        .into());
+    }
     let mut store = Store::open(&cache).context(IndexStartup(
         "Could not open the filename index database or its privacy settings.",
     ))?;
-    // Temporary safety ceiling while the Windows measurement is pending.
-    // Retained pages may be reused, but do not spend a large share of free disk.
-    let free = index_io::local_cache_available(&cache).context(IndexStartup(
-        "Could not check available space for the filename index.",
-    ))?;
-    store
-        .limit_growth((free / 100).clamp(8 * 1024 * 1024, 512 * 1024 * 1024))
+    let space = store
+        .configure_space(available, FREE_RESERVE)
         .context(IndexStartup(
-            "Could not set the filename index database size limit.",
+            "Could not configure filename index disk space.",
         ))?;
+    log_space(
+        &mut diagnostics,
+        "startup",
+        "configured",
+        Some(available),
+        Ok(space),
+    );
+    let capacity = || -> Result<()> {
+        let available = index_io::local_cache_available(&cache)?;
+        if available < FREE_RESERVE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "filename-index reserve unavailable",
+            )
+            .into());
+        }
+        Ok(())
+    };
 
+    let mut blocked_free = None::<u64>;
+    let mut next_space_check = Instant::now();
+    let mut last_resume = 0;
     let mut scopes = Vec::<Live>::new();
+
     let mut control = None;
     let mut feed = QueryFeed::new();
     let mut next_source_poll = Instant::now();
@@ -1049,6 +1115,42 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
     }
     let mut missing_registered = 0;
     while let Some(shared) = weak.upgrade() {
+        let resume = shared.resume_requests.load(Ordering::Acquire);
+        if let Some(previous_free) = blocked_free
+            && (resume != last_resume || Instant::now() >= next_space_check)
+        {
+            let free = index_io::local_cache_available(&cache)?;
+            if space_recovered(previous_free, free, FREE_RESERVE, resume != last_resume) {
+                match store.configure_space(free, FREE_RESERVE) {
+                    Ok(space) => {
+                        log_space(
+                            &mut diagnostics,
+                            "recovery",
+                            "space recovered",
+                            Some(free),
+                            Ok(space),
+                        );
+                        blocked_free = None;
+                        shared.update(|view| view.action_note = "");
+                        next_source_poll = Instant::now();
+                    }
+                    Err(error) => {
+                        log_space(
+                            &mut diagnostics,
+                            "recovery",
+                            "configure failed",
+                            Some(free),
+                            store.space(),
+                        );
+                        diagnostics.record(format_args!(
+                            "space recovery configuration failed: {error:#}"
+                        ));
+                    }
+                }
+            }
+            next_space_check = Instant::now() + RETRY;
+        }
+        last_resume = resume;
         let actual = index_io::revision();
         if revision != actual {
             revision = actual;
@@ -1217,38 +1319,62 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             next_source_poll = Instant::now() + RETRY;
         }
         for live in &mut scopes {
-            if !live.ready() {
-                let can_apply = live
-                    .verified_at
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(30 * 60))
-                    && capacity().is_ok();
-                let permit = || {
-                    !matches!(shared.mode(), Control::Pause | Control::Disable)
+            if live.complete && !live.ready() && blocked_free.is_none() {
+                if let Err(error) = capacity() {
+                    let free = index_io::local_cache_available(&cache)?;
+                    diagnostics.record(format_args!("space reconcile blocked: {error:#}"));
+                    log_space(
+                        &mut diagnostics,
+                        "reconcile",
+                        "reserve failure",
+                        Some(free),
+                        store.space(),
+                    );
+                    blocked_free = Some(free);
+                    next_space_check = Instant::now() + RETRY;
+                    continue;
+                }
+                match reconcile(&mut store, live, || {
+                    weak.strong_count() > 1
+                        && !matches!(shared.mode(), Control::Pause | Control::Disable)
                         && shared.exclusion.lock().expect("index exclusion").is_none()
-                };
-                let reconciled = if can_apply {
-                    match reconcile(&mut store, live, permit) {
-                        Ok(changed) => changed,
-                        Err(error) => {
-                            diagnostics.record(format_args!("reconcile failed: {error:#}"));
-                            false
-                        }
+                }) {
+                    Ok(true) => shared.restart_feed(&mut feed),
+                    Ok(false) => (),
+                    Err(error) if space_failure(&error) => {
+                        let free = index_io::local_cache_available(&cache)?;
+                        log_space(
+                            &mut diagnostics,
+                            "reconcile",
+                            "disk full",
+                            Some(free),
+                            store.space(),
+                        );
+                        diagnostics.record(format_args!("reconcile paused: {error:#}"));
+                        blocked_free = Some(free);
+                        next_space_check = Instant::now() + RETRY;
+                        live.ready = None;
+                        live.complete = false;
+                        live.watcher = None;
+                        shared.restart_feed(&mut feed);
                     }
-                } else {
-                    false
-                };
-                if reconciled {
-                    // Exact/fuzzy search cursors belonged to the old row set.
-                    shared.restart_feed(&mut feed);
-                } else {
-                    live.ready = None;
+                    Err(error) => {
+                        diagnostics.record(format_args!("reconcile failed: {error:#}"));
+                        live.ready = None;
+                        live.complete = false;
+                        live.watcher = None;
+                        shared.restart_feed(&mut feed);
+                    }
                 }
             }
         }
         let ready = scopes.iter().filter(|s| s.ready()).count();
-        let next = scopes
-            .iter()
-            .position(|s| !s.ready() && Instant::now() >= s.retry_after);
+        let next = scopes.iter().position(|s| {
+            (!s.complete
+                || s.verified_at
+                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(30 * 60)))
+                && Instant::now() >= s.retry_after
+        });
         shared.update(|view| {
             view.roots_ready = ready;
             view.roots_total = scopes.len() + missing_registered;
@@ -1261,104 +1387,164 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 {
                     Status::Available
                 }
-                (_, _, Some(_)) => Status::Building,
+                (_, _, Some(_)) if blocked_free.is_none() => Status::Building,
                 _ => Status::Degraded,
             };
+            if blocked_free.is_some() {
+                view.action_note = "Index paused until free disk space recovers or Ctrl+R retries";
+            }
         });
         feed.tick(&shared, &store, &scopes);
-        if let Some(i) = next {
-            if let Err(error) = capacity() {
-                diagnostics.record(format_args!("capacity check failed: {error:#}"));
-                shared.update(|view| {
-                    view.status = Status::Degraded;
-                    view.query_note = "Index paused: low free space or cache unavailable";
-                });
-                for live in &mut scopes {
-                    live.retry_after = Instant::now() + RETRY;
-                }
-            } else {
-                let keep = scopes
-                    .iter()
-                    .filter_map(|s| s.ready.as_ref().map(|(stamp, _)| stamp))
-                    .collect::<Vec<_>>();
-                // Bound reclamation per turn and do not reclaim a live generation.
-                for _ in 0..4 {
-                    if !store.trim_one(&keep)? {
-                        break;
-                    }
-                }
-                let (before, after) = scopes.split_at_mut(i);
-                let (live, after) = after.split_first_mut().expect("valid scope slot");
-                live.retry_after = Instant::now() + RETRY;
-                let mut excluded = vec![cache.clone()];
-                excluded.extend(
-                    rules
-                        .iter()
-                        .filter(|r| r.overlaps(&live.root))
-                        .map(|r| r.path.clone()),
+        if let Some(i) = next.filter(|_| blocked_free.is_none()) {
+            let free = index_io::local_cache_available(&cache)?;
+            if free < FREE_RESERVE {
+                log_space(
+                    &mut diagnostics,
+                    "preflight",
+                    "low space",
+                    Some(free),
+                    store.space(),
                 );
-
-                diagnostics.record(format_args!(
-                    "build started: scope={i} registered={}",
-                    live.registered
-                ));
-                let started = Instant::now();
-                let mut scanned = 0_u64;
-                live.watcher = match IndexWatch::start(&live.root.path, excluded.clone()) {
-                    Ok(watcher) => Some(watcher),
-                    Err(error) => {
-                        diagnostics.record(format_args!("watcher start failed: {error:#}"));
-                        None
-                    }
-                };
-                let allowed = || {
-                    weak.strong_count() > 1
-                        && !matches!(shared.mode(), Control::Pause | Control::Disable)
-                        && shared
-                            .enrollment
-                            .lock()
-                            .expect("index enrollment")
-                            .is_none()
-                };
-                let outcome = build(&mut store, live, &excluded, allowed, capacity, |db, n| {
-                    scanned += n as u64;
-                    shared.update(|view| view.scanned += n as u64);
-                    feed.tick(&shared, db, before.iter().chain(after.iter()));
-                });
-                match &outcome {
-                    Ok(()) => diagnostics.record(format_args!(
-                        "build completed: scope={i} elapsed_ms={} scanned={scanned} inaccessible={}",
-                        started.elapsed().as_millis(), live.inaccessible
-                    )),
-                    Err(error) => diagnostics.record(format_args!(
-                        "build failed: scope={i} elapsed_ms={} scanned={scanned} error={error:#}",
-                        started.elapsed().as_millis()
-                    )),
-                }
-                live.retry_after = Instant::now()
-                    + if outcome.is_ok() {
-                        RETRY
-                    } else {
-                        Duration::from_secs(75)
-                    };
-                if let Err(error) = outcome
-                    && let Some(rusqlite::Error::SqliteFailure(code, _)) =
-                        error.downcast_ref::<rusqlite::Error>()
-                    && code.code == rusqlite::ErrorCode::DiskFull
-                {
-                    shared.update(|view| {
-                        view.action_note = "Index paused at the temporary disk protection limit"
-                    });
-                }
-                // The feed retains cursors for other unchanged scopes.
+                blocked_free = Some(free);
+                next_space_check = Instant::now() + RETRY;
+                continue;
             }
-        } else {
             let keep = scopes
                 .iter()
                 .filter_map(|s| s.ready.as_ref().map(|(stamp, _)| stamp))
                 .collect::<Vec<_>>();
-            if capacity().is_ok() {
-                let _ = store.trim_one(&keep)?;
+            match store.trim_one(&keep) {
+                Ok(true) => continue,
+                Ok(false) => (),
+                Err(error) if space_failure(&error) => {
+                    let free = index_io::local_cache_available(&cache)?;
+                    log_space(
+                        &mut diagnostics,
+                        "cleanup",
+                        "disk full",
+                        Some(free),
+                        store.space(),
+                    );
+                    diagnostics.record(format_args!("cleanup paused: {error:#}"));
+                    blocked_free = Some(free);
+                    next_space_check = Instant::now() + RETRY;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            let space = match store.configure_space(free, FREE_RESERVE) {
+                Ok(space) => space,
+                Err(error) if space_failure(&error) => {
+                    log_space(
+                        &mut diagnostics,
+                        "build",
+                        "reserve/configuration failure",
+                        Some(free),
+                        store.space(),
+                    );
+                    diagnostics.record(format_args!("build space configuration failed: {error:#}"));
+                    blocked_free = Some(free);
+                    next_space_check = Instant::now() + RETRY;
+                    drop(shared);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            log_space(
+                &mut diagnostics,
+                "build",
+                "configured",
+                Some(free),
+                Ok(space),
+            );
+            let (before, after) = scopes.split_at_mut(i);
+            let (live, after) = after.split_first_mut().expect("valid scope slot");
+            live.retry_after = Instant::now() + RETRY;
+            let mut excluded = vec![cache.clone()];
+            excluded.extend(
+                rules
+                    .iter()
+                    .filter(|r| r.overlaps(&live.root))
+                    .map(|r| r.path.clone()),
+            );
+            diagnostics.record(format_args!(
+                "build started: scope={i} registered={}",
+                live.registered
+            ));
+            let started = Instant::now();
+            let mut scanned = 0_u64;
+            let mut replacement = Live::new(live.root.clone(), live.policy.clone());
+            replacement.registered = live.registered;
+            replacement.watcher = match IndexWatch::start(&live.root.path, excluded.clone()) {
+                Ok(watcher) => Some(watcher),
+                Err(error) => {
+                    diagnostics.record(format_args!("watcher start failed: {error:#}"));
+                    None
+                }
+            };
+            let allowed = || {
+                weak.strong_count() > 1
+                    && !matches!(shared.mode(), Control::Pause | Control::Disable)
+                    && shared
+                        .enrollment
+                        .lock()
+                        .expect("index enrollment")
+                        .is_none()
+            };
+            let outcome = build(
+                &mut store,
+                &mut replacement,
+                &excluded,
+                allowed,
+                capacity,
+                |db, n, current| {
+                    scanned += n as u64;
+                    shared.update(|view| view.scanned += n as u64);
+                    feed.tick(
+                        &shared,
+                        db,
+                        before
+                            .iter()
+                            .chain(std::iter::once(if live.ready() { &*live } else { current }))
+                            .chain(after.iter()),
+                    );
+                },
+            );
+            if outcome.is_ok() {
+                *live = replacement;
+            }
+            match &outcome {
+                Ok(()) => diagnostics.record(format_args!(
+                    "build completed: scope={i} elapsed_ms={} scanned={scanned} inaccessible={}",
+                    started.elapsed().as_millis(),
+                    live.inaccessible
+                )),
+                Err(error) => diagnostics.record(format_args!(
+                    "build failed: scope={i} elapsed_ms={} scanned={scanned} error={error:#}",
+                    started.elapsed().as_millis()
+                )),
+            }
+            shared.restart_feed(&mut feed);
+            live.retry_after = Instant::now()
+                + if outcome.is_ok() {
+                    RETRY
+                } else {
+                    Duration::from_secs(75)
+                };
+            if let Err(error) = outcome
+                && space_failure(&error)
+            {
+                let free = index_io::local_cache_available(&cache)?;
+                log_space(
+                    &mut diagnostics,
+                    "failure",
+                    "disk full or reserve",
+                    Some(free),
+                    store.space(),
+                );
+                blocked_free = Some(free);
+                live.retry_after = Instant::now();
+                next_space_check = Instant::now() + RETRY;
             }
         }
         drop(shared);
@@ -1390,6 +1576,148 @@ mod tests {
         ));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn writes_during_build_preserve_the_index_and_reconcile_new_names() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        let path = root.path.join("busy.txt");
+        std::fs::write(&path, "x")?;
+        for i in 0..400 {
+            std::fs::write(root.path.join(format!("seed-{i:03}.txt")), "seed")?;
+        }
+        let policy = Policy::default();
+        let mut live = Live::new(root.clone(), policy.lease());
+        let watcher = IndexWatch::start(&root.path, vec![])?;
+        let before = watcher.lease();
+        live.watcher = Some(watcher);
+        let mut store = Store::open(cache.path())?;
+        let mut wrote = false;
+
+        build(
+            &mut store,
+            &mut live,
+            &[],
+            || true,
+            || {
+                if !wrote {
+                    std::fs::write(&path, "updated during enumeration")?;
+                    std::fs::write(root.path.join("new.txt"), "new")?;
+                    for i in 0..400 {
+                        std::fs::write(root.path.join(format!("churn-{i:03}.txt")), "new")?;
+                    }
+                    wrote = true;
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while before.current() {
+                        ensure!(Instant::now() < deadline, "No filesystem notification");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                Ok(())
+            },
+            |_, _, _| {},
+        )?;
+        assert!(live.ready());
+        let stamp = &live.ready.as_ref().unwrap().0;
+        assert!(store.leaf(stamp, "new.txt")?.is_some());
+        assert!(store.leaf(stamp, "churn-399.txt")?.is_some());
+        let mut results = SearchProgress::default();
+        search_step(
+            &store,
+            &[live],
+            "size:>1B exact:busy.txt",
+            &mut results,
+            || true,
+        )?;
+        assert_eq!(results.hits.len(), 1);
+        assert_eq!(results.hits[0].relative, "busy.txt");
+        Ok(())
+    }
+
+    #[test]
+    fn committed_build_batches_are_searchable_before_sealing() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        for i in 0..400 {
+            std::fs::write(root.path.join(format!("partial-{i:04}.txt")), "partial")?;
+        }
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        let mut store = Store::open(cache.path())?;
+        let mut found = false;
+        build(
+            &mut store,
+            &mut live,
+            &[],
+            || true,
+            || Ok(()),
+            |db, _, provisional| {
+                if found {
+                    return;
+                }
+                let stamp = &provisional.ready.as_ref().unwrap().0;
+                let page = db.page(stamp, "", None).expect("building page");
+                let leaf = page.first().expect("committed build rows");
+                let mut progress = SearchProgress::default();
+                let incomplete = search_step(
+                    db,
+                    [provisional],
+                    &format!("exact:{}", leaf.relative),
+                    &mut progress,
+                    || true,
+                )
+                .expect("partial search");
+                assert!(incomplete);
+                assert_eq!(progress.hits.len(), 1);
+                found = true;
+            },
+        )?;
+        assert!(found);
+        assert!(live.ready());
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_change_during_reconciliation_is_not_lost() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        let mut store = Store::open(cache.path())?;
+        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+        let (stamp, lease) = live.ready.clone().unwrap();
+        std::fs::write(root.path.join("first.txt"), "first")?;
+        let wait = |lease: &IndexLease| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while lease.current() {
+                assert!(
+                    Instant::now() < deadline,
+                    "watcher did not deliver a change"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&lease);
+        let next = live.watcher.as_ref().unwrap().lease();
+        let wrote = std::cell::Cell::new(false);
+        let (applied, changed) = apply_changes(&mut store, &mut live, None, || {
+            if !wrote.replace(true) {
+                std::fs::write(root.path.join("second.txt"), "second").unwrap();
+                wait(&next);
+            }
+            true
+        })?;
+        assert!(changed && !applied.current());
+        live.ready = Some((stamp.clone(), applied));
+        assert!(reconcile(&mut store, &mut live, || true)?);
+        assert!(store.leaf(&stamp, "first.txt")?.is_some());
+        assert!(store.leaf(&stamp, "second.txt")?.is_some());
+        Ok(())
+    }
+
     #[test]
     fn watched_file_changes_advance_a_persistent_store_without_replaying_uncertain_events()
     -> Result<()> {
@@ -1400,9 +1728,12 @@ mod tests {
         let mut live = Live::new(root.clone(), policy.lease());
         std::fs::write(root.path.join("old.txt"), "old")?;
         std::fs::write(root.path.join("delete.txt"), "delete")?;
+        std::fs::create_dir_all(root.path.join("nested/deep"))?;
+        std::fs::write(root.path.join("nested/deep/remove.txt"), "gone")?;
+        std::fs::write(root.path.join("nested/deep/keep.txt"), "kept")?;
         live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
         let mut store = Store::open(cache.path())?;
-        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _| {})?;
+        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
         let stamp = live.ready.as_ref().unwrap().0.clone();
         let mut old = SearchProgress::default();
         search_step(
@@ -1416,20 +1747,19 @@ mod tests {
         std::fs::rename(root.path.join("old.txt"), root.path.join("renamed.txt"))?;
         std::fs::write(root.path.join("new.txt"), "new")?;
         std::fs::remove_file(root.path.join("delete.txt"))?;
-        let watcher = live.watcher.as_ref().unwrap();
-        let before = &live.ready.as_ref().unwrap().1;
+        std::fs::rename(root.path.join("nested"), root.path.join("moved"))?;
+        std::fs::remove_file(root.path.join("moved/deep/remove.txt"))?;
         for _ in 0..100 {
-            if watcher.changes_since(before).is_some_and(|(_, changes)| {
-                ["old.txt", "renamed.txt", "new.txt", "delete.txt"]
-                    .iter()
-                    .all(|p| changes.contains(&root.path.join(p)))
-            }) {
+            reconcile(&mut store, &mut live, || true)?;
+            if live.ready()
+                && store.leaf(&stamp, "renamed.txt")?.is_some()
+                && store.leaf(&stamp, "moved/deep/keep.txt")?.is_some()
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!held.fresh());
-        assert!(reconcile(&mut store, &mut live, || true)?);
         assert!(live.ready());
         assert_eq!(
             live.ready.as_ref().unwrap().0.generation(),
@@ -1439,26 +1769,20 @@ mod tests {
         assert!(store.leaf(&stamp, "old.txt")?.is_none());
         assert!(store.leaf(&stamp, "renamed.txt")?.is_some());
         assert!(store.leaf(&stamp, "new.txt")?.is_some());
+        assert!(store.leaf(&stamp, "nested/deep/keep.txt")?.is_none());
 
-        // A directory change is not a file delta. Never return its old set.
+        assert!(store.leaf(&stamp, "moved/deep/remove.txt")?.is_none());
+        assert!(store.leaf(&stamp, "moved/deep/keep.txt")?.is_some());
         std::fs::create_dir(root.path.join("not-a-leaf"))?;
         for _ in 0..100 {
-            if !live.ready() {
+            reconcile(&mut store, &mut live, || true)?;
+            if live.ready() && store.leaf(&stamp, "not-a-leaf")?.is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!live.ready());
-        assert!(reconcile(&mut store, &mut live, || true).is_err());
-        let mut next = SearchProgress::default();
-        search_step(
-            &store,
-            std::slice::from_ref(&live),
-            "exact:renamed.txt",
-            &mut next,
-            || true,
-        )?;
-        assert!(next.hits.is_empty());
+        assert!(live.ready());
+        assert!(store.leaf(&stamp, "not-a-leaf")?.is_some());
         Ok(())
     }
 
@@ -1474,7 +1798,7 @@ mod tests {
         let mut hit = {
             live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
             let mut store = Store::open(cache.path())?;
-            build(&mut store, &mut live, &[], || true, || Ok(()), |_, _| {})?;
+            build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
             let mut result = SearchProgress::default();
             search_step(&store, [&live], "exact:fixture.txt", &mut result, || true)?;
             result.hits.remove(0)
@@ -1487,7 +1811,17 @@ mod tests {
         let mut reopened = Store::open(cache.path())?;
         assert!(reopened.page(&former, "", None).is_err());
         assert!(reconcile(&mut reopened, &mut live, || true).is_err());
-        assert!(build(&mut reopened, &mut live, &[], || true, || Ok(()), |_, _| {}).is_err());
+        assert!(
+            build(
+                &mut reopened,
+                &mut live,
+                &[],
+                || true,
+                || Ok(()),
+                |_, _, _| {}
+            )
+            .is_err()
+        );
         drop(live);
         std::fs::rename(root.path.join("fixture.txt"), root.path.join("offline.txt"))?;
         let mut rebuilt = Live::new(root.clone(), policy.lease());
@@ -1498,7 +1832,7 @@ mod tests {
             &[],
             || true,
             || Ok(()),
-            |_, _| {},
+            |_, _, _| {},
         )?;
         let mut returned = SearchProgress::default();
         search_step(
@@ -1539,7 +1873,7 @@ mod tests {
         std::fs::write(root.path.join("報告-large.txt"), "bounded generated data")?;
         live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
         let mut store = Store::open(cache.path())?;
-        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _| {})?;
+        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
         let handle = Handle::new();
         let mut feed = QueryFeed::new();
         let query = "scope:registered ext:pdf size:>1B contains:報告";
@@ -1589,7 +1923,7 @@ mod tests {
         let mut live = Live::new(root.clone(), first);
         live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
         let mut db = Store::open(cache.path())?;
-        build(&mut db, &mut live, &[], || true, || Ok(()), |_, _| {})?;
+        build(&mut db, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
         let mut state = SearchProgress::default();
         search_step(
             &db,
@@ -1643,7 +1977,7 @@ mod tests {
             std::slice::from_ref(&excluded),
             || true,
             || Ok(()),
-            |_, _| {},
+            |_, _, _| {},
         )?;
         search_step(
             &db,
@@ -1661,7 +1995,14 @@ mod tests {
         assert!(db.exclusions()?.is_empty());
         let mut restored = Live::new(root.clone(), policy.lease());
         restored.watcher = Some(IndexWatch::start(&root.path, vec![])?);
-        build(&mut db, &mut restored, &[], || true, || Ok(()), |_, _| {})?;
+        build(
+            &mut db,
+            &mut restored,
+            &[],
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
         search_step(
             &db,
             std::slice::from_ref(&restored),
@@ -1695,7 +2036,7 @@ mod tests {
         );
         live.watcher = Some(IndexWatch::start(&path, vec![])?);
         let mut store = Store::open(cache.path())?;
-        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _| {})?;
+        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
         let mut state = SearchProgress::default();
         for round in 0..12 {
             let checks = Cell::new(0);
@@ -1739,7 +2080,7 @@ mod tests {
         );
         live.watcher = Some(IndexWatch::start(&path, vec![])?);
         let mut store = Store::open(cache.path())?;
-        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _| {})?;
+        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
         assert!(live.ready());
         let mut state = SearchProgress::default();
         let partial = search_step(
@@ -1784,5 +2125,24 @@ mod tests {
 
         assert!(NameQuery::parse("σxσ").unwrap().matches("Σxς"));
         assert!(!NameQuery::parse("σxσ").unwrap().matches("Σςx"));
+    }
+    #[test]
+    fn blocked_index_retries_only_after_space_recovery_or_explicit_retry() {
+        let reserve = 256 * 1024 * 1024;
+        let blocked_at = reserve + 10 * 1024 * 1024;
+        assert!(!space_recovered(blocked_at, reserve - 1, reserve, true));
+        assert!(!space_recovered(
+            blocked_at,
+            blocked_at + 1024 * 1024,
+            reserve,
+            false
+        ));
+        assert!(space_recovered(
+            blocked_at,
+            blocked_at + 1024 * 1024 + 1,
+            reserve,
+            false
+        ));
+        assert!(space_recovered(blocked_at, reserve, reserve, true));
     }
 }
