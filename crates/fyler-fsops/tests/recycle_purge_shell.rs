@@ -203,7 +203,7 @@ fn approved_purge_removes_nonempty_directory_shell_row() -> anyhow::Result<()> {
 }
 
 #[test]
-fn restoring_a_captured_row_rejects_collision_and_never_picks_the_newest_name() -> anyhow::Result<()>
+fn restoring_a_captured_row_skips_collision_and_never_picks_the_newest_name() -> anyhow::Result<()>
 {
     use fyler_fsops::recycle::purge::{RestoreOutcome, restore_approved};
     let _com = ComApartment::initialize()?;
@@ -218,18 +218,55 @@ fn restoring_a_captured_row_rejects_collision_and_never_picks_the_newest_name() 
         .as_ref()
         .expect("identity captured by the listing");
     fixture.recycle(b"newer")?;
+    let newer_id = fixture_items(&fixture)?
+        .into_iter()
+        .find(|row| !row.id.encode_wide().eq(entry.shell_id().iter().copied()))
+        .expect("newer duplicate remains separately identifiable")
+        .id;
     fs::write(fixture.path(), b"occupied")?;
-    assert!(matches!(
-        restore_approved(target),
-        RestoreOutcome::Rejected(_)
-    ));
+    let occupied = capture_identity(&fixture.path())?;
+    let skipped = restore_approved(target);
+    assert!(
+        matches!(&skipped, RestoreOutcome::Skipped(reason)
+            if reason.starts_with("Original location already has an item; nothing was overwritten.")),
+        "expected the occupied-destination skip, got {skipped:?}"
+    );
     assert_eq!(fs::read(fixture.path())?, b"occupied");
-    assert_eq!(fixture_items(&fixture)?.len(), 2);
-    fs::rename(fixture.path(), fixture.parent.join("unchanged.txt"))?;
-    assert_eq!(restore_approved(target), RestoreOutcome::Restored);
+    assert_eq!(capture_identity(&fixture.path())?, occupied);
+    let remaining = fixture_items(&fixture)?;
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().any(|row| row.id == newer_id));
+    assert!(
+        remaining
+            .iter()
+            .any(|row| row.id.encode_wide().eq(entry.shell_id().iter().copied()))
+    );
+    // Resolve the collision separately and approve the same exact row afresh.
+    let unchanged = fixture.parent.join("unchanged.txt");
+    fs::rename(fixture.path(), &unchanged)?;
+    let refreshed = fyler_fsops::recycle::list_recycle_bin(None)?
+        .into_iter()
+        .find(|row| {
+            row.shell_id() == entry.shell_id()
+                && fixture.matches(&row.original_parent, row.name.as_ref())
+        })
+        .expect("original approved row remains available for fresh review");
+    let mut approved = fyler_fsops::recycle::purge::PurgeTarget::prepare(&[refreshed])?;
+    let target = approved.pop().expect("fresh exact restore target");
+    match restore_approved(&target) {
+        RestoreOutcome::Restored => (),
+        RestoreOutcome::RestoredWithEvidence(evidence) => {
+            assert!(target.attests_restore(&evidence));
+        }
+        other => panic!("expected successful exact restore, got {other:?}"),
+    }
     assert_eq!(capture_identity(&fixture.path())?, first);
     assert_eq!(fs::read(fixture.path())?, b"approved");
-    assert_eq!(fixture_items(&fixture)?.len(), 1);
-    assert_eq!(restore_approved(target), RestoreOutcome::Missing);
+    assert_eq!(capture_identity(&unchanged)?, occupied);
+    assert_eq!(fs::read(&unchanged)?, b"occupied");
+    let remaining = fixture_items(&fixture)?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, newer_id);
+    assert_eq!(restore_approved(&target), RestoreOutcome::Missing);
     Ok(())
 }
