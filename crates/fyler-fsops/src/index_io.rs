@@ -262,11 +262,13 @@ impl IndexWatch {
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 let Ok(event) = event else {
-                    writer.record(None);
+                    writer.record(Err("Windows filesystem watcher reported an error"));
                     return;
                 };
                 if event.need_rescan() || event.paths.is_empty() || event.paths.len() > 4 {
-                    writer.record(None);
+                    writer.record(Err(
+                        "watcher requested rescan or returned an invalid path count",
+                    ));
                     return;
                 }
                 if matches!(
@@ -302,9 +304,17 @@ impl IndexWatch {
                         .iter()
                         .all(|p| within_path(p, &watch_root) && p.as_os_str().len() <= 4_096)
                 {
-                    writer.record(Some(paths));
+                    writer.record(Ok(paths));
                 } else {
-                    writer.record(None);
+                    writer.record(Err(match event.kind {
+                        EventKind::Create(_) | EventKind::Remove(_) => {
+                            "unsupported create/remove notification or unverified path"
+                        }
+                        EventKind::Modify(_) => {
+                            "unsupported modify notification or unverified path"
+                        }
+                        _ => "unknown notification or unverified path",
+                    }));
                 }
             })
             .context("Index notifications are not available")?;
@@ -318,12 +328,20 @@ impl IndexWatch {
         self.journal.lease()
     }
     pub fn changes_since(&self, prior: &IndexLease) -> Option<(IndexLease, BTreeSet<PathBuf>)> {
+        self.checked_changes_since(prior).ok()
+    }
+
+    /// Identical fail-closed validation, with a reason for local diagnostics.
+    pub fn checked_changes_since(
+        &self,
+        prior: &IndexLease,
+    ) -> std::result::Result<(IndexLease, BTreeSet<PathBuf>), &'static str> {
         self.journal.since(prior)
     }
 }
 impl Drop for IndexWatch {
     fn drop(&mut self) {
-        self.journal.record(None);
+        self.journal.record(Err("notification watcher closed"));
     }
 }
 

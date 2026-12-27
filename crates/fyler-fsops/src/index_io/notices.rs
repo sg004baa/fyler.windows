@@ -10,7 +10,7 @@ use std::{
 };
 
 const CAPACITY: usize = 128;
-type Notification = (u64, Option<Arc<[PathBuf]>>);
+type Notification = (u64, Result<Arc<[PathBuf]>, &'static str>);
 #[derive(Clone)]
 pub struct IndexLease {
     source: Arc<AtomicU64>,
@@ -37,7 +37,7 @@ impl Notices {
 
     /// Retire the old ticket before making changes available to the worker.
     /// The callback serializes only the bounded queue mutation, never I/O.
-    pub(super) fn record(&self, paths: Option<Vec<PathBuf>>) {
+    pub(super) fn record(&self, paths: Result<Vec<PathBuf>, &'static str>) {
         let paths = paths.map(Arc::from);
         let entries = self.entries.lock();
         let serial = self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
@@ -49,26 +49,42 @@ impl Notices {
         }
     }
 
-    pub(super) fn since(&self, old: &IndexLease) -> Option<(IndexLease, BTreeSet<PathBuf>)> {
+    pub(super) fn since(
+        &self,
+        old: &IndexLease,
+    ) -> Result<(IndexLease, BTreeSet<PathBuf>), &'static str> {
         if !Arc::ptr_eq(&self.epoch, &old.source) {
-            return None;
+            return Err("notification ticket belongs to another watcher");
         }
         let (current, bounded) = {
             // Drop the lock before allocating path strings or sorting.
-            let entries = self.entries.lock().ok()?;
+            let entries = self
+                .entries
+                .lock()
+                .map_err(|_| "notification journal lock failed")?;
             let current = self.lease();
             let mut copied = Vec::new();
             if current.expected != old.expected {
-                let mut next = old.expected.checked_add(1)?;
+                let mut next = old
+                    .expected
+                    .checked_add(1)
+                    .ok_or("notification sequence overflow")?;
                 for (serial, payload) in entries.iter().filter(|(seq, _)| *seq > old.expected) {
                     if *serial != next {
-                        return None;
+                        return Err("notification history gap or 128-event limit exceeded");
                     }
-                    copied.push(payload.as_ref()?.clone());
-                    next = next.checked_add(1)?;
+                    copied.push(payload.as_ref().map_err(|reason| *reason)?.clone());
+                    next = next
+                        .checked_add(1)
+                        .ok_or("notification sequence overflow")?;
                 }
-                if next != current.expected.checked_add(1)? {
-                    return None;
+                if next
+                    != current
+                        .expected
+                        .checked_add(1)
+                        .ok_or("notification sequence overflow")?
+                {
+                    return Err("notification history gap or 128-event limit exceeded");
                 }
             }
             (current, copied)
@@ -77,13 +93,13 @@ impl Notices {
         for batch in bounded {
             paths.extend(batch.iter().cloned());
             if paths.len() > CAPACITY {
-                return None;
+                return Err("128 distinct notified paths exceeded");
             }
         }
         if !current.current() {
-            return None;
+            return Err("notifications changed during validation");
         }
-        Some((current, paths))
+        Ok((current, paths))
     }
 }
 #[cfg(test)]
@@ -93,8 +109,8 @@ mod tests {
     fn permits_only_ordered_bounded_current_notifications() {
         let journal = Notices::default();
         let one = journal.lease();
-        journal.record(Some(vec![PathBuf::from("b")]));
-        journal.record(Some(vec![PathBuf::from("a"), PathBuf::from("b")]));
+        journal.record(Ok(vec![PathBuf::from("b")]));
+        journal.record(Ok(vec![PathBuf::from("a"), PathBuf::from("b")]));
         assert!(!one.current());
         let (two, paths) = journal.since(&one).unwrap();
         assert_eq!(
@@ -104,14 +120,20 @@ mod tests {
                 .collect()
         );
         assert!(two.current());
-        journal.record(None);
-        assert!(journal.since(&two).is_none());
+        journal.record(Err("test uncertain event"));
+        assert_eq!(journal.since(&two).err(), Some("test uncertain event"));
         let starts = journal.lease();
         for _ in 0..=CAPACITY {
-            journal.record(Some(vec![PathBuf::from("same")]));
+            journal.record(Ok(vec![PathBuf::from("same")]));
         }
-        assert!(journal.since(&starts).is_none());
-        assert!(Notices::default().since(&journal.lease()).is_none());
+        assert_eq!(
+            journal.since(&starts).err(),
+            Some("notification history gap or 128-event limit exceeded")
+        );
+        assert_eq!(
+            Notices::default().since(&journal.lease()).err(),
+            Some("notification ticket belongs to another watcher")
+        );
     }
 
     #[test]
@@ -121,8 +143,11 @@ mod tests {
         // A callback failure may invalidate the lease without delivering
         // a payload; the following known event must not bridge that gap.
         journal.epoch.fetch_add(1, Ordering::AcqRel);
-        journal.record(Some(vec![PathBuf::from("last")]));
+        journal.record(Ok(vec![PathBuf::from("last")]));
         assert!(!earlier.current());
-        assert!(journal.since(&earlier).is_none());
+        assert_eq!(
+            journal.since(&earlier).err(),
+            Some("notification history gap or 128-event limit exceeded")
+        );
     }
 }

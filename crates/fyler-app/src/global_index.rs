@@ -4,6 +4,8 @@ mod query;
 #[cfg(all(windows, target_env = "msvc"))]
 pub(crate) use query::History;
 use query::Query;
+#[cfg(any(test, all(windows, target_env = "msvc")))]
+mod diagnostics;
 mod store;
 
 use std::collections::BTreeMap;
@@ -508,7 +510,7 @@ struct Live {
     policy: PolicyLease,
     ready: Option<(Stamp, IndexLease)>,
     verified_at: Option<Instant>,
-    inaccessible: bool,
+    inaccessible: u64,
     retry_after: Instant,
     registered: bool,
     revision: u64,
@@ -521,7 +523,7 @@ impl Live {
             policy,
             ready: None,
             verified_at: None,
-            inaccessible: false,
+            inaccessible: 0,
             retry_after: Instant::now(),
             registered: false,
             revision: index_io::revision(),
@@ -567,9 +569,13 @@ fn build(
         if batch.len() == CHUNK {
             check_space()?;
             ensure!(
-                permit() && watcher.changes_since(&lease).is_some(),
-                "Index notifications became uncertain during construction"
+                permit(),
+                "Index construction permission or generation retired"
             );
+            watcher
+                .checked_changes_since(&lease)
+                .map_err(anyhow::Error::msg)
+                .context("Index notifications became uncertain during construction")?;
             store.append(&build, &batch)?;
             progress(store, batch.len());
             batch.clear();
@@ -584,21 +590,33 @@ fn build(
         progress(store, batch.len());
     }
     ensure!(
-        permit() && root.current() && watcher.changes_since(&lease).is_some(),
-        "Index changed before sealing"
+        permit(),
+        "Index construction permission or generation retired before sealing"
     );
+    ensure!(root.current(), "Index root changed before sealing");
+    watcher
+        .checked_changes_since(&lease)
+        .map_err(anyhow::Error::msg)
+        .context("Index notifications became uncertain before sealing")?;
     let stamp = store.seal(build)?;
     ensure!(permit(), "Generation retired during seal");
-    live.inaccessible = report.inaccessible != 0;
+    live.inaccessible = report.inaccessible;
     live.ready = Some((stamp, lease.clone()));
     live.verified_at = Some(Instant::now());
     if !lease.current() {
         // The snapshot is confined to this worker until all known leaf
         // changes that arrived during enumeration have been reconciled.
         let outcome = reconcile(store, live, permit);
-        if !outcome.is_ok_and(|changed| changed) {
-            live.ready = None;
-            anyhow::bail!("Index changed before the snapshot could be reconciled");
+        match outcome {
+            Ok(true) => (),
+            Ok(false) => {
+                live.ready = None;
+                anyhow::bail!("Index changed before the snapshot could be reconciled");
+            }
+            Err(error) => {
+                live.ready = None;
+                return Err(error.context("Index changed before the snapshot could be reconciled"));
+            }
         }
     }
     Ok(())
@@ -622,7 +640,8 @@ fn reconcile(store: &mut Store, live: &mut Live, permit: impl Fn() -> bool) -> R
     }
     let watcher = live.watcher.as_ref().context("Index watcher lost")?;
     let (fresh, paths) = watcher
-        .changes_since(old)
+        .checked_changes_since(old)
+        .map_err(anyhow::Error::msg)
         .context("Index notifications missed or uncertain")?;
     let root = &live.root;
     let mut changes = Vec::with_capacity(paths.len());
@@ -988,6 +1007,8 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
     let cache = fyler_fsops::index_cache::prepare(&base).context(IndexStartup(
         "Could not verify private local storage for the filename index.",
     ))?;
+    let mut diagnostics = diagnostics::IndexDiagnostics::open(&cache);
+    diagnostics.record(format_args!("worker started"));
     let disabled = cache.join("disabled");
     // Until an isolated Windows run establishes disk budgets, this is only
     // an emergency reserve that protects the volume from being filled.
@@ -1159,6 +1180,11 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
         if Instant::now() >= next_source_poll {
             let mut seen = index_io::fixed_roots();
             let admitted = store.registrations()?;
+            diagnostics.record(format_args!(
+                "discovery: fixed_roots={} registered_roots={}",
+                seen.len(),
+                admitted.len()
+            ));
             let mut missing = 0;
             for root in &admitted {
                 if !root.current() {
@@ -1200,7 +1226,18 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                     !matches!(shared.mode(), Control::Pause | Control::Disable)
                         && shared.exclusion.lock().expect("index exclusion").is_none()
                 };
-                if can_apply && reconcile(&mut store, live, permit).is_ok_and(|changed| changed) {
+                let reconciled = if can_apply {
+                    match reconcile(&mut store, live, permit) {
+                        Ok(changed) => changed,
+                        Err(error) => {
+                            diagnostics.record(format_args!("reconcile failed: {error:#}"));
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if reconciled {
                     // Exact/fuzzy search cursors belonged to the old row set.
                     shared.restart_feed(&mut feed);
                 } else {
@@ -1220,7 +1257,7 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 (n, m, _)
                     if n == m
                         && missing_registered == 0
-                        && !scopes.iter().any(|s| s.inaccessible) =>
+                        && !scopes.iter().any(|s| s.inaccessible != 0) =>
                 {
                     Status::Available
                 }
@@ -1230,7 +1267,8 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
         });
         feed.tick(&shared, &store, &scopes);
         if let Some(i) = next {
-            if capacity().is_err() {
+            if let Err(error) = capacity() {
+                diagnostics.record(format_args!("capacity check failed: {error:#}"));
                 shared.update(|view| {
                     view.status = Status::Degraded;
                     view.query_note = "Index paused: low free space or cache unavailable";
@@ -1260,7 +1298,19 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                         .map(|r| r.path.clone()),
                 );
 
-                live.watcher = IndexWatch::start(&live.root.path, excluded.clone()).ok();
+                diagnostics.record(format_args!(
+                    "build started: scope={i} registered={}",
+                    live.registered
+                ));
+                let started = Instant::now();
+                let mut scanned = 0_u64;
+                live.watcher = match IndexWatch::start(&live.root.path, excluded.clone()) {
+                    Ok(watcher) => Some(watcher),
+                    Err(error) => {
+                        diagnostics.record(format_args!("watcher start failed: {error:#}"));
+                        None
+                    }
+                };
                 let allowed = || {
                     weak.strong_count() > 1
                         && !matches!(shared.mode(), Control::Pause | Control::Disable)
@@ -1271,9 +1321,20 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                             .is_none()
                 };
                 let outcome = build(&mut store, live, &excluded, allowed, capacity, |db, n| {
+                    scanned += n as u64;
                     shared.update(|view| view.scanned += n as u64);
                     feed.tick(&shared, db, before.iter().chain(after.iter()));
                 });
+                match &outcome {
+                    Ok(()) => diagnostics.record(format_args!(
+                        "build completed: scope={i} elapsed_ms={} scanned={scanned} inaccessible={}",
+                        started.elapsed().as_millis(), live.inaccessible
+                    )),
+                    Err(error) => diagnostics.record(format_args!(
+                        "build failed: scope={i} elapsed_ms={} scanned={scanned} error={error:#}",
+                        started.elapsed().as_millis()
+                    )),
+                }
                 live.retry_after = Instant::now()
                     + if outcome.is_ok() {
                         RETRY
