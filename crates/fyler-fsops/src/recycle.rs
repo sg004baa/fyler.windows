@@ -144,18 +144,21 @@ pub fn list_recycle_bin(drive: Option<char>) -> anyhow::Result<Vec<RecycleEntry>
 }
 
 #[cfg(windows)]
-fn matches_drive(parent: &Path, drive: char) -> bool {
+fn drive_letter(parent: &Path) -> Option<char> {
     use std::path::{Component, Prefix};
 
-    matches!(
-        parent.components().next(),
-        Some(Component::Prefix(prefix))
-            if matches!(
-                prefix.kind(),
-                Prefix::Disk(actual) | Prefix::VerbatimDisk(actual)
-                    if (actual as char).eq_ignore_ascii_case(&drive)
-            )
-    )
+    let Some(Component::Prefix(prefix)) = parent.components().next() else {
+        return None;
+    };
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter as char),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn matches_drive(parent: &Path, drive: char) -> bool {
+    drive_letter(parent).is_some_and(|actual| actual.eq_ignore_ascii_case(&drive))
 }
 
 #[cfg(not(windows))]
@@ -272,18 +275,58 @@ mod tests {
         assert_eq!(found.time_deleted, 5);
     }
     #[cfg(windows)]
+    #[test]
+    fn drive_filter_supports_normal_and_verbatim_drive_paths() {
+        for path in [Path::new(r"D:\fixture"), Path::new(r"\\?\D:\fixture")] {
+            assert_eq!(drive_letter(path), Some('D'));
+            assert!(matches_drive(path, 'd'));
+            assert!(!matches_drive(path, 'C'));
+        }
+        for path in [Path::new(r"\\server\share\fixture"), Path::new("relative")] {
+            assert_eq!(drive_letter(path), None);
+            assert!(!matches_drive(path, 'D'));
+        }
+    }
+
+    #[cfg(windows)]
     struct RecycleFixture {
-        parent: tempfile::TempDir,
+        _temp: tempfile::TempDir,
+        canonical_parent: PathBuf,
         name: &'static str,
+    }
+
+    #[cfg(windows)]
+    impl RecycleFixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            // trash canonicalizes the parent before submitting deletion to the
+            // Shell, then converts the verbatim path to a normal parsing name.
+            // The temporary directory's original path can contain a short
+            // (8.3) component or refer to the drive through an alias.
+            let canonical_parent = crate::long_path::from_fs(&temp.path().canonicalize().unwrap());
+            Self {
+                _temp: temp,
+                canonical_parent,
+                name: "recycle-fixture.txt",
+            }
+        }
+
+        fn matches_parent(&self, parent: &Path) -> bool {
+            crate::long_path::from_fs(parent) == self.canonical_parent
+        }
+
+        fn matches(&self, parent: &Path, name: &std::ffi::OsStr) -> bool {
+            name == self.name && self.matches_parent(parent)
+        }
     }
 
     #[cfg(windows)]
     impl Drop for RecycleFixture {
         fn drop(&mut self) {
             if let Ok(items) = trash::os_limited::list() {
-                let matching = items.into_iter().filter(|item| {
-                    item.original_parent == self.parent.path() && item.name == self.name
-                });
+                let matching = items
+                    .into_iter()
+                    .filter(|item| self.matches(&item.original_parent, &item.name));
                 let _ = trash::os_limited::purge_all(matching);
             }
         }
@@ -291,33 +334,77 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn fixture_matches_only_its_own_parent_and_filename_in_both_path_forms() {
+        let fixture = RecycleFixture::new();
+        let normal = &fixture.canonical_parent;
+        let extended = crate::long_path::to_extended(normal).unwrap();
+        let name = std::ffi::OsStr::new(fixture.name);
+        assert!(fixture.matches(normal, name));
+        assert!(fixture.matches(&extended, name));
+        assert!(!fixture.matches(&normal.join("other"), name));
+        assert!(!fixture.matches(normal, std::ffi::OsStr::new("other.txt")));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn list_recycle_bin_reports_two_deleted_items_from_the_fixture_parent() {
-        let parent = tempfile::tempdir().unwrap();
-        let fixture = RecycleFixture {
-            parent,
-            name: "recycle-fixture.txt",
-        };
-        let path = fixture.parent.path().join(fixture.name);
+        let fixture = RecycleFixture::new();
+        let path = fixture.canonical_parent.join(fixture.name);
         std::fs::write(&path, b"first").unwrap();
         delete_to_recycle_bin(&path).unwrap();
+        assert!(!path.exists());
         std::fs::write(&path, b"second").unwrap();
         delete_to_recycle_bin(&path).unwrap();
+        assert!(!path.exists());
 
-        let drive = fixture
-            .parent
-            .path()
-            .to_string_lossy()
-            .chars()
-            .next()
-            .unwrap();
+        let drive = drive_letter(&fixture.canonical_parent)
+            .expect("Recycle Bin fixture must be on a local drive");
         let entries = list_recycle_bin(Some(drive)).unwrap();
         let found: Vec<_> = entries
             .iter()
-            .filter(|entry| {
-                entry.original_parent == fixture.parent.path() && entry.name == fixture.name
-            })
+            .filter(|entry| fixture.matches(&entry.original_parent, entry.name.as_ref()))
             .collect();
-        assert_eq!(found.len(), 2);
+        let all_entries = list_recycle_bin(None).unwrap();
+        if found.len() != 2 {
+            // Print counts rather than any unrelated Recycle Bin entries. An
+            // unfiltered match points at drive filtering; one-sided matches
+            // point at a name/path mismatch rather than a missing Shell item.
+            let counts = |entries: &[RecycleEntry]| {
+                (
+                    entries.len(),
+                    entries.iter().filter(|e| e.name == fixture.name).count(),
+                    entries
+                        .iter()
+                        .filter(|e| fixture.matches_parent(&e.original_parent))
+                        .count(),
+                    entries
+                        .iter()
+                        .filter(|e| fixture.matches(&e.original_parent, e.name.as_ref()))
+                        .count(),
+                )
+            };
+            let trash_counts = trash::os_limited::list().ok().map(|items| {
+                (
+                    items.len(),
+                    items.iter().filter(|e| e.name == fixture.name).count(),
+                    items
+                        .iter()
+                        .filter(|e| fixture.matches_parent(&e.original_parent))
+                        .count(),
+                    items
+                        .iter()
+                        .filter(|e| fixture.matches(&e.original_parent, &e.name))
+                        .count(),
+                )
+            });
+            panic!(
+                "Expected two items under {:?} on drive {drive}; \
+                 counts (total, name, parent, both): filtered={:?}, all={:?}, trash={trash_counts:?}",
+                fixture.canonical_parent,
+                counts(&entries),
+                counts(&all_entries)
+            );
+        }
         assert_ne!(found[0].identity, found[1].identity);
         assert!(!found[0].identity.is_empty() && !found[1].identity.is_empty());
         let mut sizes: Vec<_> = found
@@ -332,7 +419,6 @@ mod tests {
                 .all(|entry| entry.deleted_at.is_some() && entry.kind.is_some())
         );
 
-        let all_entries = list_recycle_bin(None).unwrap();
         assert!(found.iter().all(|found| {
             all_entries
                 .iter()
@@ -344,8 +430,10 @@ mod tests {
             'C'
         };
         let other_entries = list_recycle_bin(Some(other_drive)).unwrap();
-        assert!(other_entries.iter().all(|entry| {
-            entry.original_parent != fixture.parent.path() || entry.name != fixture.name
-        }));
+        assert!(
+            other_entries
+                .iter()
+                .all(|entry| { !fixture.matches(&entry.original_parent, entry.name.as_ref()) })
+        );
     }
 }

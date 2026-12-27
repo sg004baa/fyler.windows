@@ -9,18 +9,18 @@ use std::{
     ptr::null_mut,
 };
 
-use crate::index_acl::{SYSTEM, bounded_sddl, private_dacl};
+use crate::index_acl::private_dacl;
 use anyhow::{Context, Result, ensure};
 use windows_sys::Win32::{
     Foundation::{ERROR_ALREADY_EXISTS, LocalFree},
     Security::{
+        ACE_HEADER, ACL,
         Authorization::{
-            ConvertSecurityDescriptorToStringSecurityDescriptorW,
-            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-            SE_FILE_OBJECT,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+            GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
         },
-        DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, OWNER_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+        DACL_SECURITY_INFORMATION, GetAce, GetLengthSid, GetSecurityDescriptorControl, IsValidAcl,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -29,6 +29,7 @@ use windows_sys::Win32::{
     },
 };
 
+const SYSTEM: &str = "S-1-5-18";
 const NAME: &str = "fyler-filename-index";
 const INDEX_CHILDREN: &[&str] = &[
     "filename-v1.sqlite3",
@@ -149,6 +150,7 @@ fn verify_security(path: &Path, sid: &str, directory: bool) -> Result<()> {
         );
     }
     let mut owner = null_mut();
+    let mut dacl = null_mut();
     let mut descriptor = null_mut();
     let status = unsafe {
         GetSecurityInfo(
@@ -157,7 +159,7 @@ fn verify_security(path: &Path, sid: &str, directory: bool) -> Result<()> {
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
             null_mut(),
-            null_mut(),
+            &mut dacl,
             null_mut(),
             &mut descriptor,
         )
@@ -180,30 +182,53 @@ fn verify_security(path: &Path, sid: &str, directory: bool) -> Result<()> {
         !directory || flags & SE_DACL_PROTECTED != 0,
         "Existing cache directory is not private"
     );
-    let mut text = null_mut();
-    let mut len = 0;
-    // Explicitly stringify just the DACL. Caller owns this allocation.
-    check(unsafe {
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor.0,
-            SDDL_REVISION_1,
-            DACL_SECURITY_INFORMATION,
-            &mut text,
-            &mut len,
-        )
-    })?;
-    let _owned = Allocation(text.cast());
+    // SAFETY: The descriptor allocation owns this DACL until verification returns.
+    unsafe { verify_dacl(dacl, sid, directory) }?;
+    Ok(())
+}
+
+/// SAFETY: `dacl` must be NULL or point to a DACL owned by a live OS descriptor.
+unsafe fn verify_dacl(dacl: *const ACL, sid: &str, directory: bool) -> Result<()> {
+    // GetSecurityInfo returned a descriptor-owned ACL, but its policy and
+    // structure are untrusted. Reject NULL ACLs, malformed ACLs and any count
+    // other than the two principals the cache creator installed.
     ensure!(
-        !text.is_null() && (1..=4096).contains(&len),
+        !dacl.is_null() && unsafe { IsValidAcl(dacl) } != 0,
         "Index cache ACL unavailable"
     );
-    // SAFETY: the successful Windows API call returned a NUL-terminated
-    // string in this allocation. The callback stops at that NUL and never
-    // reads past the reported buffer size or examines trailing padding.
-    let sddl = bounded_sddl(len as usize, |index| unsafe { *text.add(index) })
-        .context("Index cache ACL string is not valid terminated UTF-16")?;
     ensure!(
-        private_dacl(&sddl, sid, directory),
+        unsafe { (*dacl).AceCount } == 2,
+        "Unexpected index cache access policy"
+    );
+
+    // The process token's SID is already in numeric S-R-I-S format. Convert
+    // it to binary instead of stringifying the DACL: SDDL can abbreviate
+    // the same SID (for example the local Administrator as LA).
+    let numeric: Vec<_> = sid.encode_utf16().chain([0]).collect();
+    let mut binary = null_mut();
+    check(unsafe { ConvertStringSidToSidW(numeric.as_ptr(), &mut binary) })?;
+    let _binary = Allocation(binary);
+    ensure!(!binary.is_null(), "Index cache user SID unavailable");
+    // SAFETY: ConvertStringSidToSidW returned a valid LocalAlloc SID, owned
+    // above throughout the comparison; GetLengthSid reports its full size.
+    let user =
+        unsafe { std::slice::from_raw_parts(binary.cast::<u8>(), GetLengthSid(binary) as usize) };
+
+    let mut aces: [&[u8]; 2] = [&[], &[]];
+    for (index, slot) in aces.iter_mut().enumerate() {
+        let mut ace = null_mut();
+        check(unsafe { GetAce(dacl, index as u32, &mut ace) })?;
+        ensure!(!ace.is_null(), "Index cache ACE unavailable");
+        // SAFETY: IsValidAcl validated the structure; GetAce returned a
+        // pointer to this ACE in the still-owned DACL. Read only the ACE's
+        // own reported size, never the ACL's unused capacity.
+        *slot = unsafe {
+            let size = (*ace.cast::<ACE_HEADER>()).AceSize as usize;
+            std::slice::from_raw_parts(ace.cast::<u8>(), size)
+        };
+    }
+    ensure!(
+        private_dacl(&aces, user, directory),
         "Unexpected index cache access policy"
     );
     Ok(())
@@ -238,6 +263,42 @@ impl Drop for Allocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_dacl_preserves_full_administrator_sid_identity() -> Result<()> {
+        use windows_sys::Win32::Security::GetSecurityDescriptorDacl;
+
+        // Include an Administrator RID without requiring an Administrator
+        // account or touching a real system/security ACL in this test.
+        let user = "S-1-5-21-100-200-300-500";
+        let sddl = format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)");
+        let encoded: Vec<_> = sddl.encode_utf16().chain([0]).collect();
+        let mut descriptor = null_mut();
+        check(unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                encoded.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        })?;
+        let descriptor = Allocation(descriptor);
+        let mut present = 0;
+        let mut dacl = null_mut();
+        let mut defaulted = 0;
+        check(unsafe {
+            GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted)
+        })?;
+        assert_ne!(present, 0);
+        // SAFETY: dacl points into the live descriptor just created above.
+        unsafe {
+            verify_dacl(dacl, user, true)?;
+            assert!(verify_dacl(dacl, "S-1-5-21-400-200-300-500", true).is_err());
+            assert!(verify_dacl(dacl, "S-1-5-32-544", true).is_err());
+            assert!(verify_dacl(null_mut(), user, true).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn only_generated_private_index_directory_is_accepted() -> Result<()> {
         let base = tempfile::tempdir()?;
