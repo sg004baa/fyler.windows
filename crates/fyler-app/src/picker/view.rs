@@ -30,6 +30,7 @@ pub(crate) struct View {
     pub indexing: bool,
     until: Option<Instant>,
     refresh: Option<Instant>,
+    expired_selection: Option<PickerTarget>,
     history: History,
     recall: Option<(usize, String)>,
 }
@@ -46,6 +47,7 @@ impl View {
             indexing: true,
             until: None,
             refresh: None,
+            expired_selection: None,
             history: History::default(),
             recall: None,
         };
@@ -94,6 +96,7 @@ impl View {
         self.selected = 0;
         self.query_error = None;
         self.hits.clear();
+        self.expired_selection = None;
         self.until = None;
         self.request()
     }
@@ -116,39 +119,56 @@ impl View {
         }
         self.query_error = query_error.map(String::from);
         if self.query_error.is_some() {
-            self.hits.clear();
+            self.expire_hits();
+            self.expired_selection = None;
             self.until = None;
-            self.refresh = None;
-            self.indexing = false;
+            // A live catalog may temporarily lose access while a removable
+            // or remote root is being restored. Keep the explicit error
+            // visible and retry; syntax errors never retry unchanged.
+            self.refresh = indexing.then(|| now + Duration::from_secs(2));
+            self.indexing = indexing;
             return;
         }
         self.until = fresh_until.filter(|&t| t > now);
         self.indexing = indexing;
         if let Some(deadline) = self.until {
-            self.refresh = Some(deadline - Duration::from_millis(600));
-            if let Some(old) = self.hits.get(self.selected) {
+            // Start renewal halfway through the remaining lease. A 600 ms
+            // margin was too short for full Windows ACL/identity revalidation
+            // on large or deep trees, forcing periodic blank frames.
+            self.refresh = Some(now + deadline.duration_since(now) / 2);
+            let expired = self.expired_selection.take();
+            if let Some(old) = self
+                .hits
+                .get(self.selected)
+                .map(|hit| &hit.target)
+                .or(expired.as_ref())
+            {
                 self.selected = results
                     .iter()
-                    .position(|hit| hit.target == old.target)
+                    .position(|hit| hit.target == *old && Arc::ptr_eq(&hit.target.root, &old.root))
                     .unwrap_or(usize::MAX);
             }
             self.hits = results;
         } else {
-            if !self.hits.is_empty() {
-                self.selected = usize::MAX;
-            }
-            self.hits.clear();
+            self.expire_hits();
             self.refresh = Some(now + Duration::from_secs(2));
         }
+    }
+    fn expire_hits(&mut self) {
+        // Preserve only the selection key internally, not any expired row.
+        // A renewed identical target can regain selection; an unrelated
+        // result still needs an explicit selection step.
+        if !self.hits.is_empty() {
+            self.expired_selection = self.hits.get(self.selected).map(|hit| hit.target.clone());
+            self.selected = usize::MAX;
+        }
+        self.hits.clear();
     }
     pub fn tick(&mut self, now: Instant) -> (bool, Option<GuiAction>) {
         let expire = self.until.is_some_and(|t| now >= t);
         if expire {
             self.until = None;
-            if !self.hits.is_empty() {
-                self.selected = usize::MAX;
-            }
-            self.hits.clear();
+            self.expire_hits();
         }
         (
             expire,
@@ -198,8 +218,9 @@ mod tests {
         else {
             panic!()
         };
+        static ROOT: OnceLock<Arc<Path>> = OnceLock::new();
         let target = PickerTarget {
-            root: Arc::from(Path::new("root")),
+            root: ROOT.get_or_init(|| Arc::from(Path::new("root"))).clone(),
             path: TreePath::parse(name),
             kind: EntryKind::File,
             identity: FileIdentity { volume: 1, file: 2 },
@@ -331,6 +352,70 @@ mod tests {
         view.query.clear();
         assert!(matches!(view.edited(),GuiAction::PickerQuery{query,..} if query.is_empty()));
     }
+    #[test]
+    fn unavailable_catalog_reports_error_and_retries_without_keeping_rows() {
+        let now = Instant::now();
+        let (mut view, request) = View::open(PaneId::new(1), "");
+        view.receive(response(&request, "live", now), now);
+        let mut unavailable = empty_response(&request, now);
+        if let GuiEvent::PickerResults {
+            query_error,
+            indexing,
+            fresh_until,
+            ..
+        } = &mut unavailable
+        {
+            *query_error = Some("Search unavailable".into());
+            *indexing = true;
+            *fresh_until = None;
+        }
+        view.receive(unavailable, now);
+        assert_eq!(view.query_error.as_deref(), Some("Search unavailable"));
+        assert!(view.visible(now).is_none());
+        assert!(view.choose(0, false, now).is_none());
+        let retry = view.tick(now + Duration::from_secs(2)).1.unwrap();
+        view.receive(
+            response(&retry, "live", now + Duration::from_secs(2)),
+            now + Duration::from_secs(2),
+        );
+        assert!(view.query_error.is_none());
+        assert!(
+            view.choose(view.selected, false, now + Duration::from_secs(2))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn renewal_starts_at_half_lease_and_preserves_selection_without_showing_expired_rows() {
+        let now = Instant::now();
+        let (mut view, request) = View::open(PaneId::new(1), "");
+        view.receive(response(&request, "live", now), now);
+        assert!(view.tick(now + Duration::from_millis(1499)).1.is_none());
+        let deadline = now + Duration::from_secs(3);
+        let (expired, refresh) = view.tick(now + Duration::from_millis(1500));
+        assert!(!expired);
+        let refresh = refresh.unwrap();
+        assert!(
+            view.choose(0, false, now + Duration::from_millis(2900))
+                .is_some()
+        );
+        assert!(view.tick(deadline).0);
+        assert!(view.visible(deadline).is_none());
+        assert!(view.choose(0, false, deadline).is_none());
+        view.receive(response(&refresh, "live", deadline), deadline);
+        assert_eq!(view.selected, 0);
+        assert!(view.choose(0, false, deadline).is_some());
+        let refresh = view.tick(deadline + Duration::from_millis(1500)).1.unwrap();
+        let deadline = deadline + Duration::from_secs(3);
+        view.tick(deadline);
+        let mut replacement = response(&refresh, "live", deadline);
+        if let GuiEvent::PickerResults { results, .. } = &mut replacement {
+            results[0].target.root = Arc::from(Path::new("root"));
+        }
+        view.receive(replacement, deadline);
+        assert!(view.choose(view.selected, false, deadline).is_none());
+    }
+
     #[test]
     fn reopen_refresh_and_slow_checks_never_expose_a_previous_query() {
         let now = Instant::now();

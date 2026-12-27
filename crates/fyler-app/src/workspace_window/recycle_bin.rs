@@ -2,7 +2,7 @@ use super::{
     components::{self, Tone},
     preview::Snapshot,
 };
-use crate::design_tokens::geometry;
+use crate::design_tokens::{geometry, typography};
 use crate::preview::Freshness;
 use crate::recycle_listing::{self, Refresh, Sort};
 use crate::save_host::recycle::{Action, Plan};
@@ -413,7 +413,7 @@ impl View {
             .child(components::dialog_header(title));
         let mut body =
             components::dialog_body().when(!self.filter.is_empty() || self.editing, |body| {
-                body.child(div().mb_3().child(format!(
+                body.child(components::search_query_line().mb_3().child(format!(
                     "{}{}",
                     crate::workspace_studio::view::search_prompt(&self.filter),
                     if self.editing { "▏" } else { "" }
@@ -528,30 +528,42 @@ impl View {
                     body = body.child(
                         components::selectable_row(false).child(
                             recycle_columns([
-                                div().child("Name"),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(components::result_mark(false))
+                                    .child("Name"),
                                 div().child("Original location"),
                                 div().child("Deleted"),
                             ])
-                            .text_xs()
+                            .text_size(px(typography::COMPACT_BODY))
                             .text_color(rgb(Tone::Muted.color())),
                         ),
                     );
                     for match_index in start..end {
                         let entry = &entries[self.matches[match_index]];
-                        let name = div().min_w_0().truncate().child(
-                            if self.marked.contains(&self.matches[match_index]) {
-                                format!("✓ {}", entry.name)
-                            } else {
-                                entry.name.clone()
-                            },
-                        );
+                        let name = div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(components::result_mark(
+                                self.marked.contains(&self.matches[match_index]),
+                            ))
+                            .child(div().min_w_0().truncate().child(entry.name.clone()));
                         let row = recycle_columns([
                             name,
                             div()
                                 .truncate()
+                                .text_size(px(typography::COMPACT_BODY))
+                                .text_color(rgb(Tone::Muted.color()))
                                 .child(entry.original_parent.display().to_string()),
                             div()
                                 .truncate()
+                                .font_family(typography::MONO_FALLBACK)
+                                .text_size(px(typography::COMPACT_BODY))
+                                .text_color(rgb(Tone::Muted.color()))
                                 .child(entry.deleted_at.as_deref().unwrap_or("—").to_owned()),
                         ]);
                         body = body.child(

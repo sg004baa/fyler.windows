@@ -309,8 +309,19 @@ impl Handle {
                 view.more = false;
                 view.page = 0;
             });
+            self.wake_worker();
         }
     }
+
+    /// Do not make a new query wait for the worker's idle polling interval.
+    /// The request serial still cancels prior work and guards publication.
+    fn wake_worker(&self) {
+        #[cfg(all(windows, target_env = "msvc"))]
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+    }
+
     pub(super) fn next_page(&self) -> bool {
         let mut view = self.shared.snapshot.lock().expect("index snapshot");
         if !view.more || view.page != self.shared.page.load(Ordering::Acquire) {
@@ -322,6 +333,8 @@ impl Handle {
         self.shared.page.store(next, Ordering::Release);
         view.more = false;
         view.results.clear();
+        drop(view);
+        self.wake_worker();
         true
     }
     pub(super) fn enroll(&self, path: &str, remove: bool) -> bool {
@@ -1288,7 +1301,7 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             }
         }
         drop(shared);
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::park_timeout(Duration::from_millis(100));
     }
     Ok(())
 }

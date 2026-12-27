@@ -74,7 +74,11 @@ justify a different value.
 | Breadcrumb / file row / grid text box | 42 / 28 / 22px |
 | Grid font and popup body font | 15 / 14px |
 | Chrome body / compact labels / metadata | 14 / 13 / 12px |
-| Modal heading / small review label | 15 / 11px |
+| Modal heading / review label | 15 / 13px |
+| Modal body horizontal inset / footer top and bottom | 16 / 8 and 16px |
+| Selectable popup / Anchor row minimum | 28px |
+| Finder name and location columns | half available width each (when location exists) |
+| Mark slot in Index and Bin / Anchor top inset | 16 / 8px |
 | Control & popup radius / dialog radius / row radius | 8 / 16 / 5px |
 | Native file icon / Anchor icon | 22 / 16px |
 | File icon slot / minimum number gutter | 36 / 40px |
@@ -87,7 +91,8 @@ In the file listing, right-align relative numbers in the editor face; center
 Git symbols in their reserved slot. Use tabular monospace digits for dates
 and right-aligned sizes, with a compact Segoe UI kind column. Keep the entire
 row on one aligned selection surface (2px vertical inset where text fits),
-with no separate metadata background, and clip the name area before reserved columns (including during pane resize).
+with no separate metadata background, and clip the name area before reserved
+columns (including during pane resize).
 Git letters adapt their semantic color to the row background; no new labels
 or chrome. The editor text, native icon size and row height stay unchanged.
 
@@ -136,33 +141,47 @@ Available pane width (before metadata) controls column disclosure:
   stale metadata to fill space.
 
 Anchor toggles, uses about 20% of the window and is capped at 35%; opening it
-focuses it and Enter navigates while retaining that focus. Keep icon slot/indent
-and focus behavior. The tab strip scrolls/truncates within the budget after
+focuses it and Enter navigates while retaining that focus. Leave an 8px top
+inset, use 28px rows, and present a pending folder scan quietly in the existing
+footer, without a scrim or loading dialog. Retain loader ownership, error
+reporting and cancellation; never let editing apply to a retiring root.
+Keep icon slot/indent and focus behavior. The tab strip scrolls/truncates within the budget after
 reserving caption controls and drag space. Single-tab naming stays visible.
 Do not hide the active directory just because a pane is narrow.
 
-Dialogs/popups stay within the usable window; long content scrolls instead of
-clipping top/bottom or changing the native window. Help fits below the titlebar.
+Dialogs/popups stay within the usable window below the caption, with consistent
+16px body insets and the existing 16px dialog / 8px popup radius. Long content
+scrolls instead of clipping top/bottom or changing the native window.
 Preview images preserve aspect ratio within the available area at base zoom;
 zoomed content can scroll. Do not add side preview or named Workspace back.
 
 ## 5. Common components and interaction
 
 - **Dialogs:** reusable panel/header/body/footer/button/row/scrim constructors.
-  Same geometry/spacing, one primary action. Use concise sentence case. Colored
-  backdrop for ordinary modals, keep the existing transparent save-review
-  exception; never replace the main window with a solid scrim. No ornamental
+  Same geometry/spacing, one primary action. Use concise sentence case. Body
+  text uses Segoe UI 14px, secondary path/column labels 13px. Colored backdrop
+  for ordinary modals, keep the existing transparent save-review and browsing
+  preview exceptions; never replace the main window with a solid scrim. No ornamental
   operation badges or redundant close hints. Preserve review targets, warnings,
   apply/cancel, disabled state and ownership/focus gates.
 - **Search:** Find File, Index, Help and other searches display `> ` using the
   shared search prompt. Real Neovim search/command mode, IME and invocation
-  keys are unchanged. Use selectable rows and clear focus; retain only status
-  information needed to understand results. Keep `?` help and explicit scope
+  keys are unchanged. Give all search prompts the same monospace styling.
+  Use a 28px minimum selectable row, a 5px rounded selection with a 2px
+  vertical inset and a focus rail; name first, secondary location in its own
+  column, and a fixed mark slot where marking exists. Routine access renewal
+  is silent and retains only still-valid results; genuine unavailable, partial
+  and no-match states remain explicit. Cache only immutable ranking work,
+  never permission/identity proofs. Keep `?` help and explicit scope
   registration/editing paths.
 - **Preview:** Space opens read-only popup, j/k traverses files and Esc returns
   to the viewed file; keep text syntax colors and image sizing. No superfluous
   title/line numbers, except required PDF/status information. Do not relax
-  access, lease or file identity checks to make rendering easier.
+  access, lease or file identity checks to make rendering easier. Start reads
+  immediately; show a muted wait message only when the worker actually takes
+  longer than a brief interval. For a rooted popup, re-read and authorize
+  bounded bytes before renewing an identical cryptographic rendering stamp;
+  do not re-decode unchanged media or revive an expired texture.
 - **Menu:** compact standard right-click items remain, native extras under
   Show more options; one complete, position-bounded menu without flicker.
   Preserve native ordinals and contextual actions (background Paste and

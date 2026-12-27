@@ -78,6 +78,44 @@ pub enum Header {
     },
 }
 
+/// Digest of the exact bounded decoder input, file identity, path and view
+/// parameters. It is not an ACL ticket: every conditional read still opens
+/// the file and rechecks the path, identity and access before returning.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct Stamp([u8; 32]);
+
+pub struct Update {
+    pub stamp: Stamp,
+    /// None means that the newly read, authorized bytes and rendering
+    /// parameters exactly match the supplied stamp.
+    pub document: Option<Document>,
+}
+
+impl Stamp {
+    fn new(
+        path: &Path,
+        id: &FileIdentity,
+        page: u32,
+        rotation: u8,
+        partial: bool,
+        bytes: &[u8],
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(id.volume.to_le_bytes());
+        digest.update(id.file.to_le_bytes());
+        digest.update(page.to_le_bytes());
+        digest.update([rotation, u8::from(partial)]);
+        // Encoded OS bytes distinguish paths and syntax/decoder extension,
+        // including native filenames not representable as UTF-8.
+        let path = path.as_os_str().as_encoded_bytes();
+        digest.update((path.len() as u64).to_le_bytes());
+        digest.update(path);
+        digest.update(bytes);
+        Self(digest.finalize().into())
+    }
+}
+
 pub struct Document {
     pub header: Header,
     /// UTF-8, or exactly width * height BGRA pixels per surface. Never compressed data.
@@ -257,6 +295,36 @@ pub fn read_in_root(
     Ok(doc)
 }
 
+/// Re-read and authorize the ordinary popup's bounded input. A matching
+/// cryptographic stamp skips decoding/allocation, not access verification.
+pub fn read_in_root_update(
+    root: &Path,
+    expected_root: &FileIdentity,
+    path: &Path,
+    page: u32,
+    rotation: u8,
+    previous: Option<Stamp>,
+) -> Result<Update> {
+    ensure!(
+        path != root && path.starts_with(root),
+        "Preview is outside the approved folder"
+    );
+    let matches = || crate::catalog::current_root_identity(root).as_ref() == Some(expected_root);
+    ensure!(matches(), "Preview folder no longer matches the pane");
+    let (stamp, document) = read_matching_inner(
+        path,
+        page,
+        rotation,
+        None,
+        DecodeMode::Conditional(previous),
+    )?;
+    ensure!(matches(), "Preview folder changed while reading");
+    Ok(Update {
+        stamp: stamp.context("Missing preview stamp")?,
+        document,
+    })
+}
+
 /// An index hit is a read-only ticket, not an arbitrary path to decode.
 #[derive(Serialize, Deserialize)]
 pub struct IndexedSource {
@@ -312,6 +380,23 @@ pub fn read_matching(
     rotation: u8,
     expected: Option<&FileIdentity>,
 ) -> Result<Document> {
+    read_matching_inner(path, page, rotation, expected, DecodeMode::Always)?
+        .1
+        .context("Missing preview content")
+}
+
+enum DecodeMode {
+    Always,
+    Conditional(Option<Stamp>),
+}
+
+fn read_matching_inner(
+    path: &Path,
+    page: u32,
+    rotation: u8,
+    expected: Option<&FileIdentity>,
+    mode: DecodeMode,
+) -> Result<(Option<Stamp>, Option<Document>)> {
     let file = open_checked(path, ReadPurpose::PreviewBytes)?;
     let id = read_identity(&file, path)?;
     ensure!(
@@ -396,24 +481,40 @@ pub fn read_matching(
     (&file).take((limit + 1) as u64).read_to_end(&mut bytes)?;
     let partial = bytes.len() > limit;
     bytes.truncate(limit);
-    let doc = if media {
-        ensure!(!partial);
-        if ext == "pdf" {
-            ensure!(bytes.starts_with(b"%PDF-"));
-            pdf(&bytes, page)?
-        } else if system_image {
-            native_image(&bytes, rotation)?
-        } else {
-            raster(&bytes, rotation)?
+    ensure!(!media || !partial);
+    // Hash the bounded bytes, not mtime/size. These attributes cannot prove
+    // equality after an in-place or same-length rewrite. Preserve the
+    // partial flag and page/rotation so only the exact prior view can reuse
+    // its rendered content.
+    let (stamp, unchanged) = match mode {
+        DecodeMode::Always => (None, false),
+        DecodeMode::Conditional(previous) => {
+            let stamp = Stamp::new(path, &id, page, rotation, partial, &bytes);
+            (Some(stamp), previous == Some(stamp))
         }
-    } else {
-        let mut doc = text(bytes, partial)?;
-        if let Header::Text { syntax, .. } = &mut doc.header {
-            *syntax = Syntax::for_path(path, &ext);
-        }
-        doc
     };
-    doc.validate()?;
+    let doc = if unchanged {
+        None
+    } else {
+        let doc = if media {
+            if ext == "pdf" {
+                ensure!(bytes.starts_with(b"%PDF-"));
+                pdf(&bytes, page)?
+            } else if system_image {
+                native_image(&bytes, rotation)?
+            } else {
+                raster(&bytes, rotation)?
+            }
+        } else {
+            let mut doc = text(bytes, partial)?;
+            if let Header::Text { syntax, .. } = &mut doc.header {
+                *syntax = Syntax::for_path(path, &ext);
+            }
+            doc
+        };
+        doc.validate()?;
+        Some(doc)
+    };
     // Re-open after decoding: an ACL revocation during rendering must hide
     // the result even when an old handle can still read it.
     let again = open_checked(path, ReadPurpose::PreviewBytes)?;
@@ -424,7 +525,7 @@ pub fn read_matching(
             && after.len() == meta.len()
             && after.modified()? == meta.modified()?
     );
-    Ok(doc)
+    Ok((stamp, doc))
 }
 
 fn text(mut bytes: Vec<u8>, partial: bool) -> Result<Document> {

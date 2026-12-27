@@ -265,6 +265,9 @@ struct LoaderOwner {
 enum RootChangeIntent {
     /// gd/^/:cd/bookmark/recent/drive等の通常のroot変更。
     Normal,
+    /// Same navigation/history semantics, but present the pending scan in the footer.
+    #[cfg_attr(not(any(all(windows, target_env = "msvc"), test)), allow(dead_code))]
+    Anchor,
     Indexed {
         target: Box<fyler_core::editor::IndexedLocation>,
         edit: Option<(fyler_core::editor::IndexedEdit, u64)>,
@@ -318,7 +321,9 @@ impl LoaderOwner {
         !matches!(self.kind, LoaderKind::Root { .. })
     }
 
-    fn shows_dialog(&self) -> bool {
+    // Describes ownership of the existing dialog protocol, even when a
+    // navigation scan is presented quietly in the footer.
+    fn owns_loader_dialog(&self) -> bool {
         !matches!(
             self.kind,
             LoaderKind::Directory { .. } | LoaderKind::PickerReveal { .. }
@@ -1836,7 +1841,7 @@ fn run_session(
                         {
                             let owner = loader_owner.as_ref().expect("checked loader owner");
                             owner.cancel.store(true, Ordering::Relaxed);
-                            if owner.shows_dialog() && dialog_owner == Some(pane_id) {
+                            if owner.owns_loader_dialog() && dialog_owner == Some(pane_id) {
                                 dialog_owner = None;
                                 if gui_event_tx.send(GuiEvent::CloseDialog).is_err() {
                                     return;
@@ -3687,7 +3692,7 @@ fn run_session(
                                         continue;
                                     };
                                     if target != session.root && request_session_root_change(
-                                        pane_id, target, None, RootChangeIntent::Normal, session,
+                                        pane_id, target, None, RootChangeIntent::Anchor, session,
                                         &shared_ids, &event_tx, &gui_event_tx, &mut loader_owner,
                                         &mut dialog_owner, busy,
                                     ).is_err() { return; }
@@ -5679,7 +5684,7 @@ fn run_session(
                             continue;
                         };
                         if !owner.cancel.swap(true, Ordering::Relaxed)
-                            && owner.shows_dialog()
+                            && owner.owns_loader_dialog()
                             && gui_event_tx
                                 .send(GuiEvent::LoaderCancelRequested)
                                 .is_err()
@@ -5689,7 +5694,7 @@ fn run_session(
                     }
                     AppEvent::LoaderProgress(pane_id, entries) => {
                         if loader_owner.as_ref().is_some_and(|owner| {
-                            owner.pane_id == pane_id && owner.shows_dialog()
+                            owner.pane_id == pane_id && owner.owns_loader_dialog()
                         }) && gui_event_tx
                             .send(GuiEvent::LoaderProgress { entries })
                             .is_err()
@@ -5709,7 +5714,7 @@ fn run_session(
                             loader_owner = Some(owner);
                             continue;
                         }
-                        let showed_dialog = owner.shows_dialog();
+                        let owned_dialog = owner.owns_loader_dialog();
                         let loads_directory = owner.loads_directory();
                         let picker_reveal = matches!(owner.kind, LoaderKind::PickerReveal { .. });
                         // Root loadはswap前で session.root が旧rootのままなので、
@@ -5740,7 +5745,7 @@ fn run_session(
                             || import.is_awaiting() || extract.is_awaiting()
                             || import.is_running() || extract.is_running()
                             || drag_out.is_busy()
-                            || if showed_dialog {
+                            || if owned_dialog {
                                 dialog_owner != Some(pane_id)
                             } else {
                                 dialog_owner.is_some()
@@ -5814,7 +5819,7 @@ fn run_session(
                                     }
                                 }
                                 LoaderResult::Cancelled => {
-                                    if showed_dialog
+                                    if owned_dialog
                                         && send_gui_message(
                                             &gui_event_tx,
                                             pane_id,
@@ -5865,7 +5870,7 @@ fn run_session(
                                 }
                             }
                         }
-                        if showed_dialog && dialog_owner == Some(pane_id) {
+                        if owned_dialog && dialog_owner == Some(pane_id) {
                             dialog_owner = None;
                             if gui_event_tx.send(GuiEvent::CloseDialog).is_err() {
                                 return;
@@ -8732,6 +8737,14 @@ fn indexed_destination(
     target.permit.current().then_some((path, name))
 }
 
+fn root_loader_progress(root: PathBuf, intent: &RootChangeIntent) -> GuiEvent {
+    GuiEvent::ShowLoaderProgress {
+        title: "Loading folder".to_owned(),
+        path: root,
+        quiet: matches!(intent, RootChangeIntent::Anchor),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn request_session_root_change(
     pane_id: PaneId,
@@ -8774,10 +8787,8 @@ fn request_session_root_change(
     }
 
     let cancel = Arc::new(AtomicBool::new(false));
-    gui_event_tx.send(GuiEvent::ShowLoaderProgress {
-        title: "Loading folder".to_owned(),
-        path: new_root.clone(),
-    })?;
+    let quiet = matches!(intent, RootChangeIntent::Anchor);
+    gui_event_tx.send(root_loader_progress(new_root.clone(), &intent))?;
     // sort_explicitでなければDownloadsの自動既定を適用する。scan時とルート確定後の
     // SaveControllerへ同一値を運ぶため、ここで一度だけ決めてLoaderKind::Rootに載せる。
     let scan_options = resolve_scan_options(
@@ -8828,7 +8839,9 @@ fn request_session_root_change(
                     },
                     &scan_options,
                     move |entries| {
-                        let _ = progress_tx.send(AppEvent::LoaderProgress(pane_id, entries));
+                        if !quiet {
+                            let _ = progress_tx.send(AppEvent::LoaderProgress(pane_id, entries));
+                        }
                     },
                     &cancel,
                 )?;
@@ -9169,6 +9182,7 @@ fn request_recursive_load(
     gui_event_tx.send(GuiEvent::ShowLoaderProgress {
         title: "Loading folders".to_owned(),
         path: display_path,
+        quiet: false,
     })?;
     *dialog_owner = Some(pane_id);
     *loader_owner = Some(LoaderOwner {
@@ -9428,7 +9442,7 @@ fn finish_session_root_change(
         RootChangeIntent::External { .. } => {
             unreachable!("external launches use normal navigation history")
         }
-        RootChangeIntent::Normal | RootChangeIntent::Indexed { .. } => {
+        RootChangeIntent::Normal | RootChangeIntent::Anchor | RootChangeIntent::Indexed { .. } => {
             session.save_controller.collapse_all_dirs();
             session.history.record_normal(from);
             session.root_entered_via_link = false;
@@ -10405,6 +10419,33 @@ mod tests {
         assert!(!loader_completion_is_stale(
             false, false, false, false, true
         ));
+    }
+
+    #[test]
+    fn anchor_loader_is_presented_quietly_without_losing_dialog_ownership() {
+        let root = PathBuf::from("fixture");
+        let event = root_loader_progress(root.clone(), &RootChangeIntent::Anchor);
+        assert!(matches!(event, GuiEvent::ShowLoaderProgress {
+            path, quiet: true, ..
+        } if path == root));
+        let ordinary = root_loader_progress(root.clone(), &RootChangeIntent::Normal);
+        assert!(matches!(
+            ordinary,
+            GuiEvent::ShowLoaderProgress { quiet: false, .. }
+        ));
+
+        let owner = LoaderOwner {
+            pane_id: PaneId::new(1),
+            root,
+            kind: LoaderKind::Root {
+                cursor_target: None,
+                intent: RootChangeIntent::Anchor,
+                scan_options: ScanOptions::default(),
+            },
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(owner.owns_loader_dialog());
+        assert!(!owner.loads_directory());
     }
 
     #[test]

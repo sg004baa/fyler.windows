@@ -5,7 +5,7 @@ use gpui::{
 
 pub(super) mod workspace;
 
-use crate::design_tokens::{color, geometry, radius, typography};
+use crate::design_tokens::{color, geometry, radius, space, typography};
 
 #[derive(Clone, Copy)]
 pub(super) enum Tone {
@@ -40,6 +40,8 @@ pub(super) enum ButtonKind {
 
 pub(super) fn surface() -> Div {
     div()
+        .font_family(typography::UI_FAMILY)
+        .text_size(px(typography::BODY))
         .bg(rgb(color::PANEL))
         .text_color(rgb(Tone::Text.color()))
 }
@@ -61,6 +63,9 @@ pub(super) fn modal_panel(id: &'static str, width: f32) -> Stateful<Div> {
         .max_w_full()
         .max_h(relative(geometry::MODAL_MAX_HEIGHT_FRACTION))
         .rounded(px(radius::DIALOG))
+        .overflow_hidden()
+        .font_family(typography::UI_FAMILY)
+        .text_size(px(typography::BODY))
         .bg(rgb(color::PANEL))
         .text_color(rgb(Tone::Text.color()))
         .border_1()
@@ -74,7 +79,7 @@ pub(super) fn dialog_header(title: impl Into<SharedString>) -> Div {
         .items_center()
         .justify_between()
         .gap_2()
-        .px_5()
+        .px_4()
         .pt_4()
         .pb_2()
         .child(
@@ -97,9 +102,9 @@ pub(super) fn dialog_body_for(id: &'static str) -> Stateful<Div> {
         .flex_shrink_1()
         .min_h_0()
         .overflow_y_scroll()
-        .px_5()
+        .px_4()
         .pt_2()
-        .pb_5()
+        .pb_4()
 }
 
 pub(super) fn dialog_footer() -> Div {
@@ -110,8 +115,9 @@ pub(super) fn dialog_footer() -> Div {
         .items_center()
         .justify_end()
         .gap_2()
-        .px_5()
-        .py_4()
+        .px_4()
+        .pt_2()
+        .pb_4()
 }
 
 /// Only styles a button. The caller must not attach click handlers while disabled.
@@ -121,7 +127,11 @@ pub(super) fn button(
     kind: ButtonKind,
     disabled: bool,
 ) -> Stateful<Div> {
-    let base = div().id(id).rounded(px(radius::CONTROL)).flex_none();
+    let base = div()
+        .id(id)
+        .rounded(px(radius::CONTROL))
+        .flex_none()
+        .font_family(typography::UI_FAMILY);
     let base = match kind {
         ButtonKind::Primary => base
             .px_3()
@@ -150,28 +160,104 @@ pub(super) fn button(
     }
 }
 
+/// Selection is a single quiet rounded surface, independent of the action
+/// target or row hitbox. The rail keeps keyboard focus unmistakable.
+pub(super) fn selection_surface(fill: u32, accent: u32, horizontal_inset: f32) -> Div {
+    div()
+        .absolute()
+        .left(px(horizontal_inset))
+        .right(px(horizontal_inset))
+        .top(px(space::XS))
+        .bottom(px(space::XS))
+        .rounded(px(radius::ROW))
+        .bg(rgb(fill))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(space::SM))
+                .bottom(px(space::SM))
+                .w(px(geometry::RAIL_WIDTH))
+                .rounded(px(radius::RAIL))
+                .bg(rgb(accent)),
+        )
+}
+
 pub(super) fn selectable_row(selected: bool) -> Div {
     div()
+        .relative()
         .flex()
         .items_center()
         .gap_2()
         .min_w_0()
+        .w_full()
+        .min_h(px(geometry::ROW_HEIGHT))
         .px_2()
         .py_1()
-        .rounded(px(radius::CONTROL))
-        .when(selected, |row| row.bg(rgb(color::SELECTION)))
+        .rounded(px(radius::ROW))
+        .when(selected, |row| {
+            row.child(selection_surface(color::SELECTION, color::FOCUS, 0.))
+        })
+}
+
+/// The prompt shares a measured caret container with IME entry; the caller
+/// retains the actual composition/caret and action routing.
+pub(super) fn search_query_line() -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .min_w_0()
+        .font_family(typography::MONO_FALLBACK)
+        .text_size(px(typography::BODY))
+}
+
+/// Primary filename and secondary original location remain on the same row.
+/// No hidden path is used for action dispatch: callers retain the exact hit.
+pub(super) fn path_result(name: String, location: String) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .min_w_0()
+        .flex_1()
+        .overflow_hidden()
+        .child(div().min_w_0().flex_1().truncate().child(name))
+        .when(!location.is_empty(), |row| {
+            row.child(
+                div()
+                    .w(relative(1. - geometry::RESULT_NAME_FRACTION))
+                    .min_w_0()
+                    .flex_none()
+                    .truncate()
+                    .text_size(px(typography::COMPACT_BODY))
+                    .text_color(rgb(color::MUTED))
+                    .child(location),
+            )
+        })
+}
+
+/// Mark has its own aligned slot and does not alter the filename origin.
+pub(super) fn result_mark(marked: bool) -> Div {
+    div()
+        .flex_none()
+        .w(px(geometry::RESULT_MARK_WIDTH))
+        .text_center()
+        .text_color(rgb(color::MARK))
+        .when(marked, |mark| mark.child("✓"))
 }
 
 pub(super) fn modal_scrim(clear: bool) -> Div {
     div()
         .absolute()
         .inset_0()
+        .top(px(geometry::TITLEBAR_HEIGHT))
         // Hit testing is independent of the visual alpha.
         .occlude()
         .flex()
         .items_center()
         .justify_center()
-        .px_3()
+        .p_3()
         .when(!clear, |scrim| scrim.bg(rgba(color::SCRIM)))
 }
 

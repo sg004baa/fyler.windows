@@ -387,10 +387,13 @@ pub enum GuiEvent {
         /// 承認済みplanに含まれる操作総数。
         total: usize,
     },
-    /// root scanまたは再帰directory loadの進捗ダイアログを表示する。
+    /// Root scan or recursive directory loader owns the pending navigation.
     ShowLoaderProgress {
         title: String,
         path: PathBuf,
+        /// Anchor navigation uses GPUI's footer rather than a modal scrim.
+        /// The loader still owns the same navigation/cancellation gates.
+        quiet: bool,
     },
     /// loaderが発見した累計entry数を表示へ反映する。
     LoaderProgress {
@@ -1242,7 +1245,7 @@ impl FylerApp {
                         cancel_requested: false,
                     });
                 }
-                GuiEvent::ShowLoaderProgress { title, path } => {
+                GuiEvent::ShowLoaderProgress { title, path, .. } => {
                     self.dialog = Some(DialogState::LoaderProgress {
                         title,
                         path,

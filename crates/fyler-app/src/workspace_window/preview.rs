@@ -2,19 +2,17 @@
 use super::{WorkspaceWindow, components};
 use crate::design_tokens::{color, geometry, typography};
 use crate::preview::{
-    BrowseCursor, BrowseDirection, Freshness, Lease, Target,
+    BrowseCursor, BrowseDirection, Freshness, Lease, Target, WAIT_HINT_DELAY,
     syntax::{Style, TextLine, visible_text},
+    wait_hint_due,
 };
-use fyler_fsops::preview::{Document, Header};
+use fyler_fsops::preview::{Document, Header, Stamp};
 use fyler_gui::app::{GuiAction, PreviewAddress};
 use gpui::{
     AnyElement, Context, HighlightStyle, Keystroke, RenderImage, ScrollHandle, StyledText, Window,
     div, img, prelude::*, px, relative, rgb,
 };
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 
 struct Page {
     index: u32,
@@ -180,9 +178,10 @@ impl Snapshot {
     }
     pub fn draw(&self) -> AnyElement {
         let image = |frame: &Arc<RenderImage>, width: u32, height: u32| {
-            let w = (width as f32).min(680.);
+            let w = (width as f32).min(geometry::DIALOG_WIDTH);
             img(frame.clone())
                 .w(px(w))
+                .max_w_full()
                 .h(px(w * height as f32 / width as f32))
                 .into_any_element()
         };
@@ -192,8 +191,14 @@ impl Snapshot {
                 lines,
                 ..
             } => div()
-                .when(*display_partial, |body| body.child("Partial preview"))
+                .when(*display_partial, |body| {
+                    body.child(components::status_text(
+                        components::Tone::Muted,
+                        "Partial preview",
+                    ))
+                })
                 .font_family(typography::MONO_FALLBACK)
+                .text_size(px(typography::BODY))
                 .children(lines.iter().map(draw_text_line))
                 .into_any_element(),
             Content::Bitmap {
@@ -244,6 +249,8 @@ pub(super) struct View {
     zoom: i8,
     reload: bool,
     displayed: Option<Freshness>,
+    stamp: Option<Stamp>,
+    waiting_since: Option<Instant>,
     jump: String,
     anchor: bool,
     scroll: ScrollHandle,
@@ -258,6 +265,7 @@ impl View {
 
     fn clear(&mut self, window: &mut Window) {
         self.displayed = None;
+        self.stamp = None;
         match self.content.take() {
             Some(Content::Bitmap { image, .. }) => {
                 let _ = window.drop_image(image);
@@ -380,6 +388,19 @@ impl View {
         let mut title = None;
         let viewport = window.viewport_size();
         let caption = crate::titlebar_layout::HEIGHT;
+        if self.content.is_none()
+            && self.lease.target.is_some()
+            && self
+                .waiting_since
+                .is_some_and(|started| !wait_hint_due(started, Instant::now()))
+        {
+            // Explicit preview controls remain modal while the worker starts
+            // immediately, but don't flash a placeholder rectangle for short
+            // loads. No old file content is displayed during navigation.
+            return components::modal_scrim(true)
+                .top(px(caption))
+                .into_any_element();
+        }
         // 12 px scrim padding plus a one pixel border on each side.
         let available = (
             (viewport.width.as_f32() - 26.).max(1.),
@@ -443,7 +464,12 @@ impl View {
                 body = body
                     .font_family(typography::MONO_FALLBACK)
                     .text_size(px(typography::BODY + f32::from(self.zoom)))
-                    .when(*display_partial, |body| body.child("Partial preview"))
+                    .when(*display_partial, |body| {
+                        body.child(components::status_text(
+                            components::Tone::Muted,
+                            "Partial preview",
+                        ))
+                    })
                     .children(lines.iter().map(draw_text_line));
             }
             Some(Content::Unavailable) => {
@@ -452,7 +478,7 @@ impl View {
             None if self.lease.target.is_none() => {
                 body = body.child("Select a file in a clean, online pane.")
             }
-            None => body = body.child("Reading…"),
+            None => body = body.child(components::status_text(components::Tone::Muted, "Reading…")),
         }
         let panel = components::popup_panel()
             .id("preview-panel")
@@ -470,7 +496,7 @@ impl View {
             .when_some(title, |panel, title| {
                 panel.child(components::dialog_header(title))
             })
-            .child(body.when(bitmap_popup.is_none(), |body| body.mx_3().my_3()));
+            .child(body.when(bitmap_popup.is_none(), |body| body.mx_4().my_4()));
         let panel = if let Some((w, h)) = bitmap_popup {
             panel
                 .flex_none()
@@ -567,37 +593,46 @@ impl WorkspaceWindow {
             if !same_target || !matches!(view.content, Some(Content::Pdf { .. })) {
                 view.clear(window);
             }
-            if let Some(Target {
-                pane,
-                revision,
-                line,
-                ..
-            }) = view.lease.target.clone()
-            {
-                let request = view.lease.serial;
-                let weak = cx.entity().downgrade();
-                window
-                    .spawn(cx, async move |cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(150))
-                            .await;
-                        let _ = cx.update(|_, cx| {
-                            weak.update(cx, |this, _| {
-                                if this.preview.lease.current(request) {
-                                    this.send(GuiAction::ResolvePreview {
-                                        pane_id: pane,
-                                        request,
-                                        revision,
-                                        line,
-                                    });
-                                }
-                            })
-                        });
-                    })
-                    .detach();
-            }
+            self.dispatch_preview_request(window, cx);
         }
-        visible.then(|| view.render(window, cx))
+        visible.then(|| self.preview.render(window, cx))
+    }
+
+    /// Space, j/k and PDF page navigation start the next cancellable read
+    /// immediately. The delay applies only to the visual wait hint, never to
+    /// resolving the request or launching the isolated decoder.
+    fn dispatch_preview_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Target {
+            pane,
+            revision,
+            line,
+            ..
+        }) = self.preview.lease.target.clone()
+        else {
+            self.preview.waiting_since = None;
+            return;
+        };
+        let request = self.preview.lease.serial;
+        self.preview.waiting_since = Some(Instant::now());
+        self.send(GuiAction::ResolvePreview {
+            pane_id: pane,
+            request,
+            revision,
+            line,
+        });
+        let weak = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor().timer(WAIT_HINT_DELAY).await;
+                let _ = cx.update(|_, cx| {
+                    weak.update(cx, |this, cx| {
+                        if this.preview.lease.current(request) && this.preview.content.is_none() {
+                            cx.notify();
+                        }
+                    })
+                });
+            })
+            .detach();
     }
 
     pub(super) fn preview_source(
@@ -620,16 +655,21 @@ impl WorkspaceWindow {
         let cancel = view.lease.cancel.clone();
         let page = view.page;
         let rotation = view.rotation;
+        let previous = view
+            .displayed
+            .filter(|proof| proof.valid(Instant::now()))
+            .and(view.stamp);
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
-                let (proof, doc) = cx
+                let (proof, update) = cx
                     .background_executor()
                     .spawn(async move {
                         let proof = Freshness::new(request, Instant::now());
                         (
                             proof,
-                            crate::shell_host::preview(*source, page, rotation, &cancel).ok(),
+                            crate::shell_host::preview(*source, page, rotation, previous, &cancel)
+                                .ok(),
                         )
                     })
                     .await;
@@ -638,56 +678,71 @@ impl WorkspaceWindow {
                         if !this.preview.lease.current(request) {
                             return None;
                         }
-                        let doc =
-                            doc.filter(|doc| proof.valid(Instant::now()) && doc.validate().is_ok());
-                        if let (Some(visible), Some(doc)) = (&this.preview.content, &doc)
-                            && (visible.matches_text(doc) || visible.matches_bitmap(doc))
+                        let Some(update) = update.filter(|_| proof.valid(Instant::now())) else {
+                            this.preview.clear(window);
+                            this.preview.content = Some(Content::Unavailable);
+                            cx.notify();
+                            return None;
+                        };
+                        let stamp = update.stamp;
+                        let Some(doc) = update.document else {
+                            // The worker read the exact bounded bytes again
+                            // and passed all before/after checks, but skipped
+                            // decoding. Renew the existing texture only.
+                            if this.preview.stamp == Some(stamp) && this.preview.content.is_some() {
+                                this.preview.displayed = Some(proof);
+                                return Some(matches!(
+                                    this.preview.content,
+                                    Some(Content::Bitmap { .. } | Content::Pdf { .. })
+                                ));
+                            }
+                            // The old lease expired and discarded its texture
+                            // while the check was in flight. Never revive it:
+                            // request a full new rendering with no prior stamp.
+                            this.preview.clear(window);
+                            this.preview
+                                .lease
+                                .change(this.preview.lease.target.clone(), true);
+                            this.dispatch_preview_request(window, cx);
+                            cx.notify();
+                            return None;
+                        };
+                        if let Some(visible) = &this.preview.content
+                            && (visible.matches_text(&doc) || visible.matches_bitmap(&doc))
                             && proof.valid(Instant::now())
                         {
                             this.preview.displayed = Some(proof);
+                            this.preview.stamp = Some(stamp);
                             return Some(matches!(visible, Content::Bitmap { .. }));
                         }
-                        let result = doc
-                            .and_then(Content::from_doc)
-                            .filter(|_| proof.valid(Instant::now()));
+                        let result = Content::from_doc(doc).filter(|_| proof.valid(Instant::now()));
                         let ok = result.is_some();
-                        let bitmap = matches!(result, Some(Content::Bitmap { .. }));
+                        let rich =
+                            matches!(result, Some(Content::Bitmap { .. } | Content::Pdf { .. }));
                         this.preview.clear(window);
                         this.preview.displayed = ok.then_some(proof);
+                        this.preview.stamp = ok.then_some(stamp);
                         this.preview.content = Some(result.unwrap_or(Content::Unavailable));
                         cx.notify();
-                        ok.then_some(bitmap)
+                        ok.then_some(rich)
                     })
                 });
-                if let Ok(Ok(Some(bitmap))) = received {
+                if let Ok(Ok(Some(rich))) = received {
                     // Refresh before expiry. Clear if the fresh worker is delayed,
                     // even if a watcher missed a permission/content change.
                     cx.background_executor()
-                        .timer(if bitmap {
+                        .timer(if rich {
                             proof.refresh_bitmap_after(Instant::now())
                         } else {
                             proof.refresh_after(Instant::now())
                         })
                         .await;
-                    let _ = cx.update(|_, cx| {
-                        weak.update(cx, |this, _| {
+                    let _ = cx.update(|window, cx| {
+                        weak.update(cx, |this, cx| {
                             let lease = &mut this.preview.lease;
-                            if lease.current(request)
-                                && let Some(Target {
-                                    pane,
-                                    revision,
-                                    line,
-                                    ..
-                                }) = lease.target.clone()
-                            {
+                            if lease.current(request) {
                                 lease.change(lease.target.clone(), true);
-                                let next = lease.serial;
-                                this.send(GuiAction::ResolvePreview {
-                                    pane_id: pane,
-                                    request: next,
-                                    revision,
-                                    line,
-                                });
+                                this.dispatch_preview_request(window, cx);
                             }
                         })
                     });

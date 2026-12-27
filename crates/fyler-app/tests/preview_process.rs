@@ -73,6 +73,155 @@ fn real_preview_worker_rejects_replacement_of_the_opened_root() -> anyhow::Resul
 }
 
 #[test]
+fn rooted_preview_revalidation_transfers_only_stamp_for_identical_authorized_bytes()
+-> anyhow::Result<()> {
+    use fyler_fsops::preview::{Document, Header, Stamp};
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("root");
+    fs::create_dir(&root)?;
+    let path = root.join("image.bmp");
+    // A generated 24-bit BMP keeps the test independent of the GUI-only
+    // image dependency on Linux. Each 120-pixel row is four-byte aligned.
+    let write = |pixel: [u8; 4]| {
+        const WIDTH: u32 = 120;
+        const HEIGHT: u32 = 80;
+        const PIXELS: u32 = WIDTH * HEIGHT * 3;
+        let mut bytes = vec![0u8; 54];
+        bytes[..2].copy_from_slice(b"BM");
+        bytes[2..6].copy_from_slice(&(54 + PIXELS).to_le_bytes());
+        bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bytes[18..22].copy_from_slice(&WIDTH.to_le_bytes());
+        bytes[22..26].copy_from_slice(&HEIGHT.to_le_bytes());
+        bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bytes[34..38].copy_from_slice(&PIXELS.to_le_bytes());
+        for _ in 0..WIDTH * HEIGHT {
+            bytes.extend([pixel[2], pixel[1], pixel[0]]);
+        }
+        fs::write(&path, bytes)
+    };
+    write([32, 120, 200, 255])?;
+    let expected = fyler_fsops::catalog::current_root_identity(&root).expect("opened root");
+    let encoded = serde_json::to_string(&expected)?;
+    let read = |previous: Option<Stamp>, rotation: &str| {
+        Command::new(env!("CARGO_BIN_EXE_fyler"))
+            .args([
+                "--internal-shell-dialog",
+                "preview-rooted-update",
+                "0",
+                rotation,
+            ])
+            .arg(&path)
+            .arg(&root)
+            .arg(&encoded)
+            .arg(serde_json::to_string(&previous).unwrap())
+            .output()
+    };
+    let split = |bytes: &[u8]| -> anyhow::Result<(Stamp, usize)> {
+        let end = bytes.iter().position(|b| *b == b'\n').expect("stamp");
+        Ok((serde_json::from_slice(&bytes[..end])?, end + 1))
+    };
+    let decode = |bytes: &[u8]| -> anyhow::Result<Document> {
+        let end = bytes.iter().position(|b| *b == b'\n').expect("header");
+        let doc = Document {
+            header: serde_json::from_slice(&bytes[..end])?,
+            data: bytes[end + 1..].to_owned(),
+        };
+        doc.validate()?;
+        Ok(doc)
+    };
+
+    let full = read(None, "0")?;
+    assert!(full.status.success());
+    let (stamp, offset) = split(&full.stdout)?;
+    let doc = decode(&full.stdout[offset..])?;
+    assert!(matches!(
+        doc.header,
+        Header::Bitmap {
+            width: 120,
+            height: 80
+        }
+    ));
+    assert_eq!(doc.data.len(), 120 * 80 * 4);
+    let identical = read(Some(stamp), "0")?;
+    assert!(identical.status.success());
+    let (same, end) = split(&identical.stdout)?;
+    assert_eq!(same, stamp);
+    assert_eq!(identical.stdout.len(), end, "no redundant decoded pixels");
+
+    let rotated = read(Some(stamp), "1")?;
+    assert!(rotated.status.success());
+    let (rotation_stamp, offset) = split(&rotated.stdout)?;
+    assert_ne!(rotation_stamp, stamp);
+    assert!(matches!(
+        decode(&rotated.stdout[offset..])?.header,
+        Header::Bitmap {
+            width: 80,
+            height: 120
+        }
+    ));
+
+    // An in-place same-length rewrite that restores mtime must not reuse a
+    // cached image.
+    let old_mtime = fs::metadata(&path)?.modified()?;
+    write([200, 120, 32, 255])?;
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(old_mtime)?;
+    let changed = read(Some(stamp), "0")?;
+    assert!(changed.status.success());
+    let (changed_stamp, offset) = split(&changed.stdout)?;
+    assert_ne!(changed_stamp, stamp);
+    assert_ne!(decode(&changed.stdout[offset..])?.data, doc.data);
+
+    fs::rename(&path, root.join("old-image.bmp"))?;
+    write([200, 120, 32, 255])?;
+    let replaced = read(Some(changed_stamp), "0")?;
+    assert!(replaced.status.success());
+    let (replacement_stamp, offset) = split(&replaced.stdout)?;
+    assert_ne!(
+        replacement_stamp, changed_stamp,
+        "same bytes in another file are not a matching identity"
+    );
+    decode(&replaced.stdout[offset..])?;
+
+    fs::rename(&root, fixture.path().join("old-root"))?;
+    fs::create_dir(&root)?;
+    write([200, 120, 32, 255])?;
+    let rejected = read(Some(replacement_stamp), "0")?;
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn rooted_preview_digest_detects_same_size_and_mtime_content_changes() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("test.txt");
+    fs::write(&path, b"first")?;
+    let root = fyler_fsops::catalog::current_root_identity(dir.path()).expect("opened root");
+    let read = |previous| {
+        fyler_fsops::preview::read_in_root_update(dir.path(), &root, &path, 0, 0, previous)
+    };
+    let initial = read(None)?;
+    assert_eq!(initial.document.unwrap().data, b"first");
+    assert!(read(Some(initial.stamp))?.document.is_none());
+    let mtime = fs::metadata(&path)?.modified()?;
+    fs::write(&path, b"other")?;
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(mtime)?;
+    assert_eq!(fs::metadata(&path)?.len(), 5);
+    assert_eq!(fs::metadata(&path)?.modified()?, mtime);
+    let changed = read(Some(initial.stamp))?;
+    assert_ne!(changed.stamp, initial.stamp);
+    assert_eq!(changed.document.unwrap().data, b"other");
+    Ok(())
+}
+
+#[test]
 fn preview_protocol_only_labels_supported_source_syntax() -> anyhow::Result<()> {
     use fyler_fsops::preview::{Header, Syntax};
     let root = tempfile::tempdir()?;
@@ -266,6 +415,24 @@ Set-Acl -LiteralPath $Target -AclObject $acl
 
     let before = rooted_preview(&selected)?;
     ensure!(before.status.success() && before.stdout.ends_with(b"Original"));
+    let conditional = |previous: Option<fyler_fsops::preview::Stamp>| {
+        Command::new(env!("CARGO_BIN_EXE_fyler"))
+            .args(["--internal-shell-dialog", "preview-rooted-update", "0", "0"])
+            .arg(&selected)
+            .arg(&root)
+            .arg(&encoded)
+            .arg(serde_json::to_string(&previous).unwrap())
+            .output()
+    };
+    let stamped = conditional(None)?;
+    ensure!(stamped.status.success() && stamped.stdout.ends_with(b"Original"));
+    let stamp_end = stamped
+        .stdout
+        .iter()
+        .position(|b| *b == b'\n')
+        .context("Missing stamp")?;
+    let stamp = serde_json::from_slice(&stamped.stdout[..stamp_end])?;
+    ensure!(conditional(Some(stamp))?.stdout.len() == stamp_end + 1);
     set_access("deny")?;
     let denied = (|| -> anyhow::Result<()> {
         ensure!(
@@ -276,6 +443,11 @@ Set-Acl -LiteralPath $Target -AclObject $acl
         ensure!(
             !out.status.success() && out.stdout.is_empty(),
             "Denied bytes were published"
+        );
+        let refreshed = conditional(Some(stamp))?;
+        ensure!(
+            !refreshed.status.success() && refreshed.stdout.is_empty(),
+            "Denied bytes or a conditional authorization were published"
         );
         ensure!(current_candidate_identity(&root, "control.txt", EntryKind::File, false).is_some());
         let other = rooted_preview(&control)?;

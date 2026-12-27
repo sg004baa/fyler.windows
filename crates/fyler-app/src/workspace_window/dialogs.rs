@@ -54,6 +54,7 @@ enum Dialog {
     Loader {
         title: String,
         path: PathBuf,
+        quiet: bool,
         entries: usize,
         cancel_requested: bool,
         waiting: bool,
@@ -113,6 +114,10 @@ impl Line {
 }
 
 impl Dialog {
+    fn footer_loader(&self) -> bool {
+        matches!(self, Self::Loader { quiet: true, .. })
+    }
+
     /// Display choice only: both types of scrim still block background input.
     fn clear_scrim(&self) -> bool {
         matches!(
@@ -441,10 +446,11 @@ impl Dialogs {
                     cancelling: false,
                 });
             }
-            GuiEvent::ShowLoaderProgress { title, path } => {
+            GuiEvent::ShowLoaderProgress { title, path, quiet } => {
                 self.dialog = Some(Dialog::Loader {
                     title,
                     path,
+                    quiet,
                     entries: 0,
                     cancel_requested: false,
                     waiting: false,
@@ -676,6 +682,29 @@ impl Dialogs {
         )
     }
 
+    /// Keep the pending loader as a logical dialog, so input and ownership
+    /// checks remain unchanged even though the old listing stays undimmed.
+    pub(super) fn quiet_loader_open(&self) -> bool {
+        self.dialog.as_ref().is_some_and(Dialog::footer_loader)
+    }
+
+    pub(super) fn cancel_quiet_loader(&mut self) -> Option<GuiAction> {
+        let Some(Dialog::Loader {
+            quiet: true,
+            waiting,
+            cancel_requested,
+            ..
+        }) = &mut self.dialog
+        else {
+            return None;
+        };
+        if *waiting || *cancel_requested {
+            return None;
+        }
+        *waiting = true;
+        Some(GuiAction::LoaderCancel)
+    }
+
     pub(super) fn has_running_operation(&self) -> bool {
         self.running.is_some()
     }
@@ -690,6 +719,21 @@ impl Dialogs {
     }
 
     pub(super) fn operation_status(&self) -> Option<(String, Tone, bool)> {
+        if let Some(Dialog::Loader {
+            quiet: true,
+            waiting,
+            cancel_requested,
+            ..
+        }) = &self.dialog
+        {
+            let cancelling = *waiting || *cancel_requested;
+            let label = if cancelling {
+                "Cancelling folder load"
+            } else {
+                "Opening folder"
+            };
+            return Some((label.into(), Tone::Info, !cancelling));
+        }
         if let Some(running) = &self.running {
             let label = if running.cancelling {
                 "Stopping after current item"
@@ -977,6 +1021,11 @@ impl Dialogs {
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> Option<AnyElement> {
         let dialog = self.dialog.as_ref()?;
+        // No modal or scrim for Anchor navigation. Its dialog state still
+        // guards against editing the old root while the new scan is pending.
+        if dialog.footer_loader() {
+            return None;
+        }
         if let Dialog::Help { view } = dialog {
             return Some(view.render(viewport_height, focus, ime, cx));
         }
@@ -1075,23 +1124,27 @@ impl Dialogs {
                     cx,
                 ))
             }
-            Dialog::CloseUnsaved { active, can_save } => panel
-                .child(action_button(
-                    "Save and close",
-                    GuiAction::Editor {
-                        pane_id: *active,
-                        event: fyler_core::EditorEvent::SaveAndCloseRequested,
-                    },
-                    !*can_save,
-                    cx,
-                ))
-                .child(action_button(
-                    "Discard edits and close",
-                    GuiAction::DiscardAndClose,
-                    false,
-                    cx,
-                ))
-                .child(local_close_button("Cancel", cx)),
+            Dialog::CloseUnsaved { active, can_save } => panel.child(
+                div().flex().flex_wrap().items_center().justify_end().gap_2()
+                    .child(local_close_button("Cancel", cx))
+                    .child(action_button(
+                        "Discard edits and close",
+                        GuiAction::DiscardAndClose,
+                        false,
+                        cx,
+                    ))
+                    .child(modal_action(
+                        "save-and-close",
+                        "Save and close",
+                        ButtonKind::Primary,
+                        GuiAction::Editor {
+                            pane_id: *active,
+                            event: fyler_core::EditorEvent::SaveAndCloseRequested,
+                        },
+                        !*can_save,
+                        cx,
+                    ))
+            ),
             Dialog::Picker(picker) => {
                 let now = Instant::now();
                 let composing=ime.owns(crate::ime::Target::Picker(picker.session));
@@ -1105,16 +1158,16 @@ impl Dialogs {
                     }).absolute().left_0().top_0().w(px(geometry::RAIL_WIDTH)).h(px(geometry::PICKER_CARET_HEIGHT)))
                 });
                 let mut view = panel
-                    .child(div().mt_2().flex().items_center().child(div().min_w_0().truncate().child(crate::workspace_studio::view::search_prompt(&picker.query))).children(caret));
+                    .child(ui::search_query_line().mt_2().pb_2().child(div().min_w_0().truncate().child(crate::workspace_studio::view::search_prompt(&picker.query))).children(caret));
                 let label = match rows {
                     None if composing => None,
-                    None => Some(picker.query_error.clone().unwrap_or_else(|| "Checking access…".into())),
+                    None => picker.query_error.clone(),
                     Some(rows) if !rows.is_empty() && picker.selected >= rows.len() => Some("Selection changed · reselect".into()),
                     Some(_) if picker.indexing => Some("Indexing · results incomplete".into()),
                     Some([]) => Some("No matches".into()),
                     Some(_) => None,
                 };
-                view = view.children(label.map(|label| ui::status_text(Tone::Muted, label)));
+                view = view.children(label.map(|label| ui::status_text(if picker.query_error.is_some() {Tone::Error} else {Tone::Muted}, label)));
                 for (index, hit) in rows
                     .unwrap_or_default()
                     .iter()
@@ -1129,10 +1182,14 @@ impl Dialogs {
                 {
                     let expected = hit.target.clone();
                     let session = picker.session;
+                    let name = hit.target.path.name().unwrap_or(&hit.display).to_owned();
+                    let location = hit.target.path.parent()
+                        .map(|parent| parent.to_fs_path(&hit.target.root).display().to_string())
+                        .unwrap_or_default();
                     view = view.child(
                             ui::selectable_row(index == picker.selected).id(format!("picker-result-{index}"))
                                 .cursor_pointer().hover(ui::row_hover)
-                                .child(hit.display.clone())
+                                .child(ui::path_result(name, location))
                                 .on_click(cx.listener(move |window, _, _, cx| {
                                     if let Some(Dialog::Picker(current)) = &window.dialogs.dialog
                                         && !window.workspace.ime.composing()
@@ -1171,15 +1228,17 @@ impl Dialogs {
                 } else if *submitting {
                     view = view.child(div().mt_2().child("Sending feedback…"));
                 }
-                view.child(action_button(
+                view.child(div().flex().justify_end().pt_2().child(modal_action(
+                    "send-feedback",
                     "Send",
+                    ButtonKind::Primary,
                     GuiAction::FeedbackSubmit {
                         kind: *kind,
                         body: body.clone(),
                     },
                     *submitting || result.is_some(),
                     cx,
-                ))
+                )))
             }
             Dialog::Choices {
                 pane_id,
@@ -1188,7 +1247,7 @@ impl Dialogs {
                 selected,
             } => {
                 let needle = query.to_lowercase();
-                let mut view = panel.child(crate::workspace_studio::view::search_prompt(query));
+                let mut view = panel.child(ui::search_query_line().pb_2().child(crate::workspace_studio::view::search_prompt(query)));
                 for (i, (name, target)) in items
                     .iter()
                     .filter(|(n, _)| n.to_lowercase().contains(&needle))
@@ -1304,6 +1363,7 @@ fn operation_modal(
             entries: _,
             cancel_requested,
             waiting,
+            ..
         } => (
             title.as_str(),
             body.child(render_line(&Line::normal(path.display().to_string())))
@@ -1711,6 +1771,55 @@ mod tests {
                 .collect(),
             permission_denied: false,
         }
+    }
+
+    #[test]
+    fn anchor_load_keeps_the_gate_but_uses_the_footer_and_one_shot_cancellation() {
+        for keyboard in [true, false] {
+            let mut dialogs = Dialogs::new();
+            dialogs.event(GuiEvent::ShowLoaderProgress {
+                title: "Loading folder".into(),
+                path: PathBuf::from("fixture"),
+                quiet: true,
+            });
+            assert!(dialogs.is_open(), "pending navigation must block input");
+            assert!(dialogs.quiet_loader_open());
+            assert!(dialogs.dialog.as_ref().unwrap().footer_loader());
+            assert!(matches!(
+                dialogs.operation_status(),
+                Some((_, Tone::Info, true))
+            ));
+
+            let escape = Keystroke::parse("escape").unwrap();
+            let cancel = if keyboard {
+                dialogs.key(&escape)
+            } else {
+                dialogs.cancel_quiet_loader()
+            };
+            assert!(matches!(cancel, Some(GuiAction::LoaderCancel)));
+            assert!(dialogs.key(&escape).is_none());
+            assert!(dialogs.cancel_quiet_loader().is_none());
+            assert!(matches!(
+                dialogs.operation_status(),
+                Some((_, Tone::Info, false))
+            ));
+
+            dialogs.event(GuiEvent::LoaderCancelRequested);
+            assert!(dialogs.is_open(), "wait for backend completion");
+            dialogs.event(GuiEvent::CloseDialog);
+            assert!(!dialogs.is_open());
+            assert!(dialogs.operation_status().is_none());
+        }
+
+        let mut dialogs = Dialogs::new();
+        dialogs.event(GuiEvent::ShowLoaderProgress {
+            title: "Loading folders".into(),
+            path: PathBuf::from("fixture"),
+            quiet: false,
+        });
+        assert!(dialogs.is_open() && !dialogs.quiet_loader_open());
+        assert!(dialogs.operation_status().is_none());
+        assert!(dialogs.cancel_quiet_loader().is_none());
     }
 
     #[test]

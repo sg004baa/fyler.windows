@@ -128,6 +128,14 @@ impl Drop for Lease {
         self.cancel.store(true, Ordering::Release);
     }
 }
+/// The actual request starts immediately. Brief loads show only a
+/// click-blocking transparent scrim, avoiding a transient full-size panel
+/// and "Reading…" label before fitting the returned image.
+pub(crate) const WAIT_HINT_DELAY: std::time::Duration = std::time::Duration::from_millis(180);
+pub(crate) fn wait_hint_due(started: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(started) >= WAIT_HINT_DELAY
+}
+
 /// Cap how long a picture can be displayed from the start of the read
 /// that authorized it, not from delivery to a busy GUI/render callback.
 #[derive(Clone, Copy)]
@@ -149,7 +157,7 @@ impl Freshness {
         self.refresh_with_lead(now, 500)
     }
     pub fn refresh_bitmap_after(self, now: std::time::Instant) -> std::time::Duration {
-        // Give raster decoding time to finish before the old texture expires.
+        // Give raster/PDF decoding time to finish before the old texture expires.
         // The authorization deadline itself is unchanged.
         self.refresh_with_lead(now, 1500)
     }
@@ -274,6 +282,17 @@ mod tests {
         assert_eq!(engine.snapshot().lines.as_ref(), lines);
         assert!(!engine.snapshot().dirty);
         Ok(())
+    }
+
+    #[test]
+    fn fast_preview_requests_need_no_transient_progress_panel() {
+        let now = std::time::Instant::now();
+        assert!(!wait_hint_due(now, now));
+        assert!(!wait_hint_due(
+            now,
+            now + WAIT_HINT_DELAY - std::time::Duration::from_millis(1)
+        ));
+        assert!(wait_hint_due(now, now + WAIT_HINT_DELAY));
     }
 
     #[test]

@@ -19,7 +19,7 @@ pub(crate) mod typography {
     pub const MONO_FALLBACK: &str = "Consolas";
     pub const CAPTION_GLYPH_FAMILY: &str = "Segoe MDL2 Assets";
     pub const CAPTION_GLYPH: f32 = 10.;
-    pub const REVIEW_LABEL: f32 = 11.;
+    pub const REVIEW_LABEL: f32 = 13.;
     pub const METADATA: f32 = 12.;
     pub const COMPACT_BODY: f32 = 13.;
     pub const BODY: f32 = 14.;
@@ -87,13 +87,15 @@ pub(crate) mod geometry {
     pub const MODAL_MAX_HEIGHT_FRACTION: f32 = 0.95;
     pub const HELP_MAX_HEIGHT: f32 = 640.;
     pub const HELP_MARGIN: f32 = space::LG;
-    pub const HELP_ROW_STEP: f32 = 29.;
+    pub const HELP_ROW_STEP: f32 = ROW_HEIGHT;
     pub const HELP_CARET_HEIGHT: f32 = space::XXL;
     pub const HELP_QUERY_MAX_FRACTION: f32 = 0.76;
     pub const HELP_KEY_COLUMN_FRACTION: f32 = 0.5;
     pub const INDEX_CARET_HEIGHT: f32 = 21.;
     pub const PICKER_CARET_HEIGHT: f32 = 22.;
-    pub const REVIEW_LABEL_WIDTH: f32 = 62.;
+    pub const REVIEW_LABEL_WIDTH: f32 = 72.;
+    pub const RESULT_NAME_FRACTION: f32 = 0.5;
+    pub const RESULT_MARK_WIDTH: f32 = space::XL;
     pub const RECYCLE_RESULTS_MAX_HEIGHT: f32 = 450.;
     pub const MENU_MARGIN: f32 = space::SM;
     pub const MENU_MAX_WIDTH: f32 = 260.;
@@ -114,8 +116,8 @@ pub(crate) mod color {
     pub const PRIMARY: u32 = 0x493764;
     pub const PRIMARY_HOVER: u32 = 0x594478;
     pub const PRIMARY_BORDER: u32 = 0x8066ad;
-    pub const SELECTION: u32 = 0x3b3051;
-    pub const HOVER: u32 = 0x30283e;
+    pub const SELECTION: u32 = 0x30283e;
+    pub const HOVER: u32 = 0x282530;
     pub const SCRIM: u32 = 0x1914_2064;
     pub const MUTED: u32 = 0xa19bae;
     pub const INFO: u32 = 0x9bbce8;

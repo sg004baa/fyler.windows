@@ -625,6 +625,10 @@ mod tests {
         for background in [color::HOVER, color::SELECTION] {
             assert!(contrast(color::MUTED, background) >= 4.5);
         }
+        assert!(contrast(color::FOCUS, color::SELECTION) >= 3.0);
+        for background in [color::PANEL, color::SELECTION, color::HOVER] {
+            assert!(contrast(color::MARK, background) >= 4.5);
+        }
         for foreground in [color::IME_TEXT, color::HELP_IME_TEXT] {
             assert!(contrast(foreground, color::IME_BACKGROUND) >= 4.5);
         }

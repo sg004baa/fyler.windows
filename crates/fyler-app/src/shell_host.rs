@@ -118,19 +118,39 @@ pub(super) fn preview(
     source: fyler_gui::app::PreviewAddress,
     page: u32,
     rotation: u8,
+    previous: Option<fyler_fsops::preview::Stamp>,
     cancel: &std::sync::atomic::AtomicBool,
-) -> anyhow::Result<fyler_fsops::preview::Document> {
-    decode_preview(
-        "preview-rooted",
-        source.path.into_os_string(),
-        page,
-        rotation,
-        cancel,
+) -> anyhow::Result<fyler_fsops::preview::Update> {
+    use fyler_fsops::preview::{MAX_RESPONSE, Stamp, Update};
+    let mut bytes = query_cancellable(
         [
+            "preview-rooted-update".into(),
+            page.to_string().into(),
+            rotation.to_string().into(),
+            source.path.into_os_string(),
             source.root.into_os_string(),
             serde_json::to_string(&source.identity)?.into(),
+            serde_json::to_string(&previous)?.into(),
         ],
-    )
+        "preview",
+        MAX_RESPONSE + 256,
+        Duration::from_secs(4),
+        Some(cancel),
+    )?;
+    let split = bytes
+        .iter()
+        .take(256)
+        .position(|b| *b == b'\n')
+        .context("Missing preview stamp")?;
+    let stamp: Stamp = serde_json::from_slice(&bytes[..split])?;
+    bytes.drain(..=split);
+    let document = if bytes.is_empty() {
+        ensure!(previous == Some(stamp), "Unsolicited unchanged preview");
+        None
+    } else {
+        Some(decode_preview_document(bytes)?)
+    };
+    Ok(Update { stamp, document })
 }
 
 #[cfg(all(windows, target_env = "msvc"))]
@@ -169,7 +189,7 @@ fn decode_preview(
     cancel: &std::sync::atomic::AtomicBool,
     extra: impl IntoIterator<Item = OsString>,
 ) -> anyhow::Result<fyler_fsops::preview::Document> {
-    use fyler_fsops::preview::{Document, MAX_RESPONSE};
+    use fyler_fsops::preview::MAX_RESPONSE;
     let args = [
         kind.into(),
         page.to_string().into(),
@@ -183,14 +203,23 @@ fn decode_preview(
         Duration::from_secs(4),
         Some(cancel),
     )?;
+    decode_preview_document(bytes)
+}
+
+#[cfg(all(windows, target_env = "msvc"))]
+fn decode_preview_document(mut bytes: Vec<u8>) -> anyhow::Result<fyler_fsops::preview::Document> {
+    use fyler_fsops::preview::Document;
     let split = bytes
         .iter()
         .take(256)
         .position(|b| *b == b'\n')
         .context("No preview header")?;
+    let header = serde_json::from_slice(&bytes[..split])?;
+    // Keep the response buffer instead of cloning every decoded pixel.
+    bytes.drain(..=split);
     let doc = Document {
-        header: serde_json::from_slice(&bytes[..split])?,
-        data: bytes[split + 1..].to_owned(),
+        header,
+        data: bytes,
     };
     doc.validate()?;
     Ok(doc)
@@ -241,6 +270,9 @@ fn query_cancellable(
         }
     };
     let expires = Instant::now() + timeout;
+    // This latency is directly visible on Space/j/k. Other, potentially
+    // long-running Windows Shell operations keep the existing cadence.
+    let poll = Duration::from_millis(if kind == "preview" { 5 } else { 25 });
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -250,14 +282,14 @@ fn query_cancellable(
             let _ = child.wait();
             anyhow::bail!("Windows Shell did not respond to the {kind} request");
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(poll);
     };
     ensure!(
         status.success(),
         "Windows Shell {kind} query failed ({status})"
     );
     while !reader.is_finished() && Instant::now() < expires {
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(poll);
     }
     ensure!(
         reader.is_finished(),
@@ -358,6 +390,28 @@ pub(crate) fn run() -> anyhow::Result<()> {
             return write_preview(&fyler_fsops::preview::read_in_root(
                 &root, &identity, &path, page, rotation,
             )?);
+        }
+        Some("preview-rooted-update") => {
+            use std::io::Write;
+            let page = required_text(args.next())?.parse()?;
+            let rotation = required_text(args.next())?.parse()?;
+            let path = PathBuf::from(args.next().context("Missing preview target")?);
+            let root = PathBuf::from(args.next().context("Missing preview root")?);
+            let identity = serde_json::from_str(&required_text(args.next())?)?;
+            let previous = serde_json::from_str(&required_text(args.next())?)?;
+            ensure!(args.next().is_none(), "Unexpected preview binding");
+            let update = fyler_fsops::preview::read_in_root_update(
+                &root, &identity, &path, page, rotation, previous,
+            )?;
+            let mut out = std::io::stdout().lock();
+            serde_json::to_writer(&mut out, &update.stamp)?;
+            out.write_all(b"\n")?;
+            if let Some(doc) = update.document {
+                serde_json::to_writer(&mut out, &doc.header)?;
+                out.write_all(b"\n")?;
+                out.write_all(&doc.data)?;
+            }
+            return Ok(());
         }
         #[cfg(windows)]
         Some("preview-indexed") => {

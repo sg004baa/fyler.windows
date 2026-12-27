@@ -375,7 +375,11 @@ impl WorkspaceWindow {
     }
 
     fn async_cancel(&mut self, cx: &mut Context<Self>) {
-        if !self.has_modal()
+        if self.dialogs.quiet_loader_open() {
+            if let Some(action) = self.dialogs.cancel_quiet_loader() {
+                self.send(action);
+            }
+        } else if !self.has_modal()
             && !self.cancel_recycle_job()
             && let Some(action) = self.dialogs.cancel_running()
         {
@@ -406,22 +410,25 @@ impl WorkspaceWindow {
                         .flex_shrink_1()
                         .truncate(),
                 )
-                .when(cancel && !self.has_modal(), |status| {
-                    status.child(
-                        ui::button(
-                            "cancel-running-operation",
-                            "Cancel",
-                            ButtonKind::Secondary,
-                            false,
+                .when(
+                    cancel && (!self.has_modal() || self.dialogs.quiet_loader_open()),
+                    |status| {
+                        status.child(
+                            ui::button(
+                                "cancel-running-operation",
+                                "Cancel",
+                                ButtonKind::Secondary,
+                                false,
+                            )
+                            .py_0()
+                            .text_size(px(typography::METADATA))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.async_cancel(cx);
+                                cx.stop_propagation();
+                            })),
                         )
-                        .py_0()
-                        .text_size(px(typography::METADATA))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.async_cancel(cx);
-                            cx.stop_propagation();
-                        })),
-                    )
-                })
+                    },
+                )
                 .into_any_element(),
         )
     }

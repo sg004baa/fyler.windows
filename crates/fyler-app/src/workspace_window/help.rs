@@ -1,5 +1,5 @@
 //! GPUI Help content on the same modal primitives as file confirmation.
-use crate::design_tokens::{color, geometry};
+use crate::design_tokens::{color, geometry, typography};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fyler_core::keymap::HelpEntry;
@@ -193,11 +193,8 @@ impl Help {
             )
         });
         let filter = (!query.is_empty() || session.is_some()).then(|| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .px_5()
+            ui::search_query_line()
+                .px_4()
                 .pt_4()
                 .pb_2()
                 .child(
@@ -238,14 +235,23 @@ impl Help {
                     .flex()
                     .min_w_0()
                     .gap_3()
+                    .min_h(px(ROW_STEP))
                     .py_1()
                     .child(
                         div()
                             .w(relative(geometry::HELP_KEY_COLUMN_FRACTION))
                             .min_w_0()
+                            .font_family(typography::MONO_FALLBACK)
+                            .text_size(px(typography::COMPACT_BODY))
                             .child(entry.command.clone()),
                     )
-                    .child(div().flex_1().min_w_0().child(entry.description.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(rgb(ui::Tone::Muted.color()))
+                            .child(entry.description.clone()),
+                    )
             }));
         let height = px(panel_height(viewport_height));
         ui::modal_scrim(false)

@@ -838,10 +838,8 @@ impl WorkspaceWindow {
             None => crate::workspace_studio::view::search_prompt(&view.query),
         };
         // Keep the query and its real IME input bounds visible while the results scroll.
-        let query = div()
-            .flex()
-            .items_center()
-            .px_5()
+        let query = super::components::search_query_line()
+            .px_4()
             .pt_4()
             .pb_2()
             .min_w_0()
@@ -880,22 +878,29 @@ impl WorkspaceWindow {
                 view.note,
                 snapshot.action_note,
                 snapshot.startup_detail.as_deref(),
-                snapshot.query_note,
+                if snapshot.query == view.query || snapshot.status != Status::Available {
+                    snapshot.query_note
+                } else {
+                    ""
+                },
             ).into_iter().map(|text| div().child(text)))
-            .when(view.enrollment.is_none() && rows.is_empty() && !view.query.is_empty() &&
-                !matches!(snapshot.status, Status::Unavailable | Status::Disabled | Status::Paused),|d|d.child(
-                if snapshot.status==Status::Available && snapshot.query==view.query &&
-                    snapshot.query_note.is_empty() && snapshot.results.is_empty() && !shown {
-                    "No verified candidates in the current pass"
-                } else { "Waiting for verified candidates" }
-            ))
+            .when(view.enrollment.is_none() && rows.is_empty() && !view.query.is_empty()
+                && snapshot.status==Status::Available && snapshot.query==view.query
+                && snapshot.query_note.is_empty() && snapshot.results.is_empty() && !shown,
+                |d| d.child("No verified candidates in the current pass"))
             .children(rows.iter().skip(view.selected.saturating_sub(5)).take(12).enumerate().map(|(i,h)|{
                 let selected=i+view.selected.saturating_sub(5)==view.selected;
                 let marked = view.marked.iter().any(|m| m.is_same_mark(h));
                 let hit = (**h).clone();
                 let session = view.session;
-                selectable_row(selected).id(("global-filename-hit", i)).cursor_pointer().truncate()
-                    .child(if marked { format!("[x] {}", h.display()) } else { h.display() })
+                let path = h.path();
+                let name = path.file_name().map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| h.display());
+                let location = path.parent().map(|parent| parent.display().to_string())
+                    .unwrap_or_default();
+                selectable_row(selected).id(("global-filename-hit", i)).cursor_pointer().hover(super::components::row_hover)
+                    .child(super::components::result_mark(marked))
+                    .child(super::components::path_result(name, location))
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                         if this.workspace.ime.composing() { return; }
                         let Some(view) = this.global.as_mut().and_then(|g| g.view.as_mut())
@@ -920,7 +925,7 @@ impl WorkspaceWindow {
                         let entry = entry.clone();
                         let picked = hit.clone();
                         let owner = (view.session, view.interaction);
-                        selectable_row(false).id(("indexed-shell", index)).cursor_pointer().child(entry.label.clone())
+                        selectable_row(false).id(("indexed-shell", index)).cursor_pointer().hover(super::components::row_hover).child(entry.label.clone())
                             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                                 if event.is_right_click() { return; }
                                 let Some(view) = this.global.as_mut().and_then(|g| g.view.as_mut())

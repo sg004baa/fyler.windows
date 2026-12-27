@@ -460,6 +460,7 @@ pub(in crate::workspace_window) fn anchor_sidebar(chrome: Palette, width: f32) -
         .border_r_1()
         .border_color(rgb(chrome.structure))
         .bg(rgb(chrome.canvas))
+        .pt_2()
         .text_size(px(typography::COMPACT_BODY))
 }
 
@@ -473,8 +474,10 @@ pub(in crate::workspace_window) fn anchor_link(
 ) -> Stateful<Div> {
     div()
         .id(("anchor-location", index))
-        .px_2()
-        .py_1()
+        .relative()
+        .px_3()
+        .h(px(geometry::ROW_HEIGHT))
+        .rounded(px(radius::ROW))
         .flex_none()
         .flex()
         .items_center()
@@ -482,7 +485,12 @@ pub(in crate::workspace_window) fn anchor_link(
         .cursor_pointer()
         .text_color(rgb(chrome.chrome_text(focused)))
         .when(selected && focused, |row| {
-            row.bg(rgb(chrome.tab)).text_color(rgb(chrome.tab_text()))
+            row.text_color(rgb(chrome.tab_text()))
+                .child(super::selection_surface(
+                    chrome.tab,
+                    chrome.focus,
+                    space::SM,
+                ))
         })
         .hover(|row| row.bg(rgb(chrome.tab)).text_color(rgb(chrome.tab_text())))
         .child(
