@@ -53,39 +53,6 @@ pub fn for_display_name(display_name: &str, expanded: bool) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selects_directory_icon_from_grammar_suffix() {
-        assert_eq!(for_display_name("  src/", false), DIRECTORY);
-    }
-
-    #[test]
-    fn directory_icon_changes_by_expanded_state() {
-        assert_eq!(for_display_name("src/", false), DIRECTORY);
-        assert_eq!(for_display_name("src/", true), DIRECTORY_OPEN);
-        // ファイルは展開状態に影響されない。
-        assert_eq!(for_display_name("main.rs", true), RUST);
-        assert_eq!(for_display_name("main.rs", false), RUST);
-    }
-
-    #[test]
-    fn selects_icons_for_supported_extensions_case_insensitively() {
-        assert_eq!(for_display_name("main.rs", false), RUST);
-        assert_eq!(for_display_name("README.MD", false), MARKDOWN);
-        assert_eq!(for_display_name("notes.TXT", false), TEXT);
-        assert_eq!(for_display_name("Cargo.TOML", false), TOML);
-    }
-
-    #[test]
-    fn selects_general_file_icon_for_other_files() {
-        assert_eq!(for_display_name("archive.zip", false), FILE);
-        assert_eq!(for_display_name("LICENSE", false), FILE);
-    }
-}
-
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -237,5 +204,38 @@ pub(crate) fn draw_native(
             egui::Stroke::new(1.0, color),
             egui::StrokeKind::Inside,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_directory_icon_from_grammar_suffix() {
+        assert_eq!(for_display_name("  src/", false), DIRECTORY);
+    }
+
+    #[test]
+    fn directory_icon_changes_by_expanded_state() {
+        assert_eq!(for_display_name("src/", false), DIRECTORY);
+        assert_eq!(for_display_name("src/", true), DIRECTORY_OPEN);
+        // ファイルは展開状態に影響されない。
+        assert_eq!(for_display_name("main.rs", true), RUST);
+        assert_eq!(for_display_name("main.rs", false), RUST);
+    }
+
+    #[test]
+    fn selects_icons_for_supported_extensions_case_insensitively() {
+        assert_eq!(for_display_name("main.rs", false), RUST);
+        assert_eq!(for_display_name("README.MD", false), MARKDOWN);
+        assert_eq!(for_display_name("notes.TXT", false), TEXT);
+        assert_eq!(for_display_name("Cargo.TOML", false), TOML);
+    }
+
+    #[test]
+    fn selects_general_file_icon_for_other_files() {
+        assert_eq!(for_display_name("archive.zip", false), FILE);
+        assert_eq!(for_display_name("LICENSE", false), FILE);
     }
 }

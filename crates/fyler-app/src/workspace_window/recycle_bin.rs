@@ -603,27 +603,48 @@ impl Drop for View {
 #[test]
 fn an_external_notice_does_not_enlarge_a_frozen_empty_dialog() {
     let now = Instant::now();
-    let mut view = View::new(None, 1);
+    let mut dialogs = super::dialogs::Dialogs::new();
+    dialogs.show_recycle_bin(None, 1);
     let row = |n: u16| -> RecycleEntry {
         serde_json::from_value(serde_json::json!({
         "name":format!("{n}.txt"),"original_parent":"C:\\fixture","size_bytes":n,"identity":[n],"kind":null,"deleted_at":null
     })).unwrap()
     };
+    let view = dialogs.recycle_view().unwrap();
     view.manual_refresh(now);
     assert!(view.live_read(now).1);
     view.load_result(Ok(vec![row(1), row(2)]));
     let empty = gpui::Keystroke::parse("ctrl-e").unwrap();
     let approve = gpui::Keystroke::parse("ctrl-y").unwrap();
-    view.key(&empty);
+    assert!(matches!(
+        dialogs.recycle_bin_key(&empty),
+        Some(Key::Consume)
+    ));
+    let view = dialogs.recycle_view().unwrap();
     assert!(view.confirmation.is_some());
     view.refresh
         .invalidate(now + std::time::Duration::from_secs(1), false);
     assert!(!view.live_read(now + std::time::Duration::from_secs(2)).1);
-    let Key::Execute(plan, _) = view.key(&approve) else {
+    let Some(Key::Execute(plan, cancel)) = dialogs.recycle_bin_key(&approve) else {
         panic!("Frozen plan was lost");
     };
     assert_eq!(plan.review().count(), 2);
-    assert!(!view.live_read(now + std::time::Duration::from_secs(3)).1);
+    // Match WorkspaceWindow::run_recycle_job: approval hands the plan to
+    // the operation host and consumes the listing (no execution modal).
+    // A late enumeration cannot reopen the view or enlarge the frozen set.
+    let listing = dialogs
+        .take_recycle_view()
+        .expect("approved listing ownership");
+    let listing_cancel = listing.cancelled.clone();
+    drop(listing);
+    assert!(listing_cancel.load(Ordering::Acquire));
+    assert!(
+        !cancel.load(Ordering::Acquire),
+        "the approved job owns a separate token"
+    );
+    dialogs.load_recycle_bin_result(1, Ok(vec![row(1), row(2), row(3)]));
+    assert!(dialogs.recycle_view().is_none());
+    assert_eq!(plan.review().count(), 2);
 }
 
 #[cfg(test)]

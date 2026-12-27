@@ -194,34 +194,6 @@ fn expanded_folder_rgba() -> Vec<u8> {
     rgba
 }
 
-#[cfg(test)]
-mod open_art_tests {
-    use super::*;
-
-    #[test]
-    fn open_folder_art_has_transparency_and_distinct_front_flap() {
-        use fyler_core::shell_menu::SHELL_ICON_EDGE as EDGE;
-        let rgba = expanded_folder_rgba();
-        assert_eq!(rgba.len(), EDGE.pow(2) * 4);
-        assert_eq!(rgba, expanded_folder_rgba());
-        assert_eq!(
-            rgba,
-            render(&ShellIcon::Folder { expanded: true }, None).unwrap()
-        );
-        let pixel = |x: usize, y: usize| &rgba[(y * EDGE + x) * 4..(y * EDGE + x) * 4 + 4];
-        assert_eq!(pixel(0, 0), &[0, 0, 0, 0]);
-        assert_eq!(pixel(7, 7), &[222, 175, 79, 255]); // back tab
-        assert_eq!(pixel(17, 18), &[247, 207, 119, 255]); // open front flap
-        assert_eq!(pixel(28, 9)[3], 0); // exposed space above flap
-        assert!(
-            rgba.as_chunks::<4>()
-                .0
-                .iter()
-                .any(|pixel| (1..255).contains(&pixel[3]))
-        );
-    }
-}
-
 #[cfg(windows)]
 mod raster {
     use std::mem::size_of;
@@ -383,5 +355,33 @@ mod tests {
             fyler_core::shell_menu::SHELL_ICON_EDGE.pow(2) * 4
         );
         assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
+    }
+}
+
+#[cfg(test)]
+mod open_art_tests {
+    use super::*;
+
+    #[test]
+    fn open_folder_art_has_transparency_and_distinct_front_flap() {
+        use fyler_core::shell_menu::SHELL_ICON_EDGE as EDGE;
+        let rgba = expanded_folder_rgba();
+        assert_eq!(rgba.len(), EDGE.pow(2) * 4);
+        assert_eq!(rgba, expanded_folder_rgba());
+        assert_eq!(
+            rgba,
+            render(&ShellIcon::Folder { expanded: true }, None).unwrap()
+        );
+        let pixel = |x: usize, y: usize| &rgba[(y * EDGE + x) * 4..(y * EDGE + x) * 4 + 4];
+        assert_eq!(pixel(0, 0), &[0, 0, 0, 0]);
+        assert_eq!(pixel(7, 7), &[222, 175, 79, 255]); // back tab
+        assert_eq!(pixel(17, 18), &[247, 207, 119, 255]); // open front flap
+        assert_eq!(pixel(28, 9)[3], 0); // exposed space above flap
+        assert!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| (1..255).contains(&pixel[3]))
+        );
     }
 }

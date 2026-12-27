@@ -115,40 +115,6 @@ pub fn visible(rows: &[RecycleEntry], raw: &str, sort: Sort, reverse: bool) -> R
     Ok(indices)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn sorting_and_filtering_preserve_shell_ordinals_and_do_not_guess_unknown_size() -> Result<()> {
-        let row = |id: u16, name: &str, size: Option<u64>| -> RecycleEntry {
-            serde_json::from_value(serde_json::json!({
-            "name":name,"original_parent":"C:\\日本語","kind":"Text","deleted_at":"2026-10-31T04:00:00Z",
-            "size_bytes":size,"identity":[id]
-        })).unwrap()
-        };
-        let rows = [
-            row(1, "b.txt", None),
-            row(2, "a.txt", Some(1024)),
-            row(3, "a.txt", Some(20)),
-        ];
-        assert_eq!(
-            visible(
-                &rows,
-                "name:a path:日本語 size:>=1KB kind:text deleted:2026",
-                Sort::Deleted,
-                false
-            )?,
-            [1]
-        );
-        assert_eq!(visible(&rows, "size:<2kb", Sort::Size, false)?, [2, 1]);
-        assert_eq!(visible(&rows, r"C:\日本語", Sort::Size, true)?, [1, 2, 0]);
-        assert_eq!(visible(&rows, "", Sort::Deleted.next(), false)?, [1, 2, 0]);
-        assert_eq!(rows[0].shell_id(), [1]);
-        assert!(visible(&rows, "size:1MBb", Sort::Name, false).is_err());
-        assert!(visible(&rows, "unknown:text", Sort::Name, false).is_err());
-        Ok(())
-    }
-}
 // Coalesce external Recycle Bin changes without modifying a frozen plan.
 // The caller owns one timer and at most one bounded isolated Shell query.
 use std::time::{Duration, Instant};
@@ -195,33 +161,6 @@ impl Refresh {
     }
     pub fn stale(&self) -> bool {
         self.in_flight || self.due.is_some()
-    }
-}
-
-#[cfg(test)]
-mod refresh_tests {
-    use super::*;
-    #[test]
-    fn notification_refresh_waits_for_fixed_set_review_and_discards_late_listing() {
-        let base = Instant::now();
-        let mut refresh = Refresh::default();
-        refresh.invalidate(base, true);
-        assert!(refresh.begin(base, false));
-        assert!(refresh.finish());
-        assert!(!refresh.stale());
-        refresh.invalidate(base + DELAY, false);
-        let due = base + 2 * DELAY;
-        assert!(refresh.stale());
-        assert!(!refresh.begin(due, true)); // confirmation or active job
-        refresh.invalidate(due, false);
-        assert!(refresh.begin(due, false));
-        assert!(!refresh.begin(due + MIN_INTERVAL, false));
-        refresh.invalidate(due, true);
-        assert!(!refresh.finish()); // old response must not restore a ready view
-        assert!(!refresh.begin(due + DELAY, false));
-        assert!(refresh.begin(due + MIN_INTERVAL, false));
-        assert!(refresh.finish());
-        assert!(!refresh.finish());
     }
 }
 
@@ -330,4 +269,66 @@ fn refreshing_never_falls_back_to_same_path_or_subset_of_a_marked_set() {
         ),
         (None, BTreeSet::new())
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sorting_and_filtering_preserve_shell_ordinals_and_do_not_guess_unknown_size() -> Result<()> {
+        let row = |id: u16, name: &str, size: Option<u64>| -> RecycleEntry {
+            serde_json::from_value(serde_json::json!({
+            "name":name,"original_parent":"C:\\日本語","kind":"Text","deleted_at":"2026-10-31T04:00:00Z",
+            "size_bytes":size,"identity":[id]
+        })).unwrap()
+        };
+        let rows = [
+            row(1, "b.txt", None),
+            row(2, "a.txt", Some(1024)),
+            row(3, "a.txt", Some(20)),
+        ];
+        assert_eq!(
+            visible(
+                &rows,
+                "name:a path:日本語 size:>=1KB kind:text deleted:2026",
+                Sort::Deleted,
+                false
+            )?,
+            [1]
+        );
+        assert_eq!(visible(&rows, "size:<2kb", Sort::Size, false)?, [2, 1]);
+        assert_eq!(visible(&rows, r"C:\日本語", Sort::Size, true)?, [1, 2, 0]);
+        assert_eq!(visible(&rows, "", Sort::Deleted.next(), false)?, [1, 2, 0]);
+        assert_eq!(rows[0].shell_id(), [1]);
+        assert!(visible(&rows, "size:1MBb", Sort::Name, false).is_err());
+        assert!(visible(&rows, "unknown:text", Sort::Name, false).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    #[test]
+    fn notification_refresh_waits_for_fixed_set_review_and_discards_late_listing() {
+        let base = Instant::now();
+        let mut refresh = Refresh::default();
+        refresh.invalidate(base, true);
+        assert!(refresh.begin(base, false));
+        assert!(refresh.finish());
+        assert!(!refresh.stale());
+        refresh.invalidate(base + DELAY, false);
+        let due = base + 2 * DELAY;
+        assert!(refresh.stale());
+        assert!(!refresh.begin(due, true)); // confirmation or active job
+        refresh.invalidate(due, false);
+        assert!(refresh.begin(due, false));
+        assert!(!refresh.begin(due + MIN_INTERVAL, false));
+        refresh.invalidate(due, true);
+        assert!(!refresh.finish()); // old response must not restore a ready view
+        assert!(!refresh.begin(due + DELAY, false));
+        assert!(refresh.begin(due + MIN_INTERVAL, false));
+        assert!(refresh.finish());
+        assert!(!refresh.finish());
+    }
 }
