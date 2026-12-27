@@ -1,40 +1,40 @@
 //! Rasterizes a Windows type icon without opening a filesystem entry.
 //! Optional local EXE/ICO overrides also reject download-marked files.
 //! Anchor paints its own local UI glyphs and does not ask the Shell worker.
+//! Expanded folders use an original open-folder glyph: Windows 11 may
+//! return exactly the same stock raster for SIID_FOLDEROPEN and a closed
+//! folder, so the fold state must not depend on that Shell resource.
 
 use fyler_core::shell_menu::ShellIcon;
 use std::path::Path;
 
+pub fn render(key: &ShellIcon, individual: Option<&Path>) -> anyhow::Result<Vec<u8>> {
+    // Return a deterministic open shape before initializing COM or touching
+    // Windows resources. The ordinary closed-folder and file icons retain
+    // the native Shell route. This independent route is also testable without
+    // a Windows runtime.
+    if matches!(key, ShellIcon::Folder { expanded: true }) {
+        return Ok(expanded_folder_rgba());
+    }
+    render_native(key, individual)
+}
+
 #[cfg(not(windows))]
-pub fn render(_key: &ShellIcon, _path: Option<&Path>) -> anyhow::Result<Vec<u8>> {
+fn render_native(_key: &ShellIcon, _path: Option<&Path>) -> anyhow::Result<Vec<u8>> {
     anyhow::bail!("Windows icons are unavailable on this platform")
 }
 
 #[cfg(windows)]
-pub fn render(key: &ShellIcon, individual: Option<&Path>) -> anyhow::Result<Vec<u8>> {
+fn render_native(key: &ShellIcon, individual: Option<&Path>) -> anyhow::Result<Vec<u8>> {
     use std::mem::size_of;
     use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
     use windows::Win32::UI::Shell::{
         SHFILEINFOW, SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_LINKOVERLAY, SHGFI_USEFILEATTRIBUTES,
-        SHGSI_ICON, SHGetFileInfoW, SHGetStockIconInfo, SHSTOCKICONINFO, SIID_FOLDEROPEN,
+        SHGetFileInfoW,
     };
     use windows::core::PCWSTR;
 
     let _apartment = crate::openwith::Apartment::new()?;
-    if let ShellIcon::Folder { expanded: true } = key {
-        // SHGFI_OPENICON is not a reliable request for the open state when
-        // combined with synthetic USEFILEATTRIBUTES. The stock item is
-        // explicitly a Windows open folder; an error leaves the UI's
-        // open-folder fallback visible instead of substituting a closed icon.
-        let mut info = SHSTOCKICONINFO {
-            cbSize: size_of::<SHSTOCKICONINFO>() as u32,
-            ..Default::default()
-        };
-        unsafe { SHGetStockIconInfo(SIID_FOLDEROPEN, SHGSI_ICON, &mut info) }?;
-        let icon = raster::Icon(info.hIcon);
-        anyhow::ensure!(!icon.0.is_invalid(), "Windows returned no open-folder icon");
-        return raster::render(&icon);
-    }
     let mut flags = SHGFI_ICON | SHGFI_USEFILEATTRIBUTES;
     let path;
     let (filename, attributes) = match key {
@@ -100,6 +100,126 @@ pub fn render(key: &ShellIcon, individual: Option<&Path>) -> anyhow::Result<Vec<
         "Windows returned no type icon"
     );
     raster::render(&icon)
+}
+
+/// Original, small filled open-folder artwork. The 32-unit view box and
+/// colors describe the icon itself (not UI spacing or the application theme).
+/// Fixed 4x supersampling provides clean transparent edges at the native
+/// 32px texture size and the listing's scaled 22px display size. No font,
+/// external asset, filesystem query or Shell state is involved.
+fn expanded_folder_rgba() -> Vec<u8> {
+    use fyler_core::shell_menu::SHELL_ICON_EDGE;
+    type Point = (f32, f32);
+    type Layer = (&'static [Point], [u8; 3]);
+    // Back pocket with a tab, then a visibly slanted open front flap.
+    // Draw the outline and inner fill separately to retain the opening at
+    // small sizes. Colors are straight RGB as in raster::render.
+    const LAYERS: [Layer; 4] = [
+        (
+            &[
+                (3., 5.),
+                (12., 5.),
+                (15., 8.),
+                (27., 8.),
+                (27., 26.),
+                (3., 26.),
+            ],
+            [173, 123, 45],
+        ),
+        (
+            &[
+                (4.4, 6.4),
+                (11.4, 6.4),
+                (14.5, 9.4),
+                (25.6, 9.4),
+                (25.6, 24.6),
+                (4.4, 24.6),
+            ],
+            [222, 175, 79],
+        ),
+        (
+            &[(3., 26.), (7.5, 12.), (30., 12.), (26., 26.)],
+            [173, 123, 45],
+        ),
+        (
+            &[(4.9, 24.6), (8.5, 13.4), (28.2, 13.4), (25., 24.6)],
+            [247, 207, 119],
+        ),
+    ];
+    fn contains(poly: &[Point], x: f32, y: f32) -> bool {
+        let mut inside = false;
+        for (a, b) in poly
+            .iter()
+            .zip(poly.iter().cycle().skip(1))
+            .take(poly.len())
+        {
+            if (a.1 > y) != (b.1 > y) && x < (b.0 - a.0) * (y - a.1) / (b.1 - a.1) + a.0 {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+    const SAMPLES: usize = 4;
+    let unit = 32. / SHELL_ICON_EDGE as f32;
+    let mut rgba = Vec::with_capacity(SHELL_ICON_EDGE.pow(2) * 4);
+    for y in 0..SHELL_ICON_EDGE {
+        for x in 0..SHELL_ICON_EDGE {
+            let mut total = [0u32; 3];
+            let mut covered = 0u32;
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let px = (x as f32 + (sx as f32 + 0.5) / SAMPLES as f32) * unit;
+                    let py = (y as f32 + (sy as f32 + 0.5) / SAMPLES as f32) * unit;
+                    if let Some((_, color)) =
+                        LAYERS.iter().rev().find(|(poly, _)| contains(poly, px, py))
+                    {
+                        covered += 1;
+                        for (sum, channel) in total.iter_mut().zip(color) {
+                            *sum += u32::from(*channel);
+                        }
+                    }
+                }
+            }
+            if covered == 0 {
+                rgba.extend([0, 0, 0, 0]);
+            } else {
+                rgba.extend(total.map(|sum| ((sum + covered / 2) / covered) as u8));
+                rgba.push(
+                    ((covered * 255 + (SAMPLES * SAMPLES / 2) as u32) / (SAMPLES * SAMPLES) as u32)
+                        as u8,
+                );
+            }
+        }
+    }
+    rgba
+}
+
+#[cfg(test)]
+mod open_art_tests {
+    use super::*;
+
+    #[test]
+    fn open_folder_art_has_transparency_and_distinct_front_flap() {
+        use fyler_core::shell_menu::SHELL_ICON_EDGE as EDGE;
+        let rgba = expanded_folder_rgba();
+        assert_eq!(rgba.len(), EDGE.pow(2) * 4);
+        assert_eq!(rgba, expanded_folder_rgba());
+        assert_eq!(
+            rgba,
+            render(&ShellIcon::Folder { expanded: true }, None).unwrap()
+        );
+        let pixel = |x: usize, y: usize| &rgba[(y * EDGE + x) * 4..(y * EDGE + x) * 4 + 4];
+        assert_eq!(pixel(0, 0), &[0, 0, 0, 0]);
+        assert_eq!(pixel(7, 7), &[222, 175, 79, 255]); // back tab
+        assert_eq!(pixel(17, 18), &[247, 207, 119, 255]); // open front flap
+        assert_eq!(pixel(28, 9)[3], 0); // exposed space above flap
+        assert!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| (1..255).contains(&pixel[3]))
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -248,6 +368,7 @@ mod tests {
             );
             assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
         }
+        assert_eq!(open, expanded_folder_rgba());
         assert_ne!(
             open, closed,
             "The open-folder state must have distinct artwork"

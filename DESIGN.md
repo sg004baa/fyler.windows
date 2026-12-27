@@ -33,12 +33,13 @@ spacing fit FYLER; use the other references for research, not additional tokens.
   popup surface. The selected tab uses a thin accent underline; the cursor
   has a subtle row tint and rail. Explicit marks use warm amber independently
   of cursor, Vim Visual/search, Git states and IME.
-- Keep native Windows Shell file/folder icons (including the native
-  open-folder glyph) and native caption glyphs. Anchor alone uses original
-  FYLER monochrome navigation outlines, with palette-derived color; render
-  the nine destinations directly without Shell requests. Do not retint native
-  file icons or swap them for a generic icon library. The asynchronous folder
-  fallback has distinct open and closed outlines based on canonical fold state.
+- Keep native Windows Shell file/closed-folder icons and native caption glyphs.
+  Expanded directories use an original filled open-folder glyph, with a slanted
+  flap, because Windows 11 can return byte-identical open and closed stock icons.
+  Its asynchronous fallback also has a distinct open outline based on canonical
+  fold state. Anchor uses original FYLER monochrome navigation outlines with
+  palette-derived color; render the nine destinations directly without Shell
+  requests. Do not retint native file icons or swap them for a generic icon library.
 - No gratuitous cards, gradient, badges, ornamental pills, large headings,
   shadows, extra descriptions, repeated toolbars or permanently visible hints.
   Keep explicit error, unavailable, progress, incomplete-result and destructive
@@ -241,8 +242,8 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
    In the real app verify that `u` brings the row back while the file stays
    absent, cancelling `:w` preserves this, and approval restores original bytes.
    Inspect all nine original Anchor glyphs (focus, light/dark and DPI), and
-   verify the native open/closed folder images in the real listing, including
-   expanded empty folders; static shape tests do not establish visual acceptance.
+   verify the original open and native closed folder images in the real listing,
+   including expanded empty folders; static shape tests do not establish visual acceptance.
 6. If a Windows runtime or DPI/IME hardware is unavailable, record which
    checks were not run. Never present a screenshot of a mock or successful
    Linux/cross check as a screenshot of the product. Keep independent product
