@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use fyler_core::undo::FileIdentity;
 use fyler_fsops::identity::capture_identity;
+use fyler_fsops::long_path::from_fs;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
 use windows::core::PCWSTR;
@@ -26,13 +27,30 @@ impl Drop for ComApartment {
 }
 
 struct Fixture {
-    parent: tempfile::TempDir,
+    _temp: tempfile::TempDir,
+    parent: PathBuf,
     name: &'static str,
 }
 
 impl Fixture {
+    fn new(name: &'static str) -> anyhow::Result<Self> {
+        let temp = tempfile::tempdir()?;
+        // trash canonicalizes paths before passing them to the Shell. A runner
+        // may have a short-name TEMP path; keep the actual parent in display form.
+        let parent = from_fs(&temp.path().canonicalize()?);
+        Ok(Self {
+            _temp: temp,
+            parent,
+            name,
+        })
+    }
+
     fn path(&self) -> PathBuf {
-        self.parent.path().join(self.name)
+        self.parent.join(self.name)
+    }
+
+    fn matches(&self, parent: &Path, name: &std::ffi::OsStr) -> bool {
+        from_fs(parent) == self.parent && name == self.name
     }
 
     fn recycle(&self, contents: &[u8]) -> anyhow::Result<FileIdentity> {
@@ -46,42 +64,37 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         if let Ok(items) = trash::os_limited::list() {
-            let fixture_items = items.into_iter().filter(|item| {
-                item.original_parent == self.parent.path() && item.name == self.name
-            });
+            let fixture_items = items
+                .into_iter()
+                .filter(|item| self.matches(&item.original_parent, &item.name));
             let _ = trash::os_limited::purge_all(fixture_items);
         }
     }
 }
 
-fn fixture_items(parent: &Path, name: &str) -> anyhow::Result<Vec<trash::TrashItem>> {
+fn fixture_items(fixture: &Fixture) -> anyhow::Result<Vec<trash::TrashItem>> {
     Ok(trash::os_limited::list()?
         .into_iter()
-        .filter(|item| item.original_parent == parent && item.name == name)
+        .filter(|item| fixture.matches(&item.original_parent, &item.name))
         .collect())
 }
 
 #[test]
 fn approved_recycle_snapshot_preserves_later_duplicate() -> anyhow::Result<()> {
     let _com = ComApartment::initialize()?;
-    let fixture = Fixture {
-        parent: tempfile::tempdir()?,
-        name: "fyler-recycle-purge-fixture.bin",
-    };
+    let fixture = Fixture::new("fyler-recycle-purge-fixture.bin")?;
 
     fixture.recycle(b"first")?;
-    let first = fixture_items(fixture.parent.path(), fixture.name)?
-        .pop()
-        .expect("first fixture item");
+    let first = fixture_items(&fixture)?.pop().expect("first fixture item");
     let first_entry = fyler_fsops::recycle::list_recycle_bin(None)?
         .into_iter()
-        .find(|entry| entry.original_parent == fixture.parent.path() && entry.name == fixture.name)
+        .find(|entry| fixture.matches(&entry.original_parent, entry.name.as_ref()))
         .expect("first fixture entry");
     let mut approved = fyler_fsops::recycle::purge::PurgeTarget::prepare(&[first_entry])?;
     let first_target = approved.pop().expect("first purge target");
 
     let second_identity = fixture.recycle(b"second")?;
-    let before_addition = fixture_items(fixture.parent.path(), fixture.name)?;
+    let before_addition = fixture_items(&fixture)?;
     assert_eq!(before_addition.len(), 2);
     let second = before_addition
         .iter()
@@ -90,8 +103,7 @@ fn approved_recycle_snapshot_preserves_later_duplicate() -> anyhow::Result<()> {
     let second_entry = fyler_fsops::recycle::list_recycle_bin(None)?
         .into_iter()
         .find(|entry| {
-            entry.original_parent == fixture.parent.path()
-                && entry.name == fixture.name
+            fixture.matches(&entry.original_parent, entry.name.as_ref())
                 && entry.size_bytes == Some(6)
         })
         .expect("second fixture entry");
@@ -105,7 +117,7 @@ fn approved_recycle_snapshot_preserves_later_duplicate() -> anyhow::Result<()> {
         fyler_fsops::recycle::purge::purge_approved(&first_target),
         fyler_fsops::recycle::purge::PurgeOutcome::Missing
     );
-    let after_external_delete = fixture_items(fixture.parent.path(), fixture.name)?;
+    let after_external_delete = fixture_items(&fixture)?;
     assert_eq!(after_external_delete.len(), 1);
     assert!(
         after_external_delete
@@ -149,7 +161,7 @@ fn approved_recycle_snapshot_preserves_later_duplicate() -> anyhow::Result<()> {
 
     // Add a same-original-path item after freezing both approved targets.
     fixture.recycle(b"later duplicate")?;
-    let current = fixture_items(fixture.parent.path(), fixture.name)?;
+    let current = fixture_items(&fixture)?;
     assert_eq!(current.len(), 2);
     assert!(current.iter().any(|item| item.id == approved_ids[1]));
 
@@ -158,7 +170,7 @@ fn approved_recycle_snapshot_preserves_later_duplicate() -> anyhow::Result<()> {
         fyler_fsops::recycle::purge::PurgeOutcome::Purged
     );
 
-    let after_purge = fixture_items(fixture.parent.path(), fixture.name)?;
+    let after_purge = fixture_items(&fixture)?;
     assert_eq!(after_purge.len(), 1);
     assert!(!after_purge.iter().any(|item| item.id == approved_ids[1]));
     Ok(())
@@ -166,17 +178,14 @@ fn approved_recycle_snapshot_preserves_later_duplicate() -> anyhow::Result<()> {
 #[test]
 fn approved_purge_removes_nonempty_directory_shell_row() -> anyhow::Result<()> {
     let _com = ComApartment::initialize()?;
-    let fixture = Fixture {
-        parent: tempfile::tempdir()?,
-        name: "fyler-recycle-purge-nonempty-directory-fixture",
-    };
+    let fixture = Fixture::new("fyler-recycle-purge-nonempty-directory-fixture")?;
     let path = fixture.path();
     fs::create_dir_all(path.join("nested"))?;
     fs::write(path.join("nested").join("fixture.txt"), b"fixture")?;
     trash::delete(&path)?;
     let entry = fyler_fsops::recycle::list_recycle_bin(None)?
         .into_iter()
-        .find(|entry| entry.original_parent == fixture.parent.path() && entry.name == fixture.name)
+        .find(|entry| fixture.matches(&entry.original_parent, entry.name.as_ref()))
         .expect("recycled directory Shell row");
     let mut approved = fyler_fsops::recycle::purge::PurgeTarget::prepare(&[entry])?;
     let target = approved.pop().expect("approved directory purge target");
@@ -188,9 +197,7 @@ fn approved_purge_removes_nonempty_directory_shell_row() -> anyhow::Result<()> {
     assert!(
         !fyler_fsops::recycle::list_recycle_bin(None)?
             .iter()
-            .any(|entry| {
-                entry.original_parent == fixture.parent.path() && entry.name == fixture.name
-            })
+            .any(|entry| { fixture.matches(&entry.original_parent, entry.name.as_ref()) })
     );
     Ok(())
 }
@@ -200,14 +207,11 @@ fn restoring_a_captured_row_rejects_collision_and_never_picks_the_newest_name() 
 {
     use fyler_fsops::recycle::purge::{RestoreOutcome, restore_approved};
     let _com = ComApartment::initialize()?;
-    let fixture = Fixture {
-        parent: tempfile::tempdir()?,
-        name: "fyler-選択-restore.txt",
-    };
+    let fixture = Fixture::new("fyler-選択-restore.txt")?;
     let first = fixture.recycle(b"approved")?;
     let entry = fyler_fsops::recycle::list_recycle_bin(None)?
         .into_iter()
-        .find(|row| row.original_parent == fixture.parent.path() && row.name == fixture.name)
+        .find(|row| fixture.matches(&row.original_parent, row.name.as_ref()))
         .expect("unique generated item");
     let target = entry
         .target
@@ -220,12 +224,12 @@ fn restoring_a_captured_row_rejects_collision_and_never_picks_the_newest_name() 
         RestoreOutcome::Rejected(_)
     ));
     assert_eq!(fs::read(fixture.path())?, b"occupied");
-    assert_eq!(fixture_items(fixture.parent.path(), fixture.name)?.len(), 2);
-    fs::rename(fixture.path(), fixture.parent.path().join("unchanged.txt"))?;
+    assert_eq!(fixture_items(&fixture)?.len(), 2);
+    fs::rename(fixture.path(), fixture.parent.join("unchanged.txt"))?;
     assert_eq!(restore_approved(target), RestoreOutcome::Restored);
     assert_eq!(capture_identity(&fixture.path())?, first);
     assert_eq!(fs::read(fixture.path())?, b"approved");
-    assert_eq!(fixture_items(fixture.parent.path(), fixture.name)?.len(), 1);
+    assert_eq!(fixture_items(&fixture)?.len(), 1);
     assert_eq!(restore_approved(target), RestoreOutcome::Missing);
     Ok(())
 }
