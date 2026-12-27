@@ -1458,64 +1458,59 @@ impl Workspace {
                                 row_height,
                                 native_icon,
                             );
-                            let color = match badge {
-                                Some(GitBadge::Modified | GitBadge::Renamed) => color::GIT_CHANGED,
-                                Some(GitBadge::Added) => color::GIT_ADDED,
-                                Some(GitBadge::Deleted | GitBadge::Conflicted) => {
-                                    color::GIT_DELETED
-                                }
-                                _ => color::GIT_OTHER,
-                            };
                             rendered.push(
                                 ui::listing_row(palette, signal, row_height)
-                                    .child(ui::listing_number(
-                                        palette,
-                                        signal,
-                                        number_width,
-                                        number,
-                                    ))
-                                    .children(ui::grid_text_runs(
-                                        leading,
-                                        indent.indent_cell_width(),
-                                        palette.row(signal),
-                                    ))
-                                    .children((0..indent.depth).map(|level| {
-                                        div()
-                                            .absolute()
-                                            .top_0()
-                                            .left(px(number_width + GridIndent::guide_x(level)))
-                                            .w(px(geometry::INDENT_GUIDE_WIDTH))
-                                            .h(px(row_height))
-                                            .bg(rgb(palette.structure))
-                                    }))
-                                    .child(icon)
-                                    .when(git_width > 0., |r| {
-                                        r.child(
-                                            div()
-                                                .flex_none()
-                                                .w(px(git_width))
-                                                .text_color(rgb(color))
-                                                .child(
-                                                    badge.map(GitBadge::character).unwrap_or(" "),
-                                                ),
-                                        )
-                                    })
-                                    .children(ui::grid_text_runs(
-                                        runs,
-                                        cell_width,
-                                        palette.row(signal),
-                                    ))
-                                    .when_some(
-                                        info.filter(|_| details != DetailColumns::None),
-                                        |row, (info, name, directory)| {
-                                            row.child(
-                                                ui::listing_details(
-                                                    details, info, name, directory, palette, signal,
+                                    .child(
+                                        ui::listing_name_area()
+                                            .child(ui::listing_number(
+                                                palette,
+                                                signal,
+                                                number_width,
+                                                number,
+                                            ))
+                                            .children(ui::grid_text_runs(
+                                                leading,
+                                                indent.indent_cell_width(),
+                                                palette.row(signal),
+                                            ))
+                                            .children((0..indent.depth).map(|level| {
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .left(px(
+                                                        number_width + GridIndent::guide_x(level)
+                                                    ))
+                                                    .w(px(geometry::INDENT_GUIDE_WIDTH))
+                                                    .h(px(row_height))
+                                                    .bg(rgb(palette.structure))
+                                            }))
+                                            .child(icon)
+                                            .when(git_width > 0., |r| {
+                                                r.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .w(px(git_width))
+                                                        .text_center()
+                                                        .when_some(badge, |symbol, badge| {
+                                                            symbol
+                                                                .text_color(rgb(
+                                                                    palette.git_text(badge, signal)
+                                                                ))
+                                                                .child(badge.character())
+                                                        }),
                                                 )
-                                                .right(px(END_PAD)),
-                                            )
-                                        },
-                                    ),
+                                            })
+                                            .children(ui::grid_text_runs(
+                                                runs,
+                                                cell_width,
+                                                palette.row(signal),
+                                            )),
+                                    )
+                                    .when(details != DetailColumns::None, |row| {
+                                        row.child(ui::listing_details(
+                                            details, info, palette, signal,
+                                        ))
+                                    }),
                             );
                         }
                         rendered

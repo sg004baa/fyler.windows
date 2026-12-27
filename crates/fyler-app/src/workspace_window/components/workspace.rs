@@ -100,6 +100,9 @@ pub(in crate::workspace_window) fn listing_row(
     signal: RowSignal,
     row_height: f32,
 ) -> Div {
+    // The last measured row can be shorter. Never squeeze the painted
+    // selection below the complete text/caret box.
+    let selection_inset = crate::listing_viewport::selection_inset(row_height);
     div()
         .relative()
         .h(px(row_height))
@@ -107,6 +110,7 @@ pub(in crate::workspace_window) fn listing_row(
         .flex()
         .items_center()
         .overflow_hidden()
+        .pr(px(geometry::LIST_EDGE_PADDING))
         // Inset only the painted selection, not the editor grid: hitboxes,
         // relative numbers, the text origin and the IME caret stay aligned.
         .bg(rgb(palette.workspace))
@@ -116,8 +120,8 @@ pub(in crate::workspace_window) fn listing_row(
                     .absolute()
                     .left(px(geometry::LIST_EDGE_PADDING))
                     .right(px(geometry::LIST_EDGE_PADDING))
-                    .top_0()
-                    .bottom_0()
+                    .top(px(selection_inset))
+                    .bottom(px(selection_inset))
                     .rounded(px(radius::ROW))
                     .bg(rgb(palette.row(signal))),
             )
@@ -145,9 +149,10 @@ pub(in crate::workspace_window) fn listing_number(
     div()
         .flex_none()
         .w(px(number_width))
-        .px_1()
-        .text_center()
-        .font_family(typography::UI_FAMILY)
+        .px_2()
+        .text_right()
+        // Inherit the measured editor face so relative digits share a
+        // stable right edge, even when the absolute number has more digits.
         .text_size(px(typography::METADATA))
         .text_color(rgb(palette.number_text(signal)))
         .when(signal.has_cursor(), |number| {
@@ -278,43 +283,68 @@ pub(in crate::workspace_window) fn terminal_mode(mode_fg: u32, mode: String) -> 
         .child(mode)
 }
 
+/// The editor grid occupies only the measured name area. During a resize
+/// old cells may still be present; clip them here rather than painting a
+/// rectangular metadata overlay over the rounded highlight.
+pub(in crate::workspace_window) fn listing_name_area() -> Div {
+    div()
+        .relative()
+        .flex()
+        .items_center()
+        .flex_1()
+        .h_full()
+        .min_w_0()
+        .overflow_hidden()
+}
+
 /// Paint only cached, attested details in the space excluded from grid resizing.
+/// Keep the empty reserved columns when an individual entry lacks metadata.
 pub(in crate::workspace_window) fn listing_details(
     columns: DetailColumns,
-    info: &fyler_core::fileinfo::FileInfo,
-    name: &str,
-    directory: bool,
+    info: Option<(&fyler_core::fileinfo::FileInfo, &str, bool)>,
     palette: Palette,
     signal: RowSignal,
 ) -> gpui::Div {
-    let cell = |width, text: String| div().w(px(width)).flex_none().px_1().truncate().child(text);
+    let cell = |width, text: String| {
+        div()
+            .w(px(width))
+            .flex_none()
+            .px(px(geometry::DETAIL_CELL_INSET))
+            .truncate()
+            .child(text)
+    };
     div()
-        .absolute()
-        .top_0()
         .h_full()
         .w(px(columns.width()))
+        .flex_none()
         .flex()
         .items_center()
+        .overflow_hidden()
         .font_family(typography::UI_FAMILY)
-        .text_size(px(typography::METADATA))
-        .bg(rgb(palette.row(signal)))
+        .text_size(px(typography::COMPACT_BODY))
         .text_color(rgb(palette.detail_text(signal)))
-        .child(cell(
-            DetailColumns::DATE,
-            info.modified.clone().unwrap_or_default(),
-        ))
-        .when(columns == DetailColumns::All, |meta| {
-            meta.child(cell(DetailColumns::KIND, listing_kind(name, directory)))
-        })
-        .child(
-            cell(
-                DetailColumns::SIZE,
-                info.size
-                    .map(fyler_core::fileinfo::human_readable_size)
-                    .unwrap_or_default(),
+        .when_some(info, |meta, (info, name, directory)| {
+            meta.child(
+                cell(
+                    DetailColumns::DATE,
+                    info.modified.clone().unwrap_or_default(),
+                )
+                .font_family(typography::MONO_FALLBACK),
             )
-            .text_right(),
-        )
+            .when(columns == DetailColumns::All, |meta| {
+                meta.child(cell(DetailColumns::KIND, listing_kind(name, directory)))
+            })
+            .child(
+                cell(
+                    DetailColumns::SIZE,
+                    info.size
+                        .map(fyler_core::fileinfo::human_readable_size)
+                        .unwrap_or_default(),
+                )
+                .font_family(typography::MONO_FALLBACK)
+                .text_right(),
+            )
+        })
 }
 
 pub(in crate::workspace_window) struct ListingIcon {

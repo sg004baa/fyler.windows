@@ -1,9 +1,15 @@
 //! Logical-pixel geometry and wheel quantization for the GPUI file list.
 
-use crate::design_tokens::geometry;
+use crate::design_tokens::{geometry, space};
 pub(crate) const ROW_HEIGHT: f32 = geometry::ROW_HEIGHT;
 pub(crate) const TEXT_HEIGHT: f32 = geometry::GRID_TEXT_HEIGHT;
 const MAX_ROWS: u16 = 256;
+
+/// Slightly separate selected rows without changing their hitboxes or
+/// shrinking the painted highlight below the full text/IME height.
+pub(crate) fn selection_inset(row_height: f32) -> f32 {
+    ((row_height - TEXT_HEIGHT) / 2.).clamp(0., space::XS)
+}
 
 /// The measured list is already bounded by its header and status/command bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,6 +90,16 @@ impl WheelRemainder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_inset_respects_the_last_complete_text_box() {
+        assert_eq!(selection_inset(ROW_HEIGHT), space::XS);
+        assert_eq!(selection_inset(TEXT_HEIGHT), 0.);
+        assert_eq!(selection_inset(TEXT_HEIGHT + 1.), 0.5);
+        for height in [TEXT_HEIGHT, TEXT_HEIGHT + 1., 26., ROW_HEIGHT] {
+            assert!(height - 2. * selection_inset(height) >= TEXT_HEIGHT);
+        }
+    }
 
     #[test]
     fn measured_tail_only_adds_a_complete_file_and_stays_above_command_line() {

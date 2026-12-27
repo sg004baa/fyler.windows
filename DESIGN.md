@@ -77,8 +77,19 @@ justify a different value.
 | Modal heading / small review label | 15 / 11px |
 | Control & popup radius / dialog radius / row radius | 8 / 16 / 5px |
 | Native file icon / Anchor icon | 22 / 16px |
+| File icon slot / minimum number gutter | 36 / 40px |
+| Listing metadata date / kind / size widths | 136 / 88 / 88px |
+| Listing metadata text / cell inset | 13 / 8px |
 | Tree indent | 20px (`fyler_gui::tree_view::INDENT_UNIT_PX`) |
 | Modal max width | 680px general & Help, 720px Index, 940px Bin |
+
+In the file listing, right-align relative numbers in the editor face; center
+Git symbols in their reserved slot. Use tabular monospace digits for dates
+and right-aligned sizes, with a compact Segoe UI kind column. Keep the entire
+row on one aligned selection surface (2px vertical inset where text fits),
+with no separate metadata background, and clip the name area before reserved columns (including during pane resize).
+Git letters adapt their semantic color to the row background; no new labels
+or chrome. The editor text, native icon size and row height stay unchanged.
 
 Use Segoe UI for chrome where already specified, the configured/bundled
 monospace editor face for actual grid and command-line text, Consolas for read-only

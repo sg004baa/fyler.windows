@@ -5,6 +5,7 @@
 use crate::design_tokens::{color, geometry};
 use fyler_core::{
     editor::{EditorSnapshot, Mode},
+    gitstatus::GitBadge,
     grid::{Grid, GridColors},
 };
 use fyler_gui::tree_view::INDENT_UNIT_PX;
@@ -200,6 +201,24 @@ impl Palette {
             self.text,
             self.row(signal),
         )
+    }
+
+    /// Git letters retain their semantic tone on light and dark backgrounds.
+    /// The symbol itself remains meaningful even on a custom theme that
+    /// requires the neutral contrast fallback.
+    pub(crate) fn git_text(self, badge: GitBadge, signal: RowSignal) -> u32 {
+        let (dark, light) = match badge {
+            GitBadge::Modified | GitBadge::Renamed => {
+                (color::GIT_CHANGED, color::GIT_CHANGED_LIGHT)
+            }
+            GitBadge::Added => (color::GIT_ADDED, color::GIT_ADDED_LIGHT),
+            GitBadge::Deleted | GitBadge::Conflicted => {
+                (color::GIT_DELETED, color::GIT_DELETED_LIGHT)
+            }
+            GitBadge::Untracked => (color::GIT_OTHER, color::GIT_OTHER_LIGHT),
+        };
+        let bg = self.row(signal);
+        readable_text(dark, light, bg)
     }
 
     pub(crate) fn row(self, signal: RowSignal) -> u32 {
@@ -664,6 +683,41 @@ mod tests {
     }
 
     #[test]
+    fn git_symbols_keep_readable_contrast_in_every_listing_state() {
+        for p in [
+            Palette::DARK,
+            Palette::LIGHT,
+            Palette::for_grid(GridColors {
+                foreground: Some(0x222222),
+                background: Some(0x999999),
+                reverse: false,
+            }),
+        ] {
+            for signal in [
+                RowSignal::Plain,
+                RowSignal::Cursor,
+                RowSignal::Mark,
+                RowSignal::CursorAndMark,
+            ] {
+                for badge in [
+                    GitBadge::Modified,
+                    GitBadge::Added,
+                    GitBadge::Deleted,
+                    GitBadge::Renamed,
+                    GitBadge::Untracked,
+                    GitBadge::Conflicted,
+                ] {
+                    assert!(contrast(p.git_text(badge, signal), p.row(signal)) >= 4.5);
+                }
+            }
+        }
+        assert_ne!(
+            Palette::LIGHT.git_text(GitBadge::Added, RowSignal::Plain),
+            Palette::LIGHT.git_text(GitBadge::Deleted, RowSignal::Plain)
+        );
+    }
+
+    #[test]
     fn listing_details_match_the_visible_entry_and_survive_narrow_splits() {
         assert_eq!(
             (0..5).map(|n| listing_number(n, 2)).collect::<Vec<_>>(),
@@ -671,8 +725,12 @@ mod tests {
         );
         assert_eq!(listing_number(10002, 10000), 2);
         assert_eq!(DetailColumns::for_width(350.).width(), 0.);
-        assert_eq!(DetailColumns::for_width(620.).width(), 212.);
-        assert_eq!(DetailColumns::for_width(900.).width(), 302.);
+        assert_eq!(DetailColumns::for_width(559.99), DetailColumns::None);
+        assert_eq!(DetailColumns::for_width(560.), DetailColumns::DateSize);
+        assert_eq!(DetailColumns::for_width(779.99), DetailColumns::DateSize);
+        assert_eq!(DetailColumns::for_width(780.), DetailColumns::All);
+        assert_eq!(DetailColumns::for_width(620.).width(), 224.);
+        assert_eq!(DetailColumns::for_width(900.).width(), 312.);
         let cells = |s: &str| {
             s.chars()
                 .map(|c| fyler_core::grid::GridCell {
