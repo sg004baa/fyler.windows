@@ -65,7 +65,7 @@ impl Palette {
     const DARK: Self = Self {
         canvas: color::CANVAS,
         workspace: color::WORKSPACE,
-        header: color::CANVAS,
+        header: color::WORKSPACE,
         tab: color::TAB,
         border: color::BORDER,
         structure: color::STRUCTURE,
@@ -82,7 +82,7 @@ impl Palette {
     const LIGHT: Self = Self {
         canvas: 0xf2f0eb,
         workspace: 0xfbf9f5,
-        header: 0xeeece7,
+        header: 0xfbf9f5,
         tab: 0xe4e2dc,
         border: 0xcecbc5,
         structure: 0xb8b5b0,
@@ -154,11 +154,12 @@ impl Palette {
 
     pub(crate) fn chrome_text(self, active: bool) -> u32 {
         let preferred = if active { self.text } else { self.muted };
-        if contrast(preferred, self.header) >= 4.5 {
-            preferred
-        } else {
-            contrasting_gray(self.header)
-        }
+        readable_text(preferred, self.text, self.canvas)
+    }
+
+    pub(crate) fn breadcrumb_text(self, active: bool) -> u32 {
+        let preferred = if active { self.text } else { self.muted };
+        readable_text(preferred, self.text, self.header)
     }
 
     pub(crate) fn tab_text(self) -> u32 {
@@ -638,7 +639,7 @@ mod tests {
     fn shared_dialog_and_preview_colors_meet_text_contrast() {
         assert_eq!(
             (color::PANEL, color::TEXT, color::FOCUS),
-            (0x262c33, 0xe4e7eb, 0x86afc5)
+            (0x202020, 0xececec, 0xa8b5b7)
         );
         for foreground in [
             color::TEXT,
@@ -678,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn stock_dark_uses_slate_and_independent_mark_role() {
+    fn stock_dark_uses_neutral_charcoal_and_independent_mark_role() {
         let p = Palette::for_grid(GridColors {
             foreground: Some(STOCK_FOREGROUND),
             background: Some(STOCK_BACKGROUND),
@@ -686,11 +687,11 @@ mod tests {
         });
         assert_eq!(
             (p.canvas, p.workspace, p.header, p.border),
-            (0x262c33, 0x1b1e23, 0x262c33, 0x374049)
+            (0x202020, 0x1b1b1b, 0x1b1b1b, 0x303030)
         );
-        assert_eq!((p.focus, p.mark), (0x86afc5, 0xe8b17b));
-        assert_eq!(p.chrome_text(false), 0xa3adb8);
-        assert_eq!(p.tab, 0x34414d);
+        assert_eq!((p.focus, p.mark), (0xa8b5b7, 0xe8b17b));
+        assert_eq!(p.chrome_text(false), 0xbcbcbc);
+        assert_eq!(p.tab, 0x333333);
         assert!(contrast(p.tab_text(), p.tab) >= 4.5);
         assert_ne!(p.canvas_text(true), p.canvas_text(false));
         for active in [true, false] {
@@ -703,17 +704,17 @@ mod tests {
             p.cell(GridColors::default(), cursor, true, false),
             p.cell(GridColors::default(), mark, true, false)
         );
-        assert_eq!(p.row(cursor), 0x34414d);
+        assert_eq!(p.row(cursor), 0x333333);
         assert_eq!(
             p.cell(GridColors::default(), cursor, true, false),
             (p.text, p.row(cursor))
         );
         assert_ne!(p.row(cursor), p.row(RowSignal::Plain));
-        assert!(contrast(p.focus, p.row(cursor)) < 4.5);
-        assert_eq!(p.number_text(cursor), p.text);
-        assert_eq!(p.number_text(RowSignal::Plain), 0x939eaa);
-        assert_eq!(p.detail_text(RowSignal::Plain), 0xa3adb8);
-        assert_eq!(p.detail_text(cursor), 0xbcc5ce);
+        assert!(contrast(p.focus, p.row(cursor)) >= 4.5);
+        assert_eq!(p.number_text(cursor), p.focus);
+        assert_eq!(p.number_text(RowSignal::Plain), 0x9e9e9e);
+        assert_eq!(p.detail_text(RowSignal::Plain), 0xbcbcbc);
+        assert_eq!(p.detail_text(cursor), 0xd0d0d0);
         assert_eq!(p.tab_label(true), p.text);
         for signal in [RowSignal::Plain, cursor, mark, both] {
             assert!(contrast(p.number_text(signal), p.row(signal)) >= 4.5);
@@ -727,6 +728,25 @@ mod tests {
         assert!(contrast(p.focus, p.header) >= 3.0);
         assert!(contrast(p.mark, p.row(both)) >= 3.0);
         assert!(contrast(p.muted, p.workspace) >= 4.5);
+    }
+
+    #[test]
+    fn breadcrumb_matches_listing_in_default_light_and_custom_palettes() {
+        for p in [
+            Palette::DARK,
+            Palette::LIGHT,
+            Palette::for_grid(GridColors {
+                foreground: Some(0xbfc9b2),
+                background: Some(0x202920),
+                reverse: false,
+            }),
+        ] {
+            assert_eq!(p.header, p.workspace);
+            for active in [true, false] {
+                assert!(contrast(p.breadcrumb_text(active), p.workspace) >= 4.5);
+                assert!(contrast(p.chrome_text(active), p.canvas) >= 4.5);
+            }
+        }
     }
 
     #[test]
@@ -1340,7 +1360,7 @@ mod tests {
             p.cell(semantic, RowSignal::CursorAndMark, true, true),
             (0xedc645, 0x101020)
         );
-        assert!(contrast(p.chrome_text(true), p.header) >= 4.5);
+        assert!(contrast(p.breadcrumb_text(true), p.header) >= 4.5);
         for active in [true, false] {
             assert!(contrast(p.canvas_text(active), p.canvas) >= 4.5);
         }

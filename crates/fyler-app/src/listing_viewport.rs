@@ -119,6 +119,18 @@ mod tests {
     }
 
     #[test]
+    fn compact_breadcrumb_fits_one_more_row_at_the_default_window_height() {
+        let pane_height =
+            geometry::WINDOW_INITIAL_HEIGHT - geometry::TITLEBAR_HEIGHT - geometry::FOOTER_HEIGHT;
+        let old = ListingViewport::for_height(pane_height - 42.);
+        let new = ListingViewport::for_height(pane_height - geometry::BREADCRUMB_HEIGHT);
+        assert_eq!(old.visible_rows(), 23);
+        assert_eq!(new.visible_rows(), 24);
+        assert_eq!(new.row_height(23), TEXT_HEIGHT);
+        assert_eq!(new.row_at(pane_height - geometry::BREADCRUMB_HEIGHT), None);
+    }
+
+    #[test]
     fn split_panes_fit_each_independent_listing_without_synthetic_rows() {
         let upper = ListingViewport::for_height(107.);
         let lower = ListingViewport::for_height(76.);

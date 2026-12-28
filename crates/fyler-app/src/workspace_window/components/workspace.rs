@@ -178,7 +178,7 @@ pub(in crate::workspace_window) fn breadcrumb_toolbar(
         .h(px(geometry::BREADCRUMB_HEIGHT))
         .overflow_hidden()
         .bg(rgb(chrome.header))
-        .text_color(rgb(chrome.chrome_text(focused)))
+        .text_color(rgb(chrome.breadcrumb_text(focused)))
         .font_family(typography::UI_FAMILY)
         .text_size(px(typography::COMPACT_BODY))
         .when(show_focus_stripe, |header| {
@@ -207,7 +207,7 @@ pub(in crate::workspace_window) fn breadcrumb_path() -> Div {
 pub(in crate::workspace_window) fn breadcrumb_separator(chrome: Palette) -> Div {
     div()
         .flex_none()
-        .text_color(rgb(chrome.chrome_text(false)))
+        .text_color(rgb(chrome.breadcrumb_text(false)))
         .child("›")
 }
 
@@ -221,7 +221,7 @@ pub(in crate::workspace_window) fn breadcrumb_ancestor(
         .min_w_0()
         .max_w(relative(geometry::BREADCRUMB_SEGMENT_MAX_FRACTION))
         .truncate()
-        .text_color(rgb(chrome.chrome_text(false)))
+        .text_color(rgb(chrome.breadcrumb_text(false)))
         .child(label)
 }
 
@@ -247,7 +247,7 @@ pub(in crate::workspace_window) fn breadcrumb_current(chrome: Palette, label: St
         .flex_1()
         .truncate()
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(chrome.chrome_text(true)))
+        .text_color(rgb(chrome.breadcrumb_text(true)))
         .child(label)
 }
 
@@ -458,7 +458,7 @@ pub(in crate::workspace_window) fn anchor_sidebar(chrome: Palette, width: f32) -
         .overflow_hidden()
         .border_r_1()
         .border_color(rgb(chrome.structure))
-        .bg(rgb(chrome.workspace))
+        .bg(rgb(chrome.canvas))
         .pt_2()
         .text_size(px(typography::COMPACT_BODY))
 }

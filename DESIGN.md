@@ -12,7 +12,7 @@ We adopt Microsoft's [Fluent 2 layout](https://fluent2.microsoft.design/layout),
 [typography](https://fluent2.microsoft.design/typography) and
 [color](https://fluent2.microsoft.design/color) principles: shared spacing,
 semantic roles, contrast, clear alignment, and resize-aware composition.
-The accepted Slate design is the visual baseline, not Microsoft's brand colors.
+The neutral charcoal design is the visual baseline, not Microsoft's brand colors.
 
 We considered the other systems' layout foundations: [Apple HIG](https://developer.apple.com/design/human-interface-guidelines/layout)
 has useful hierarchy and disclosure guidance but Apple-specific platform materials
@@ -29,8 +29,9 @@ spacing fit FYLER; use the other references for research, not additional tokens.
 - **Content first.** File names and their tree relationships are primary. Date,
   type, size, relative line numbers and Git status are secondary but readable.
   The path is in each pane, not a detached app-level navigation bar.
-- A restrained slate workspace with slightly lighter header and popup surfaces.
-  The selected tab uses a thin muted-blue underline; the cursor
+- A neutral charcoal listing and breadcrumb with slightly lighter titlebar,
+  Anchor, footer and popup surfaces.
+  The selected tab uses a thin muted gray-blue underline; the cursor
   has a subtle row tint and rail. Explicit marks use warm amber independently
   of cursor, Vim Visual/search, Git states and IME.
 - Keep native Windows Shell file/closed-folder icons and native caption glyphs.
@@ -68,7 +69,7 @@ Logical px, scaled by GPUI/Windows for DPI, never literal physical screen pixels
 Use 4px base spacing, dense 2px accents, then 8/12/16/20/24px gaps and insets.
 When a layout measurement is coupled to a hitbox, text metrics or system chrome,
 keep it in its named geometry role. Preserve the intentionally off-ramp values
-(e.g. 34px titlebar, 46px native controls, 42px breadcrumb, 22px grid text,
+(e.g. 34px titlebar, 46px native controls, 26px breadcrumb, 22px grid text,
 5px row radius and 1.5px insert caret) until a specific change and measurement
 justify a different value.
 
@@ -76,7 +77,7 @@ justify a different value.
 | --- | --- |
 | Tab starting inset / underline | 8 / 2px |
 | Titlebar / native caption control width | 34 / 46px |
-| Breadcrumb / file row / grid text box | 42 / 28 / 22px |
+| Breadcrumb / file row / grid text box | 26 / 28 / 22px |
 | Listing footer (all modes) | 34px (same as titlebar; 4px vertical insets) |
 | Grid font and popup body font | 15 / 14px |
 | Chrome body / compact labels / metadata | 14 / 13 / 12px |
@@ -111,9 +112,9 @@ for system buttons. Weights: regular for body, semibold for current breadcrumb
 and focused row number, not blanket bold. Keep native/default text inheritance
 where a shared control intentionally inherits its caller's style.
 
-Background roles (default dark) include workspace #1b1e23, title/breadcrumb
-and panel #262c33, foreground #e4e7eb, muted #a3adb8, selection #34414d.
-Focus #86afc5 and mark #e8b17b
+Background roles (default dark) include workspace and breadcrumb #1b1b1b, title,
+Anchor, footer and panel #202020, foreground #ececec, muted #bcbcbc, selection #333333.
+Focus #a8b5b7 and mark #e8b17b
 are semantic, not interchangeable. Default workspace and modal roles share
 the same palette; light/custom editor colors retain their contrast-adaptive
 behavior. Read code for exact role values; do not copy hex literals into views. Text contrast is at least 4.5:1 on the normal
@@ -138,8 +139,10 @@ The grid adapts continuously to available pane width; never apply a 12- or
 The default window is 1120 x 760 logical px and the floor is 260 x 96;
 use the same minimum in both native windows. Keep the current one-pane layout
 when splitting: each pane owns its row-aligned breadcrumb, listing and cursor;
-a thin shared divider replaces an extra thick pane border. No empty row above
-the command line when content fits. The final partial row may render only
+a thin shared divider replaces an extra thick pane border. The compact 26px
+breadcrumb lets a default-height pane fit one more visible file than the former
+42px path, without altering the 28px row or command/footer height. No empty row
+above the command line when content fits. The final partial row may render only
 when the complete text and caret fit.
 
 Each pane measures available width, actual grid cell advance, number/icon/Git

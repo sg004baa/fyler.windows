@@ -1098,9 +1098,9 @@ impl Workspace {
         }
         let detail_tone =
             if header_details.len() == 1 && header_details.first() == pane.branch.as_ref() {
-                palette.chrome_text(false)
+                palette.breadcrumb_text(false)
             } else {
-                palette.chrome_text(focused)
+                palette.breadcrumb_text(focused)
             };
         let header = ui::breadcrumb_toolbar(palette, focused, split_visible && focused)
             .child(self.breadcrumbs(id, palette, cx))

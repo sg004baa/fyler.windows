@@ -52,7 +52,8 @@ pub(crate) mod geometry {
     pub const RAIL_INSET_Y: f32 = 5.;
     pub const INSERT_CARET_WIDTH: f32 = 1.5;
     pub const INDENT_GUIDE_WIDTH: f32 = 1.;
-    pub const BREADCRUMB_HEIGHT: f32 = 42.;
+    // Compact path: one full text line and enough room for the pane focus stripe.
+    pub const BREADCRUMB_HEIGHT: f32 = 26.;
     pub const BREADCRUMB_MIN_CURRENT_WIDTH: f32 = 38.;
     pub const BREADCRUMB_SEGMENT_MAX_FRACTION: f32 = 0.22;
     pub const PANE_HEADER_DETAIL_MAX_FRACTION: f32 = 0.34;
@@ -113,35 +114,35 @@ pub(crate) mod geometry {
 }
 
 pub(crate) mod color {
-    // Slate. The approved background, header, text, selection and accent
-    // are shared by the default workspace and modal roles. Custom editor
-    // colors still resolve in workspace_palette.rs.
-    pub const CANVAS: u32 = 0x262c33;
-    pub const WORKSPACE: u32 = 0x1b1e23;
+    // Neutral charcoal, based on the reference screenshot. The background,
+    // text, selection and accent are shared by workspace and modal roles.
+    // Custom editor colors still resolve in workspace_palette.rs.
+    pub const CANVAS: u32 = 0x202020;
+    pub const WORKSPACE: u32 = 0x1b1b1b;
     pub const TAB: u32 = SELECTION;
-    pub const BORDER: u32 = 0x374049;
-    pub const STRUCTURE: u32 = 0x4a5561;
-    pub const TEXT: u32 = 0xe4e7eb;
-    pub const MUTED: u32 = 0xa3adb8;
-    pub const NUMBER_TEXT: u32 = 0x939eaa;
-    pub const CURRENT_DETAIL: u32 = 0xbcc5ce;
-    pub const FOCUS: u32 = 0x86afc5;
+    pub const BORDER: u32 = 0x303030;
+    pub const STRUCTURE: u32 = 0x454545;
+    pub const TEXT: u32 = 0xececec;
+    pub const MUTED: u32 = 0xbcbcbc;
+    pub const NUMBER_TEXT: u32 = 0x9e9e9e;
+    pub const CURRENT_DETAIL: u32 = 0xd0d0d0;
+    pub const FOCUS: u32 = 0xa8b5b7;
     pub const MARK: u32 = 0xe8b17b;
     pub const CURSOR_ROW: u32 = SELECTION;
     pub const MARKED_ROW: u32 = 0x322d28;
     pub const LIGHT_FOCUS: u32 = 0x2e5c73;
     pub const LIGHT_FOCUS_FALLBACK: u32 = 0x234658;
-    pub const DARK_FOCUS_FALLBACK: u32 = 0xb5d8e8;
+    pub const DARK_FOCUS_FALLBACK: u32 = 0xd1dcde;
     pub const LIGHT_CURSOR_ROW: u32 = 0xe8eef2;
     pub const PANEL: u32 = CANVAS;
-    pub const PANEL_OUTLINE: u32 = 0x49535c;
-    pub const CONTROL_BORDER: u32 = 0x4f5c67;
+    pub const PANEL_OUTLINE: u32 = 0x454545;
+    pub const CONTROL_BORDER: u32 = 0x505050;
     pub const PRIMARY: u32 = SELECTION;
-    pub const PRIMARY_HOVER: u32 = 0x3d4d5a;
-    pub const PRIMARY_BORDER: u32 = 0x658295;
-    pub const SELECTION: u32 = 0x34414d;
-    pub const HOVER: u32 = 0x2e3740;
-    pub const SCRIM: u32 = 0x1b1e_2364;
+    pub const PRIMARY_HOVER: u32 = 0x404040;
+    pub const PRIMARY_BORDER: u32 = 0x788789;
+    pub const SELECTION: u32 = 0x333333;
+    pub const HOVER: u32 = 0x2b2b2b;
+    pub const SCRIM: u32 = 0x1b1b_1b64;
     pub const INFO: u32 = 0x9bbce8;
     pub const SUCCESS: u32 = 0x9bd4b0;
     pub const WARNING: u32 = 0xffce62;
