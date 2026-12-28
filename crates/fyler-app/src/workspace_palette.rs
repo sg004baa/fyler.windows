@@ -63,20 +63,20 @@ pub(crate) struct Palette {
 
 impl Palette {
     const DARK: Self = Self {
-        canvas: 0x100f13,
-        workspace: 0x151419,
-        header: 0x151419,
-        tab: 0x232228,
-        border: 0x2b2932,
-        structure: 0x383441,
+        canvas: color::CANVAS,
+        workspace: color::WORKSPACE,
+        header: color::WORKSPACE,
+        tab: color::TAB,
+        border: color::BORDER,
+        structure: color::STRUCTURE,
         text: NATIVE_TEXT,
-        muted: 0x918e9f,
-        numbers: 0x858191,
-        current_detail: 0xb1acbd,
+        muted: color::MUTED,
+        numbers: color::NUMBER_TEXT,
+        current_detail: color::CURRENT_DETAIL,
         focus: color::FOCUS,
         mark: color::MARK,
-        cursor_row: 0x25222f,
-        marked_row: 0x2b2824,
+        cursor_row: color::CURSOR_ROW,
+        marked_row: color::MARKED_ROW,
     };
 
     const LIGHT: Self = Self {
@@ -89,10 +89,10 @@ impl Palette {
         text: 0x24272a,
         muted: 0x5a6064,
         numbers: 0x5a6064,
-        current_detail: 0x4c4856,
-        focus: 0x653496,
+        current_detail: 0x475568,
+        focus: color::LIGHT_FOCUS,
         mark: 0x87491f,
-        cursor_row: 0xeee8f3,
+        cursor_row: color::LIGHT_CURSOR_ROW,
         marked_row: 0xf5ece1,
     };
 
@@ -124,7 +124,15 @@ impl Palette {
         // The breadcrumb belongs to the listing, while the title and command
         // strip keep their own slightly darker chrome.
         let header = bg;
-        let focus = role_contrast(base.focus, header, if light { 0x4d276d } else { 0xe4c8ff });
+        let focus = role_contrast(
+            base.focus,
+            header,
+            if light {
+                color::LIGHT_FOCUS_FALLBACK
+            } else {
+                color::DARK_FOCUS_FALLBACK
+            },
+        );
         let mark = role_contrast(base.mark, bg, if light { 0x6c3815 } else { 0xffc998 });
         Self {
             canvas: mix(bg, base.canvas, 0.72),
@@ -628,6 +636,10 @@ mod tests {
 
     #[test]
     fn shared_dialog_and_preview_colors_meet_text_contrast() {
+        assert_eq!(
+            (color::PANEL, color::TEXT, color::FOCUS),
+            (0x1b2836, 0xe1e7ef, 0x93b9ed)
+        );
         for foreground in [
             color::TEXT,
             color::MUTED,
@@ -666,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn stock_dark_uses_quiet_modern_and_independent_mark_role() {
+    fn stock_dark_uses_blue_graphite_and_independent_mark_role() {
         let p = Palette::for_grid(GridColors {
             foreground: Some(STOCK_FOREGROUND),
             background: Some(STOCK_BACKGROUND),
@@ -674,11 +686,11 @@ mod tests {
         });
         assert_eq!(
             (p.canvas, p.workspace, p.header, p.border),
-            (0x100f13, 0x151419, 0x151419, 0x2b2932)
+            (0x111821, 0x17212c, 0x17212c, 0x2d3b4b)
         );
-        assert_eq!((p.focus, p.mark), (0xb59af7, 0xe8b17b));
-        assert_eq!(p.chrome_text(false), 0x918e9f);
-        assert_eq!(p.tab, 0x232228);
+        assert_eq!((p.focus, p.mark), (0x93b9ed, 0xe8b17b));
+        assert_eq!(p.chrome_text(false), 0x98a8bb);
+        assert_eq!(p.tab, 0x223141);
         assert!(contrast(p.tab_text(), p.tab) >= 4.5);
         assert_ne!(p.canvas_text(true), p.canvas_text(false));
         for active in [true, false] {
@@ -691,16 +703,16 @@ mod tests {
             p.cell(GridColors::default(), cursor, true, false),
             p.cell(GridColors::default(), mark, true, false)
         );
-        assert_eq!(p.row(cursor), 0x25222f);
+        assert_eq!(p.row(cursor), 0x253241);
         assert_eq!(
             p.cell(GridColors::default(), cursor, true, false),
             (p.text, p.row(cursor))
         );
         assert_ne!(p.row(cursor), p.row(RowSignal::Plain));
         assert_eq!(p.number_text(cursor), p.focus);
-        assert_eq!(p.number_text(RowSignal::Plain), 0x858191);
-        assert_eq!(p.detail_text(RowSignal::Plain), 0x918e9f);
-        assert_eq!(p.detail_text(cursor), 0xb1acbd);
+        assert_eq!(p.number_text(RowSignal::Plain), 0x899bad);
+        assert_eq!(p.detail_text(RowSignal::Plain), 0x98a8bb);
+        assert_eq!(p.detail_text(cursor), 0xbfcede);
         assert_eq!(p.tab_label(true), p.text);
         for signal in [RowSignal::Plain, cursor, mark, both] {
             assert!(contrast(p.number_text(signal), p.row(signal)) >= 4.5);

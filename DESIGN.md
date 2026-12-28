@@ -12,7 +12,7 @@ We adopt Microsoft's [Fluent 2 layout](https://fluent2.microsoft.design/layout),
 [typography](https://fluent2.microsoft.design/typography) and
 [color](https://fluent2.microsoft.design/color) principles: shared spacing,
 semantic roles, contrast, clear alignment, and resize-aware composition.
-The accepted purple design is the visual baseline, not Microsoft's brand colors.
+The accepted B1 Blue Graphite / Mist Blue design is the visual baseline, not Microsoft's brand colors.
 
 We considered the other systems' layout foundations: [Apple HIG](https://developer.apple.com/design/human-interface-guidelines/layout)
 has useful hierarchy and disclosure guidance but Apple-specific platform materials
@@ -29,8 +29,8 @@ spacing fit FYLER; use the other references for research, not additional tokens.
 - **Content first.** File names and their tree relationships are primary. Date,
   type, size, relative line numbers and Git status are secondary but readable.
   The path is in each pane, not a detached app-level navigation bar.
-- A restrained dark purple-neutral shell, slightly lighter workspace and
-  popup surface. The selected tab uses a thin accent underline; the cursor
+- A restrained blue-graphite shell, slightly lighter workspace and
+  popup surface. The selected tab uses a thin mist-blue underline; the cursor
   has a subtle row tint and rail. Explicit marks use warm amber independently
   of cursor, Vim Visual/search, Git states and IME.
 - Keep native Windows Shell file/closed-folder icons and native caption glyphs.
@@ -76,7 +76,7 @@ justify a different value.
 | Tab starting inset / underline | 8 / 2px |
 | Titlebar / native caption control width | 34 / 46px |
 | Breadcrumb / file row / grid text box | 42 / 28 / 22px |
-| Listing footer (all modes) | 39px (22px text + 8px × 2 + 1px divider) |
+| Listing footer (all modes) | 34px (same as titlebar; 4px vertical insets) |
 | Grid font and popup body font | 15 / 14px |
 | Chrome body / compact labels / metadata | 14 / 13 / 12px |
 | Modal heading / review label | 15 / 13px |
@@ -110,10 +110,11 @@ for system buttons. Weights: regular for body, semibold for current breadcrumb
 and focused row number, not blanket bold. Keep native/default text inheritance
 where a shared control intentionally inherits its caller's style.
 
-Background roles (default dark) include title #100f13, workspace #151419,
-neutral panel #1c1a21 and foreground #dfdee6. Focus #b59af7 and mark #e8b17b
-are semantic, not interchangeable. Read code for exact role values; do not copy
-hex literals into views. Text contrast is at least 4.5:1 on the normal
+Background roles (default dark) include title #111821, workspace #17212c,
+panel #1b2836 and foreground #e1e7ef. Focus #93b9ed (Mist Blue) and mark #e8b17b
+are semantic, not interchangeable. Default workspace and modal roles share
+the same palette; light/custom editor colors retain their contrast-adaptive
+behavior. Read code for exact role values; do not copy hex literals into views. Text contrast is at least 4.5:1 on the normal
 backgrounds; meaningful focus/mark signals target at least 3:1 relative to
 their surroundings. Maintain independent non-color cues (underline, cursor,
 mark, text/error wording). Test contrast through palette tests; contrast alone

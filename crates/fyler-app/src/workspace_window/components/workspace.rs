@@ -261,7 +261,7 @@ pub(in crate::workspace_window) fn terminal_strip(
         .flex_none()
         .min_w_0()
         .px_4()
-        .py(px(space::MD))
+        .py(px(space::SM))
         .h(px(geometry::FOOTER_HEIGHT))
         .gap_3()
         .items_center()

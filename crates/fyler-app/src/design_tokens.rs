@@ -67,9 +67,9 @@ pub(crate) mod geometry {
     pub const LIST_EDGE_PADDING: f32 = space::MD;
     pub const MARK_SIZE: f32 = space::SM;
     pub const MARK_END_INSET: f32 = 1.;
-    // Match the existing command surface: 22px of text, 8px above and
-    // below, and a one-pixel top divider. Mode changes must not resize the list.
-    pub const FOOTER_HEIGHT: f32 = GRID_TEXT_HEIGHT + 2. * space::MD + 1.;
+    // Match the titlebar in every mode, while reserving the complete command
+    // surface (22px) inside the 4px vertical insets and the one-pixel divider.
+    pub const FOOTER_HEIGHT: f32 = TITLEBAR_HEIGHT;
     pub const DETAIL_DATE_WIDTH: f32 = 136.;
     pub const DETAIL_CELL_INSET: f32 = space::MD;
     pub const DETAIL_KIND_WIDTH: f32 = 88.;
@@ -113,28 +113,41 @@ pub(crate) mod geometry {
 }
 
 pub(crate) mod color {
-    // Shared dark chrome aliases. The editor's dynamic theme remains in
-    // workspace_palette.rs; these are the independent modal/overlay roles.
-    pub const TEXT: u32 = 0xdfdee6;
-    pub const FOCUS: u32 = 0xb59af7;
+    // B1 Blue Graphite / Mist Blue. Default workspace and modal roles share
+    // the same palette; custom editor colors still resolve in workspace_palette.rs.
+    pub const CANVAS: u32 = 0x111821;
+    pub const WORKSPACE: u32 = 0x17212c;
+    pub const TAB: u32 = 0x223141;
+    pub const BORDER: u32 = 0x2d3b4b;
+    pub const STRUCTURE: u32 = 0x43536a;
+    pub const TEXT: u32 = 0xe1e7ef;
+    pub const MUTED: u32 = 0x98a8bb;
+    pub const NUMBER_TEXT: u32 = 0x899bad;
+    pub const CURRENT_DETAIL: u32 = 0xbfcede;
+    pub const FOCUS: u32 = 0x93b9ed;
     pub const MARK: u32 = 0xe8b17b;
-    pub const PANEL: u32 = 0x1c1a21;
-    pub const PANEL_OUTLINE: u32 = 0x484252;
-    pub const CONTROL_BORDER: u32 = 0x51495e;
-    pub const PRIMARY: u32 = 0x493764;
-    pub const PRIMARY_HOVER: u32 = 0x594478;
-    pub const PRIMARY_BORDER: u32 = 0x8066ad;
-    pub const SELECTION: u32 = 0x30283e;
-    pub const HOVER: u32 = 0x282530;
-    pub const SCRIM: u32 = 0x1914_2064;
-    pub const MUTED: u32 = 0xa19bae;
+    pub const CURSOR_ROW: u32 = 0x253241;
+    pub const MARKED_ROW: u32 = 0x2c3033;
+    pub const LIGHT_FOCUS: u32 = 0x285b98;
+    pub const LIGHT_FOCUS_FALLBACK: u32 = 0x224873;
+    pub const DARK_FOCUS_FALLBACK: u32 = 0xc4dbf7;
+    pub const LIGHT_CURSOR_ROW: u32 = 0xe8eff7;
+    pub const PANEL: u32 = 0x1b2836;
+    pub const PANEL_OUTLINE: u32 = 0x43566c;
+    pub const CONTROL_BORDER: u32 = 0x50647a;
+    pub const PRIMARY: u32 = 0x31465f;
+    pub const PRIMARY_HOVER: u32 = 0x3a536f;
+    pub const PRIMARY_BORDER: u32 = 0x7596bf;
+    pub const SELECTION: u32 = 0x283b50;
+    pub const HOVER: u32 = 0x253343;
+    pub const SCRIM: u32 = 0x1118_2164;
     pub const INFO: u32 = 0x9bbce8;
     pub const SUCCESS: u32 = 0x9bd4b0;
     pub const WARNING: u32 = 0xffce62;
     pub const ERROR: u32 = 0xf0a2a5;
     pub const IME_BACKGROUND: u32 = 0xb8dfff;
     pub const IME_TEXT: u32 = 0x000000;
-    pub const HELP_IME_TEXT: u32 = 0x18121e;
+    pub const HELP_IME_TEXT: u32 = CANVAS;
     pub const CAPTION_CLOSE_HOVER: u32 = 0xc42b1c;
     pub const CAPTION_CLOSE_TEXT: u32 = 0xffffff;
     pub const FALLBACK_FOLDER: u32 = 0xd8bc7a;
@@ -159,8 +172,9 @@ mod tests {
 
     #[test]
     fn footer_reserves_command_surface_without_clipping() {
-        assert_eq!(geometry::FOOTER_HEIGHT, 39.);
-        let content = geometry::FOOTER_HEIGHT - 2. * space::MD - 1.;
-        assert_eq!(content, geometry::GRID_TEXT_HEIGHT);
+        assert_eq!(geometry::FOOTER_HEIGHT, geometry::TITLEBAR_HEIGHT);
+        assert_eq!(geometry::FOOTER_HEIGHT, 34.);
+        let content = geometry::FOOTER_HEIGHT - 2. * space::SM - 1.;
+        assert!(content >= geometry::GRID_TEXT_HEIGHT);
     }
 }

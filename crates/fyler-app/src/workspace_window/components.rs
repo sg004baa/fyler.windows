@@ -1,4 +1,4 @@
-//! Shared purple GPUI presentation. Callers own labels, actions and state.
+//! Shared GPUI presentation. Callers own labels, actions and state.
 use gpui::{
     Div, ElementId, FontWeight, SharedString, Stateful, div, prelude::*, px, relative, rgb, rgba,
 };
