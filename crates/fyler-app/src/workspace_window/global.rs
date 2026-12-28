@@ -1,7 +1,7 @@
 //! Separate filename-index result view. It never replaces the local Picker.
 use crate::design_tokens::geometry;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -35,7 +35,8 @@ struct View {
     interaction: u64,
     help_open: bool,
     query: String,
-    selected: usize,
+    selected: Cell<usize>,
+    actionable: Cell<bool>,
     shown: RefCell<Vec<Hit>>,
     marked: Vec<Hit>,
     preview: Option<(Hit, super::preview::Snapshot)>,
@@ -52,18 +53,30 @@ impl Drop for PreviewWork {
 }
 impl View {
     fn reset_selection(&mut self) {
-        self.selected = 0;
+        self.selected.set(0);
+        self.actionable.set(false);
         self.shown.get_mut().clear();
         self.marked.clear();
     }
+    fn query_changed(&mut self) {
+        self.interaction = self.interaction.wrapping_add(1);
+        self.actionable.set(false);
+        self.marked.clear();
+    }
     fn selected(&self) -> Option<Hit> {
+        if !self.actionable.get() {
+            return None;
+        }
         self.shown
             .borrow()
-            .get(self.selected)
+            .get(self.selected.get())
             .filter(|hit| hit.fresh())
             .cloned()
     }
     fn checked_selection(&self) -> Option<Vec<Hit>> {
+        if !self.actionable.get() {
+            return None;
+        }
         if self.marked.is_empty() {
             Some(self.selected().into_iter().collect())
         } else {
@@ -166,7 +179,8 @@ impl WorkspaceWindow {
             interaction: 0,
             help_open: false,
             query: String::new(),
-            selected: 0,
+            selected: Cell::new(0),
+            actionable: Cell::new(false),
             shown: RefCell::default(),
             marked: vec![],
             preview: None,
@@ -225,7 +239,7 @@ impl WorkspaceWindow {
             }
             global.history.reset();
             view.query.extend(text.chars().filter(|c| !c.is_control()));
-            view.reset_selection();
+            view.query_changed();
             view.clear_preview(window);
             view.note = "";
             global.handle.query(&view.query);
@@ -299,7 +313,7 @@ impl WorkspaceWindow {
                 "up" | "down" if view.enrollment.is_none() => {
                     if let Some(query) = global.history.recall(&view.query, code == "up") {
                         view.query = query;
-                        view.reset_selection();
+                        view.query_changed();
                         view.note = "";
                         global.handle.query(&view.query);
                     }
@@ -423,7 +437,7 @@ impl WorkspaceWindow {
                         self.global_result(false, Intent::Reveal, window, cx);
                     }
                 }
-                "up" => view.selected = view.selected.saturating_sub(1),
+                "up" => view.selected.set(view.selected.get().saturating_sub(1)),
                 "pagedown" if view.enrollment.is_none() => {
                     if global.handle.next_page() {
                         view.reset_selection();
@@ -432,7 +446,8 @@ impl WorkspaceWindow {
                 }
                 "down" => {
                     let available = view.shown.borrow().len();
-                    view.selected = (view.selected + 1).min(available.saturating_sub(1));
+                    view.selected
+                        .set((view.selected.get() + 1).min(available.saturating_sub(1)));
                 }
                 "backspace" => {
                     if let Some((_, path)) = view.enrollment.as_mut() {
@@ -442,7 +457,7 @@ impl WorkspaceWindow {
                     }
                     global.history.reset();
                     view.query.pop();
-                    view.reset_selection();
+                    view.query_changed();
                     view.clear_preview(window);
                     view.note = "";
                     global.handle.query(&view.query);
@@ -792,21 +807,40 @@ impl WorkspaceWindow {
         let global = self.global.as_ref()?;
         let view = global.view.as_ref()?;
         let snapshot = global.handle.snapshot();
-        let rows = if view.enrollment.is_none()
+        let ready = view.enrollment.is_none()
+            && global.handle.current_snapshot(&snapshot)
             && snapshot.query == view.query
-            && !self.workspace.ime.composing()
-        {
+            && !view.query.trim().is_empty()
+            && !self.workspace.ime.composing();
+        let rows = if ready {
             snapshot
                 .results
                 .iter()
                 .filter(|h| h.fresh())
+                .cloned()
                 .collect::<Vec<_>>()
+        } else if view.enrollment.is_none()
+            && !view.query.trim().is_empty()
+            && !self.workspace.ime.composing()
+        {
+            crate::global_index::provisional_hits(&view.query, &snapshot.results)
         } else {
             vec![]
         };
-        // Bind input to the exact capabilities displayed in the last
-        // frame, not to ordinals in a newer worker snapshot.
-        *view.shown.borrow_mut() = rows.iter().map(|hit| (**hit).clone()).collect();
+        // Keep the selected identity through ranking changes, not merely the
+        // old ordinal. Provisional rows have no action permits for this query.
+        let old = view.shown.borrow().get(view.selected.get()).cloned();
+        let selected = old
+            .as_ref()
+            .and_then(|old| {
+                rows.iter().position(|new| {
+                    old.path() == new.path() && old.id == new.id && old.kind == new.kind
+                })
+            })
+            .unwrap_or_else(|| view.selected.get().min(rows.len().saturating_sub(1)));
+        view.selected.set(selected);
+        view.actionable.set(ready);
+        *view.shown.borrow_mut() = rows.clone();
         let shown = self.workspace.ime.owns(Target::Global(view.session));
         let caret = self.workspace.input_focus().map(|focus| {
             let entity = cx.entity();
@@ -854,7 +888,7 @@ impl WorkspaceWindow {
             Status::Paused | Status::Disabled => Tone::Muted,
         };
         let body = dialog_body()
-            .when(snapshot.status != Status::Available, |d| {
+            .when(!matches!(snapshot.status, Status::Available | Status::CompleteWithSkips), |d| {
                 d.child(div().text_color(rgb(status_tone.color())).child(snapshot.status.label()))
             })
             .when(view.help_open, |d| d.child(surface().flex().flex_col().gap_1().p_2()
@@ -864,7 +898,7 @@ impl WorkspaceWindow {
             .child("Ctrl+N: rename · Ctrl+Delete: mark for deletion (opens reviewed edit in pane; :w to review)")
             .child("↑/↓: select · Ctrl+T: new tab · Ctrl+S: split · Ctrl+W: new window")
             .child("Ctrl+Shift+X: stage an in-app cut · Ctrl+Shift+Backspace: clear cut")
-            .child("Default: fuzzy name · exact: · contains: · glob: · re: · path:")
+            .child("Fuzzy name · / for path · exact: · contains: · glob: · re: · path:")
             .child(r#"Scopes: scope:pc · scope:registered · drive:D · in:"C:\folder" · under:"C:\folder""#)
             .child("Add attributes before the pattern (e.g. ext:pdf size:>1MB) · Ctrl+Enter: remember · Ctrl+↑/↓: history · Ctrl+H: clear")
             .child("Ctrl+L/U: register/remove scope · Ctrl+E: exclude · Ctrl+Shift+E: remove exclusion")
@@ -877,21 +911,22 @@ impl WorkspaceWindow {
                 view.note,
                 snapshot.action_note,
                 snapshot.startup_detail.as_deref(),
-                if snapshot.query == view.query || snapshot.status != Status::Available {
+                if snapshot.query == view.query || !matches!(snapshot.status, Status::Available | Status::CompleteWithSkips) {
                     snapshot.query_note
                 } else {
                     ""
                 },
             ).into_iter().map(|text| div().child(text)))
             .when(view.enrollment.is_none() && rows.is_empty() && !view.query.is_empty()
-                && snapshot.status==Status::Available && snapshot.query==view.query
-                && snapshot.query_note.is_empty() && snapshot.results.is_empty() && !shown,
+                && matches!(snapshot.status, Status::Available | Status::CompleteWithSkips) && snapshot.query==view.query
+                && ready && !snapshot.searching && snapshot.query_note.is_empty() && snapshot.results.is_empty() && !shown,
                 |d| d.child("No verified candidates in the current pass"))
-            .children(rows.iter().skip(view.selected.saturating_sub(5)).take(12).enumerate().map(|(i,h)|{
-                let selected=i+view.selected.saturating_sub(5)==view.selected;
+            .children(rows.iter().skip(view.selected.get().saturating_sub(5)).take(12).enumerate().map(|(i,h)|{
+                let selected=i+view.selected.get().saturating_sub(5)==view.selected.get();
                 let marked = view.marked.iter().any(|m| m.is_same_mark(h));
-                let hit = (**h).clone();
+                let hit = h.clone();
                 let session = view.session;
+                let interaction = view.interaction;
                 let path = h.path();
                 let name = path.file_name().map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| h.display());
@@ -903,10 +938,10 @@ impl WorkspaceWindow {
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                         if this.workspace.ime.composing() { return; }
                         let Some(view) = this.global.as_mut().and_then(|g| g.view.as_mut())
-                            .filter(|view| view.session == session && view.enrollment.is_none()) else { return; };
+                            .filter(|view| view.session == session && view.interaction == interaction && view.enrollment.is_none() && view.actionable.get()) else { return; };
                         let position = view.shown.borrow().iter().position(|on_screen| hit.is_same_mark(on_screen));
                         let Some(index) = position else { return; };
-                        view.selected = index;
+                        view.selected.set(index);
                         view.interaction = view.interaction.wrapping_add(1);
                         view.clear_preview(window);
                         if event.is_right_click() {

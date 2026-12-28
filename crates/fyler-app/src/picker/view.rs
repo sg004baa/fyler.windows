@@ -24,6 +24,10 @@ pub(crate) struct View {
     pub session: u64,
     current: u64,
     pub query: String,
+    last_query: String,
+    /// Previous query's authorized names may be re-ranked provisionally,
+    /// but cannot be acted on until the new request completes.
+    pub pending: bool,
     pub query_error: Option<String>,
     pub selected: usize,
     hits: Vec<PickerHit>,
@@ -41,6 +45,8 @@ impl View {
             session: NEXT.fetch_add(1, Ordering::Relaxed),
             current: 0,
             query: prefix.to_owned(),
+            last_query: prefix.to_owned(),
+            pending: true,
             query_error: None,
             selected: 0,
             hits: vec![],
@@ -90,14 +96,71 @@ impl View {
                 self.recall = Some((next, draft));
             }
         }
+        // A history recall is not a refinement of the current shortlist.
+        self.hits.clear();
+        self.until = None;
         Some(self.query_replaced())
     }
     fn query_replaced(&mut self) -> GuiAction {
-        self.selected = 0;
+        let now = Instant::now();
         self.query_error = None;
-        self.hits.clear();
+        self.pending = true;
         self.expired_selection = None;
-        self.until = None;
+        let old_workspace = workspace_query(&self.last_query).is_some();
+        let workspace = workspace_query(&self.query);
+        let plain = workspace.unwrap_or(&self.query);
+        // Only simple name/path patterns can be evaluated without metadata or
+        // an access check. Keep only still-leased, matching rows during the
+        // worker handoff; modified scopes, attributes and malformed patterns
+        // must wait for the worker instead of exposing unrelated names.
+        let provisional = self.until.is_some_and(|deadline| deadline > now)
+            && old_workspace == workspace.is_some()
+            && !plain.trim().is_empty()
+            && plain.len() <= 256
+            && !plain.contains(':')
+            && self.last_query != self.query;
+        if provisional && let Ok(parsed) = Query::parse(plain) {
+            let previous = self.hits.get(self.selected).map(|h| h.target.clone());
+            let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+            let mut ranked: Vec<_> = self
+                .hits
+                .drain(..)
+                .filter_map(|hit| {
+                    let candidate =
+                        SearchCandidate::new(hit.target.path.to_string(), hit.target.kind, false);
+                    let text = if parsed.path {
+                        candidate.display.as_ref()
+                    } else {
+                        hit.target.path.name().unwrap_or("")
+                    };
+                    let haystack = Utf32String::from(text);
+                    let score = parsed.score(&candidate, haystack.slice(..), &mut matcher)?;
+                    Some((hit, score))
+                })
+                .collect();
+            // Workspace results are interleaved per root by the worker.
+            // During refinement keep their relative order rather than
+            // imposing an unrelated cross-root score ordering.
+            if workspace.is_none() {
+                ranked
+                    .sort_by(|(a, ar), (b, br)| br.cmp(ar).then_with(|| a.display.cmp(&b.display)));
+            }
+            self.hits = ranked.into_iter().map(|(hit, _)| hit).collect();
+            self.selected = self
+                .hits
+                .iter()
+                .position(|hit| {
+                    previous.as_ref().is_some_and(|old| {
+                        hit.target == *old && Arc::ptr_eq(&hit.target.root, &old.root)
+                    })
+                })
+                .unwrap_or(usize::MAX);
+        } else {
+            self.selected = 0;
+            self.hits.clear();
+            self.until = None;
+        }
+        self.last_query.clone_from(&self.query);
         self.request()
     }
     pub fn receive(&mut self, event: GuiEvent, now: Instant) {
@@ -117,7 +180,16 @@ impl View {
         if pane_id != self.pane || request_id != self.current || query != self.query {
             return;
         }
+        let was_pending = std::mem::replace(&mut self.pending, false);
         self.query_error = query_error.map(String::from);
+        if self.query.trim().is_empty() {
+            self.query_error = None;
+            self.hits.clear();
+            self.until = None;
+            self.refresh = None;
+            self.indexing = indexing;
+            return;
+        }
         if self.query_error.is_some() {
             self.expire_hits();
             self.expired_selection = None;
@@ -147,6 +219,8 @@ impl View {
                     .iter()
                     .position(|hit| hit.target == *old && Arc::ptr_eq(&hit.target.root, &old.root))
                     .unwrap_or(usize::MAX);
+            } else if was_pending {
+                self.selected = 0;
             }
             self.hits = results;
         } else {
@@ -179,7 +253,7 @@ impl View {
     }
     pub fn visible(&self, now: Instant) -> Option<&[PickerHit]> {
         self.until
-            .filter(|&deadline| deadline > now)
+            .filter(|&deadline| deadline > now && !self.query.trim().is_empty())
             .map(|_| self.hits.as_slice())
     }
     pub fn step(&mut self, down: bool) {
@@ -195,6 +269,9 @@ impl View {
         };
     }
     pub fn choose(&self, index: usize, open: bool, now: Instant) -> Option<GuiAction> {
+        if self.pending || self.query.trim().is_empty() {
+            return None;
+        }
         Some(GuiAction::PickerSelect {
             pane_id: self.pane,
             target: self.visible(now)?.get(index)?.target.clone(),
@@ -248,9 +325,94 @@ mod tests {
     }
 
     #[test]
+    fn plain_query_refines_visible_shortlist_without_allowing_stale_actions() {
+        let now = Instant::now();
+        let (mut view, initial) = View::open(PaneId::new(1), "m");
+        let mut event = response(&initial, "src/main.rs", now);
+        let GuiEvent::PickerResults { results, .. } = &mut event else {
+            panic!()
+        };
+        let mut other = results[0].clone();
+        other.display = "src/module.rs".into();
+        other.target.path = TreePath::parse("src/module.rs");
+        results.push(other);
+        view.receive(event, now);
+        assert_eq!(view.visible(now).unwrap().len(), 2);
+        assert!(view.choose(0, false, now).is_some());
+
+        view.query = "mai".into();
+        let request = view.edited();
+        assert_eq!(view.visible(now).unwrap().len(), 1);
+        assert_eq!(view.visible(now).unwrap()[0].display, "src/main.rs");
+        assert_eq!(view.selected, 0);
+        assert!(view.choose(0, false, now).is_none());
+        view.receive(response(&initial, "outdated.rs", now), now);
+        assert_eq!(view.visible(now).unwrap()[0].display, "src/main.rs");
+        assert!(view.choose(0, false, now).is_none());
+
+        view.receive(response(&request, "src/main.rs", now), now);
+        assert!(view.choose(0, false, now).is_some());
+        view.query = "src/main".into();
+        let request = view.edited();
+        assert_eq!(view.visible(now).unwrap()[0].display, "src/main.rs");
+        assert!(view.choose(0, false, now).is_none());
+        let expired = now + Duration::from_secs(3);
+        assert!(view.visible(expired).is_none());
+        assert!(view.choose(0, false, expired).is_none());
+        view.receive(response(&request, "src/main.rs", expired), expired);
+        assert!(view.choose(0, false, expired).is_some());
+
+        view.query.clear();
+        let clear = view.edited();
+        assert!(view.visible(expired).is_none());
+        view.receive(empty_response(&clear, expired), expired);
+        assert!(view.visible(expired).is_none());
+        assert!(view.choose(0, false, expired).is_none());
+    }
+
+    #[test]
+    fn selected_identity_survives_reranking_and_explicit_queries_wait_for_worker() {
+        let now = Instant::now();
+        let (mut view, initial) = View::open(PaneId::new(1), "m");
+        let mut event = response(&initial, "main.rs", now);
+        let GuiEvent::PickerResults { results, .. } = &mut event else {
+            panic!()
+        };
+        let mut second = results[0].clone();
+        second.display = "src/main.rs".into();
+        second.target.path = TreePath::parse("src/main.rs");
+        results.push(second);
+        view.receive(event, now);
+        view.step(true);
+        view.query = "ma".into();
+        let req = view.edited();
+        assert_eq!(
+            view.visible(now).unwrap()[view.selected].display,
+            "src/main.rs"
+        );
+        assert!(view.choose(view.selected, false, now).is_none());
+        let mut event = response(&req, "src/main.rs", now);
+        let GuiEvent::PickerResults { results, .. } = &mut event else {
+            panic!()
+        };
+        let mut other = results[0].clone();
+        other.display = "main.rs".into();
+        other.target.path = TreePath::parse("main.rs");
+        results.push(other);
+        view.receive(event, now);
+        assert_eq!(view.selected, 0);
+        assert!(view.choose(view.selected, false, now).is_some());
+
+        view.query = "kind:file main".into();
+        let _ = view.edited();
+        assert!(view.visible(now).is_none());
+        assert!(view.choose(0, false, now).is_none());
+    }
+
+    #[test]
     fn invalid_selection_survives_empty_refresh_until_stepping_actual_rows() {
         let now = Instant::now();
-        let (mut view, request) = View::open(PaneId::new(1), "");
+        let (mut view, request) = View::open(PaneId::new(1), "initial");
         view.receive(response(&request, "removed", now), now);
         view.receive(empty_response(&request, now), now);
         view.receive(response(&request, "unrelated", now), now);
@@ -263,7 +425,7 @@ mod tests {
     #[test]
     fn stepping_while_empty_does_not_select_a_future_result() {
         let now = Instant::now();
-        let (mut view, request) = View::open(PaneId::new(1), "");
+        let (mut view, request) = View::open(PaneId::new(1), "initial");
         view.receive(response(&request, "removed", now), now);
         view.receive(empty_response(&request, now), now);
         view.step(true);
@@ -275,7 +437,7 @@ mod tests {
     #[test]
     fn initial_empty_results_still_autoselect_first_hit() {
         let now = Instant::now();
-        let (mut view, request) = View::open(PaneId::new(1), "");
+        let (mut view, request) = View::open(PaneId::new(1), "initial");
         view.receive(empty_response(&request, now), now);
         view.receive(response(&request, "first", now), now);
 
@@ -285,7 +447,7 @@ mod tests {
     #[test]
     fn a_new_query_clears_selection_invalidation() {
         let now = Instant::now();
-        let (mut view, request) = View::open(PaneId::new(1), "");
+        let (mut view, request) = View::open(PaneId::new(1), "initial");
         view.receive(response(&request, "removed", now), now);
         view.receive(empty_response(&request, now), now);
 
@@ -298,7 +460,7 @@ mod tests {
     #[test]
     fn invalid_pattern_hides_hits_and_never_retries_as_a_fuzzy_query() {
         let now = Instant::now();
-        let (mut view, initial) = View::open(PaneId::new(1), "");
+        let (mut view, initial) = View::open(PaneId::new(1), "initial");
         view.receive(response(&initial, "old", now), now);
         view.query = "re:[".into();
         let action = view.edited();
@@ -355,7 +517,7 @@ mod tests {
     #[test]
     fn unavailable_catalog_reports_error_and_retries_without_keeping_rows() {
         let now = Instant::now();
-        let (mut view, request) = View::open(PaneId::new(1), "");
+        let (mut view, request) = View::open(PaneId::new(1), "initial");
         view.receive(response(&request, "live", now), now);
         let mut unavailable = empty_response(&request, now);
         if let GuiEvent::PickerResults {
@@ -388,7 +550,7 @@ mod tests {
     #[test]
     fn renewal_starts_at_half_lease_and_preserves_selection_without_showing_expired_rows() {
         let now = Instant::now();
-        let (mut view, request) = View::open(PaneId::new(1), "");
+        let (mut view, request) = View::open(PaneId::new(1), "initial");
         view.receive(response(&request, "live", now), now);
         assert!(view.tick(now + Duration::from_millis(1499)).1.is_none());
         let deadline = now + Duration::from_secs(3);
@@ -420,8 +582,8 @@ mod tests {
     fn reopen_refresh_and_slow_checks_never_expose_a_previous_query() {
         let now = Instant::now();
         let pane = PaneId::new(8);
-        let (_, old) = View::open(pane, "");
-        let (mut view, current) = View::open(pane, "");
+        let (_, old) = View::open(pane, "initial");
+        let (mut view, current) = View::open(pane, "initial");
         assert!(view.session > 0);
         view.receive(response(&old, "stale", now), now);
         assert!(view.visible(now).is_none());

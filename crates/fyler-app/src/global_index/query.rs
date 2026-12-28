@@ -91,6 +91,12 @@ impl Query {
                     fields.push(field);
                     text = tail.trim_start();
                 }
+                _ if kind.len() == 1
+                    && kind.as_bytes()[0].is_ascii_alphabetic()
+                    && (value.is_empty() || value.starts_with(['/', '\\'])) =>
+                {
+                    break;
+                }
                 _ if kind.chars().any(char::is_whitespace) => {
                     bail!("Put scope and attributes before the name pattern")
                 }

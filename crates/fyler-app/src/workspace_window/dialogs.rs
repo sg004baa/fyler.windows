@@ -1162,6 +1162,7 @@ impl Dialogs {
                 let label = match rows {
                     None if composing => None,
                     None => picker.query_error.clone(),
+                    Some(_) if picker.pending || picker.query.trim().is_empty() => None,
                     Some(rows) if !rows.is_empty() && picker.selected >= rows.len() => Some("Selection changed · reselect".into()),
                     Some(_) if picker.indexing => Some("Indexing · results incomplete".into()),
                     Some([]) => Some("No matches".into()),
@@ -1175,8 +1176,9 @@ impl Dialogs {
                     .skip(
                         picker
                             .selected
-                            .min(rows.unwrap_or_default().len())
-                            .saturating_sub(7),
+                            .checked_sub(7)
+                            .filter(|&start| start < rows.unwrap_or_default().len())
+                            .unwrap_or_default(),
                     )
                     .take(15)
                 {
@@ -1188,14 +1190,14 @@ impl Dialogs {
                         .unwrap_or_default();
                     view = view.child(
                             ui::selectable_row(index == picker.selected).id(format!("picker-result-{index}"))
-                                .cursor_pointer().hover(ui::row_hover)
+                                .when(!picker.pending, |row| row.cursor_pointer().hover(ui::row_hover))
                                 .child(ui::path_result(name, location))
                                 .on_click(cx.listener(move |window, _, _, cx| {
                                     if let Some(Dialog::Picker(current)) = &window.dialogs.dialog
                                         && !window.workspace.ime.composing()
                                         && current.session == session
                                         && let Some(action @ GuiAction::PickerSelect {..}) = current.choose(index, false, Instant::now())
-                                        && matches!(&action,GuiAction::PickerSelect {target,..} if target == &expected)
+                                        && matches!(&action,GuiAction::PickerSelect {target,..} if target == &expected && std::sync::Arc::ptr_eq(&target.root,&expected.root))
                                     { window.dialog_action(action, cx) }
                                 })),
                         );

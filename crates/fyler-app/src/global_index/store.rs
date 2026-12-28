@@ -61,7 +61,7 @@ pub(super) struct Scope {
     pub(super) path: PathBuf,
     pub(super) id: FileIdentity,
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Leaf {
     pub(super) relative: String,
     pub(super) kind: EntryKind,
@@ -358,7 +358,6 @@ impl Store {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) fn leaf(&self, stamp: &Stamp, relative: &str) -> Result<Option<Leaf>> {
         self.check(stamp, true)?;
         let found: Option<(bool, Vec<u8>)> = self

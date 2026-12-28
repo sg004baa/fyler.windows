@@ -123,8 +123,22 @@ impl Query {
         }
         let attrs = Attributes::parse(&fields.join(" "))?;
         let mode = explicit.unwrap_or_else(|| {
+            let words = words.join(" ");
+            // A slash in the fuzzy pattern opts into the relative path.
+            // Do not reinterpret regex/glob/exact modes or directory fields.
+            let mut chars = words.chars().peekable();
+            let mut normalized = String::with_capacity(words.len());
+            while let Some(ch) = chars.next() {
+                // Preserve Nucleo's escaped whitespace and atom operators.
+                // Other backslashes act as Windows directory separators.
+                // Forward slash remains unambiguous before a special name.
+                let escape = matches!(chars.peek(), Some(' ' | '!' | '^' | '\'' | '$'));
+                let separator = ch == '/' || (ch == '\\' && !escape);
+                path |= separator;
+                normalized.push(if separator { '/' } else { ch });
+            }
             Mode::Fuzzy(Pattern::parse(
-                &words.join(" "),
+                &normalized,
                 CaseMatching::Ignore,
                 Normalization::Smart,
             ))

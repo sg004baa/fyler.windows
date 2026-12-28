@@ -115,7 +115,20 @@ impl SearchCatalog {
         if !self.owns(root) || !self.readable() {
             return None;
         }
+        if query.trim().is_empty() {
+            return None;
+        }
         let parsed = Query::parse(workspace_query(query).unwrap_or(query)).ok()?;
+        let candidate = SearchCandidate::new(relative.to_owned(), kind, false);
+        let haystack = Utf32String::from(if parsed.path {
+            relative
+        } else {
+            relative.rsplit('/').next().unwrap_or(relative)
+        });
+        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+        if !parsed.empty() {
+            parsed.score(&candidate, haystack.slice(..), &mut matcher)?;
+        }
         let identity = self.validate_hit(&parsed, relative, kind, hidden)?;
         self.readable().then_some(identity)
     }
@@ -677,7 +690,10 @@ impl PickerSearchWorker {
                 generation,
                 pane_id,
                 request_id,
-                query: workspace_query(query).unwrap_or(query).to_owned(),
+                query: workspace_query(query)
+                    .map(|q| if q.trim().is_empty() { "under:." } else { q })
+                    .unwrap_or(query)
+                    .to_owned(),
                 include_hidden,
                 catalog,
             };
@@ -775,20 +791,25 @@ impl RankCache {
         if self.query == query {
             return Some(Reuse::Exact);
         }
-        // Only a single plain ASCII alphanumeric fuzzy atom is proven
-        // monotonic under append. Operators, fields, negation, whitespace,
-        // regex/glob, Unicode and backspace must perform a full name scan.
+        // Only an appended plain ASCII fuzzy atom is proven monotonic.
+        // The first separator changes basename matching to path matching,
+        // so it must rescan every name. Operators/fields and backspace also
+        // require a full scan.
+        let path = |q: &str| q.contains(['/', '\\']);
         (!self.query.is_empty()
             && query.starts_with(&self.query)
-            && query.bytes().all(|b| b.is_ascii_alphanumeric()))
+            && path(query) == path(&self.query)
+            && query.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'\\' | b'.' | b'_' | b'-')
+            }))
         .then_some(Reuse::Narrower)
     }
 }
 
 /// sealed chunk + overlayをnucleoで照合し、上位`PICKER_RESULT_LIMIT`件を返す。
 ///
-/// scoreは降順、同点はpath昇順で安定させる(並列scan下でも決定的)。空queryは
-/// 走査順の先頭N件をscore 0で返す。matchのみをsortし、候補全体はsortしない。
+/// scoreは降順、同点はpath昇順で安定させる(並列scan下でも決定的)。
+/// 明示的な絞り込み条件だけの場合は走査順の先頭N件を返す。空入力は候補なし。
 #[cfg(test)]
 fn run_search(
     request: &SearchRequest,
@@ -817,6 +838,11 @@ fn run_search_cached(
 ) -> Option<Vec<PickerHit>> {
     if is_cancelled() {
         return None;
+    }
+    // Empty input is not an instruction to enumerate the catalog. Explicit
+    // scope and attribute-only searches retain their existing semantics.
+    if request.query.trim().is_empty() {
+        return Some(Vec::new());
     }
     let chunks = request.catalog.chunks();
     let mut overlay_entries = HashMap::new();
@@ -874,7 +900,7 @@ fn run_search_cached(
     };
 
     let path_scope = parsed.path;
-    // 空query: 走査順の先頭N件。sortしない。
+    // Explicit attribute/scope-only query: bounded enumeration, no sort.
     if parsed.empty() {
         let mut hits = Vec::with_capacity(PICKER_RESULT_LIMIT);
         for chunk in &chunks {
@@ -1191,6 +1217,82 @@ mod tests {
     }
 
     #[test]
+    fn plain_path_fuzzy_search_normalizes_separators_without_rewriting_explicit_modes() {
+        let candidates = vec![
+            file("src/main.rs"),
+            file("src/domain/main.rs"),
+            file("tests/main.rs"),
+            file("src/lib.rs"),
+            file("docs/two words.txt"),
+            file("docs/!note.txt"),
+        ];
+        let result = matched(candidates.clone(), "src/ma", true);
+        assert_eq!(result.first().map(String::as_str), Some("src/main.rs"));
+        assert!(result.contains(&"src/domain/main.rs".into()));
+        assert!(!result.contains(&"tests/main.rs".into()));
+        assert_eq!(matched(candidates.clone(), r"src\ma", true), result);
+        assert_eq!(
+            matched(candidates.clone(), "exact:src/main.rs", true),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            matched(candidates.clone(), "path:exact:src/main.rs", true),
+            ["src/main.rs"]
+        );
+        assert_eq!(
+            matched(candidates.clone(), r"path:re:^src/main\.rs$", true),
+            ["src/main.rs"]
+        );
+        assert_eq!(
+            matched(candidates.clone(), r"two\ words", true),
+            ["docs/two words.txt"]
+        );
+        assert_eq!(matched(candidates, r"\!note", true), ["docs/!note.txt"]);
+    }
+
+    #[test]
+    fn first_slash_rescans_basename_misses_and_subsequent_path_extension_reuses_cache() {
+        let catalog = catalog(vec![
+            file("src/main.rs"),
+            file("other/src.txt"),
+            file("src/lib.rs"),
+        ]);
+        let mut request = SearchRequest {
+            generation: 0,
+            pane_id: PaneId::new(1),
+            request_id: 0,
+            query: "src".into(),
+            include_hidden: true,
+            catalog: catalog.clone(),
+        };
+        let mut cache = RankCache::default();
+        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+        let mut search = |request: &SearchRequest, cache: &mut RankCache| {
+            run_search_cached(
+                request,
+                &Query::parse(&request.query).unwrap(),
+                &mut matcher,
+                cache,
+                || false,
+                |_| Some(FileIdentity { volume: 0, file: 0 }),
+            )
+            .unwrap()
+        };
+        assert_eq!(search(&request, &mut cache)[0].display, "other/src.txt");
+        request.query.push('/');
+        assert_eq!(search(&request, &mut cache).len(), 2);
+        assert_eq!(cache.score_calls, 3);
+        request.query.push_str("ma");
+        assert_eq!(search(&request, &mut cache)[0].display, "src/main.rs");
+        assert_eq!(cache.score_calls, 2);
+        assert_eq!(
+            search(&request, &mut cache),
+            searched(&catalog, &request.query, true)
+        );
+        assert_eq!(cache.score_calls, 0);
+    }
+
+    #[test]
     fn removed_directory_prefixes_filter_sealed_and_overlay_paths_exactly() {
         let c = catalog(vec![
             file("deleted/child.txt"),
@@ -1214,7 +1316,7 @@ mod tests {
             }
         }
 
-        let mut results = searched(&c, "", true)
+        let mut results = searched(&c, "under:.", true)
             .into_iter()
             .map(|hit| hit.display)
             .collect::<Vec<_>>();
@@ -1318,8 +1420,8 @@ mod tests {
             SearchCandidate::new("visible.txt".to_owned(), EntryKind::File, false),
             SearchCandidate::new(".hidden.txt".to_owned(), EntryKind::File, true),
         ];
-        assert_eq!(matched(candidates.clone(), "", false).len(), 1);
-        assert_eq!(matched(candidates.clone(), "", true).len(), 2);
+        assert_eq!(matched(candidates.clone(), "under:.", false).len(), 1);
+        assert_eq!(matched(candidates.clone(), "under:.", true).len(), 2);
         assert!(matched(candidates, "hidden", false).is_empty());
     }
 
@@ -1335,11 +1437,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_query_returns_first_n_in_iteration_order() {
+    fn empty_query_returns_no_results_and_explicit_scope_returns_bounded_rows() {
         let candidates = (0..(PICKER_RESULT_LIMIT + 50))
             .map(|index| file(&format!("item-{index:04}.txt")))
             .collect::<Vec<_>>();
-        let results = matched(candidates, "", true);
+        assert!(matched(candidates.clone(), "", true).is_empty());
+        assert!(matched(candidates.clone(), "  ", true).is_empty());
+        let results = matched(candidates, "under:.", true);
         assert_eq!(results.len(), PICKER_RESULT_LIMIT);
         assert_eq!(results[0], "item-0000.txt");
         assert_eq!(results[1], "item-0001.txt");
@@ -1637,7 +1741,7 @@ mod tests {
             &[root.path().join("built-dir")].into_iter().collect(),
         );
 
-        for query in ["", "built"] {
+        for query in ["under:.", "built"] {
             assert!(searched(&catalog, query, true).is_empty());
         }
     }
@@ -1672,7 +1776,7 @@ mod tests {
             .collect(),
         );
 
-        let hits = searched(&catalog, "", false);
+        let hits = searched(&catalog, "under:.", false);
         assert_eq!(
             hits.iter()
                 .map(|hit| hit.display.as_str())
@@ -1719,7 +1823,7 @@ mod tests {
             .collect(),
         );
 
-        for query in ["", "txt"] {
+        for query in ["under:.", "txt"] {
             let visible = searched(&catalog, query, false);
             assert_eq!(visible.len(), 1);
             assert_eq!(visible[0].display, "visible.txt");
@@ -1745,7 +1849,7 @@ mod tests {
         for _ in 0..2 {
             catalog.update_overlay(root.path(), &paths);
             assert!(searched(&catalog, "child", true).is_empty());
-            assert_eq!(searched(&catalog, "", true)[0].display, "item");
+            assert_eq!(searched(&catalog, "under:.", true)[0].display, "item");
         }
     }
 
@@ -1765,7 +1869,7 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        for query in ["", "path:X"] {
+        for query in ["under:.", "path:X"] {
             let mut visible = searched(&catalog, query, true)
                 .into_iter()
                 .map(|hit| hit.display)
@@ -1777,7 +1881,7 @@ mod tests {
         std::fs::remove_dir_all(root.path().join("X")).unwrap();
         catalog.update_overlay(root.path(), &[root.path().join("X")].into_iter().collect());
 
-        for query in ["", "path:X"] {
+        for query in ["under:.", "path:X"] {
             let hits = searched(&catalog, query, true);
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].display, "XY/kept");
@@ -1810,7 +1914,7 @@ mod tests {
 
     #[test]
     fn superseded_search_aborts_mid_scan_for_chunks_and_overlay() {
-        for query in ["", "item"] {
+        for query in ["under:.", "item"] {
             for overlay_only in [false, true] {
                 let candidates = (0..1_024)
                     .map(|index| {
@@ -1985,7 +2089,7 @@ mod tests {
         let gauge = Arc::new(QueueGauge::new());
         let (tx, rx) = mpsc::channel();
         let worker = PickerSearchWorker::new(CountingSender::new(tx, gauge)).unwrap();
-        for (id, query) in [(1, "item"), (2, "")] {
+        for (id, query) in [(1, "item"), (2, "under:.")] {
             worker.request(
                 PaneId::new(1),
                 id,
@@ -2008,6 +2112,11 @@ mod tests {
             assert_eq!(indexed_count, 1);
             assert!(fresh_until.is_some());
         }
+        worker.request(PaneId::new(1), 3, " ".into(), false, catalog);
+        let event = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(event, GuiEvent::PickerResults { request_id: 3, results, indexed_count: 0, .. } if results.is_empty())
+        );
     }
 
     #[test]

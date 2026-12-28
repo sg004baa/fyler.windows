@@ -188,8 +188,16 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
   vertical inset and a focus rail; name first, secondary location in its own
   column, and a fixed mark slot where marking exists. Routine access renewal
   is silent and retains only still-valid results; genuine unavailable, partial
-  and no-match states remain explicit. Cache only immutable ranking work,
-  never permission/identity proofs. Keep `?` help and explicit scope
+  and no-match states remain explicit, but do not show a historical skipped-entry
+  warning once the index has finished. Find File and Index start with an empty
+  result list for an empty query. Fuzzy matches are ranked, with stable
+  tie-breaking and selection identity; typing an extended query narrows the
+  visible still-matching shortlist while the worker ranks the larger corpus.
+  Never authorize a retained visual row until the current query has a valid
+  proof. A plain fuzzy pattern containing `/` searches the path (e.g. `src/main`),
+  while explicit scope, attribute and matching modes retain their meanings.
+  Cache only immutable ranking work, never permission/identity proofs.
+  Keep `?` help and explicit scope
   registration/editing paths. Keep paging available via PgDn in Index without
   a persistent paging hint. Help groups resolved commands and native shortcuts
   by function, combines aliases for the same action, and hides empty groups
