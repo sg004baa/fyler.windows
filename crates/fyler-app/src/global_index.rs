@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use exclusion::{Policy, PolicyLease, Rule};
 use fyler_core::{tree::EntryKind, undo::FileIdentity};
-use fyler_fsops::index_io::{self, IndexLease, IndexRoot, IndexWatch};
+use fyler_fsops::index_io::{self, Exclusions, IndexLease, IndexRoot, IndexWatch};
 use store::{CHUNK, Leaf, Scope, Stamp, Store};
 
 /// Regex and glob queries need to be able to type a literal question-mark
@@ -37,9 +37,6 @@ pub(super) fn query_uses_question_mark(text: &str) -> bool {
 
 const READ_LEASE: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(15);
-// A healthy watcher reconciles names continuously; a daily full scan also
-// recovers newly accessible entries which may not emit a name notification.
-const FULL_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_RESULTS: usize = 60;
 const PAGE_LIMIT: usize = 256;
 
@@ -60,7 +57,7 @@ impl Status {
             Self::Waiting => "Waiting for the main window",
             Self::Building => "Indexing local fixed drives; results are incomplete",
             Self::Available => "Indexed scopes available",
-            Self::CompleteWithSkips => "Index complete; some entries unavailable",
+            Self::CompleteWithSkips => "Index complete; some entries were skipped",
             Self::Degraded => "Some scopes or entries are unavailable; results are incomplete",
             Self::Unavailable => "Filename index unavailable",
             Self::Paused => "Indexing paused",
@@ -545,11 +542,11 @@ struct Live {
     policy: PolicyLease,
     ready: Option<(Stamp, IndexLease)>,
     complete: bool,
-    excluded: Vec<PathBuf>,
-    verified_at: Option<Instant>,
+    excluded: Exclusions,
     inaccessible: u64,
     retry_after: Instant,
     registered: bool,
+    automatic: bool,
     revision: u64,
 }
 impl Live {
@@ -560,20 +557,18 @@ impl Live {
             policy,
             ready: None,
             complete: false,
-            excluded: Vec::new(),
-            verified_at: None,
+            excluded: Exclusions::default(),
             inaccessible: 0,
             retry_after: Instant::now(),
             registered: false,
+            automatic: false,
             revision: index_io::revision(),
         }
     }
     fn needs_build(&self, now: Instant) -> bool {
-        now >= self.retry_after
-            && (!self.complete
-                || self
-                    .verified_at
-                    .is_some_and(|at| now.saturating_duration_since(at) >= FULL_REFRESH))
+        // Healthy generations change only through reconciliation. A whole
+        // build is due after initial discovery or an explicit retirement.
+        !self.complete && now >= self.retry_after
     }
 
     fn identity_current(&self) -> bool {
@@ -586,19 +581,19 @@ impl Live {
     }
 }
 
-/// Only an automatically discovered drive skips the actual OS/application
-/// directories. An explicitly registered subdirectory is a separate scope
+/// Only an automatically discovered drive skips the resolved installation
+/// and exact per-profile cache directories. An explicitly registered subdirectory is a separate scope
 /// and can opt in. Never exclude similarly named folders on another drive,
 /// or an entire root if a Known Folder happens to resolve to that root.
-fn default_installation_exclusions(
+fn default_automatic_exclusions(
     root: &IndexRoot,
     automatic: bool,
-    installation_dirs: &[PathBuf],
+    default_dirs: &[PathBuf],
 ) -> Vec<PathBuf> {
     if !automatic {
         return Vec::new();
     }
-    installation_dirs
+    default_dirs
         .iter()
         .filter(|path| {
             path.is_absolute()
@@ -676,14 +671,14 @@ fn apply_changes(
 fn build(
     store: &mut Store,
     live: &mut Live,
-    excluded: &[PathBuf],
+    excluded: &Exclusions,
     permit: impl Fn() -> bool,
     mut check_space: impl FnMut() -> Result<()>,
     mut progress: impl FnMut(&Store, usize, &Live),
 ) -> Result<()> {
     live.complete = false;
     live.inaccessible = 0;
-    live.excluded = excluded.to_vec();
+    live.excluded = excluded.clone();
     let policy = live.policy.clone();
     let expected = live.revision;
     let permit = || expected == index_io::revision() && policy.fresh() && permit();
@@ -735,7 +730,6 @@ fn build(
     live.inaccessible += report.inaccessible;
     live.ready = Some((stamp, lease));
     live.complete = true;
-    live.verified_at = Some(Instant::now());
     Ok(())
 }
 
@@ -1169,7 +1163,8 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
     let mut last_resume = 0;
     let mut scopes = Vec::<Live>::new();
     let mut automatic_roots = Vec::<IndexRoot>::new();
-    let installation_dirs = fyler_fsops::known_folders::index_installation_dirs();
+    let mut default_dirs = fyler_fsops::known_folders::index_installation_dirs();
+    default_dirs.extend(fyler_fsops::known_folders::index_profile_cache_dirs());
 
     let mut control = None;
     let mut feed = QueryFeed::new();
@@ -1376,13 +1371,20 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             });
             missing_registered = missing;
             let kept = scopes.len();
-            scopes.retain(|s| seen.contains(&s.root));
+            // A scope surviving as an explicit registration after its
+            // automatic classification changes must not retain the old
+            // automatic exclusion policy forever. Retire that generation.
+            scopes.retain(|s| {
+                seen.contains(&s.root) && s.automatic == automatic_roots.contains(&s.root)
+            });
             if scopes.len() != kept {
                 shared.restart_feed(&mut feed);
             }
             for root in seen {
                 if !scopes.iter().any(|s| s.root == root) {
-                    scopes.push(Live::new(root, shared.policy.lease()));
+                    let mut scope = Live::new(root, shared.policy.lease());
+                    scope.automatic = automatic_roots.contains(&scope.root);
+                    scopes.push(scope);
                 }
             }
             for scope in &mut scopes {
@@ -1556,10 +1558,10 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             let (live, after) = after.split_first_mut().expect("valid scope slot");
             live.retry_after = Instant::now() + RETRY;
             let mut excluded = vec![cache.clone()];
-            excluded.extend(default_installation_exclusions(
+            excluded.extend(default_automatic_exclusions(
                 &live.root,
-                automatic_roots.contains(&live.root),
-                &installation_dirs,
+                live.automatic,
+                &default_dirs,
             ));
             excluded.extend(
                 rules
@@ -1567,6 +1569,7 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                     .filter(|r| r.overlaps(&live.root))
                     .map(|r| r.path.clone()),
             );
+            let excluded = Exclusions::new(excluded, live.automatic);
             diagnostics.record(format_args!(
                 "build started: scope={i} registered={}",
                 live.registered
@@ -1575,7 +1578,8 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             let mut scanned = 0_u64;
             let mut replacement = Live::new(live.root.clone(), live.policy.clone());
             replacement.registered = live.registered;
-            replacement.watcher = match IndexWatch::start(&live.root.path, excluded.clone()) {
+            replacement.automatic = live.automatic;
+            replacement.watcher = match IndexWatch::start(&live.root, excluded.clone()) {
                 Ok(watcher) => Some(watcher),
                 Err(error) => {
                     diagnostics.record(format_args!("watcher start failed: {error:#}"));
@@ -1690,7 +1694,7 @@ mod tests {
         }
         let policy = Policy::default();
         let mut live = Live::new(root.clone(), policy.lease());
-        let watcher = IndexWatch::start(&root.path, vec![])?;
+        let watcher = IndexWatch::start(&root, Exclusions::default())?;
         let before = watcher.lease();
         live.watcher = Some(watcher);
         let mut store = Store::open(cache.path())?;
@@ -1699,7 +1703,7 @@ mod tests {
         build(
             &mut store,
             &mut live,
-            &[],
+            &Exclusions::default(),
             || true,
             || {
                 if !wrote {
@@ -1745,13 +1749,13 @@ mod tests {
             std::fs::write(root.path.join(format!("partial-{i:04}.txt")), "partial")?;
         }
         let mut live = Live::new(root.clone(), Policy::default().lease());
-        live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
         let mut store = Store::open(cache.path())?;
         let mut found = false;
         build(
             &mut store,
             &mut live,
-            &[],
+            &Exclusions::default(),
             || true,
             || Ok(()),
             |db, _, provisional| {
@@ -1786,9 +1790,16 @@ mod tests {
         let cache = tempfile::tempdir()?;
         let root = generated_root(files.path());
         let mut live = Live::new(root.clone(), Policy::default().lease());
-        live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
         let mut store = Store::open(cache.path())?;
-        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
         let (stamp, lease) = live.ready.clone().unwrap();
         std::fs::write(root.path.join("first.txt"), "first")?;
         let wait = |lease: &IndexLease| {
@@ -1832,9 +1843,16 @@ mod tests {
         std::fs::create_dir_all(root.path.join("nested/deep"))?;
         std::fs::write(root.path.join("nested/deep/remove.txt"), "gone")?;
         std::fs::write(root.path.join("nested/deep/keep.txt"), "kept")?;
-        live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
         let mut store = Store::open(cache.path())?;
-        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
         let stamp = live.ready.as_ref().unwrap().0.clone();
         let mut old = SearchProgress::default();
         search_step(
@@ -1897,9 +1915,16 @@ mod tests {
         let mut live = Live::new(root.clone(), policy.lease());
         // A generated old epoch rather than touching global state used by other tests.
         let mut hit = {
-            live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+            live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
             let mut store = Store::open(cache.path())?;
-            build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+            build(
+                &mut store,
+                &mut live,
+                &Exclusions::default(),
+                || true,
+                || Ok(()),
+                |_, _, _| {},
+            )?;
             let mut result = SearchProgress::default();
             search_step(&store, [&live], "exact:fixture.txt", &mut result, || true)?;
             result.hits.remove(0)
@@ -1916,7 +1941,7 @@ mod tests {
             build(
                 &mut reopened,
                 &mut live,
-                &[],
+                &Exclusions::default(),
                 || true,
                 || Ok(()),
                 |_, _, _| {}
@@ -1926,11 +1951,11 @@ mod tests {
         drop(live);
         std::fs::rename(root.path.join("fixture.txt"), root.path.join("offline.txt"))?;
         let mut rebuilt = Live::new(root.clone(), policy.lease());
-        rebuilt.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        rebuilt.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
         build(
             &mut reopened,
             &mut rebuilt,
-            &[],
+            &Exclusions::default(),
             || true,
             || Ok(()),
             |_, _, _| {},
@@ -1972,9 +1997,16 @@ mod tests {
         }
         std::fs::write(root.path.join("報告-tiny.pdf"), "x")?;
         std::fs::write(root.path.join("報告-large.txt"), "bounded generated data")?;
-        live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
         let mut store = Store::open(cache.path())?;
-        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
         let handle = Handle::new();
         let mut feed = QueryFeed::new();
         let query = "scope:registered ext:pdf size:>1B contains:報告";
@@ -2022,9 +2054,16 @@ mod tests {
         let policy = Policy::default();
         let first = policy.lease();
         let mut live = Live::new(root.clone(), first);
-        live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
         let mut db = Store::open(cache.path())?;
-        build(&mut db, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+        build(
+            &mut db,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
         let mut state = SearchProgress::default();
         search_step(
             &db,
@@ -2071,11 +2110,14 @@ mod tests {
         let mut db = Store::open(cache.path())?;
         assert_eq!(db.exclusions()?.as_slice(), std::slice::from_ref(&rule));
         let mut modified = Live::new(root.clone(), policy.lease());
-        modified.watcher = Some(IndexWatch::start(&root.path, vec![excluded.clone()])?);
+        modified.watcher = Some(IndexWatch::start(
+            &root,
+            Exclusions::new(vec![excluded.clone()], false),
+        )?);
         build(
             &mut db,
             &mut modified,
-            std::slice::from_ref(&excluded),
+            &Exclusions::new(vec![excluded.clone()], false),
             || true,
             || Ok(()),
             |_, _, _| {},
@@ -2095,11 +2137,11 @@ mod tests {
         policy.invalidate();
         assert!(db.exclusions()?.is_empty());
         let mut restored = Live::new(root.clone(), policy.lease());
-        restored.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        restored.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
         build(
             &mut db,
             &mut restored,
-            &[],
+            &Exclusions::default(),
             || true,
             || Ok(()),
             |_, _, _| {},
@@ -2135,9 +2177,16 @@ mod tests {
             },
             Policy::default().lease(),
         );
-        live.watcher = Some(IndexWatch::start(&path, vec![])?);
+        live.watcher = Some(IndexWatch::start(&live.root, Exclusions::default())?);
         let mut store = Store::open(cache.path())?;
-        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
         let mut state = SearchProgress::default();
         for round in 0..12 {
             let checks = Cell::new(0);
@@ -2179,9 +2228,16 @@ mod tests {
             },
             Policy::default().lease(),
         );
-        live.watcher = Some(IndexWatch::start(&path, vec![])?);
+        live.watcher = Some(IndexWatch::start(&live.root, Exclusions::default())?);
         let mut store = Store::open(cache.path())?;
-        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
         assert!(live.ready());
         let mut state = SearchProgress::default();
         let partial = search_step(
@@ -2248,12 +2304,12 @@ mod tests {
             .chain([drive.path().to_owned(), other.path().join("Windows")])
             .collect::<Vec<_>>();
         let root = generated_root(drive.path());
-        let excluded = default_installation_exclusions(&root, true, &known);
+        let excluded = default_automatic_exclusions(&root, true, &known);
         assert_eq!(excluded.len(), 3);
         let mut seen = Vec::new();
         index_io::walk(
             &root,
-            &excluded,
+            &Exclusions::new(excluded, true),
             || true,
             |entry| {
                 seen.push(entry.relative);
@@ -2273,11 +2329,11 @@ mod tests {
             ]
         );
         let explicit = generated_root(&drive.path().join("Windows"));
-        assert!(default_installation_exclusions(&explicit, false, &known).is_empty());
+        assert!(default_automatic_exclusions(&explicit, false, &known).is_empty());
         let mut explicit_names = Vec::new();
         index_io::walk(
             &explicit,
-            &[],
+            &Exclusions::default(),
             || true,
             |entry| {
                 explicit_names.push(entry.relative);
@@ -2286,9 +2342,192 @@ mod tests {
         )?;
         assert_eq!(explicit_names, ["sample.txt"]);
         assert!(
-            default_installation_exclusions(&generated_root(other.path()), true, &known[..4])
+            default_automatic_exclusions(&generated_root(other.path()), true, &known[..4])
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_exclusions_apply_to_initial_and_changed_subtrees_with_explicit_opt_in()
+    -> Result<()> {
+        let drive = tempfile::tempdir()?;
+        let profile = drive.path().join("Users/example");
+        let local = profile.join("AppData/Local");
+        let known = [
+            profile.join(".rustup/toolchains"),
+            profile.join(".cargo/registry"),
+            profile.join(".cargo/git"),
+            profile.join(".cache"),
+            local.join("Temp"),
+        ];
+        let generated = [
+            profile.join("proj/node_modules"),
+            profile.join("proj/__PYCACHE__"),
+            profile.join("proj/.git"),
+        ];
+        let retained = [
+            profile.join(".rustup/settings"),
+            profile.join(".cargo/config"),
+            profile.join(".config"),
+            local.join("other"),
+            drive.path().join("ProgramData/keep"),
+            profile.join("proj/.gitignore"),
+            profile.join("proj/node_modules_backup"),
+            profile.join("proj/target"),
+            profile.join("other-/.cache"),
+        ];
+        for folder in known.iter().chain(&generated).chain(&retained) {
+            std::fs::create_dir_all(folder)?;
+            std::fs::write(folder.join("fixture.txt"), "x")?;
+        }
+        // A Git worktree's .git file is not a directory and must remain visible.
+        std::fs::create_dir_all(profile.join("worktree"))?;
+        std::fs::write(profile.join("worktree/.git"), "gitdir: ../repo")?;
+        let root = generated_root(drive.path());
+        let rules = Exclusions::new(default_automatic_exclusions(&root, true, &known), true);
+        let mut indexed = Vec::new();
+        index_io::walk(
+            &root,
+            &rules,
+            || true,
+            |entry| {
+                indexed.push(root.path.join(entry.relative));
+                Ok(())
+            },
+        )?;
+        for folder in known.iter().chain(&generated) {
+            assert!(
+                !indexed.iter().any(|entry| entry.starts_with(folder)),
+                "{folder:?}"
+            );
+            let relative = folder
+                .strip_prefix(&root.path)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let update = index_io::walk_change(
+                &root,
+                &relative,
+                &rules,
+                || true,
+                |_| anyhow::bail!("excluded subtree emitted an entry"),
+            )?;
+            assert_eq!(update.observed, 0);
+            let explicit = generated_root(folder);
+            let opted_in = Exclusions::new(
+                default_automatic_exclusions(&explicit, false, &known),
+                false,
+            );
+            let mut count = 0;
+            index_io::walk(
+                &explicit,
+                &opted_in,
+                || true,
+                |_| {
+                    count += 1;
+                    Ok(())
+                },
+            )?;
+            assert_eq!(count, 1, "explicit opt-in for {folder:?}");
+        }
+        for folder in retained {
+            assert!(indexed.contains(&folder.join("fixture.txt")), "{folder:?}");
+        }
+        assert!(indexed.contains(&profile.join("worktree/.git")));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn acl_grant_and_revoke_reconcile_without_a_full_rebuild() -> Result<()> {
+        use std::process::Command;
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let parent = files.path().join("parent");
+        std::fs::create_dir(&parent)?;
+        std::fs::write(parent.join("item.txt"), "fixture")?;
+        let whoami = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()?;
+        ensure!(whoami.status.success(), "Could not resolve fixture user");
+        let name = String::from_utf8_lossy(&whoami.stdout);
+        let (_, sid) = name
+            .trim()
+            .rsplit_once(',')
+            .context("Missing fixture SID")?;
+        let sid = format!("*{}", sid.trim_matches('"'));
+        struct RestoreAcl(PathBuf, String);
+        impl Drop for RestoreAcl {
+            fn drop(&mut self) {
+                let _ = Command::new("icacls")
+                    .arg(&self.0)
+                    .arg("/remove:d")
+                    .arg(&self.1)
+                    .status();
+            }
+        }
+        let _restore = RestoreAcl(parent.clone(), sid.clone());
+        let deny = || -> Result<()> {
+            ensure!(
+                Command::new("icacls")
+                    .arg(&parent)
+                    .arg("/deny")
+                    .arg(format!("{sid}:(RD)"))
+                    .status()?
+                    .success(),
+                "Fixture ACL deny failed"
+            );
+            Ok(())
+        };
+        let allow = || -> Result<()> {
+            ensure!(
+                Command::new("icacls")
+                    .arg(&parent)
+                    .arg("/remove:d")
+                    .arg(&sid)
+                    .status()?
+                    .success(),
+                "Fixture ACL restore failed"
+            );
+            Ok(())
+        };
+        deny()?;
+        let root = generated_root(files.path());
+        let rules = Exclusions::default();
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        live.watcher = Some(IndexWatch::start(&root, rules.clone())?);
+        let mut store = Store::open(cache.path())?;
+        build(
+            &mut store,
+            &mut live,
+            &rules,
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
+        let stamp = live.ready.as_ref().context("Missing generation")?.0.clone();
+        assert!(store.leaf(&stamp, "parent/item.txt")?.is_none());
+        let wait = |live: &mut Live, store: &mut Store, present: bool| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                reconcile(store, live, || true)?;
+                if store.leaf(&stamp, "parent/item.txt")?.is_some() == present {
+                    assert!(live.complete);
+                    assert!(!live.needs_build(Instant::now() + Duration::from_secs(24 * 60 * 60)));
+                    return Ok(());
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "No reconciled security notification"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        allow()?;
+        wait(&mut live, &mut store, true)?;
+        deny()?;
+        wait(&mut live, &mut store, false)?;
+        allow()?;
         Ok(())
     }
 
@@ -2308,17 +2547,16 @@ mod tests {
     }
 
     #[test]
-    fn healthy_completed_index_is_not_rebuilt_every_half_hour() -> Result<()> {
+    fn healthy_completed_index_never_rebuilds_just_because_time_passes() -> Result<()> {
         let root = tempfile::tempdir()?;
         let policy = Policy::default();
         let mut live = Live::new(generated_root(root.path()), policy.lease());
         let now = Instant::now();
         assert!(live.needs_build(now));
         live.complete = true;
-        live.verified_at = Some(now);
         assert!(!live.needs_build(now + Duration::from_secs(30 * 60)));
-        assert!(!live.needs_build(now + FULL_REFRESH - Duration::from_secs(1)));
-        assert!(live.needs_build(now + FULL_REFRESH));
+        assert!(!live.needs_build(now + Duration::from_secs(24 * 60 * 60)));
+        assert!(!live.needs_build(now + Duration::from_secs(365 * 24 * 60 * 60)));
         // Loss of continuity still requires a rebuild, subject to backoff.
         live.complete = false;
         live.retry_after = now + RETRY;

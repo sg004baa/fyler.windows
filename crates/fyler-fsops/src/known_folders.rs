@@ -56,6 +56,34 @@ pub fn index_installation_dirs() -> Vec<PathBuf> {
     paths
 }
 
+/// Exact regenerable per-user cache directories; use actual Known Folder
+/// paths, not guessed profile names, TMP environment overrides, or AppData
+/// broadly.
+#[cfg(windows)]
+pub fn index_profile_cache_dirs() -> Vec<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Profile, KF_FLAG_DONT_VERIFY};
+    let folder = |id| {
+        resolve_known_folder_with(id, KF_FLAG_DONT_VERIFY)
+            .filter(|p| p.is_absolute() && p.parent().is_some())
+    };
+    let mut paths = Vec::new();
+    if let Some(profile) = folder(&FOLDERID_Profile) {
+        paths.extend(
+            [
+                ".rustup/toolchains",
+                ".cargo/registry",
+                ".cargo/git",
+                ".cache",
+            ]
+            .map(|suffix| profile.join(suffix)),
+        );
+    }
+    if let Some(local) = folder(&FOLDERID_LocalAppData) {
+        paths.push(local.join("Temp"));
+    }
+    paths
+}
+
 #[cfg(windows)]
 fn resolve_known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     resolve_known_folder_with(id, windows::Win32::UI::Shell::KF_FLAG_DEFAULT)
