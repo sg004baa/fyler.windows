@@ -190,7 +190,10 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
   is silent and retains only still-valid results; genuine unavailable, partial
   and no-match states remain explicit. Cache only immutable ranking work,
   never permission/identity proofs. Keep `?` help and explicit scope
-  registration/editing paths.
+  registration/editing paths. Keep paging available via PgDn in Index without
+  a persistent paging hint. Help groups resolved commands and native shortcuts
+  by function, combines aliases for the same action, and hides empty groups
+  while searching; custom mappings remain visible.
 - **Preview:** Space opens read-only popup, j/k traverses files and directories
   and Esc returns to the viewed entry; keep text syntax colors and image sizing.
   Directory/ZIP listings contain only direct names (folders indicated by a

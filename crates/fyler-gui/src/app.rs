@@ -4960,6 +4960,7 @@ mod tests {
                 let context = egui::Context::default();
                 let entries = (0..count)
                     .map(|index| HelpEntry {
+                        section: fyler_core::keymap::HelpSection::Application,
                         command: format!("Command{index}"),
                         description: format!("Description {index}"),
                     })
@@ -5137,10 +5138,12 @@ mod tests {
     fn help_filter_is_case_insensitive_and_height_reserves_modal_chrome() {
         let entries = vec![
             HelpEntry {
+                section: fyler_core::keymap::HelpSection::Application,
                 command: "OpenFile".to_owned(),
                 description: "Open a file".to_owned(),
             },
             HelpEntry {
+                section: fyler_core::keymap::HelpSection::Application,
                 command: "ClosePane".to_owned(),
                 description: "Close pane".to_owned(),
             },
@@ -5185,6 +5188,7 @@ mod tests {
         let (mut app, tx, _) = empty_test_app();
         app.recent_roots = vec![PathBuf::from("live-root")];
         let help = HelpEntry {
+            section: fyler_core::keymap::HelpSection::Application,
             command: "new-command".to_owned(),
             description: "new description".to_owned(),
         };

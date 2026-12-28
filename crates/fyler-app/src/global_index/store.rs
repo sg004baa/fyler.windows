@@ -269,6 +269,32 @@ impl Store {
         Ok(true)
     }
 
+    /// Reclaim the file's high-water mark when no generation remains. Startup
+    /// never trusts a previous session, so this touches only disposable data
+    /// and avoids a full VACUUM of either a live corpus or the policy store.
+    pub(super) fn compact_empty_candidates(&self) -> Result<()> {
+        let space = self.space()?;
+        if space.reusable < 16 * 1024 * 1024 {
+            return Ok(());
+        }
+        let empty: bool = self.db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM scope) AND NOT EXISTS(SELECT 1 FROM leaf)",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(empty, "Cannot compact candidates while generations exist");
+        // VACUUM is transactional. The empty DB is small; checkpointing
+        // truncates the WAL so the old high-water mark is actually returned.
+        self.db.execute_batch("VACUUM;")?;
+        let (busy, _, _): (i64, i64, i64) =
+            self.db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+        ensure!(busy == 0, "Candidate checkpoint is busy");
+        Ok(())
+    }
+
     pub(super) fn start(&mut self, scope: Scope) -> Result<Build> {
         ensure!(scope.path.is_absolute(), "Index scope must be absolute");
         let root = scope
@@ -865,6 +891,43 @@ mod tests {
         assert_eq!(reserved.limit, reserved.bytes);
         assert!(reserved.reusable > 0);
         assert_eq!(store.page(&live, "", None)?[0].relative, "live.txt");
+        Ok(())
+    }
+
+    #[test]
+    fn compact_reclaims_only_empty_disposable_candidate_database() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (_fixture, root) = scope()?;
+        let mut db = Store::open(dir.path())?;
+        let build = db.start(root.clone())?;
+        // A disposable generated corpus with long unique paths creates a
+        // substantial freelist when its former session is retired.
+        for batch in 0..48 {
+            let leaves = (0..CHUNK)
+                .map(|i| Leaf {
+                    relative: format!("fixture/{batch}/{i}/{}.txt", "x".repeat(800)),
+                    kind: EntryKind::File,
+                    id: root.id.clone(),
+                })
+                .collect::<Vec<_>>();
+            db.append(&build, &leaves)?;
+        }
+        let stamp = db.seal(build)?;
+        let before = db.space()?.bytes;
+        assert!(before > 16 * 1024 * 1024);
+        // A live stamp must keep its rows even if compaction is requested.
+        db.compact_empty_candidates()?;
+        assert!(!db.page(&stamp, "", None)?.is_empty());
+        while db.trim_one(&[])? {}
+        assert!(db.space()?.reusable > 16 * 1024 * 1024);
+        db.compact_empty_candidates()?;
+        assert!(db.space()?.bytes < before / 10);
+        assert!(db.page(&stamp, "", None).is_err());
+        // Registrations/exclusions live in a separate untouched database.
+        assert!(db.registrations()?.is_empty());
+        assert!(db.exclusions()?.is_empty());
+        let rebuilt = db.start(root)?;
+        assert!(db.page(&db.building_stamp(&rebuilt), "", None)?.is_empty());
         Ok(())
     }
 

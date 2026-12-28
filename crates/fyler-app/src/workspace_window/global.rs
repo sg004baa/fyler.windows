@@ -849,7 +849,7 @@ impl WorkspaceWindow {
         let status_tone = match snapshot.status {
             Status::Waiting | Status::Building => Tone::Info,
             Status::Available => Tone::Text,
-            Status::Degraded => Tone::Warning,
+            Status::CompleteWithSkips | Status::Degraded => Tone::Warning,
             Status::Unavailable => Tone::Error,
             Status::Paused | Status::Disabled => Tone::Muted,
         };
@@ -857,7 +857,6 @@ impl WorkspaceWindow {
             .when(snapshot.status != Status::Available, |d| {
                 d.child(div().text_color(rgb(status_tone.color())).child(snapshot.status.label()))
             })
-            .when(snapshot.more, |d| d.child("More · PgDn"))
             .when(view.help_open, |d| d.child(surface().flex().flex_col().gap_1().p_2()
             .child("Enter: reveal · PgDn: next page · Esc: back / close")
             .child("Ctrl+P: preview (PDF ←/→) · Ctrl+X: pause · Ctrl+D: disable · Ctrl+R: resume")

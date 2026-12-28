@@ -37,6 +37,9 @@ pub(super) fn query_uses_question_mark(text: &str) -> bool {
 
 const READ_LEASE: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(15);
+// A healthy watcher reconciles names continuously; a daily full scan also
+// recovers newly accessible entries which may not emit a name notification.
+const FULL_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_RESULTS: usize = 60;
 const PAGE_LIMIT: usize = 256;
 
@@ -45,6 +48,7 @@ pub(super) enum Status {
     Waiting,
     Building,
     Available,
+    CompleteWithSkips,
     Degraded,
     Unavailable,
     Paused,
@@ -56,11 +60,34 @@ impl Status {
             Self::Waiting => "Waiting for the main window",
             Self::Building => "Indexing local fixed drives; results are incomplete",
             Self::Available => "Indexed scopes available",
+            Self::CompleteWithSkips => "Index complete; some entries unavailable",
             Self::Degraded => "Some scopes or entries are unavailable; results are incomplete",
             Self::Unavailable => "Filename index unavailable",
             Self::Paused => "Indexing paused",
             Self::Disabled => "Filename index disabled",
         }
+    }
+}
+fn index_status(
+    ready: usize,
+    total: usize,
+    missing: usize,
+    skipped: bool,
+    build_due: bool,
+    blocked: bool,
+) -> Status {
+    if total == 0 {
+        Status::Unavailable
+    } else if ready == total && missing == 0 {
+        if skipped {
+            Status::CompleteWithSkips
+        } else {
+            Status::Available
+        }
+    } else if build_due && !blocked {
+        Status::Building
+    } else {
+        Status::Degraded
     }
 }
 #[derive(Clone)]
@@ -541,6 +568,14 @@ impl Live {
             revision: index_io::revision(),
         }
     }
+    fn needs_build(&self, now: Instant) -> bool {
+        now >= self.retry_after
+            && (!self.complete
+                || self
+                    .verified_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= FULL_REFRESH))
+    }
+
     fn identity_current(&self) -> bool {
         self.revision == index_io::revision() && self.policy.fresh() && self.root.current()
     }
@@ -549,6 +584,29 @@ impl Live {
             && self.complete
             && self.ready.as_ref().is_some_and(|(_, l)| l.current())
     }
+}
+
+/// Only an automatically discovered drive skips the actual OS/application
+/// directories. An explicitly registered subdirectory is a separate scope
+/// and can opt in. Never exclude similarly named folders on another drive,
+/// or an entire root if a Known Folder happens to resolve to that root.
+fn default_installation_exclusions(
+    root: &IndexRoot,
+    automatic: bool,
+    installation_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    if !automatic {
+        return Vec::new();
+    }
+    installation_dirs
+        .iter()
+        .filter(|path| {
+            path.is_absolute()
+                && index_io::within_path(path, &root.path)
+                && !index_io::within_path(&root.path, path)
+        })
+        .cloned()
+        .collect()
 }
 
 fn coalesce_paths(root: &IndexRoot, paths: BTreeSet<PathBuf>) -> Result<BTreeSet<String>> {
@@ -985,8 +1043,11 @@ impl QueryFeed {
                 Ok(partial) => {
                     view.results = self.progress.hits.clone();
                     view.more = partial && view.results.len() >= MAX_RESULTS;
-                    view.query_note = if partial {
-                        "Matching scopes may be unavailable, still indexing, or results are capped"
+                    // The scope status already explains an unfinished or
+                    // unavailable build. Paging is documented in Help, not
+                    // another persistent "capped" warning beside the query.
+                    view.query_note = if partial && !view.more && view.status == Status::Available {
+                        "Search results may be incomplete"
                     } else {
                         ""
                     };
@@ -1107,10 +1168,13 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
     let mut next_space_check = Instant::now();
     let mut last_resume = 0;
     let mut scopes = Vec::<Live>::new();
+    let mut automatic_roots = Vec::<IndexRoot>::new();
+    let installation_dirs = fyler_fsops::known_folders::index_installation_dirs();
 
     let mut control = None;
     let mut feed = QueryFeed::new();
     let mut next_source_poll = Instant::now();
+    let mut next_cleanup = Instant::now();
     let mut rules = store.exclusions().context(IndexStartup(
         "Could not load the filename index exclusion settings.",
     ))?;
@@ -1154,6 +1218,7 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             }
             next_space_check = Instant::now() + RETRY;
         }
+        let manual_retry = resume != last_resume;
         last_resume = resume;
         let actual = index_io::revision();
         if revision != actual {
@@ -1230,7 +1295,9 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             shared.restart_feed(&mut feed);
         }
         let mode = shared.mode();
-        if control != Some(mode) {
+        if control != Some(mode)
+            || (mode == Control::Resume && manual_retry && blocked_free.is_none())
+        {
             control = Some(mode);
             scopes.clear();
             next_source_poll = Instant::now();
@@ -1284,7 +1351,8 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             continue;
         }
         if Instant::now() >= next_source_poll {
-            let mut seen = index_io::fixed_roots();
+            automatic_roots = index_io::fixed_roots();
+            let mut seen = automatic_roots.clone();
             let admitted = store.registrations()?;
             diagnostics.record(format_args!(
                 "discovery: fixed_roots={} registered_roots={}",
@@ -1373,38 +1441,33 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             }
         }
         let ready = scopes.iter().filter(|s| s.ready()).count();
-        let next = scopes.iter().position(|s| {
-            (!s.complete
-                || s.verified_at
-                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(30 * 60)))
-                && Instant::now() >= s.retry_after
-        });
+        let now = Instant::now();
+        let next = scopes.iter().position(|s| s.needs_build(now));
         shared.update(|view| {
             view.roots_ready = ready;
             view.roots_total = scopes.len() + missing_registered;
-            view.status = match (ready, scopes.len(), next) {
-                (_, 0, _) => Status::Unavailable,
-                (n, m, _)
-                    if n == m
-                        && missing_registered == 0
-                        && !scopes.iter().any(|s| s.inaccessible != 0) =>
-                {
-                    Status::Available
-                }
-                (_, _, Some(_)) if blocked_free.is_none() => Status::Building,
-                _ => Status::Degraded,
-            };
+            view.status = index_status(
+                ready,
+                scopes.len(),
+                missing_registered,
+                scopes.iter().any(|s| s.inaccessible != 0),
+                next.is_some(),
+                blocked_free.is_some(),
+            );
             if blocked_free.is_some() {
                 view.action_note = "Index paused until free disk space recovers or Ctrl+R retries";
             }
         });
         feed.tick(&shared, &store, &scopes);
-        if let Some(i) = next.filter(|_| blocked_free.is_none()) {
+        // Retire stale generations even when no new build is due. Otherwise a
+        // completed replacement keeps the previous full-volume copy until
+        // the next scan. One bounded deletion per turn keeps input responsive.
+        if blocked_free.is_none() && (next.is_some() || Instant::now() >= next_cleanup) {
             let free = index_io::local_cache_available(&cache)?;
             if free < FREE_RESERVE {
                 log_space(
                     &mut diagnostics,
-                    "preflight",
+                    "cleanup",
                     "low space",
                     Some(free),
                     store.space(),
@@ -1418,8 +1481,12 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 .filter_map(|s| s.ready.as_ref().map(|(stamp, _)| stamp))
                 .collect::<Vec<_>>();
             match store.trim_one(&keep) {
-                Ok(true) => continue,
-                Ok(false) => (),
+                Ok(true) => {
+                    next_cleanup = Instant::now();
+                    std::thread::park_timeout(Duration::from_millis(2));
+                    continue;
+                }
+                Ok(false) => next_cleanup = Instant::now() + RETRY,
                 Err(error) if space_failure(&error) => {
                     let free = index_io::local_cache_available(&cache)?;
                     log_space(
@@ -1429,12 +1496,36 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                         Some(free),
                         store.space(),
                     );
-                    diagnostics.record(format_args!("cleanup paused: {error:#}"));
                     blocked_free = Some(free);
                     next_space_check = Instant::now() + RETRY;
                     continue;
                 }
                 Err(error) => return Err(error),
+            }
+            // Startup's discarded generations have no live reader. Compact the
+            // empty disposable candidate database before building it again;
+            // never VACUUM live candidates or the policy database.
+            if next.is_some() && keep.is_empty() {
+                if let Err(error) = store.compact_empty_candidates() {
+                    diagnostics.record(format_args!(
+                        "empty candidate compaction skipped: {error:#}"
+                    ));
+                }
+            }
+        }
+        if let Some(i) = next.filter(|_| blocked_free.is_none()) {
+            let free = index_io::local_cache_available(&cache)?;
+            if free < FREE_RESERVE {
+                log_space(
+                    &mut diagnostics,
+                    "preflight",
+                    "low space",
+                    Some(free),
+                    store.space(),
+                );
+                blocked_free = Some(free);
+                next_space_check = Instant::now() + RETRY;
+                continue;
             }
             let space = match store.configure_space(free, FREE_RESERVE) {
                 Ok(space) => space,
@@ -1465,6 +1556,11 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             let (live, after) = after.split_first_mut().expect("valid scope slot");
             live.retry_after = Instant::now() + RETRY;
             let mut excluded = vec![cache.clone()];
+            excluded.extend(default_installation_exclusions(
+                &live.root,
+                automatic_roots.contains(&live.root),
+                &installation_dirs,
+            ));
             excluded.extend(
                 rules
                     .iter()
@@ -1529,6 +1625,7 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 )),
             }
             shared.restart_feed(&mut feed);
+            next_cleanup = Instant::now();
             live.retry_after = Instant::now()
                 + if outcome.is_ok() {
                     RETRY
@@ -2130,6 +2227,106 @@ mod tests {
         assert!(NameQuery::parse("σxσ").unwrap().matches("Σxς"));
         assert!(!NameQuery::parse("σxσ").unwrap().matches("Σςx"));
     }
+    #[test]
+    fn installation_exclusions_are_exact_automatic_paths_not_data_dirs() -> Result<()> {
+        let drive = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        for name in [
+            "Windows",
+            "Program Files",
+            "Program Files (x86)",
+            "ProgramData",
+            "AppData",
+            "work",
+        ] {
+            std::fs::create_dir(drive.path().join(name))?;
+            std::fs::write(drive.path().join(name).join("sample.txt"), "x")?;
+        }
+        let known = ["Windows", "Program Files", "Program Files (x86)"]
+            .iter()
+            .map(|name| drive.path().join(name))
+            .chain([drive.path().to_owned(), other.path().join("Windows")])
+            .collect::<Vec<_>>();
+        let root = generated_root(drive.path());
+        let excluded = default_installation_exclusions(&root, true, &known);
+        assert_eq!(excluded.len(), 3);
+        let mut seen = Vec::new();
+        index_io::walk(
+            &root,
+            &excluded,
+            || true,
+            |entry| {
+                seen.push(entry.relative);
+                Ok(())
+            },
+        )?;
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                "AppData",
+                "AppData/sample.txt",
+                "ProgramData",
+                "ProgramData/sample.txt",
+                "work",
+                "work/sample.txt"
+            ]
+        );
+        let explicit = generated_root(&drive.path().join("Windows"));
+        assert!(default_installation_exclusions(&explicit, false, &known).is_empty());
+        let mut explicit_names = Vec::new();
+        index_io::walk(
+            &explicit,
+            &[],
+            || true,
+            |entry| {
+                explicit_names.push(entry.relative);
+                Ok(())
+            },
+        )?;
+        assert_eq!(explicit_names, ["sample.txt"]);
+        assert!(
+            default_installation_exclusions(&generated_root(other.path()), true, &known[..4])
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completed_index_with_skipped_entries_is_not_still_building() {
+        assert_eq!(
+            index_status(1, 1, 0, true, false, false),
+            Status::CompleteWithSkips
+        );
+        assert_eq!(
+            index_status(1, 1, 0, false, false, false),
+            Status::Available
+        );
+        assert_eq!(index_status(0, 1, 0, false, true, false), Status::Building);
+        assert_eq!(index_status(0, 1, 0, false, true, true), Status::Degraded);
+        assert_eq!(index_status(1, 1, 1, false, false, false), Status::Degraded);
+    }
+
+    #[test]
+    fn healthy_completed_index_is_not_rebuilt_every_half_hour() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let policy = Policy::default();
+        let mut live = Live::new(generated_root(root.path()), policy.lease());
+        let now = Instant::now();
+        assert!(live.needs_build(now));
+        live.complete = true;
+        live.verified_at = Some(now);
+        assert!(!live.needs_build(now + Duration::from_secs(30 * 60)));
+        assert!(!live.needs_build(now + FULL_REFRESH - Duration::from_secs(1)));
+        assert!(live.needs_build(now + FULL_REFRESH));
+        // Loss of continuity still requires a rebuild, subject to backoff.
+        live.complete = false;
+        live.retry_after = now + RETRY;
+        assert!(!live.needs_build(now));
+        assert!(live.needs_build(now + RETRY));
+        Ok(())
+    }
+
     #[test]
     fn blocked_index_retries_only_after_space_recovery_or_explicit_retry() {
         let reserve = 256 * 1024 * 1024;

@@ -8,9 +8,50 @@ use crate::editor::{Key, KeyInput, Modifiers};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySequence(pub Vec<KeyInput>);
 
+/// Logical sections so configured keymaps and host commands can share the
+/// same Help hierarchy without classifying localized descriptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpSection {
+    Navigation,
+    Files,
+    Tabs,
+    Find,
+    Index,
+    Preview,
+    Application,
+    Custom,
+}
+
+impl HelpSection {
+    pub const ALL: [Self; 8] = [
+        Self::Navigation,
+        Self::Files,
+        Self::Tabs,
+        Self::Find,
+        Self::Index,
+        Self::Preview,
+        Self::Application,
+        Self::Custom,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Navigation => "Navigation & tree",
+            Self::Files => "Files & editing",
+            Self::Tabs => "Tabs & panes",
+            Self::Find => "Find file",
+            Self::Index => "Filename index",
+            Self::Preview => "Preview",
+            Self::Application => "Application",
+            Self::Custom => "Custom mappings",
+        }
+    }
+}
+
 /// Helpモーダルへ表示する、解決済みkeymapの1操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelpEntry {
+    pub section: HelpSection,
     pub command: String,
     pub description: String,
 }
@@ -202,7 +243,57 @@ impl EditorAction {
         }
     }
 
-    /// ヘルプ表示向けの日本語説明を返す。
+    /// Classify by the resolved action, not by the user's chosen key.
+    pub fn help_section(self) -> HelpSection {
+        match self {
+            Self::Activate
+            | Self::NavigateParent
+            | Self::NavigateInto
+            | Self::ToggleHidden
+            | Self::FoldClose
+            | Self::FoldOpen
+            | Self::FoldToggle
+            | Self::FoldCloseRecursive
+            | Self::FoldOpenRecursive
+            | Self::FoldCloseAll
+            | Self::FoldOpenAll
+            | Self::ToggleDockFocus
+            | Self::ToggleAnchor
+            | Self::HistoryBack
+            | Self::HistoryForward => HelpSection::Navigation,
+            Self::YankPath
+            | Self::OpenWith
+            | Self::TransferMove
+            | Self::TransferCopy
+            | Self::ClipboardCopy
+            | Self::ClipboardCut
+            | Self::ClipboardPaste
+            | Self::Refresh
+            | Self::Undo
+            | Self::DirSize => HelpSection::Files,
+            Self::MoveTabWindow
+            | Self::PaneSplitHorizontal
+            | Self::PaneSplitVertical
+            | Self::PaneFocusLeft
+            | Self::PaneFocusDown
+            | Self::PaneFocusUp
+            | Self::PaneFocusRight
+            | Self::PaneFocusNext
+            | Self::PaneFocusPrevious
+            | Self::PaneClose
+            | Self::TabNew
+            | Self::TabNext
+            | Self::TabPrevious
+            | Self::TabMoveLeft
+            | Self::TabMoveRight
+            | Self::TabClose => HelpSection::Tabs,
+            Self::FilePicker => HelpSection::Find,
+            Self::PreviewPopup => HelpSection::Preview,
+            Self::Help => HelpSection::Application,
+        }
+    }
+
+    /// ヘルプ表示向けの説明を返す。
     pub fn description(&self) -> &'static str {
         match self {
             Self::Activate => "Toggle directory / Open file",

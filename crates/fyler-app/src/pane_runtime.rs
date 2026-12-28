@@ -17,7 +17,9 @@ use fyler_core::feedback::{FeedbackPayload, validate_body};
 use fyler_core::gitstatus::GitBadge;
 use fyler_core::grammar::PrefixParse;
 use fyler_core::id::{EntryId, IdAllocator};
-use fyler_core::keymap::{BindingTarget, EditorAction, HelpEntry, KeyBinding, KeySequence};
+use fyler_core::keymap::{
+    BindingTarget, EditorAction, HelpEntry, HelpSection, KeyBinding, KeySequence,
+};
 use fyler_core::options::SortKey;
 use fyler_core::pane::{FocusDirection, PaneAction, PaneId, PaneLayout, SplitDirection};
 use fyler_core::path::TreePath;
@@ -633,6 +635,7 @@ fn help_entries(bindings: &[KeyBinding]) -> Vec<HelpEntry> {
             }
             BindingTarget::Keys(keys) => {
                 keys_entries.push(HelpEntry {
+                    section: HelpSection::Custom,
                     command: binding.sequence.to_string(),
                     description: format!("Feed keys: {keys}"),
                 });
@@ -642,6 +645,7 @@ fn help_entries(bindings: &[KeyBinding]) -> Vec<HelpEntry> {
     let mut entries = actions
         .into_iter()
         .map(|(action, sequences)| HelpEntry {
+            section: action.help_section(),
             command: sequences.join(" / "),
             description: action.description().to_owned(),
         })
@@ -649,74 +653,102 @@ fn help_entries(bindings: &[KeyBinding]) -> Vec<HelpEntry> {
     entries.extend(keys_entries);
     entries.extend([
         HelpEntry {
-            command: "Picker".into(),
-            description:
-                "in:. direct · under:folder recursive · workspace: open roots · path: relative path"
-                    .into(),
+            section: HelpSection::Find,
+            command: "in:. / under:folder".into(),
+            description: "Search direct children / recursively".into(),
         },
         HelpEntry {
+            section: HelpSection::Find,
+            command: "workspace:".into(),
+            description: "Search open pane roots".into(),
+        },
+        HelpEntry {
+            section: HelpSection::Find,
+            command: "path:".into(),
+            description: "Match relative paths".into(),
+        },
+        HelpEntry {
+            section: HelpSection::Tabs,
             command: ":FylerTab".into(),
-            description:
-                "Directory: open / background / split / vsplit / window · goto N · ratio 20..80"
-                    .into(),
+            description: "Directory: open / background / split / vsplit / window".into(),
         },
         HelpEntry {
+            section: HelpSection::Tabs,
+            command: ":FylerTab goto N / ratio 20..80".into(),
+            description: "Go to tab N / set pane ratio".into(),
+        },
+        HelpEntry {
+            section: HelpSection::Application,
             command: ":FylerExplorer".into(),
             description: "Inspect Explorer integration and recovery options".into(),
         },
         HelpEntry {
+            section: HelpSection::Files,
             command: ":w".to_owned(),
             description: "Save changes".to_owned(),
         },
         HelpEntry {
+            section: HelpSection::Navigation,
             command: ":cd".to_owned(),
             description: "Change root".to_owned(),
         },
         HelpEntry {
+            section: HelpSection::Navigation,
             command: ":b".to_owned(),
             description: "Bookmarks / Recent roots".to_owned(),
         },
         HelpEntry {
+            section: HelpSection::Application,
             command: ":terminal".to_owned(),
             description: "Open terminal here".to_owned(),
         },
         HelpEntry {
+            section: HelpSection::Files,
             command: ":admin".to_owned(),
             description: "Open as administrator".to_owned(),
         },
         HelpEntry {
+            section: HelpSection::Files,
             command: ":shortcut".to_owned(),
             description: "Create shortcut".to_owned(),
         },
         HelpEntry {
+            section: HelpSection::Files,
             command: ":extract".to_owned(),
             description: "Extract a .zip archive here".to_owned(),
         },
         HelpEntry {
+            section: HelpSection::Application,
             command: ":feedback".to_owned(),
             description: "Send anonymous feedback".to_owned(),
         },
         HelpEntry {
+            section: HelpSection::Application,
             command: ":config".to_owned(),
             description: "Open the user configuration file".to_owned(),
         },
         HelpEntry {
+            section: HelpSection::Files,
             command: ":refresh".to_owned(),
             description: "Refresh the file list".to_owned(),
         },
         HelpEntry {
+            section: HelpSection::Application,
             command: ":reload".to_owned(),
             description: "Reload configuration".to_owned(),
         },
         HelpEntry {
+            section: HelpSection::Application,
             command: ":q".to_owned(),
             description: "Close the application".to_owned(),
         },
         HelpEntry {
+            section: HelpSection::Application,
             command: ":max".to_owned(),
             description: "Maximize the window".to_owned(),
         },
         HelpEntry {
+            section: HelpSection::Application,
             command: ":min".to_owned(),
             description: "Minimize the window".to_owned(),
         },
@@ -10259,7 +10291,9 @@ mod tests {
         let defaults = fyler_core::keymap::default_bindings(fyler_core::keymap::default_leader());
         let default_entries = help_entries(&defaults);
         assert!(default_entries.iter().any(|entry| {
-            entry.command == "<CR>" && entry.description == EditorAction::Activate.description()
+            entry.command == "<CR>"
+                && entry.description == EditorAction::Activate.description()
+                && entry.section == HelpSection::Navigation
         }));
 
         let mut customized = defaults
@@ -10281,13 +10315,15 @@ mod tests {
                 .any(|entry| { entry.description == EditorAction::ToggleHidden.description() })
         );
         assert!(custom_entries.iter().any(|entry| {
-            entry.command == "g/ / x" && entry.description == EditorAction::FilePicker.description()
+            entry.command == "g/ / x"
+                && entry.description == EditorAction::FilePicker.description()
+                && entry.section == HelpSection::Find
         }));
-        assert!(
-            custom_entries
-                .iter()
-                .any(|entry| { entry.command == ";" && entry.description == "Feed keys: :" })
-        );
+        assert!(custom_entries.iter().any(|entry| {
+            entry.command == ";"
+                && entry.description == "Feed keys: :"
+                && entry.section == HelpSection::Custom
+        }));
         for command in [":config", ":refresh", ":reload", ":q", ":max", ":min"] {
             assert!(custom_entries.iter().any(|entry| entry.command == command));
         }

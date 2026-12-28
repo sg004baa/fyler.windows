@@ -4,13 +4,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fyler_core::keymap::HelpEntry;
 use gpui::{
-    AnyElement, Context, FocusHandle, Keystroke, ScrollHandle, canvas, div, point, prelude::*, px,
-    relative, rgb,
+    AnyElement, Context, FocusHandle, FontWeight, Keystroke, ScrollHandle, canvas, div, point,
+    prelude::*, px, relative, rgb,
 };
 
 use super::{WorkspaceWindow, components as ui};
 use crate::{
-    help_model::{PANEL_MARGIN, Search, panel_height},
+    help_model::{PANEL_MARGIN, Search, matching_sections, native_entries, panel_height},
     ime::{Composition, Target},
 };
 
@@ -24,51 +24,9 @@ pub(super) struct Help {
 }
 
 impl Help {
-    pub(super) fn new(mut entries: Vec<HelpEntry>) -> Self {
-        // These host shortcuts/Ex commands are not resolved Neovim maps.
-        // Keep the configured mappings in the list as well.
-        let host_commands = [
-            ("Ctrl+Tab", "Next tab"),
-            ("Ctrl+Shift+Tab", "Previous tab"),
-            ("Ctrl+W", "Close the current tab"),
-            ("Preview: j/k", "Next / previous file"),
-            ("Preview: arrows / +/- / r", "Pan / zoom / rotate"),
-            ("Preview: n/p / # Enter", "PDF next / previous / jump"),
-            (
-                "Find file: Enter / Ctrl+Enter",
-                "Reveal / directly open a match",
-            ),
-            ("Find file: Ctrl+P/N", "Previous / next search"),
-            ("Find file: workspace:", "Search open pane roots"),
-            ("Feedback: Tab / Ctrl+Enter", "Change type / send"),
-            ("Recycle Bin: ? / F1", "Show Recycle Bin shortcuts"),
-            ("Index: ? / F1", "Show index shortcuts"),
-            (
-                ":FylerPaneSplit / :FylerPaneVSplit",
-                "Split into panes (horizontal / vertical)",
-            ),
-            (":FylerPaneClose", "Close the current pane"),
-            (":FylerPaneNext / :FylerPanePrevious", "Focus another pane"),
-            (
-                ":FylerPaneLeft / :FylerPaneRight",
-                "Focus the pane to the left / right",
-            ),
-            (
-                ":FylerPaneUp / :FylerPaneDown",
-                "Focus the pane above / below",
-            ),
-        ];
-        for (key, description) in host_commands.into_iter().rev() {
-            entries.insert(
-                0,
-                HelpEntry {
-                    command: key.into(),
-                    description: description.into(),
-                },
-            );
-        }
+    pub(super) fn new(entries: Vec<HelpEntry>) -> Self {
         Self {
-            entries,
+            entries: native_entries(entries),
             search: Search::default(),
             scroll: ScrollHandle::new(),
         }
@@ -218,41 +176,53 @@ impl Help {
                 )
                 .children(caret)
         });
-        let needle = query.to_lowercase();
-        let mut results = self
-            .entries
-            .iter()
-            .filter(|entry| Search::matches(entry, &needle))
-            .peekable();
+        let sections = matching_sections(&self.entries, query);
         let body = ui::dialog_body_for("help-shortcuts")
             .flex_1()
             .track_scroll(&self.scroll)
-            .when(results.peek().is_none(), |body| {
+            .when(sections.is_empty(), |body| {
                 body.child(ui::status_text(ui::Tone::Muted, "No matching shortcuts"))
             })
-            .children(results.map(|entry| {
-                div()
-                    .flex()
-                    .min_w_0()
-                    .gap_3()
-                    .min_h(px(ROW_STEP))
-                    .py_1()
-                    .child(
+            .children(
+                sections
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (section, entries))| {
                         div()
-                            .w(relative(geometry::HELP_KEY_COLUMN_FRACTION))
                             .min_w_0()
-                            .font_family(typography::MONO_FALLBACK)
-                            .text_size(px(typography::COMPACT_BODY))
-                            .child(entry.command.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(rgb(ui::Tone::Muted.color()))
-                            .child(entry.description.clone()),
-                    )
-            }));
+                            .flex()
+                            .flex_col()
+                            .when(index != 0, |section| section.pt_3())
+                            .child(
+                                ui::status_text(ui::Tone::Text, section.title())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(typography::COMPACT_BODY)),
+                            )
+                            .children(entries.into_iter().map(|entry| {
+                                div()
+                                    .flex()
+                                    .min_w_0()
+                                    .gap_3()
+                                    .min_h(px(ROW_STEP))
+                                    .py_1()
+                                    .child(
+                                        div()
+                                            .w(relative(geometry::HELP_KEY_COLUMN_FRACTION))
+                                            .min_w_0()
+                                            .font_family(typography::MONO_FALLBACK)
+                                            .text_size(px(typography::COMPACT_BODY))
+                                            .child(entry.command.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(rgb(ui::Tone::Muted.color()))
+                                            .child(entry.description.clone()),
+                                    )
+                            }))
+                    }),
+            );
         let height = px(panel_height(viewport_height));
         ui::modal_scrim(false)
             // The integrated titlebar is drawn above client overlays. Centre

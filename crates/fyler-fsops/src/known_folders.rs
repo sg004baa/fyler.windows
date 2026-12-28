@@ -34,6 +34,28 @@ pub fn local_app_data() -> Option<PathBuf> {
     resolve_known_folder(&FOLDERID_LocalAppData)
 }
 
+/// Exact OS/application installation paths for automatic filename indexing.
+/// Do not guess by directory name or exclude data/settings folders such as
+/// ProgramData and AppData. Explicitly enrolled roots can still be indexed.
+#[cfg(windows)]
+pub fn index_installation_dirs() -> Vec<PathBuf> {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Windows, KF_FLAG_DONT_VERIFY,
+    };
+    let mut paths = [
+        FOLDERID_Windows,
+        FOLDERID_ProgramFiles,
+        FOLDERID_ProgramFilesX86,
+    ]
+    .iter()
+    .filter_map(|id| resolve_known_folder_with(id, KF_FLAG_DONT_VERIFY))
+    .filter(|path| path.is_absolute() && path.parent().is_some())
+    .collect::<Vec<_>>();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 #[cfg(windows)]
 fn resolve_known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     resolve_known_folder_with(id, windows::Win32::UI::Shell::KF_FLAG_DEFAULT)

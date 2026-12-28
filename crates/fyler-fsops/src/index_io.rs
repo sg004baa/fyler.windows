@@ -289,6 +289,13 @@ pub fn within_path(path: &Path, prefix: &Path) -> bool {
     }
 }
 
+/// Admit a normal folder on the verified directly mounted drive, not an
+/// alias or a different volume mounted within that drive.
+#[cfg(any(windows, test))]
+fn mounted_drive_contains(bound: &Path, drive: &Path, path: &Path) -> bool {
+    within_path(bound, drive) && within_path(drive, bound) && within_path(path, bound)
+}
+
 pub fn valid_exclusion_target(root: &IndexRoot, path: &Path) -> bool {
     if !root.current() || !within_path(path, &root.path) {
         return false;
@@ -797,13 +804,10 @@ mod windows_io {
             );
             let location = crate::drives::VolumeLocation::capture(&path)?;
             ensure!(
-                location.mounted_paths()?.iter().any(|bound| is_excluded(
-                    &path,
-                    std::slice::from_ref(bound)
-                ) && is_excluded(
-                    bound,
-                    std::slice::from_ref(&path)
-                )),
+                location
+                    .mounted_paths()?
+                    .iter()
+                    .any(|bound| mounted_drive_contains(bound, drive, &path)),
                 "Aliased drives and redirected folders are not indexed"
             );
             Some(location.volume_device())
@@ -950,6 +954,41 @@ mod tests {
         ] {
             assert!(explicit_path(rejected).is_none(), "{rejected}");
         }
+    }
+
+    #[test]
+    fn registered_directory_stays_on_its_verified_drive() {
+        // Native platform paths exercise component containment. A different
+        // drive/alias or nested volume mount must not be accepted.
+        let root = tempfile::tempdir().unwrap();
+        let drive = root.path().join("drive");
+        let child = drive.join("ordinary/folder");
+        assert!(mounted_drive_contains(&drive, &drive, &child));
+        assert!(!mounted_drive_contains(
+            &root.path().join("alias"),
+            &drive,
+            &child
+        ));
+        assert!(!mounted_drive_contains(
+            &drive.join("mounted"),
+            &drive,
+            &child
+        ));
+        assert!(!mounted_drive_contains(
+            &drive,
+            &drive,
+            &root.path().join("drive-other")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_registration_accepts_a_normal_folder_on_direct_mount() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = explicit_root(dir.path().to_str().context("Non-Unicode test path")?)?;
+        assert!(root.current());
+        assert!(within_path(&root.path, dir.path()) && within_path(dir.path(), &root.path));
+        Ok(())
     }
 
     #[test]
