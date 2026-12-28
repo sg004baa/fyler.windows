@@ -16,7 +16,9 @@ use gpui::{AnyElement, Context, Keystroke, Window, div, prelude::*, px, rgb};
 
 use super::{
     WorkspaceWindow,
-    components::{Tone, dialog_body, modal_panel, modal_scrim, selectable_row, surface},
+    components::{
+        Tone, dialog_body, dialog_header, modal_panel, modal_scrim, selectable_row, surface,
+    },
 };
 use crate::{
     global_index::{Control, Handle, History, Hit, Status},
@@ -874,7 +876,6 @@ impl WorkspaceWindow {
         // Keep the query and its real IME input bounds visible while the results scroll.
         let query = super::components::search_query_line()
             .px_4()
-            .pt_4()
             .pb_2()
             .min_w_0()
             .child(div().min_w_0().truncate().child(prompt))
@@ -975,6 +976,7 @@ impl WorkspaceWindow {
                 d.child(div().pt_2().child(preview.draw()))
             });
         let panel = modal_panel("global-filename-search", geometry::INDEX_WIDTH)
+            .child(dialog_header("Filename index"))
             .child(query)
             .child(body);
         Some(modal_scrim(false).child(panel).into_any_element())

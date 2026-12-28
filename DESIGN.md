@@ -181,7 +181,10 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
   preview exceptions; never replace the main window with a solid scrim. No ornamental
   operation badges or redundant close hints. Preserve review targets, warnings,
   apply/cancel, disabled state and ownership/focus gates.
-- **Search:** Find File, Index, Help and other searches display `> ` using the
+- **Search:** Give the two file search dialogs and Help only the shared,
+  concise headings “Find file”, “Filename index” and “Help”. Do not add
+  subtitles, decorative icons or persistent key hints. Find File, Index, Help
+  and other searches display `> ` using the
   shared search prompt. Real Neovim search/command mode, IME and invocation
   keys are unchanged. Give all search prompts the same monospace styling.
   Use a 28px minimum selectable row, a 5px rounded selection with a 2px

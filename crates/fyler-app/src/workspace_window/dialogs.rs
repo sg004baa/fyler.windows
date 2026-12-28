@@ -1050,7 +1050,7 @@ impl Dialogs {
             Dialog::Explorer(view) => view.section.display().0,
             Dialog::UndoRecovery { .. } => "Undo recovery",
             Dialog::CloseUnsaved { .. } => "Close with unsaved edits?",
-            Dialog::Picker(_) => "",
+            Dialog::Picker(_) => "Find file",
             Dialog::Feedback { .. } => "Send feedback",
             Dialog::Choices { .. } => "",
             _ => return None,
@@ -1158,7 +1158,8 @@ impl Dialogs {
                     }).absolute().left_0().top_0().w(px(geometry::RAIL_WIDTH)).h(px(geometry::PICKER_CARET_HEIGHT)))
                 });
                 let mut view = panel
-                    .child(ui::search_query_line().mt_2().pb_2().child(div().min_w_0().truncate().child(crate::workspace_studio::view::search_prompt(&picker.query))).children(caret));
+                    .pt_0()
+                    .child(ui::search_query_line().pb_2().child(div().min_w_0().truncate().child(crate::workspace_studio::view::search_prompt(&picker.query))).children(caret));
                 let label = match rows {
                     None if composing => None,
                     None => picker.query_error.clone(),

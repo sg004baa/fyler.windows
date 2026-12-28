@@ -153,7 +153,6 @@ impl Help {
         let filter = (!query.is_empty() || session.is_some()).then(|| {
             ui::search_query_line()
                 .px_4()
-                .pt_4()
                 .pb_2()
                 .child(
                     div()
@@ -234,6 +233,7 @@ impl Help {
                     .h(height)
                     .max_h(height)
                     .overflow_hidden()
+                    .child(ui::dialog_header("Help"))
                     .children(filter)
                     .child(body),
             )
