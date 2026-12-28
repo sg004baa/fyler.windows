@@ -458,7 +458,7 @@ pub(in crate::workspace_window) fn anchor_sidebar(chrome: Palette, width: f32) -
         .overflow_hidden()
         .border_r_1()
         .border_color(rgb(chrome.structure))
-        .bg(rgb(chrome.canvas))
+        .bg(rgb(chrome.workspace))
         .pt_2()
         .text_size(px(typography::COMPACT_BODY))
 }

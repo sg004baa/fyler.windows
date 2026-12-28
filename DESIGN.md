@@ -12,7 +12,7 @@ We adopt Microsoft's [Fluent 2 layout](https://fluent2.microsoft.design/layout),
 [typography](https://fluent2.microsoft.design/typography) and
 [color](https://fluent2.microsoft.design/color) principles: shared spacing,
 semantic roles, contrast, clear alignment, and resize-aware composition.
-The accepted B1 Blue Graphite / Mist Blue design is the visual baseline, not Microsoft's brand colors.
+The accepted Slate design is the visual baseline, not Microsoft's brand colors.
 
 We considered the other systems' layout foundations: [Apple HIG](https://developer.apple.com/design/human-interface-guidelines/layout)
 has useful hierarchy and disclosure guidance but Apple-specific platform materials
@@ -29,8 +29,8 @@ spacing fit FYLER; use the other references for research, not additional tokens.
 - **Content first.** File names and their tree relationships are primary. Date,
   type, size, relative line numbers and Git status are secondary but readable.
   The path is in each pane, not a detached app-level navigation bar.
-- A restrained blue-graphite shell, slightly lighter workspace and
-  popup surface. The selected tab uses a thin mist-blue underline; the cursor
+- A restrained slate workspace with slightly lighter header and popup surfaces.
+  The selected tab uses a thin muted-blue underline; the cursor
   has a subtle row tint and rail. Explicit marks use warm amber independently
   of cursor, Vim Visual/search, Git states and IME.
 - Keep native Windows Shell file/closed-folder icons and native caption glyphs.
@@ -39,7 +39,8 @@ spacing fit FYLER; use the other references for research, not additional tokens.
   Its asynchronous fallback also has a distinct open outline based on canonical
   fold state. Anchor uses original FYLER monochrome navigation outlines with
   palette-derived color; render the nine destinations directly without Shell
-  requests. Do not retint native file icons or swap them for a generic icon library.
+  requests. Keep the custom expanded-folder glyph in the native folder color family;
+  do not retint native file icons or swap them for a generic icon library.
 - No gratuitous cards, gradient, badges, ornamental pills, large headings,
   shadows, extra descriptions, repeated toolbars or permanently visible hints.
   Keep explicit error, unavailable, progress, incomplete-result and destructive
@@ -110,8 +111,9 @@ for system buttons. Weights: regular for body, semibold for current breadcrumb
 and focused row number, not blanket bold. Keep native/default text inheritance
 where a shared control intentionally inherits its caller's style.
 
-Background roles (default dark) include title #111821, workspace #17212c,
-panel #1b2836 and foreground #e1e7ef. Focus #93b9ed (Mist Blue) and mark #e8b17b
+Background roles (default dark) include workspace #1b1e23, title/breadcrumb
+and panel #262c33, foreground #e4e7eb, muted #a3adb8, selection #34414d.
+Focus #86afc5 and mark #e8b17b
 are semantic, not interchangeable. Default workspace and modal roles share
 the same palette; light/custom editor colors retain their contrast-adaptive
 behavior. Read code for exact role values; do not copy hex literals into views. Text contrast is at least 4.5:1 on the normal

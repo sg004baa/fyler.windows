@@ -65,7 +65,7 @@ impl Palette {
     const DARK: Self = Self {
         canvas: color::CANVAS,
         workspace: color::WORKSPACE,
-        header: color::WORKSPACE,
+        header: color::CANVAS,
         tab: color::TAB,
         border: color::BORDER,
         structure: color::STRUCTURE,
@@ -89,7 +89,7 @@ impl Palette {
         text: 0x24272a,
         muted: 0x5a6064,
         numbers: 0x5a6064,
-        current_detail: 0x475568,
+        current_detail: 0x47565e,
         focus: color::LIGHT_FOCUS,
         mark: 0x87491f,
         cursor_row: color::LIGHT_CURSOR_ROW,
@@ -121,8 +121,8 @@ impl Palette {
             };
         };
         let text = defaults.foreground.unwrap_or(base.text);
-        // The breadcrumb belongs to the listing, while the title and command
-        // strip keep their own slightly darker chrome.
+        // A custom editor theme retains its own breadcrumb surface; blend the
+        // title and command strip with the matching base chrome.
         let header = bg;
         let focus = role_contrast(
             base.focus,
@@ -638,7 +638,7 @@ mod tests {
     fn shared_dialog_and_preview_colors_meet_text_contrast() {
         assert_eq!(
             (color::PANEL, color::TEXT, color::FOCUS),
-            (0x1b2836, 0xe1e7ef, 0x93b9ed)
+            (0x262c33, 0xe4e7eb, 0x86afc5)
         );
         for foreground in [
             color::TEXT,
@@ -678,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn stock_dark_uses_blue_graphite_and_independent_mark_role() {
+    fn stock_dark_uses_slate_and_independent_mark_role() {
         let p = Palette::for_grid(GridColors {
             foreground: Some(STOCK_FOREGROUND),
             background: Some(STOCK_BACKGROUND),
@@ -686,11 +686,11 @@ mod tests {
         });
         assert_eq!(
             (p.canvas, p.workspace, p.header, p.border),
-            (0x111821, 0x17212c, 0x17212c, 0x2d3b4b)
+            (0x262c33, 0x1b1e23, 0x262c33, 0x374049)
         );
-        assert_eq!((p.focus, p.mark), (0x93b9ed, 0xe8b17b));
-        assert_eq!(p.chrome_text(false), 0x98a8bb);
-        assert_eq!(p.tab, 0x223141);
+        assert_eq!((p.focus, p.mark), (0x86afc5, 0xe8b17b));
+        assert_eq!(p.chrome_text(false), 0xa3adb8);
+        assert_eq!(p.tab, 0x34414d);
         assert!(contrast(p.tab_text(), p.tab) >= 4.5);
         assert_ne!(p.canvas_text(true), p.canvas_text(false));
         for active in [true, false] {
@@ -703,16 +703,17 @@ mod tests {
             p.cell(GridColors::default(), cursor, true, false),
             p.cell(GridColors::default(), mark, true, false)
         );
-        assert_eq!(p.row(cursor), 0x253241);
+        assert_eq!(p.row(cursor), 0x34414d);
         assert_eq!(
             p.cell(GridColors::default(), cursor, true, false),
             (p.text, p.row(cursor))
         );
         assert_ne!(p.row(cursor), p.row(RowSignal::Plain));
-        assert_eq!(p.number_text(cursor), p.focus);
-        assert_eq!(p.number_text(RowSignal::Plain), 0x899bad);
-        assert_eq!(p.detail_text(RowSignal::Plain), 0x98a8bb);
-        assert_eq!(p.detail_text(cursor), 0xbfcede);
+        assert!(contrast(p.focus, p.row(cursor)) < 4.5);
+        assert_eq!(p.number_text(cursor), p.text);
+        assert_eq!(p.number_text(RowSignal::Plain), 0x939eaa);
+        assert_eq!(p.detail_text(RowSignal::Plain), 0xa3adb8);
+        assert_eq!(p.detail_text(cursor), 0xbcc5ce);
         assert_eq!(p.tab_label(true), p.text);
         for signal in [RowSignal::Plain, cursor, mark, both] {
             assert!(contrast(p.number_text(signal), p.row(signal)) >= 4.5);
