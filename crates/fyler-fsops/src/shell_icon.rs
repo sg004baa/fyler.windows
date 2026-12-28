@@ -1,5 +1,6 @@
 //! Rasterizes a Windows type icon without opening a filesystem entry.
 //! Optional local EXE/ICO overrides also reject download-marked files.
+//! A missing association icon falls back to a native stock icon.
 //! Anchor paints its own local UI glyphs and does not ask the Shell worker.
 //! Expanded folders use an original open-folder glyph: Windows 11 may
 //! return exactly the same stock raster for SIID_FOLDEROPEN and a closed
@@ -94,12 +95,44 @@ fn render_native(key: &ShellIcon, individual: Option<&Path>) -> anyhow::Result<V
             flags,
         )
     };
-    let icon = raster::Icon(info.hIcon);
+    render_type_or_stock(key, status, raster::Icon(info.hIcon))
+}
+
+#[cfg(windows)]
+fn render_type_or_stock(
+    key: &ShellIcon,
+    status: usize,
+    icon: raster::Icon,
+) -> anyhow::Result<Vec<u8>> {
+    use anyhow::Context;
+    use windows::Win32::UI::Shell::{
+        SHGSI_ICON, SHGetStockIconInfo, SHSTOCKICONINFO, SIID_DOCNOASSOC, SIID_FOLDER,
+    };
+
+    if status != 0 && !icon.0.is_invalid() {
+        return raster::render(&icon);
+    }
+
+    // An association can be absent or temporarily unavailable (especially
+    // on a Windows CI profile). Keep the native type-specific icon whenever
+    // the Shell provides one, but use its built-in generic artwork otherwise.
+    // This lookup never opens the original path or retries an unsafe override.
+    let id = match key {
+        ShellIcon::Folder { .. } => SIID_FOLDER,
+        _ => SIID_DOCNOASSOC,
+    };
+    let mut info = SHSTOCKICONINFO {
+        cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+        ..Default::default()
+    };
+    let result = unsafe { SHGetStockIconInfo(id, SHGSI_ICON, &mut info) };
+    let stock = raster::Icon(info.hIcon);
+    result.context("Windows returned no type icon and stock icon lookup failed")?;
     anyhow::ensure!(
-        status != 0 && !icon.0.is_invalid(),
-        "Windows returned no type icon"
+        !stock.0.is_invalid(),
+        "Windows returned neither a type nor a stock icon"
     );
-    raster::render(&icon)
+    raster::render(&stock)
 }
 
 /// Original, small filled open-folder artwork. The 32-unit view box and
@@ -347,14 +380,50 @@ mod tests {
         );
     }
 
-    #[test]
-    fn windows_type_icon_has_visible_pixels() {
-        let pixels = render(&ShellIcon::FileType("txt".into()), None).unwrap();
+    fn assert_visible(pixels: &[u8]) {
         assert_eq!(
             pixels.len(),
             fyler_core::shell_menu::SHELL_ICON_EDGE.pow(2) * 4
         );
         assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
+    }
+
+    #[test]
+    fn windows_type_icon_has_visible_pixels() {
+        let pixels = render(&ShellIcon::FileType("txt".into()), None).unwrap();
+        assert_visible(&pixels);
+    }
+
+    #[test]
+    fn missing_type_icon_uses_visible_native_stock_artwork() {
+        use windows::Win32::UI::WindowsAndMessaging::HICON;
+
+        let _apartment = crate::openwith::Apartment::new().unwrap();
+        // Exercise the same fallback used after a failed SHGetFileInfoW,
+        // without depending on file associations or the runner's profile.
+        let file = render_type_or_stock(
+            &ShellIcon::FileType("txt".into()),
+            0,
+            raster::Icon(HICON::default()),
+        )
+        .unwrap();
+        assert_visible(&file);
+        // A nonzero return without a valid HICON also requires a fallback.
+        let folder = render_type_or_stock(
+            &ShellIcon::Folder { expanded: false },
+            1,
+            raster::Icon(HICON::default()),
+        )
+        .unwrap();
+        assert_visible(&folder);
+        assert_ne!(file, folder);
+        assert_ne!(folder, expanded_folder_rgba());
+    }
+
+    #[test]
+    fn invalid_type_still_fails_before_stock_fallback() {
+        let error = render(&ShellIcon::FileType("../txt".into()), None).unwrap_err();
+        assert!(error.to_string().contains("Invalid Shell icon type"));
     }
 }
 
