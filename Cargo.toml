@@ -76,3 +76,9 @@ opt-level = 2
 
 [profile.dev.package.sha2]
 opt-level = 2
+
+# Both filename finders score every candidate on the hot path. Match release-like
+# CPU performance for the matcher in ordinary cargo run/cargo xwin run without
+# optimizing the rest of FYLER or changing release behavior.
+[profile.dev.package.nucleo-matcher]
+opt-level = 2

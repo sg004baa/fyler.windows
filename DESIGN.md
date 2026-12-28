@@ -200,6 +200,14 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
   proof. A plain fuzzy pattern containing `/` searches the path (e.g. `src/main`),
   while explicit scope, attribute and matching modes retain their meanings.
   Cache only immutable ranking work, never permission/identity proofs.
+  Publish verified local results starting with the visible 15 rows, then
+  extend the ranked shortlist without restarting it. In Index, publish
+  verified intermediate rankings during the scan and notify the window on
+  publication rather than waiting for a periodic UI refresh. Do not add a fixed wait before
+  the first verified results or the final result just to batch repaint work.
+  Keep lease expiry, source invalidation, cancellation and final ranking
+  checks independent of repaint timing. Optimize the fuzzy matcher in
+  development builds as well as release builds.
   Keep `?` help and explicit scope
   registration/editing paths. Keep paging available via PgDn in Index without
   a persistent paging hint. Help groups resolved commands and native shortcuts

@@ -12,10 +12,10 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU8, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,9 @@ const READ_LEASE: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(15);
 const MAX_RESULTS: usize = 60;
 const PAGE_LIMIT: usize = 256;
+/// Deliver the first verified hit immediately, then at most one interim
+/// shortlist per frame-sized interval. The final snapshot is never delayed.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(24);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Status {
@@ -287,11 +290,12 @@ impl Hit {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
 pub(super) enum Control {
-    Auto,
-    Pause,
-    Disable,
-    Resume,
+    Auto = 0,
+    Pause = 1,
+    Disable = 2,
+    Resume = 3,
 }
 
 struct Enrollment {
@@ -306,7 +310,8 @@ pub(super) struct Handle {
 }
 struct Shared {
     snapshot: Mutex<Snapshot>,
-    desired: Mutex<Control>,
+    changed: tokio::sync::watch::Sender<()>,
+    desired: AtomicU8,
     query: Mutex<String>,
     requests: AtomicU64,
     page: AtomicU64,
@@ -322,7 +327,8 @@ impl Handle {
             worker: None,
             shared: Arc::new(Shared {
                 snapshot: Mutex::new(Snapshot::default()),
-                desired: Mutex::new(Control::Auto),
+                changed: tokio::sync::watch::channel(()).0,
+                desired: AtomicU8::new(Control::Auto as u8),
                 query: Mutex::new(String::new()),
                 requests: AtomicU64::new(0),
                 page: AtomicU64::new(0),
@@ -335,6 +341,12 @@ impl Handle {
     }
     pub(super) fn snapshot(&self) -> Snapshot {
         self.shared.snapshot.lock().expect("index snapshot").clone()
+    }
+    /// Coalesced, latest-value notification. A slow UI has at most one
+    /// pending wake, and never holds the worker's snapshot lock while drawing.
+    #[cfg(any(test, all(windows, target_env = "msvc")))]
+    pub(super) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.shared.changed.subscribe()
     }
     #[cfg(any(test, all(windows, target_env = "msvc")))]
     pub(super) fn current_snapshot(&self, snapshot: &Snapshot) -> bool {
@@ -382,6 +394,7 @@ impl Handle {
         view.more = false;
         view.results.clear();
         drop(view);
+        self.shared.notify();
         self.wake_worker();
         true
     }
@@ -440,7 +453,7 @@ impl Handle {
         if control != Control::Resume && self.worker_stopped() {
             return;
         }
-        *self.shared.desired.lock().expect("index control") = control;
+        self.shared.desired.store(control as u8, Ordering::Release);
         self.shared.policy.invalidate();
         if control == Control::Resume {
             self.shared.resume_requests.fetch_add(1, Ordering::AcqRel);
@@ -456,6 +469,8 @@ impl Handle {
             _ => Status::Building,
         };
         drop(view);
+        self.shared.notify();
+        self.wake_worker();
         #[cfg(all(windows, target_env = "msvc"))]
         if control == Control::Resume {
             self.start_after_display();
@@ -545,11 +560,31 @@ impl Shared {
         *feed = QueryFeed::new();
     }
 
+    fn notify(&self) {
+        self.changed.send_replace(());
+    }
     fn update(&self, f: impl FnOnce(&mut Snapshot)) {
-        f(&mut self.snapshot.lock().expect("index snapshot"));
+        self.update_if(|view| {
+            f(view);
+            true
+        });
+    }
+    fn update_if(&self, f: impl FnOnce(&mut Snapshot) -> bool) {
+        let changed = f(&mut self.snapshot.lock().expect("index snapshot"));
+        if changed {
+            self.notify();
+        }
     }
     fn mode(&self) -> Control {
-        *self.desired.lock().expect("index control")
+        // Cancellation checks run per candidate during broad fuzzy scans.
+        // The control is a single enum; no mutex acquisition is necessary.
+        match self.desired.load(Ordering::Acquire) {
+            0 => Control::Auto,
+            1 => Control::Pause,
+            2 => Control::Disable,
+            3 => Control::Resume,
+            _ => unreachable!("Only Control variants are stored"),
+        }
     }
 }
 
@@ -841,10 +876,21 @@ impl NameQuery {
     }
     #[cfg(test)]
     fn matches(&self, candidate: &str) -> bool {
-        self.score(candidate, &mut Matcher::new(Config::DEFAULT.match_paths()))
-            .is_some()
+        self.score(
+            candidate,
+            &mut Matcher::new(Config::DEFAULT.match_paths()),
+            &mut Vec::new(),
+            &mut String::new(),
+        )
+        .is_some()
     }
-    fn score(&self, candidate: &str, matcher: &mut Matcher) -> Option<u32> {
+    fn score(
+        &self,
+        candidate: &str,
+        matcher: &mut Matcher,
+        wide: &mut Vec<char>,
+        folded_text: &mut String,
+    ) -> Option<u32> {
         match self {
             Self::Regex(re) => re.is_match(candidate).then_some(1),
             Self::Exact(p) => (candidate.to_lowercase() == *p).then_some(1),
@@ -853,17 +899,17 @@ impl NameQuery {
                 pattern, folded, ..
             } => {
                 pattern
-                    .score(Utf32Str::new(candidate, &mut Vec::new()), matcher)
+                    .score(Utf32Str::new(candidate, wide), matcher)
                     .or_else(|| {
                         // Preserve original Unicode expansion/final-sigma behavior
                         // without losing ordinary camel-case scoring bonuses.
                         if candidate.is_ascii() {
                             return None;
                         }
-                        let candidate: String = fuzzy_fold(candidate).collect();
-                        folded
-                            .as_ref()?
-                            .score(Utf32Str::new(&candidate, &mut Vec::new()), matcher)
+                        let pattern = folded.as_ref()?;
+                        folded_text.clear();
+                        folded_text.extend(fuzzy_fold(candidate));
+                        pattern.score(Utf32Str::new(folded_text, wide), matcher)
                     })
             }
         }
@@ -872,28 +918,67 @@ impl NameQuery {
 
 type Rank = (Reverse<u32>, PathBuf, String);
 
-fn rank(parsed: &Query, root: &IndexRoot, relative: &str, matcher: &mut Matcher) -> Option<Rank> {
-    let score = if matches!(parsed.matcher, NameQuery::Fuzzy { path: true, .. }) {
-        parsed.matcher.score(relative, matcher).or_else(|| {
-            let full = format!(
-                "{}/{}",
-                root.path
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .trim_end_matches('/'),
+/// Reuse matching scratch for an entire search slice. In particular,
+/// non-ASCII filenames do not allocate a new UTF-32 buffer for every query hit.
+struct Ranker {
+    matcher: Matcher,
+    wide: Vec<char>,
+    folded: String,
+    full: String,
+    root: PathBuf,
+    normalized_root: String,
+}
+impl Ranker {
+    fn new() -> Self {
+        Self {
+            matcher: Matcher::new(Config::DEFAULT.match_paths()),
+            wide: Vec::new(),
+            folded: String::new(),
+            full: String::new(),
+            root: PathBuf::new(),
+            normalized_root: String::new(),
+        }
+    }
+    fn score(&mut self, parsed: &Query, root: &IndexRoot, relative: &str) -> Option<u32> {
+        let candidate =
+            if parsed.path || matches!(parsed.matcher, NameQuery::Fuzzy { path: true, .. }) {
                 relative
-            );
-            parsed.matcher.score(&full, matcher)
-        })
-    } else {
-        let candidate = if parsed.path {
-            relative
-        } else {
-            relative.rsplit('/').next().unwrap_or(relative)
-        };
-        parsed.matcher.score(candidate, matcher)
-    }?;
-    Some((Reverse(score), root.path.clone(), relative.to_owned()))
+            } else {
+                relative.rsplit('/').next().unwrap_or(relative)
+            };
+        let score = parsed.matcher.score(
+            candidate,
+            &mut self.matcher,
+            &mut self.wide,
+            &mut self.folded,
+        );
+        if score.is_some() || !matches!(parsed.matcher, NameQuery::Fuzzy { path: true, .. }) {
+            return score;
+        }
+        if self.root != root.path {
+            self.root.clone_from(&root.path);
+            self.normalized_root = root.path.to_string_lossy().replace('\\', "/");
+        }
+        self.full.clear();
+        self.full
+            .push_str(self.normalized_root.trim_end_matches('/'));
+        self.full.push('/');
+        self.full.push_str(relative);
+        parsed.matcher.score(
+            &self.full,
+            &mut self.matcher,
+            &mut self.wide,
+            &mut self.folded,
+        )
+    }
+    fn rank(&mut self, parsed: &Query, root: &IndexRoot, relative: &str) -> Option<Rank> {
+        self.score(parsed, root, relative)
+            .map(|score| (Reverse(score), root.path.clone(), relative.to_owned()))
+    }
+}
+
+fn borrowed_rank(rank: &Rank) -> (Reverse<u32>, &Path, &str) {
+    (rank.0, rank.1.as_path(), rank.2.as_str())
 }
 
 /// Cheap visual narrowing only. These rows are never a new query's permits.
@@ -908,12 +993,14 @@ pub(super) fn provisional_hits(text: &str, hits: &[Hit]) -> Vec<Hit> {
     {
         return vec![];
     }
-    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+    let mut ranker = Ranker::new();
     let mut ranks = hits
         .iter()
         .filter(|h| h.fresh())
         .filter_map(|h| {
-            rank(&parsed, &h.root, &h.relative, &mut matcher).map(|key| (key, h.clone()))
+            ranker
+                .rank(&parsed, &h.root, &h.relative)
+                .map(|key| (key, h.clone()))
         })
         .collect::<Vec<_>>();
     ranks.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -986,6 +1073,7 @@ struct SearchProgress {
     revisit: bool,
     unavailable: bool,
     scope_unavailable: bool,
+    advanced: bool,
     text: String,
     ready_cache: Option<PrefixCache>,
     source_cache: Option<PrefixCache>,
@@ -994,6 +1082,7 @@ struct SearchProgress {
     cache_pages: usize,
 }
 
+#[cfg(test)]
 fn search_step<'a>(
     store: &Store,
     lives: impl IntoIterator<Item = &'a Live>,
@@ -1001,6 +1090,18 @@ fn search_step<'a>(
     progress: &mut SearchProgress,
     current: impl Fn() -> bool,
 ) -> Result<bool> {
+    search_step_publishing(store, lives, text, progress, current, |_, _| {})
+}
+
+fn search_step_publishing<'a>(
+    store: &Store,
+    lives: impl IntoIterator<Item = &'a Live>,
+    text: &str,
+    progress: &mut SearchProgress,
+    current: impl Fn() -> bool,
+    mut publish: impl FnMut(&BTreeMap<Rank, Hit>, bool),
+) -> Result<bool> {
+    progress.advanced = false;
     let parsed = Query::parse(text)?;
     let exact_name = if !parsed.path
         && let NameQuery::Exact(name) = &parsed.matcher
@@ -1015,7 +1116,7 @@ fn search_step<'a>(
     let mut truncated = false;
     let mut matched_scope = false;
     let now = std::time::SystemTime::now();
-    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+    let mut ranker = Ranker::new();
     let mut generations = BTreeSet::new();
     let mut cursors = lives
         .into_iter()
@@ -1124,6 +1225,21 @@ fn search_step<'a>(
         });
     }
     let mut ranked = BTreeMap::new();
+    // A finished pass is just renewing an existing page: keep the previous
+    // snapshot until the whole renewal is done. Publish growing rankings only
+    // during a new/ongoing pass (including its freshly rechecked shortlist).
+    let streaming = !progress.finished;
+    let mut latest_publication = None::<Instant>;
+    let mut maybe_publish = |ranked: &BTreeMap<Rank, Hit>, incomplete| {
+        if streaming
+            && !ranked.is_empty()
+            && latest_publication.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL)
+            && current()
+        {
+            latest_publication = Some(Instant::now());
+            publish(ranked, incomplete);
+        }
+    };
     let previous = std::mem::take(&mut progress.hits)
         .into_iter()
         .chain(progress.extra.take());
@@ -1142,7 +1258,7 @@ fn search_step<'a>(
         else {
             continue;
         };
-        let Some(key) = rank(&parsed, &hit.root, &hit.relative, &mut matcher) else {
+        let Some(key) = ranker.rank(&parsed, &hit.root, &hit.relative) else {
             continue;
         };
         if progress
@@ -1194,6 +1310,9 @@ fn search_step<'a>(
             progress.revisit = true;
         }
     }
+    if !same_query {
+        maybe_publish(&ranked, progress.scope_unavailable || progress.unavailable);
+    }
     'all: while !progress.finished && !cursors.is_empty() {
         for (live, stamp, lease) in &cursors {
             if !current() || Instant::now() >= deadline || pages >= PAGE_LIMIT {
@@ -1225,11 +1344,12 @@ fn search_step<'a>(
                     break 'all;
                 }
                 *after = leaf.relative;
+                progress.advanced = true;
                 let name = after.rsplit('/').next().unwrap_or(after);
                 if !parsed.attributes.matches_name(name, leaf.kind) {
                     continue;
                 }
-                let Some(key) = rank(&parsed, &live.root, after, &mut matcher) else {
+                let Some(score) = ranker.score(&parsed, &live.root, after) else {
                     continue;
                 };
                 if let Some(cache) = progress.collecting_cache.as_mut()
@@ -1237,16 +1357,23 @@ fn search_step<'a>(
                 {
                     progress.collecting_cache = None;
                 }
+                // Broad queries can match hundreds of thousands of rows.
+                // Reject ranks below the verified page using borrowed paths,
+                // rather than allocate a PathBuf and String for every match.
+                let key_ref = (Reverse(score), live.root.path.as_path(), after.as_str());
                 if progress
                     .boundary
                     .as_ref()
-                    .is_some_and(|bound| key <= *bound)
-                    || ranked.contains_key(&key)
+                    .is_some_and(|bound| key_ref <= borrowed_rank(bound))
                     || (ranked.len() > MAX_RESULTS
                         && ranked
                             .last_key_value()
-                            .is_some_and(|(worst, _)| key >= *worst))
+                            .is_some_and(|(worst, _)| key_ref >= borrowed_rank(worst)))
                 {
+                    continue;
+                }
+                let key = (Reverse(score), live.root.path.clone(), after.clone());
+                if ranked.contains_key(&key) {
                     continue;
                 }
                 let hit = Hit {
@@ -1272,6 +1399,7 @@ fn search_step<'a>(
                         if ranked.len() > MAX_RESULTS + 1 {
                             ranked.pop_last();
                         }
+                        maybe_publish(&ranked, progress.scope_unavailable || progress.unavailable);
                     }
                     Ok(_) => (),
                     Err(_) => progress.unavailable = true,
@@ -1312,6 +1440,7 @@ struct QueryFeed {
     serial: u64,
     last: Instant,
     page: u64,
+    continue_now: bool,
     progress: SearchProgress,
 }
 impl QueryFeed {
@@ -1320,6 +1449,7 @@ impl QueryFeed {
             serial: u64::MAX,
             last: Instant::now(),
             page: 0,
+            continue_now: false,
             progress: SearchProgress::default(),
         }
     }
@@ -1333,6 +1463,7 @@ impl QueryFeed {
         let page = shared.page.load(Ordering::Acquire);
         if request == self.serial
             && self.page == page
+            && !self.continue_now
             && self.last.elapsed()
                 < Duration::from_millis(if self.progress.finished { 600 } else { 100 })
         {
@@ -1351,12 +1482,7 @@ impl QueryFeed {
         } else if page != self.page {
             self.progress.boundary = self.progress.hits.last().and_then(|hit| {
                 let query = shared.query.lock().ok()?;
-                rank(
-                    &Query::parse(&query).ok()?,
-                    &hit.root,
-                    &hit.relative,
-                    &mut Matcher::new(Config::DEFAULT.match_paths()),
-                )
+                Ranker::new().rank(&Query::parse(&query).ok()?, &hit.root, &hit.relative)
             });
             self.progress.hits.clear();
             self.progress.extra = None;
@@ -1368,6 +1494,7 @@ impl QueryFeed {
         }
         self.serial = request;
         self.page = page;
+        self.continue_now = false;
         self.last = Instant::now();
         let query = shared.query.lock().expect("index query").clone();
         let current = || {
@@ -1380,12 +1507,53 @@ impl QueryFeed {
             self.progress.finished = true;
             Ok(false)
         } else {
-            search_step(store, lives, &query, &mut self.progress, current)
+            search_step_publishing(
+                store,
+                lives,
+                &query,
+                &mut self.progress,
+                current,
+                |ranked, incomplete| {
+                    // Intermediate results are fully verified hits only. The
+                    // final page boundary is not exposed until the pass ends.
+                    shared.update_if(|view| {
+                        if !current() {
+                            return false;
+                        }
+                        view.query.clone_from(&query);
+                        view.request = request;
+                        view.page = page;
+                        view.more = false;
+                        view.searching = true;
+                        view.query_note = incomplete_note(incomplete, view.status);
+                        view.results = ranked
+                            .values()
+                            .filter(|hit| hit.fresh())
+                            .take(MAX_RESULTS)
+                            .cloned()
+                            .collect();
+                        true
+                    });
+                },
+            )
         };
-        shared.update(|view| {
+        // Only continue without an idle delay when advancing through actual
+        // candidates. Missing or invalid scopes must still wait for discovery
+        // or reconciliation rather than spin on an empty pass.
+        self.continue_now =
+            current() && result.is_ok() && !self.progress.finished && self.progress.advanced;
+        shared.update_if(|view| {
             if !current() {
-                return;
+                return false;
             }
+            let before = (
+                view.request,
+                view.page,
+                view.searching,
+                view.more,
+                view.query_note,
+            );
+            let old = std::mem::take(&mut view.results);
             view.query = query;
             view.request = request;
             view.page = page;
@@ -1400,14 +1568,10 @@ impl QueryFeed {
                     // The scope status already explains an unfinished or
                     // unavailable build. Paging is documented in Help, not
                     // another persistent "capped" warning beside the query.
-                    view.query_note = if (self.progress.scope_unavailable
-                        || self.progress.unavailable)
-                        && matches!(view.status, Status::Available | Status::CompleteWithSkips)
-                    {
-                        "Search results may be incomplete"
-                    } else {
-                        ""
-                    };
+                    view.query_note = incomplete_note(
+                        self.progress.scope_unavailable || self.progress.unavailable,
+                        view.status,
+                    );
                 }
                 Err(_) => {
                     view.results.clear();
@@ -1415,7 +1579,28 @@ impl QueryFeed {
                     view.query_note = "Query or index unavailable";
                 }
             }
+            before
+                != (
+                    view.request,
+                    view.page,
+                    view.searching,
+                    view.more,
+                    view.query_note,
+                )
+                || old.len() != view.results.len()
+                || old
+                    .iter()
+                    .zip(&view.results)
+                    .any(|(a, b)| a.until != b.until || !a.is_same_mark(b))
         });
+    }
+}
+
+fn incomplete_note(incomplete: bool, status: Status) -> &'static str {
+    if incomplete && matches!(status, Status::Available | Status::CompleteWithSkips) {
+        "Search results may be incomplete"
+    } else {
+        ""
     }
 }
 
@@ -1698,12 +1883,14 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
         let disabled_on_disk =
             mode == Control::Auto && std::fs::symlink_metadata(&disabled).is_ok();
         if disabled_on_disk || matches!(mode, Control::Pause | Control::Disable) {
-            shared.update(|view| {
+            shared.update_if(|view| {
+                let previous = view.status;
                 view.status = if mode == Control::Pause {
                     Status::Paused
                 } else {
                     Status::Disabled
-                }
+                };
+                view.status != previous
             });
             drop(shared);
             std::thread::sleep(Duration::from_millis(200));
@@ -1809,7 +1996,8 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
         let ready = scopes.iter().filter(|s| s.ready()).count();
         let now = Instant::now();
         let next = scopes.iter().position(|s| s.needs_build(now));
-        shared.update(|view| {
+        shared.update_if(|view| {
+            let before = (view.status, view.action_note);
             view.roots_ready = ready;
             view.roots_total = scopes.len() + missing_registered;
             view.status = index_status(
@@ -1823,6 +2011,7 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             if blocked_free.is_some() {
                 view.action_note = "Index paused until free disk space recovers or Ctrl+R retries";
             }
+            before != (view.status, view.action_note)
         });
         feed.tick(&shared, &store, &scopes);
         // Retire stale generations even when no new build is due. Otherwise a
@@ -1967,7 +2156,8 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 capacity,
                 |db, n, current| {
                     scanned += n as u64;
-                    shared.update(|view| view.scanned += n as u64);
+                    // Diagnostic counter, not displayed; don't wake the UI.
+                    shared.snapshot.lock().expect("index snapshot").scanned += n as u64;
                     feed.tick(
                         &shared,
                         db,
@@ -2017,7 +2207,13 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             }
         }
         drop(shared);
-        std::thread::park_timeout(Duration::from_millis(100));
+        if feed.continue_now {
+            // A productive query is already bounded by its time/page slice.
+            // Let other threads run without inserting another fixed idle gap.
+            std::thread::yield_now();
+        } else {
+            std::thread::park_timeout(Duration::from_millis(100));
+        }
     }
     Ok(())
 }
@@ -2569,6 +2765,253 @@ mod tests {
         assert_eq!(progress.cache_pages, cached);
         search_step(&store, [&live], "main/", &mut progress, || true)?;
         assert_eq!(progress.cache_pages, cached);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_notifications_coalesce_and_idle_checks_stay_silent() -> Result<()> {
+        let handle = Handle::new();
+        let mut changes = handle.subscribe();
+        assert!(!changes.has_changed()?);
+        handle.shared.update_if(|_| false);
+        assert!(!changes.has_changed()?);
+        handle.query("m");
+        handle.query("ma");
+        handle.query("main");
+        assert!(changes.has_changed()?);
+        changes.borrow_and_update();
+        assert!(!changes.has_changed()?);
+        // An idle completed query has no reason to repaint.
+        let cache = tempfile::tempdir()?;
+        let store = Store::open(cache.path())?;
+        let mut feed = QueryFeed::new();
+        handle.query("");
+        feed.tick(&handle.shared, &store, []);
+        changes.borrow_and_update();
+        feed.last = Instant::now() - Duration::from_secs(1);
+        feed.tick(&handle.shared, &store, []);
+        assert!(!changes.has_changed()?);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_query_streams_fresh_ranked_hits_and_refinement_keeps_shortlist() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        for n in 0..(MAX_RESULTS + 10) {
+            std::fs::write(root.path.join(format!("a-{n:04}-m-a-i-n.txt")), "")?;
+        }
+        std::fs::create_dir(root.path.join("zzz"))?;
+        std::fs::write(root.path.join("zzz/main.txt"), "")?;
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+        let mut store = Store::open(cache.path())?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
+        let mut progress = SearchProgress::default();
+        let mut first_result = None;
+        search_step_publishing(
+            &store,
+            [&live],
+            "ma",
+            &mut progress,
+            || true,
+            |ranked, _| {
+                assert!(ranked.values().all(Hit::fresh));
+                // Callback runs inside the scan, before a lexically later
+                // better hit is even considered, with no sleep/debounce.
+                first_result
+                    .get_or_insert_with(|| ranked.values().next().unwrap().relative.clone());
+            },
+        )?;
+        assert!(first_result.unwrap().starts_with("a-"));
+        for _ in 0..20 {
+            if progress.finished {
+                break;
+            }
+            search_step(&store, [&live], "ma", &mut progress, || true)?;
+        }
+        assert!(progress.finished);
+        assert_eq!(progress.hits[0].relative, "zzz/main.txt");
+        let previous = progress.hits.len();
+        assert_eq!(previous, MAX_RESULTS);
+        let mut first_shortlist = None;
+        search_step_publishing(
+            &store,
+            [&live],
+            "main",
+            &mut progress,
+            || true,
+            |ranked, _| {
+                assert!(ranked.values().all(Hit::fresh));
+                first_shortlist.get_or_insert_with(|| {
+                    assert!(ranked.values().any(|hit| hit.relative == "zzz/main.txt"));
+                    ranked.len()
+                });
+            },
+        )?;
+        // Do not replace the surviving old shortlist with a singleton row
+        // during renewal on every keystroke.
+        assert!(first_shortlist.unwrap() >= previous);
+        for _ in 0..20 {
+            if progress.finished {
+                break;
+            }
+            search_step(&store, [&live], "main", &mut progress, || true)?;
+        }
+        assert!(progress.finished);
+        assert_eq!(progress.hits[0].relative, "zzz/main.txt");
+        assert_eq!(progress.hits.len(), MAX_RESULTS);
+        assert!(progress.extra.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn first_publication_can_cancel_the_scan_without_more_candidate_work() -> Result<()> {
+        use std::cell::Cell;
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        std::fs::write(root.path.join("a-main.txt"), "")?;
+        std::fs::write(root.path.join("zzz-main.txt"), "")?;
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+        let mut store = Store::open(cache.path())?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
+        let mut progress = SearchProgress::default();
+        let cancelled = Cell::new(false);
+        let mut publications = 0;
+        let partial = search_step_publishing(
+            &store,
+            [&live],
+            "main",
+            &mut progress,
+            || !cancelled.get(),
+            |ranked, _| {
+                assert_eq!(ranked.len(), 1);
+                publications += 1;
+                cancelled.set(true);
+            },
+        )?;
+        assert!(partial);
+        assert!(progress.advanced);
+        assert_eq!(publications, 1);
+        assert_eq!(progress.hits.len(), 1);
+        assert_eq!(progress.hits[0].relative, "a-main.txt");
+        assert!(!progress.finished);
+        Ok(())
+    }
+
+    #[test]
+    fn productive_global_scan_continues_without_waiting_for_idle_tick() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        std::fs::write(root.path.join("a-m-a-i-n.txt"), "")?;
+        std::fs::create_dir(root.path.join("zzz"))?;
+        std::fs::write(root.path.join("zzz/main.txt"), "")?;
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        let watcher = IndexWatch::start(&root, Exclusions::default())?;
+        let lease = watcher.lease();
+        live.watcher = Some(watcher);
+        let mut store = Store::open(cache.path())?;
+        let build = store.start(Scope {
+            path: root.path.clone(),
+            id: root.identity.clone(),
+        })?;
+        let real = |relative: &str| -> Leaf {
+            Leaf {
+                relative: relative.into(),
+                kind: EntryKind::File,
+                id: fyler_fsops::catalog::current_candidate_identity(
+                    &root.path,
+                    relative,
+                    EntryKind::File,
+                    true,
+                )
+                .unwrap(),
+            }
+        };
+        store.append(&build, &[real("a-m-a-i-n.txt")])?;
+        // Generated nonmatching records exercise the full SQLite cursor
+        // without writing tens of thousands of files; no synthetic identity
+        // can appear in the UI because matching candidates are still verified.
+        let count = PAGE_LIMIT * CHUNK + CHUNK;
+        for batch in (0..count).collect::<Vec<_>>().chunks(CHUNK) {
+            let leaves = batch
+                .iter()
+                .map(|index| Leaf {
+                    relative: format!("x/{index:06}.bin"),
+                    kind: EntryKind::File,
+                    id: root.identity.clone(),
+                })
+                .collect::<Vec<_>>();
+            store.append(&build, &leaves)?;
+        }
+        store.append(&build, &[real("zzz/main.txt")])?;
+        live.ready = Some((store.seal(build)?, lease));
+        live.complete = true;
+
+        let started = Instant::now();
+        let mut progress = SearchProgress::default();
+        let mut first = None;
+        search_step_publishing(
+            &store,
+            [&live],
+            "main",
+            &mut progress,
+            || true,
+            |_, _| {
+                first.get_or_insert(started.elapsed());
+            },
+        )?;
+        eprintln!(
+            "Synthetic {} entries: first verified event {:?}, first bounded slice {:?}",
+            count + 2,
+            first.expect("interim results"),
+            started.elapsed()
+        );
+
+        let handle = Handle::new();
+        let mut feed = QueryFeed::new();
+        handle.query("main");
+        feed.tick(&handle.shared, &store, [&live]);
+        assert!(!feed.progress.finished);
+        assert!(
+            feed.continue_now,
+            "a productive partial slice must not wait"
+        );
+        assert_eq!(handle.snapshot().results[0].relative, "a-m-a-i-n.txt");
+        for _ in 0..40 {
+            if feed.progress.finished {
+                break;
+            }
+            assert!(feed.continue_now);
+            // Even if the last slice just ended, no arbitrary 100 ms
+            // throttle is allowed to block the next productive slice.
+            feed.last = Instant::now();
+            feed.tick(&handle.shared, &store, [&live]);
+        }
+        assert!(feed.progress.finished);
+        let result = handle.snapshot();
+        assert!(!result.searching);
+        assert_eq!(result.results[0].relative, "zzz/main.txt");
+        assert_eq!(result.results.len(), 2);
+        assert!(result.results.iter().all(Hit::fresh));
         Ok(())
     }
 

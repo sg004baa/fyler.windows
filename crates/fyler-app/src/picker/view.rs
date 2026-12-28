@@ -32,10 +32,12 @@ pub(crate) struct View {
     pub selected: usize,
     hits: Vec<PickerHit>,
     pub indexing: bool,
+    pub retrieving: bool,
     until: Option<Instant>,
     refresh: Option<Instant>,
     expired_selection: Option<PickerTarget>,
     history: History,
+    provisional_matcher: Matcher,
     recall: Option<(usize, String)>,
 }
 impl View {
@@ -51,10 +53,12 @@ impl View {
             selected: 0,
             hits: vec![],
             indexing: true,
+            retrieving: false,
             until: None,
             refresh: None,
             expired_selection: None,
             history: History::default(),
+            provisional_matcher: Matcher::new(Config::DEFAULT.match_paths()),
             recall: None,
         };
         let action = view.request();
@@ -105,6 +109,7 @@ impl View {
         let now = Instant::now();
         self.query_error = None;
         self.pending = true;
+        self.retrieving = false;
         self.expired_selection = None;
         let old_workspace = workspace_query(&self.last_query).is_some();
         let workspace = workspace_query(&self.query);
@@ -121,7 +126,7 @@ impl View {
             && self.last_query != self.query;
         if provisional && let Ok(parsed) = Query::parse(plain) {
             let previous = self.hits.get(self.selected).map(|h| h.target.clone());
-            let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+            let matcher = &mut self.provisional_matcher;
             let mut ranked: Vec<_> = self
                 .hits
                 .drain(..)
@@ -134,7 +139,7 @@ impl View {
                         hit.target.path.name().unwrap_or("")
                     };
                     let haystack = Utf32String::from(text);
-                    let score = parsed.score(&candidate, haystack.slice(..), &mut matcher)?;
+                    let score = parsed.score(&candidate, haystack.slice(..), matcher)?;
                     Some((hit, score))
                 })
                 .collect();
@@ -172,6 +177,7 @@ impl View {
             results,
             fresh_until,
             indexing,
+            retrieving,
             ..
         } = event
         else {
@@ -181,6 +187,7 @@ impl View {
             return;
         }
         let was_pending = std::mem::replace(&mut self.pending, false);
+        self.retrieving = retrieving;
         self.query_error = query_error.map(String::from);
         if self.query.trim().is_empty() {
             self.query_error = None;
@@ -212,13 +219,19 @@ impl View {
             if let Some(old) = self
                 .hits
                 .get(self.selected)
-                .map(|hit| &hit.target)
-                .or(expired.as_ref())
+                .map(|hit| hit.target.clone())
+                .or(expired)
             {
                 self.selected = results
                     .iter()
-                    .position(|hit| hit.target == *old && Arc::ptr_eq(&hit.target.root, &old.root))
+                    .position(|hit| hit.target == old && Arc::ptr_eq(&hit.target.root, &old.root))
                     .unwrap_or(usize::MAX);
+                // A good selected row may be outside the first verified page.
+                // Remember its identity (never its proof) until the rest of
+                // this request arrives. Do not select an unrelated row.
+                if self.selected == usize::MAX && retrieving {
+                    self.expired_selection = Some(old);
+                }
             } else if was_pending {
                 self.selected = 0;
             }
@@ -260,6 +273,7 @@ impl View {
         if self.hits.is_empty() {
             return;
         }
+        self.expired_selection = None;
         self.selected = if self.selected >= self.hits.len() {
             0
         } else if down {
@@ -314,6 +328,7 @@ mod tests {
             fresh_until: Some(now + Duration::from_secs(3)),
             indexed_count: 99,
             indexing: false,
+            retrieving: false,
         }
     }
     fn empty_response(action: &GuiAction, now: Instant) -> GuiEvent {
@@ -407,6 +422,48 @@ mod tests {
         let _ = view.edited();
         assert!(view.visible(now).is_none());
         assert!(view.choose(0, false, now).is_none());
+    }
+
+    #[test]
+    fn first_verified_page_can_be_used_and_preserves_off_page_selection_until_append() {
+        let now = Instant::now();
+        let (mut view, initial) = View::open(PaneId::new(1), "m");
+        let mut both = response(&initial, "main.rs", now);
+        let GuiEvent::PickerResults { results, .. } = &mut both else {
+            panic!()
+        };
+        let mut second = results[0].clone();
+        second.target.path = TreePath::parse("module.rs");
+        second.display = "module.rs".into();
+        results.push(second);
+        view.receive(both, now);
+        view.step(true);
+        let refresh = view.request();
+        let mut first_page = response(&refresh, "main.rs", now);
+        if let GuiEvent::PickerResults { retrieving, .. } = &mut first_page {
+            *retrieving = true;
+        }
+        view.receive(first_page, now);
+        assert!(view.retrieving);
+        assert!(
+            view.choose(0, false, now).is_some(),
+            "verified partial rows are usable"
+        );
+        assert!(
+            view.choose(view.selected, false, now).is_none(),
+            "never silently select a different row"
+        );
+        let mut final_page = response(&refresh, "main.rs", now);
+        if let GuiEvent::PickerResults { results, .. } = &mut final_page {
+            let mut second = results[0].clone();
+            second.target.path = TreePath::parse("module.rs");
+            second.display = "module.rs".into();
+            results.push(second);
+        }
+        view.receive(final_page, now);
+        assert_eq!(view.selected, 1);
+        assert!(!view.retrieving);
+        assert!(view.choose(view.selected, false, now).is_some());
     }
 
     #[test]

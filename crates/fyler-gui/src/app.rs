@@ -348,6 +348,9 @@ pub enum GuiEvent {
         results: Vec<PickerHit>,
         indexed_count: usize,
         indexing: bool,
+        /// More independently verified rows may follow for this exact request.
+        /// Unlike indexing, this does not mean the catalog is incomplete.
+        retrieving: bool,
     },
     /// 匿名フィードバック入力モーダルを開く。
     ShowFeedback,
@@ -1126,6 +1129,7 @@ impl FylerApp {
                     results,
                     indexed_count,
                     indexing,
+                    retrieving: _,
                 } => {
                     if let Some(DialogState::FilePicker {
                         pane_id: owner,
@@ -5837,6 +5841,7 @@ mod tests {
                 results: vec![candidate("README.md", fyler_core::tree::EntryKind::File)],
                 indexed_count: 42,
                 indexing: true,
+                retrieving: false,
             })
             .unwrap();
         app.receive_events();
@@ -5872,6 +5877,7 @@ mod tests {
                 results: vec![candidate("obsolete.txt", fyler_core::tree::EntryKind::File)],
                 indexed_count: 99,
                 indexing: false,
+                retrieving: false,
             })
             .unwrap();
         let Some(DialogState::FilePicker { query, .. }) = &mut app.dialog else {
@@ -5989,6 +5995,7 @@ mod tests {
                 results: vec![candidate("old.txt", fyler_core::tree::EntryKind::File)],
                 indexed_count: 1,
                 indexing: false,
+                retrieving: false,
             })
             .unwrap();
         app.receive_events();
@@ -6042,6 +6049,7 @@ mod tests {
                 )],
                 indexed_count: 99,
                 indexing: false,
+                retrieving: false,
             })
             .unwrap();
         assert_eq!(replace_picker_query(&mut app, &context, "b"), None);
@@ -6080,6 +6088,7 @@ mod tests {
                 )],
                 indexed_count: 1,
                 indexing: false,
+                retrieving: false,
             })
             .unwrap();
         app.receive_events();
@@ -6124,6 +6133,7 @@ mod tests {
                 results: vec![candidate("obsolete.txt", fyler_core::tree::EntryKind::File)],
                 indexed_count: 99,
                 indexing: false,
+                retrieving: false,
             })
             .unwrap();
         app.receive_events();

@@ -1164,9 +1164,9 @@ impl Dialogs {
                     None if composing => None,
                     None => picker.query_error.clone(),
                     Some(_) if picker.pending || picker.query.trim().is_empty() => None,
-                    Some(rows) if !rows.is_empty() && picker.selected >= rows.len() => Some("Selection changed · reselect".into()),
-                    Some(_) if picker.indexing => Some("Indexing · results incomplete".into()),
-                    Some([]) => Some("No matches".into()),
+                    Some(rows) if !picker.retrieving && !rows.is_empty() && picker.selected >= rows.len() => Some("Selection changed · reselect".into()),
+                    Some(_) if picker.indexing && !picker.retrieving => Some("Indexing · results incomplete".into()),
+                    Some([]) if !picker.retrieving => Some("No matches".into()),
                     Some(_) => None,
                 };
                 view = view.children(label.map(|label| ui::status_text(if picker.query_error.is_some() {Tone::Error} else {Tone::Muted}, label)));

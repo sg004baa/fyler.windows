@@ -424,8 +424,21 @@ fn search(catalog: Arc<SearchCatalog>, query: &str, include_hidden: bool) -> Res
         Arc::new(crate::queue_stats::QueueGauge::new()),
     ))?;
     worker.request_scope(PaneId::new(1), 3, query, vec![(catalog, include_hidden)]);
-    rx.recv_timeout(Duration::from_secs(4))
-        .context("Generated search worker did not publish")
+    let until = Instant::now() + Duration::from_secs(4);
+    loop {
+        let event = rx
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .context("Generated search worker did not publish")?;
+        if matches!(
+            event,
+            GuiEvent::PickerResults {
+                retrieving: false,
+                ..
+            }
+        ) {
+            return Ok(event);
+        }
+    }
 }
 
 fn memory_subtree(root: &Path) -> Result<Arc<SearchCatalog>> {
@@ -617,7 +630,8 @@ impl QueryTrial {
             let event = self
                 .rx
                 .recv_timeout(until.saturating_duration_since(Instant::now()))?;
-            if matches!(event,GuiEvent::PickerResults{request_id,..} if request_id==self.request) {
+            if matches!(event,GuiEvent::PickerResults{request_id,retrieving:false,..} if request_id==self.request)
+            {
                 ensure!(
                     matches!(
                         event,
@@ -717,6 +731,7 @@ fn search_scopes(sources: Vec<Arc<SearchCatalog>>, query: &str) -> Result<GuiEve
             } => bail!("{error}"),
             GuiEvent::PickerResults {
                 indexing: false,
+                retrieving: false,
                 fresh_until: Some(_),
                 ..
             } => return Ok(event),

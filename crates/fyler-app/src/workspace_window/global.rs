@@ -192,6 +192,7 @@ impl WorkspaceWindow {
             shell_menu: None,
         });
         global.handle.query("");
+        let mut updates = global.handle.subscribe();
         self.workspace.ime.interrupt();
         if let Some(focus) = self.workspace.input_focus() {
             window.focus(&focus, cx);
@@ -200,21 +201,47 @@ impl WorkspaceWindow {
         window
             .spawn(cx, async move |cx| {
                 loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(180))
-                        .await;
+                    // Worker publications wake the window immediately. The
+                    // timer is solely a safety net for time-based lease expiry
+                    // and watcher invalidation before the next publication.
+                    let changed = tokio::select! {
+                        result = updates.changed() => {
+                            if result.is_err() { break; }
+                            true
+                        }
+                        _ = cx.background_executor().timer(Duration::from_millis(180)) => false,
+                    };
                     let active = cx.update(|window, cx| {
                         entity.update(cx, |this, cx| {
-                            if this.global.as_ref().and_then(Global::session) != Some(session) {
+                            let Some(view) = this
+                                .global
+                                .as_mut()
+                                .and_then(|g| g.view.as_mut())
+                                .filter(|v| v.session == session)
+                            else {
                                 return false;
-                            }
-                            if let Some(view) = this.global.as_mut().and_then(|g| g.view.as_mut())
-                                && view.preview.as_ref().is_some_and(|(hit, _)| !hit.fresh())
-                            {
+                            };
+                            let mut redraw = changed;
+                            if view.preview.as_ref().is_some_and(|(hit, _)| !hit.fresh()) {
                                 view.clear_preview(window);
                                 view.note = "Preview expired or its scope changed";
+                                redraw = true;
                             }
-                            cx.notify();
+                            // A stale shell menu must not linger either.
+                            if view
+                                .shell_menu
+                                .as_ref()
+                                .is_some_and(|(hit, _)| !hit.fresh())
+                            {
+                                view.shell_menu = None;
+                                redraw = true;
+                            }
+                            if view.shown.borrow().iter().any(|hit| !hit.fresh()) {
+                                redraw = true;
+                            }
+                            if redraw {
+                                cx.notify();
+                            }
                             true
                         })
                     });
