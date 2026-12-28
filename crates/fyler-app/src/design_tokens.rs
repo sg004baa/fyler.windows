@@ -67,7 +67,9 @@ pub(crate) mod geometry {
     pub const LIST_EDGE_PADDING: f32 = space::MD;
     pub const MARK_SIZE: f32 = space::SM;
     pub const MARK_END_INSET: f32 = 1.;
-    pub const FOOTER_MIN_HEIGHT: f32 = 28.;
+    // Match the existing command surface: 22px of text, 8px above and
+    // below, and a one-pixel top divider. Mode changes must not resize the list.
+    pub const FOOTER_HEIGHT: f32 = GRID_TEXT_HEIGHT + 2. * space::MD + 1.;
     pub const DETAIL_DATE_WIDTH: f32 = 136.;
     pub const DETAIL_CELL_INSET: f32 = space::MD;
     pub const DETAIL_KIND_WIDTH: f32 = 88.;
@@ -149,4 +151,16 @@ pub(crate) mod color {
     pub const SYNTAX_KEYWORD: u32 = 0x99cffe;
     pub const SYNTAX_STRING: u32 = 0xeac48c;
     pub const SYNTAX_NUMBER: u32 = 0xc9a9fa;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{geometry, space};
+
+    #[test]
+    fn footer_reserves_command_surface_without_clipping() {
+        assert_eq!(geometry::FOOTER_HEIGHT, 39.);
+        let content = geometry::FOOTER_HEIGHT - 2. * space::MD - 1.;
+        assert_eq!(content, geometry::GRID_TEXT_HEIGHT);
+    }
 }
