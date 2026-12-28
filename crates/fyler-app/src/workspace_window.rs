@@ -70,7 +70,7 @@ struct RecycleJob {
 impl WorkspaceWindow {
     fn observe_focus(window: &mut Window, cx: &mut Context<Self>) {
         if let Some(hwnd) = native_hwnd(window) {
-            let _ = fyler_fsops::window_caption::hide_native_caption_icon(hwnd);
+            let _ = fyler_fsops::window_caption::configure_native_window_icons(hwnd);
         }
         cx.observe_window_bounds(window, |this, window, _| this.record_geometry(window))
             .detach();

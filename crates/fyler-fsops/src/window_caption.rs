@@ -18,7 +18,10 @@ use windows::Win32::{
         },
         Gdi::{BLACK_BRUSH, FillRect, GetStockObject, HBRUSH, InvalidateRect, ScreenToClient},
     },
-    System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Threading::{GetCurrentProcessId, GetCurrentThreadId},
+    },
     UI::{
         Controls::HOVER_DEFAULT,
         HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
@@ -31,6 +34,9 @@ use windows::Win32::{
 };
 
 const SUBCLASS_ID: usize = 0x4659_4C45;
+const SHELL_ICON_SUBCLASS_ID: usize = 0x4659_4943;
+const APP_ICON_RESOURCE: u16 = 1; // winresource::set_icon's resource ID.
+const APP_ICON_SIZES: [i32; 10] = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BoxRect {
@@ -188,9 +194,82 @@ fn set_caption_color(hwnd: HWND, rgb: [u8; 3]) -> windows::core::Result<bool> {
     }
 }
 
-/// Override the class icon only in the native title-bar slot. GPUI registers
-/// a class icon and Windows can fall back to it if this slot is left empty.
-pub fn hide_native_caption_icon(hwnd: isize) -> anyhow::Result<()> {
+// The icon stored in the small caption slot and the icon exposed through
+// WM_GETICON serve different purposes. Keep the former transparent so DWM
+// does not paint it over FYLER's custom toolbar, but answer shell icon
+// queries with the real application icon (including thumbnail titles).
+fn shell_icon_size(requested: i32) -> usize {
+    APP_ICON_SIZES
+        .iter()
+        .position(|&size| size >= requested)
+        .unwrap_or(APP_ICON_SIZES.len() - 1)
+}
+
+fn app_icon_for_request(hwnd: HWND, kind: usize, requested_dpi: isize) -> Option<isize> {
+    let metric = match kind as u32 {
+        ICON_SMALL | ICON_SMALL2 => SM_CXSMICON,
+        ICON_BIG => SM_CXICON,
+        _ => return None,
+    };
+    let dpi = if (48..=768).contains(&requested_dpi) {
+        requested_dpi as u32
+    } else {
+        unsafe { GetDpiForWindow(hwnd) }.clamp(96, 768)
+    };
+    let slot = shell_icon_size(unsafe { GetSystemMetricsForDpi(metric, dpi) });
+    // A bounded cache of resource handles lives until process exit. Never
+    // destroy a handle while a window or the shell could still be using it.
+    static ICONS: [OnceLock<usize>; APP_ICON_SIZES.len()] =
+        [const { OnceLock::new() }; APP_ICON_SIZES.len()];
+    let handle = *ICONS[slot].get_or_init(|| {
+        let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
+            return 0;
+        };
+        let size = APP_ICON_SIZES[slot];
+        unsafe {
+            LoadImageW(
+                Some(windows::Win32::Foundation::HINSTANCE(module.0)),
+                windows::core::PCWSTR(usize::from(APP_ICON_RESOURCE) as *const u16),
+                IMAGE_ICON,
+                size,
+                size,
+                LR_DEFAULTCOLOR,
+            )
+        }
+        .map_or(0, |image| image.0 as usize)
+    });
+    (handle != 0).then_some(handle as isize)
+}
+
+unsafe extern "system" fn shell_icon_subclass(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_GETICON
+        && let Some(icon) = app_icon_for_request(hwnd, w.0, l.0)
+    {
+        return LRESULT(icon);
+    }
+    if msg == WM_NCDESTROY {
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(shell_icon_subclass), id) };
+    }
+    unsafe { DefSubclassProc(hwnd, msg, w, l) }
+}
+
+/// Hide the native caption's painted icon but expose the app's resource icon
+/// to the shell (taskbar hover thumbnails and Alt-Tab).
+pub fn configure_native_window_icons(hwnd: isize) -> anyhow::Result<()> {
+    let hwnd = HWND(hwnd as *mut c_void);
+    let mut pid = 0;
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if tid == 0 || pid != unsafe { GetCurrentProcessId() } || tid != unsafe { GetCurrentThreadId() }
+    {
+        bail!("native window icons must be configured on the window's owning thread");
+    }
     static BLANK_SMALL_ICON: OnceLock<usize> = OnceLock::new();
     let icon = *BLANK_SMALL_ICON.get_or_init(|| {
         // A monochrome 16×16 icon with AND=1 and XOR=0 preserves every pixel.
@@ -201,7 +280,12 @@ pub fn hide_native_caption_icon(hwnd: isize) -> anyhow::Result<()> {
     if icon == 0 {
         bail!("could not create transparent caption icon");
     }
-    let hwnd = HWND(hwnd as *mut c_void);
+    // Install the shell query hook before WM_SETICON can notify the shell.
+    if !unsafe { SetWindowSubclass(hwnd, Some(shell_icon_subclass), SHELL_ICON_SUBCLASS_ID, 0) }
+        .as_bool()
+    {
+        bail!("SetWindowSubclass failed for shell icon queries");
+    }
     unsafe {
         SendMessageW(
             hwnd,
@@ -209,6 +293,16 @@ pub fn hide_native_caption_icon(hwnd: isize) -> anyhow::Result<()> {
             Some(WPARAM(ICON_SMALL as usize)),
             Some(LPARAM(icon as isize)),
         );
+    }
+    if let Some(big) = app_icon_for_request(hwnd, ICON_BIG as usize, 0) {
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(big)),
+            );
+        }
     }
     Ok(())
 }
@@ -944,6 +1038,30 @@ mod right_anchor_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_icon_size_uses_the_next_available_frame() {
+        for (requested, expected) in [
+            (0, 16),
+            (16, 16),
+            (17, 20),
+            (24, 24),
+            (30, 32),
+            (32, 32),
+            (36, 40),
+            (48, 48),
+            (64, 64),
+            (200, 256),
+            (512, 256),
+        ] {
+            assert_eq!(APP_ICON_SIZES[shell_icon_size(requested)], expected);
+        }
+    }
+
+    #[test]
+    fn native_icon_configuration_rejects_missing_window() {
+        assert!(configure_native_window_icons(0).is_err());
+    }
 
     #[test]
     fn custom_button_hit_uses_contiguous_client_geometry_and_metadata_availability() {
