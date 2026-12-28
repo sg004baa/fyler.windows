@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Fyler</title>
+  <defs>
+    <linearGradient id="tile" x1="0%" y1="0%" x2="85%" y2="100%"><stop stop-color="#43516b"/><stop offset=".48" stop-color="#202a3d"/><stop offset="1" stop-color="#111827"/></linearGradient>
+    <linearGradient id="rim" x1="0%" y1="0%" x2="80%" y2="100%"><stop stop-color="#8290a8"/><stop offset="1" stop-color="#303a4c"/></linearGradient>
+    <linearGradient id="back" x1="0%" y1="0%" x2="70%" y2="100%"><stop stop-color="#d3dfeb"/><stop offset=".42" stop-color="#98a9be"/><stop offset="1" stop-color="#657993"/></linearGradient>
+    <linearGradient id="front" x1="0%" y1="0%" x2="90%" y2="100%"><stop stop-color="#5a708d"/><stop offset="1" stop-color="#29364d"/></linearGradient>
+    <linearGradient id="dot" x1="0%" y1="0%" x2="0%" y2="100%"><stop stop-color="#ffffff"/><stop offset="1" stop-color="#e3e9f3"/></linearGradient>
+  </defs>
+  <rect x="3" y="3" width="250" height="250" rx="57" fill="url(#tile)" stroke="url(#rim)" stroke-width="1.5"/>
+  <path d="M44 82 Q44 53 73 53 H100 Q113 53 121 64 L133 76 Q139 80 148 80 H188 Q217 80 217 109 V184 Q217 210 191 210 H70 Q44 210 44 184 Z" fill="url(#back)" stroke="#b7c6d8" stroke-width=".8"/>
+  <path d="M44 185 L80 115 Q89 96 107 96 H190 Q217 96 217 118 V184 Q217 210 191 210 H70 Q44 210 44 185 Z" fill="url(#front)" stroke="#8194ae" stroke-opacity=".32" stroke-width=".8"/>
+  <circle cx="172" cy="133" r="8.5" fill="url(#dot)" stroke="#fff" stroke-width=".5"/>
+  <circle cx="172" cy="167" r="8.5" fill="url(#dot)" stroke="#fff" stroke-width=".5"/>
+</svg>
