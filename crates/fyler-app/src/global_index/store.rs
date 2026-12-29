@@ -450,18 +450,68 @@ impl Store {
         Ok(build.0)
     }
 
+    // Read-only snapshot for an opt-in native benchmark. Never used by the app.
+    #[cfg(all(test, windows, target_env = "msvc"))]
+    pub(super) fn benchmark_snapshot(path: &Path) -> Result<(Self, Stamp, u64)> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let policy = Connection::open_in_memory()?;
+        let session = Arc::new(());
+        let (generation, root, identity, count): (i64, String, Vec<u8>, i64) = db.query_row(
+            "SELECT generation,root,identity,(SELECT count(*) FROM leaf WHERE generation=scope.generation)
+             FROM scope WHERE done=1 ORDER BY generation DESC LIMIT 1", [],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        )?;
+        let stamp = Stamp {
+            owner: session.clone(),
+            generation,
+            partial: false,
+            scope: Scope {
+                path: root.into(),
+                id: parse_id(&identity)?,
+            },
+        };
+        Ok((
+            Self {
+                db,
+                policy,
+                session,
+            },
+            stamp,
+            count.try_into()?,
+        ))
+    }
+
     pub(super) fn page(&self, live: &Stamp, after: &str, name: Option<&str>) -> Result<Vec<Leaf>> {
+        self.page_filtered(live, after, name, None)
+    }
+
+    /// A conservative ASCII subsequence filter in SQLite. Non-ASCII names
+    /// always reach the Unicode matcher, whose normalization is richer than
+    /// SQLite's ASCII LIKE. No schema change or additional index is required.
+    pub(super) fn page_filtered(
+        &self,
+        live: &Stamp,
+        after: &str,
+        name: Option<&str>,
+        fuzzy: Option<&str>,
+    ) -> Result<Vec<Leaf>> {
         self.check(live, !live.partial)?;
-        let mut q = self.db.prepare_cached(if name.is_some() {
+        let sql = if name.is_some() {
             "SELECT relative,directory,identity FROM leaf
              WHERE generation=?1 AND relative>?2 AND name_key=?4 ORDER BY relative LIMIT ?3"
+        } else if fuzzy.is_some() {
+            "SELECT relative,directory,identity FROM leaf
+             WHERE generation=?1 AND relative>?2
+             AND (name_key LIKE ?4 OR name_key GLOB '*[^ -~]*')
+             ORDER BY relative LIMIT ?3"
         } else {
             "SELECT relative,directory,identity FROM leaf
              WHERE generation=?1 AND relative>?2 ORDER BY relative LIMIT ?3"
-        })?;
+        };
+        let mut q = self.db.prepare_cached(sql)?;
         let limit = i64::try_from(CHUNK)?;
-        let mut rows = if let Some(name) = name {
-            q.query(params![live.generation, after, limit, name])?
+        let mut rows = if let Some(filter) = name.or(fuzzy) {
+            q.query(params![live.generation, after, limit, filter])?
         } else {
             q.query(params![live.generation, after, limit])?
         };
@@ -480,6 +530,36 @@ impl Store {
             });
         }
         Ok(records)
+    }
+
+    /// Inspect only an affected subtree, rather than rescanning the volume
+    /// to decide whether a live filename query needs new rankings.
+    pub(super) fn subtree_matches(
+        &self,
+        stamp: &Stamp,
+        relative: &str,
+        mut matches: impl FnMut(&str) -> bool,
+    ) -> Result<bool> {
+        self.check(stamp, true)?;
+        if self.leaf(stamp, relative)?.is_some() && matches(relative) {
+            return Ok(true);
+        }
+        let mut stmt = self.db.prepare_cached(
+            "SELECT relative FROM leaf
+            WHERE generation=?1 AND relative>=?2 AND relative<?3",
+        )?;
+        let mut rows = stmt.query(params![
+            stamp.generation,
+            format!("{relative}/"),
+            format!("{relative}0")
+        ])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            if matches(&name) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn check(&self, stamp: &Stamp, completed: bool) -> Result<()> {

@@ -277,3 +277,16 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
    checks were not run. Never present a screenshot of a mock or successful
    Linux/cross check as a screenshot of the product. Keep independent product
    release/acceptance work separate from the requested design change.
+
+
+### Filename index result stability
+
+The latest input owns the result page. Keep verified matches from the previous
+page provisional while typing (only contiguous survivors for simple name input);
+do not publish intermediate rank lists or authorize them for the new request.
+Prefer contiguous simple name matches over scattered fuzzy matches, and keep
+the complete fuzzy result set (including Unicode normalization and explicit
+operators). An empty query clears immediately. Apply ordinary changed subtrees
+without reranking unrelated name queries; renew access proofs, and invalidate
+on unavailable/uncertain scopes as before. Expected rejected individual entries
+are not an incomplete-scope warning. No additional persistent UI hints.

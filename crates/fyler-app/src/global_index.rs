@@ -42,9 +42,6 @@ const READ_LEASE: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(15);
 const MAX_RESULTS: usize = 60;
 const PAGE_LIMIT: usize = 256;
-/// Deliver the first verified hit immediately, then at most one interim
-/// shortlist per frame-sized interval. The final snapshot is never delayed.
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(24);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Status {
@@ -366,6 +363,7 @@ impl Handle {
                     view.results.clear();
                 }
                 view.searching = !current.trim().is_empty();
+                view.query_note = "";
                 view.more = false;
                 view.page = 0;
             });
@@ -384,7 +382,12 @@ impl Handle {
 
     pub(super) fn next_page(&self) -> bool {
         let mut view = self.shared.snapshot.lock().expect("index snapshot");
-        if !view.more || view.page != self.shared.page.load(Ordering::Acquire) {
+        if view.searching
+            || !view.more
+            || view.request != self.shared.requests.load(Ordering::Acquire)
+            || view.page != self.shared.page.load(Ordering::Acquire)
+            || !view.results.last().is_some_and(Hit::fresh)
+        {
             return false;
         }
         let Some(next) = view.page.checked_add(1) else {
@@ -626,6 +629,14 @@ impl Live {
     fn identity_current(&self) -> bool {
         self.revision == index_io::revision() && self.policy.fresh() && self.root.current()
     }
+    fn pending_change(&self) -> bool {
+        self.complete
+            && self
+                .ready
+                .as_ref()
+                .is_some_and(|(_, lease)| !lease.current() && lease.healthy())
+            && self.identity_current()
+    }
     fn ready(&self) -> bool {
         self.identity_current()
             && self.complete
@@ -677,6 +688,7 @@ fn apply_changes(
     live: &mut Live,
     build: Option<&store::Build>,
     permit: impl Fn() -> bool,
+    query: Option<&str>,
 ) -> Result<(IndexLease, bool)> {
     let watcher = live.watcher.as_ref().context("Index watcher lost")?;
     let (lease, paths) = watcher.drain().map_err(anyhow::Error::msg)?;
@@ -696,12 +708,37 @@ fn apply_changes(
     let paths = coalesce_paths(&live.root, paths)?;
     let current = || permit() && live.revision == index_io::revision() && live.policy.fresh();
     let mut inaccessible = 0;
+    // Only ordinary name queries can safely use the relevance optimization;
+    // scope/attribute/path/regex queries retain conservative invalidation.
+    let parsed = query
+        .filter(|q| plain_name(q))
+        .and_then(|q| Query::parse(q).ok());
+    let mut ranker = Ranker::new();
+    let mut relevant = parsed.is_none();
+    if let (Some(parsed), None) = (&parsed, build) {
+        let stamp = &live
+            .ready
+            .as_ref()
+            .context("Index generation unavailable")?
+            .0;
+        for relative in &paths {
+            if store.subtree_matches(stamp, relative, |name| {
+                ranker.score(parsed, &live.root, name).is_some()
+            })? {
+                relevant = true;
+                break;
+            }
+        }
+    }
     store.replace_subtrees(
         target,
         paths.iter().map(String::as_str),
         |relative, emit| {
             let report =
                 index_io::walk_change(&live.root, relative, &live.excluded, current, |entry| {
+                    if let Some(parsed) = &parsed {
+                        relevant |= ranker.score(parsed, &live.root, &entry.relative).is_some();
+                    }
                     emit(Leaf {
                         relative: entry.relative,
                         kind: entry.kind,
@@ -717,7 +754,7 @@ fn apply_changes(
         },
     )?;
     live.inaccessible += inaccessible;
-    Ok((lease, true))
+    Ok((lease, relevant))
 }
 
 fn build(
@@ -751,7 +788,7 @@ fn build(
             "Index construction permission or generation retired"
         );
         store.append(&build, batch)?;
-        let (lease, _) = apply_changes(store, live, Some(&build), permit)?;
+        let (lease, _) = apply_changes(store, live, Some(&build), permit, None)?;
         live.ready = Some((store.building_stamp(&build), lease));
         progress(store, batch.len(), live);
         batch.clear();
@@ -772,7 +809,7 @@ fn build(
     if !batch.is_empty() {
         flush(&mut batch)?;
     }
-    let (lease, _) = apply_changes(store, live, Some(&build), permit)?;
+    let (lease, _) = apply_changes(store, live, Some(&build), permit, None)?;
     ensure!(
         permit() && root.current(),
         "Index construction permission or generation retired before sealing"
@@ -787,7 +824,16 @@ fn build(
 
 /// Apply queued changed subtrees atomically. Newly arriving events remain in
 /// the watcher's journal for the next worker turn.
+#[cfg(test)]
 fn reconcile(store: &mut Store, live: &mut Live, permit: impl Fn() -> bool) -> Result<bool> {
+    reconcile_for_query(store, live, permit, None)
+}
+fn reconcile_for_query(
+    store: &mut Store,
+    live: &mut Live,
+    permit: impl Fn() -> bool,
+    query: Option<&str>,
+) -> Result<bool> {
     ensure!(live.identity_current() && permit(), "Index scope retired");
     let Some((_, lease)) = live.ready.as_ref() else {
         return Ok(false);
@@ -795,7 +841,7 @@ fn reconcile(store: &mut Store, live: &mut Live, permit: impl Fn() -> bool) -> R
     if lease.current() {
         return Ok(false);
     }
-    let (lease, changed) = apply_changes(store, live, None, permit)?;
+    let (lease, changed) = apply_changes(store, live, None, permit, query)?;
     live.ready.as_mut().expect("existing generation").1 = lease;
     Ok(changed)
 }
@@ -805,10 +851,28 @@ enum NameQuery {
         pattern: Pattern,
         folded: Option<Pattern>,
         path: bool,
+        literal: Option<String>,
     },
     Exact(String),
     Contains(String),
     Regex(regex::Regex),
+}
+
+fn plain_name(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn fuzzy_sql_filter(text: &str) -> Option<String> {
+    // Short needles match too many rows for LIKE to be useful. Operators,
+    // paths and Unicode queries retain the original complete matcher path.
+    (text.len() >= 3 && plain_name(text)).then(|| {
+        let mut pattern = String::from("%");
+        for ch in text.chars() {
+            pattern.push(ch.to_ascii_lowercase());
+            pattern.push('%');
+        }
+        pattern
+    })
 }
 
 fn fuzzy_fold(text: &str) -> impl Iterator<Item = char> + '_ {
@@ -870,6 +934,7 @@ impl NameQuery {
                     )
                 }),
                 path,
+                literal: plain_name(&normalized).then(|| normalized.to_ascii_lowercase()),
             }
         };
         Ok(query)
@@ -896,9 +961,12 @@ impl NameQuery {
             Self::Exact(p) => (candidate.to_lowercase() == *p).then_some(1),
             Self::Contains(p) => candidate.to_lowercase().contains(p).then_some(1),
             Self::Fuzzy {
-                pattern, folded, ..
+                pattern,
+                folded,
+                literal,
+                ..
             } => {
-                pattern
+                let score = pattern
                     .score(Utf32Str::new(candidate, wide), matcher)
                     .or_else(|| {
                         // Preserve original Unicode expansion/final-sigma behavior
@@ -910,7 +978,16 @@ impl NameQuery {
                         folded_text.clear();
                         folded_text.extend(fuzzy_fold(candidate));
                         pattern.score(Utf32Str::new(folded_text, wide), matcher)
-                    })
+                    })?;
+                // A contiguous filename match always outranks a scattered
+                // subsequence. Preserve nucleo's score within each tier.
+                let contiguous = literal.as_ref().is_some_and(|literal| {
+                    candidate
+                        .as_bytes()
+                        .windows(literal.len())
+                        .any(|part| part.eq_ignore_ascii_case(literal.as_bytes()))
+                });
+                Some(score.saturating_add(if contiguous { 1 << 24 } else { 0 }))
             }
         }
     }
@@ -997,6 +1074,16 @@ pub(super) fn provisional_hits(text: &str, hits: &[Hit]) -> Vec<Hit> {
     let mut ranks = hits
         .iter()
         .filter(|h| h.fresh())
+        .filter(|h| {
+            !plain_name(text)
+                || h.relative
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&h.relative)
+                    .as_bytes()
+                    .windows(text.len())
+                    .any(|part| part.eq_ignore_ascii_case(text.as_bytes()))
+        })
         .filter_map(|h| {
             ranker
                 .rank(&parsed, &h.root, &h.relative)
@@ -1071,7 +1158,6 @@ struct SearchProgress {
     boundary: Option<Rank>,
     finished: bool,
     revisit: bool,
-    unavailable: bool,
     scope_unavailable: bool,
     advanced: bool,
     text: String,
@@ -1082,24 +1168,12 @@ struct SearchProgress {
     cache_pages: usize,
 }
 
-#[cfg(test)]
 fn search_step<'a>(
     store: &Store,
     lives: impl IntoIterator<Item = &'a Live>,
     text: &str,
     progress: &mut SearchProgress,
     current: impl Fn() -> bool,
-) -> Result<bool> {
-    search_step_publishing(store, lives, text, progress, current, |_, _| {})
-}
-
-fn search_step_publishing<'a>(
-    store: &Store,
-    lives: impl IntoIterator<Item = &'a Live>,
-    text: &str,
-    progress: &mut SearchProgress,
-    current: impl Fn() -> bool,
-    mut publish: impl FnMut(&BTreeMap<Rank, Hit>, bool),
 ) -> Result<bool> {
     progress.advanced = false;
     let parsed = Query::parse(text)?;
@@ -1110,6 +1184,7 @@ fn search_step_publishing<'a>(
     } else {
         None
     };
+    let fuzzy_filter = fuzzy_sql_filter(text);
     let deadline = Instant::now() + Duration::from_millis(400);
     let until = Instant::now() + READ_LEASE;
     let mut pages = 0;
@@ -1191,7 +1266,6 @@ fn search_step_publishing<'a>(
         progress.boundary = None;
         progress.finished = false;
         progress.revisit = false;
-        progress.unavailable = false;
         progress.text = text.to_owned();
         progress.generations = generations.clone();
     }
@@ -1202,7 +1276,6 @@ fn search_step_publishing<'a>(
         progress.cursors.clear();
         progress.finished = false;
         progress.revisit = false;
-        progress.unavailable = false;
         progress.source_cache = None;
         progress.collecting_cache = None;
         collect = true;
@@ -1225,21 +1298,6 @@ fn search_step_publishing<'a>(
         });
     }
     let mut ranked = BTreeMap::new();
-    // A finished pass is just renewing an existing page: keep the previous
-    // snapshot until the whole renewal is done. Publish growing rankings only
-    // during a new/ongoing pass (including its freshly rechecked shortlist).
-    let streaming = !progress.finished;
-    let mut latest_publication = None::<Instant>;
-    let mut maybe_publish = |ranked: &BTreeMap<Rank, Hit>, incomplete| {
-        if streaming
-            && !ranked.is_empty()
-            && latest_publication.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL)
-            && current()
-        {
-            latest_publication = Some(Instant::now());
-            publish(ranked, incomplete);
-        }
-    };
     let previous = std::mem::take(&mut progress.hits)
         .into_iter()
         .chain(progress.extra.take());
@@ -1301,17 +1359,15 @@ fn search_step_publishing<'a>(
         hit.policy = live.policy.clone();
         hit.revision = live.revision;
         hit.until = until;
-        if verify(&hit) {
+        // Keep an internal candidate across an ordinary notification race;
+        // it is not published until its new lease and metadata are verified.
+        if verify(&hit) || !lease.current() {
             ranked.insert(key, hit);
         } else {
-            progress.unavailable = true;
             // A dropped previous winner may expose a previously discarded
             // candidate; fill that hole on a subsequent pass.
             progress.revisit = true;
         }
-    }
-    if !same_query {
-        maybe_publish(&ranked, progress.scope_unavailable || progress.unavailable);
     }
     'all: while !progress.finished && !cursors.is_empty() {
         for (live, stamp, lease) in &cursors {
@@ -1335,55 +1391,145 @@ fn search_step_publishing<'a>(
                 }
                 cache.page(stamp.generation(), after)
             } else {
-                store.page(stamp, after, exact_name)?
+                if let Some(filter) = fuzzy_filter.as_deref() {
+                    store.page_filtered(stamp, after, exact_name, Some(filter))?
+                } else {
+                    store.page(stamp, after, exact_name)?
+                }
             };
+            if fuzzy_filter.is_none() {
+                let len = page.len();
+                for leaf in page {
+                    if !current() || Instant::now() >= deadline || !lease.current() {
+                        truncated = true;
+                        break 'all;
+                    }
+                    *after = leaf.relative;
+                    progress.advanced = true;
+                    let name = after.rsplit('/').next().unwrap_or(after);
+                    if !parsed.attributes.matches_name(name, leaf.kind) {
+                        continue;
+                    }
+                    let Some(score) = ranker.score(&parsed, &live.root, after) else {
+                        continue;
+                    };
+                    if let Some(cache) = progress.collecting_cache.as_mut()
+                        && !cache.add(stamp.generation(), after, leaf.kind, &leaf.id)
+                    {
+                        progress.collecting_cache = None;
+                    }
+                    // Broad queries can match hundreds of thousands of rows.
+                    // Reject ranks below the verified page using borrowed paths,
+                    // rather than allocate a PathBuf and String for every match.
+                    let key_ref = (Reverse(score), live.root.path.as_path(), after.as_str());
+                    if progress
+                        .boundary
+                        .as_ref()
+                        .is_some_and(|bound| key_ref <= borrowed_rank(bound))
+                        || (ranked.len() > MAX_RESULTS
+                            && ranked
+                                .last_key_value()
+                                .is_some_and(|(worst, _)| key_ref >= borrowed_rank(worst)))
+                    {
+                        continue;
+                    }
+                    let key = (Reverse(score), live.root.path.clone(), after.clone());
+                    if ranked.contains_key(&key) {
+                        continue;
+                    }
+                    let hit = Hit {
+                        root: live.root.clone(),
+                        relative: after.clone(),
+                        kind: leaf.kind,
+                        id: leaf.id,
+                        lease: (*lease).clone(),
+                        policy: live.policy.clone(),
+                        until,
+                        revision: live.revision,
+                    };
+                    if !parsed.includes(&hit.path()) {
+                        continue;
+                    }
+                    match hit.verify_metadata() {
+                        Ok((_, meta))
+                            if parsed
+                                .attributes
+                                .matches_metadata(hit.kind, Some(&meta), now) =>
+                        {
+                            ranked.insert(key, hit);
+                            if ranked.len() > MAX_RESULTS + 1 {
+                                ranked.pop_last();
+                            }
+                        }
+                        Ok(_) => (),
+                        Err(_) if !lease.current() => {
+                            truncated = true;
+                            break 'all;
+                        }
+                        Err(_) => (),
+                    }
+                }
+                *done = len < CHUNK;
+                continue;
+            }
             let len = page.len();
+            let next_after = page.last().map(|leaf| leaf.relative.clone());
+            let mut candidates = Vec::new();
+            // Sort bounded candidate batches before costly filesystem checks.
+            // The cursor advances only once the complete batch has been handled.
+            // This avoids verifying a succession of progressively better ranks.
             for leaf in page {
-                if !current() || Instant::now() >= deadline || !lease.current() {
+                if !current() || !lease.current() {
                     truncated = true;
                     break 'all;
                 }
-                *after = leaf.relative;
-                progress.advanced = true;
-                let name = after.rsplit('/').next().unwrap_or(after);
+                let relative = &leaf.relative;
+                let name = relative.rsplit('/').next().unwrap_or(relative);
                 if !parsed.attributes.matches_name(name, leaf.kind) {
                     continue;
                 }
-                let Some(score) = ranker.score(&parsed, &live.root, after) else {
+                let Some(score) = ranker.score(&parsed, &live.root, relative) else {
                     continue;
                 };
                 if let Some(cache) = progress.collecting_cache.as_mut()
-                    && !cache.add(stamp.generation(), after, leaf.kind, &leaf.id)
+                    && !cache.add(stamp.generation(), relative, leaf.kind, &leaf.id)
                 {
                     progress.collecting_cache = None;
                 }
-                // Broad queries can match hundreds of thousands of rows.
-                // Reject ranks below the verified page using borrowed paths,
-                // rather than allocate a PathBuf and String for every match.
-                let key_ref = (Reverse(score), live.root.path.as_path(), after.as_str());
+                let key = (Reverse(score), live.root.path.clone(), relative.clone());
                 if progress
                     .boundary
                     .as_ref()
-                    .is_some_and(|bound| key_ref <= borrowed_rank(bound))
-                    || (ranked.len() > MAX_RESULTS
-                        && ranked
-                            .last_key_value()
-                            .is_some_and(|(worst, _)| key_ref >= borrowed_rank(worst)))
+                    .is_some_and(|bound| key <= *bound)
                 {
                     continue;
                 }
-                let key = (Reverse(score), live.root.path.clone(), after.clone());
+                candidates.push((key, leaf));
+            }
+            candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (key, leaf) in candidates {
+                if !current() || !lease.current() {
+                    truncated = true;
+                    break 'all;
+                }
+                if ranked.len() > MAX_RESULTS
+                    && ranked
+                        .last_key_value()
+                        .is_some_and(|(worst, _)| &key >= worst)
+                {
+                    break;
+                }
                 if ranked.contains_key(&key) {
                     continue;
                 }
                 let hit = Hit {
                     root: live.root.clone(),
-                    relative: after.clone(),
+                    relative: leaf.relative,
                     kind: leaf.kind,
                     id: leaf.id,
                     lease: (*lease).clone(),
                     policy: live.policy.clone(),
-                    until,
+                    until: Instant::now() + READ_LEASE,
                     revision: live.revision,
                 };
                 if !parsed.includes(&hit.path()) {
@@ -1399,11 +1545,20 @@ fn search_step_publishing<'a>(
                         if ranked.len() > MAX_RESULTS + 1 {
                             ranked.pop_last();
                         }
-                        maybe_publish(&ranked, progress.scope_unavailable || progress.unavailable);
                     }
                     Ok(_) => (),
-                    Err(_) => progress.unavailable = true,
+                    Err(_) if !lease.current() => {
+                        truncated = true;
+                        break 'all;
+                    }
+                    // A missing, changed, or inaccessible individual candidate
+                    // is rejected, not evidence that the indexed scope is unavailable.
+                    Err(_) => (),
                 }
+            }
+            if let Some(next_after) = next_after {
+                *after = next_after;
+                progress.advanced = true;
             }
             *done = len < CHUNK;
         }
@@ -1429,11 +1584,11 @@ fn search_step_publishing<'a>(
         }
         progress.source_cache = None;
     }
-    progress.hits = ranked.into_values().filter(Hit::fresh).collect();
+    progress.hits = ranked.into_values().collect();
     if progress.hits.len() > MAX_RESULTS {
         progress.extra = progress.hits.pop();
     }
-    Ok(truncated || !matched_scope || progress.revisit || progress.unavailable)
+    Ok(truncated || !matched_scope || progress.revisit)
 }
 
 struct QueryFeed {
@@ -1459,6 +1614,20 @@ impl QueryFeed {
         store: &Store,
         lives: impl IntoIterator<Item = &'a Live>,
     ) {
+        let lives = lives.into_iter().collect::<Vec<_>>();
+        // Do not turn a known pending notification into an empty completed
+        // search. Reconciliation runs at the start of the next worker turn.
+        let ordinary_pending = || {
+            lives.iter().any(|live| live.pending_change())
+                && matches!(
+                    shared.snapshot.lock().expect("index snapshot").status,
+                    Status::Available | Status::CompleteWithSkips
+                )
+        };
+        if ordinary_pending() {
+            self.continue_now = false;
+            return;
+        }
         let request = shared.requests.load(Ordering::Acquire);
         let page = shared.page.load(Ordering::Acquire);
         if request == self.serial
@@ -1478,7 +1647,6 @@ impl QueryFeed {
             self.progress.cursors.clear();
             self.progress.finished = false;
             self.progress.revisit = false;
-            self.progress.unavailable = false;
         } else if page != self.page {
             self.progress.boundary = self.progress.hits.last().and_then(|hit| {
                 let query = shared.query.lock().ok()?;
@@ -1490,7 +1658,6 @@ impl QueryFeed {
             self.progress.source_cache = None;
             self.progress.cursors.clear();
             self.progress.finished = false;
-            self.progress.unavailable = false;
         }
         self.serial = request;
         self.page = page;
@@ -1502,46 +1669,118 @@ impl QueryFeed {
                 && shared.page.load(Ordering::Acquire) == page
                 && !matches!(shared.mode(), Control::Pause | Control::Disable)
         };
+        if !query.trim().is_empty() && (!self.progress.finished || self.progress.revisit) {
+            shared.update_if(|view| {
+                if !current() {
+                    return false;
+                }
+                let changed = !view.searching || view.more;
+                view.searching = true;
+                view.more = false;
+                changed
+            });
+        }
+        let previous = shared.snapshot.lock().expect("index snapshot").clone();
+        if !query.trim().is_empty()
+            && previous.request == request
+            && previous.page == page
+            && previous.query == query
+            && previous.results.iter().any(|hit| !hit.fresh())
+            && let Ok(parsed) = Query::parse(&query)
+        {
+            let mut renewed = Vec::with_capacity(previous.results.len());
+            for mut hit in previous.results {
+                if !current() {
+                    break;
+                }
+                if hit.fresh() {
+                    renewed.push(hit);
+                    continue;
+                }
+                let Some(live) = lives
+                    .iter()
+                    .find(|live| live.root == hit.root && live.ready())
+                else {
+                    continue;
+                };
+                let Some((stamp, lease)) = &live.ready else {
+                    continue;
+                };
+                if !store.leaf(stamp, &hit.relative).is_ok_and(|leaf| {
+                    leaf.is_some_and(|leaf| leaf.id == hit.id && leaf.kind == hit.kind)
+                }) {
+                    continue;
+                }
+                hit.lease = lease.clone();
+                hit.policy = live.policy.clone();
+                hit.revision = live.revision;
+                hit.until = Instant::now() + READ_LEASE;
+                if parsed.includes_root(&live.root.path, live.registered)
+                    && parsed.includes(&hit.path())
+                    && hit.verify_metadata().is_ok_and(|(_, meta)| {
+                        parsed.attributes.matches_metadata(
+                            hit.kind,
+                            Some(&meta),
+                            std::time::SystemTime::now(),
+                        )
+                    })
+                {
+                    // Reuse the same proof in the renewal/ranking pass below.
+                    if let Some(old) = self.progress.hits.iter_mut().find(|old| {
+                        old.root == hit.root
+                            && old.relative == hit.relative
+                            && old.id == hit.id
+                            && old.kind == hit.kind
+                    }) {
+                        *old = hit.clone();
+                    }
+                    renewed.push(hit);
+                }
+            }
+            let pending = ordinary_pending();
+            shared.update_if(|view| {
+                if pending
+                    || !current()
+                    || view.request != request
+                    || view.page != page
+                    || renewed.iter().any(|hit| !hit.fresh())
+                {
+                    return false;
+                }
+                view.results = renewed;
+                true
+            });
+        }
         let result = if query.trim().is_empty() {
+            let cache = self
+                .progress
+                .ready_cache
+                .take()
+                .or_else(|| self.progress.source_cache.take());
             self.progress = SearchProgress::default();
+            self.progress.ready_cache = cache;
             self.progress.finished = true;
             Ok(false)
         } else {
-            search_step_publishing(
+            search_step(
                 store,
-                lives,
+                lives.iter().copied(),
                 &query,
                 &mut self.progress,
                 current,
-                |ranked, incomplete| {
-                    // Intermediate results are fully verified hits only. The
-                    // final page boundary is not exposed until the pass ends.
-                    shared.update_if(|view| {
-                        if !current() {
-                            return false;
-                        }
-                        view.query.clone_from(&query);
-                        view.request = request;
-                        view.page = page;
-                        view.more = false;
-                        view.searching = true;
-                        view.query_note = incomplete_note(incomplete, view.status);
-                        view.results = ranked
-                            .values()
-                            .filter(|hit| hit.fresh())
-                            .take(MAX_RESULTS)
-                            .cloned()
-                            .collect();
-                        true
-                    });
-                },
             )
         };
+        if !query.trim().is_empty() && ordinary_pending() {
+            self.continue_now = false;
+            return;
+        }
         // Only continue without an idle delay when advancing through actual
         // candidates. Missing or invalid scopes must still wait for discovery
         // or reconciliation rather than spin on an empty pass.
-        self.continue_now =
-            current() && result.is_ok() && !self.progress.finished && self.progress.advanced;
+        self.continue_now = current()
+            && result.is_ok()
+            && ((!self.progress.finished && self.progress.advanced)
+                || (self.progress.finished && self.progress.revisit));
         shared.update_if(|view| {
             if !current() {
                 return false;
@@ -1553,6 +1792,14 @@ impl QueryFeed {
                 view.more,
                 view.query_note,
             );
+            // A new input must never install an unfinished page. The UI can
+            // narrow its previous verified page provisionally, but actions
+            // remain disabled until the latest request's ranking is complete.
+            if result.is_ok() && (!self.progress.finished || self.progress.revisit) {
+                let changed = !view.searching;
+                view.searching = true;
+                return changed;
+            }
             let old = std::mem::take(&mut view.results);
             view.query = query;
             view.request = request;
@@ -1561,17 +1808,20 @@ impl QueryFeed {
             view.searching = !self.progress.finished;
             match result {
                 Ok(_) => {
-                    view.results = self.progress.hits.clone();
+                    view.results = self
+                        .progress
+                        .hits
+                        .iter()
+                        .filter(|hit| hit.fresh())
+                        .cloned()
+                        .collect();
                     view.more = self.progress.finished
                         && !self.progress.revisit
-                        && self.progress.extra.is_some();
+                        && self.progress.extra.as_ref().is_some_and(Hit::fresh);
                     // The scope status already explains an unfinished or
                     // unavailable build. Paging is documented in Help, not
                     // another persistent "capped" warning beside the query.
-                    view.query_note = incomplete_note(
-                        self.progress.scope_unavailable || self.progress.unavailable,
-                        view.status,
-                    );
+                    view.query_note = incomplete_note(self.progress.scope_unavailable, view.status);
                 }
                 Err(_) => {
                     view.results.clear();
@@ -1711,7 +1961,7 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
     let mut next_space_check = Instant::now();
     let mut last_resume = 0;
     let mut scopes = Vec::<Live>::new();
-    let mut automatic_roots = Vec::<IndexRoot>::new();
+    let mut previous_discovery = None;
     let mut default_dirs = fyler_fsops::known_folders::index_installation_dirs();
     default_dirs.extend(fyler_fsops::known_folders::index_profile_cache_dirs());
 
@@ -1897,14 +2147,18 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             continue;
         }
         if Instant::now() >= next_source_poll {
-            automatic_roots = index_io::fixed_roots();
+            let automatic_roots = index_io::fixed_roots();
             let mut seen = automatic_roots.clone();
             let admitted = store.registrations()?;
-            diagnostics.record(format_args!(
-                "discovery: fixed_roots={} registered_roots={}",
-                seen.len(),
-                admitted.len()
-            ));
+            let discovery = (automatic_roots.clone(), admitted.clone());
+            if previous_discovery.as_ref() != Some(&discovery) {
+                diagnostics.record(format_args!(
+                    "discovery: fixed_roots={} registered_roots={}",
+                    seen.len(),
+                    admitted.len()
+                ));
+                previous_discovery = Some(discovery);
+            }
             let mut missing = 0;
             for root in &admitted {
                 if !root.current() {
@@ -1959,13 +2213,21 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                     next_space_check = Instant::now() + RETRY;
                     continue;
                 }
-                match reconcile(&mut store, live, || {
-                    weak.strong_count() > 1
-                        && !matches!(shared.mode(), Control::Pause | Control::Disable)
-                        && shared.exclusion.lock().expect("index exclusion").is_none()
-                }) {
-                    Ok(true) => feed.progress.revisit = true,
-                    Ok(false) => (),
+                let query_text = shared.query.lock().expect("index query").clone();
+                match reconcile_for_query(
+                    &mut store,
+                    live,
+                    || {
+                        weak.strong_count() > 1
+                            && !matches!(shared.mode(), Control::Pause | Control::Disable)
+                            && shared.exclusion.lock().expect("index exclusion").is_none()
+                    },
+                    Some(&query_text),
+                ) {
+                    Ok(relevant) => {
+                        feed.progress.revisit |= relevant;
+                        feed.last = Instant::now() - Duration::from_secs(1);
+                    }
                     Err(error) if space_failure(&error) => {
                         let free = index_io::local_cache_available(&cache)?;
                         log_space(
@@ -1993,7 +2255,16 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 }
             }
         }
-        let ready = scopes.iter().filter(|s| s.ready()).count();
+        let ready = scopes
+            .iter()
+            .filter(|s| {
+                s.identity_current()
+                    && s.complete
+                    && s.ready.as_ref().is_some_and(|(_, lease)| {
+                        lease.healthy() && (blocked_free.is_none() || lease.current())
+                    })
+            })
+            .count();
         let now = Instant::now();
         let next = scopes.iter().position(|s| s.needs_build(now));
         shared.update_if(|view| {
@@ -2060,12 +2331,13 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             // Startup's discarded generations have no live reader. Compact the
             // empty disposable candidate database before building it again;
             // never VACUUM live candidates or the policy database.
-            if next.is_some() && keep.is_empty() {
-                if let Err(error) = store.compact_empty_candidates() {
-                    diagnostics.record(format_args!(
-                        "empty candidate compaction skipped: {error:#}"
-                    ));
-                }
+            if next.is_some()
+                && keep.is_empty()
+                && let Err(error) = store.compact_empty_candidates()
+            {
+                diagnostics.record(format_args!(
+                    "empty candidate compaction skipped: {error:#}"
+                ));
             }
         }
         if let Some(i) = next.filter(|_| blocked_free.is_none()) {
@@ -2221,6 +2493,95 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Opt-in benchmark on an immutable, locally captured database. The
+    /// live candidate metadata checks are real; the watcher is isolated so
+    /// unrelated host activity cannot change the input between versions.
+    #[cfg(all(windows, target_env = "msvc"))]
+    #[test]
+    #[ignore = "requires an explicitly supplied read-only filename index snapshot"]
+    fn benchmark_immutable_native_index() -> Result<()> {
+        let path = PathBuf::from(
+            std::env::var_os("FYLER_INDEX_BENCH_SNAPSHOT").context("snapshot required")?,
+        );
+        let (store, stamp, count) = Store::benchmark_snapshot(&path)?;
+        let root = IndexRoot {
+            path: stamp.scope.path.clone(),
+            identity: stamp.scope.id.clone(),
+            volume: None,
+        };
+        ensure!(root.current(), "snapshot root not current");
+        let watch_dir = tempfile::tempdir()?;
+        let watcher = IndexWatch::start(&generated_root(watch_dir.path()), Exclusions::default())?;
+        let handle = Handle::new();
+        let mut live = Live::new(root, handle.shared.policy.lease());
+        live.ready = Some((stamp, watcher.lease()));
+        live.watcher = Some(watcher);
+        live.complete = true;
+        handle.shared.update(|v| v.status = Status::Available);
+        let mut feed = QueryFeed::new();
+        for round in 0..4 {
+            handle.query("");
+            feed.tick(&handle.shared, &store, [&live]);
+            let started = Instant::now();
+            handle.query("wezterm");
+            let shared = handle.shared.clone();
+            let monitor = std::thread::spawn(move || {
+                let mut first = None;
+                let mut last = Vec::new();
+                let mut updates = 0;
+                loop {
+                    let snap = shared.snapshot.lock().unwrap().clone();
+                    if snap.query == "wezterm"
+                        && snap.request == shared.requests.load(Ordering::Acquire)
+                    {
+                        let rows = snap
+                            .results
+                            .iter()
+                            .filter(|h| h.fresh())
+                            .map(|h| h.relative.clone())
+                            .collect::<Vec<_>>();
+                        if !rows.is_empty() {
+                            first.get_or_insert(started.elapsed().as_micros());
+                        }
+                        if rows != last {
+                            updates += 1;
+                            last = rows;
+                        }
+                        if !snap.searching {
+                            return (
+                                first,
+                                started.elapsed().as_micros(),
+                                updates,
+                                last.len(),
+                                snap.query_note,
+                            );
+                        }
+                    }
+                    if started.elapsed() > Duration::from_secs(30) {
+                        panic!("benchmark exceeded 30s");
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            loop {
+                feed.tick(&handle.shared, &store, [&live]);
+                if (feed.progress.finished && !feed.progress.revisit)
+                    || started.elapsed() > Duration::from_secs(30)
+                {
+                    break;
+                }
+                if !feed.continue_now {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            let (first, stable, updates, hits, note) = monitor.join().expect("benchmark monitor");
+            eprintln!(
+                "INDEXBENCH rows={count} round={round} first_us={first:?} stable_us={stable} updates={updates} visible={hits} note={note:?}"
+            );
+        }
+        Ok(())
+    }
+
     fn generated_root(path: &std::path::Path) -> IndexRoot {
         IndexRoot {
             path: path.to_owned(),
@@ -2375,13 +2736,19 @@ mod tests {
         wait(&lease);
         let next = live.watcher.as_ref().unwrap().lease();
         let wrote = std::cell::Cell::new(false);
-        let (applied, changed) = apply_changes(&mut store, &mut live, None, || {
-            if !wrote.replace(true) {
-                std::fs::write(root.path.join("second.txt"), "second").unwrap();
-                wait(&next);
-            }
-            true
-        })?;
+        let (applied, changed) = apply_changes(
+            &mut store,
+            &mut live,
+            None,
+            || {
+                if !wrote.replace(true) {
+                    std::fs::write(root.path.join("second.txt"), "second").unwrap();
+                    wait(&next);
+                }
+                true
+            },
+            None,
+        )?;
         assert!(changed && !applied.current());
         live.ready = Some((stamp.clone(), applied));
         assert!(reconcile(&mut store, &mut live, || true)?);
@@ -2769,6 +3136,213 @@ mod tests {
     }
 
     #[test]
+    fn latest_query_is_atomic_and_contiguous_names_win() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        for name in [
+            "a-w-e-z-t-e-r-m.txt",
+            "wezterm.exe",
+            "wezterm.txt",
+            "wézterm.txt",
+            "other.txt",
+            "wezt.txt",
+        ] {
+            std::fs::write(root.path.join(name), "")?;
+        }
+        let handle = Handle::new();
+        let mut live = Live::new(root.clone(), handle.shared.policy.lease());
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+        let mut store = Store::open(cache.path())?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
+        handle.shared.update(|v| v.status = Status::Available);
+        let mut feed = QueryFeed::new();
+        let settle = |feed: &mut QueryFeed, text: &str| {
+            for _ in 0..40 {
+                feed.last = Instant::now() - Duration::from_secs(1);
+                feed.tick(&handle.shared, &store, [&live]);
+                let snap = handle.snapshot();
+                if handle.current_snapshot(&snap) && snap.query == text && !snap.searching {
+                    return snap;
+                }
+                assert!(!handle.current_snapshot(&snap) || snap.query == text);
+            }
+            panic!("latest query did not settle");
+        };
+        // Rapid typing must not authorize a result from an earlier request.
+        for q in ["w", "we", "wez", "wezt", "wezte", "wezter", "wezterm"] {
+            handle.query(q);
+        }
+        let result = settle(&mut feed, "wezterm");
+        assert!(result.results[0].relative.starts_with("wezterm"));
+        assert!(
+            result.results.iter().any(|h| h.relative == "wézterm.txt"),
+            "SQL prefilter must not lose Unicode normalization"
+        );
+        let query = Query::parse("wezterm")?;
+        assert!(
+            result
+                .results
+                .iter()
+                .all(|h| h.fresh() && Ranker::new().rank(&query, &h.root, &h.relative).is_some())
+        );
+        let unfiltered = |text: &str| -> Result<Vec<String>> {
+            let parsed = Query::parse(text)?;
+            let mut ranker = Ranker::new();
+            let stamp = &live.ready.as_ref().unwrap().0;
+            let mut all = store
+                .page(stamp, "", None)?
+                .into_iter()
+                .filter_map(|leaf| {
+                    ranker
+                        .rank(&parsed, &root, &leaf.relative)
+                        .map(|rank| (rank, leaf.relative))
+                })
+                .collect::<Vec<_>>();
+            all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            Ok(all.into_iter().map(|(_, relative)| relative).collect())
+        };
+        let names = |snapshot: &Snapshot| {
+            snapshot
+                .results
+                .iter()
+                .map(|hit| hit.relative.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&result), unfiltered("wezterm")?);
+        assert!(
+            result
+                .results
+                .iter()
+                .any(|hit| hit.relative == "a-w-e-z-t-e-r-m.txt"),
+            "gapped fuzzy matches remain available"
+        );
+        let saved = result.clone();
+        let rooted = format!("{}/wezterm", root.path.to_string_lossy().replace('\\', "/"));
+        handle.query(&rooted);
+        let rooted_results = settle(&mut feed, &rooted);
+        assert!(!rooted_results.results.is_empty());
+        assert_eq!(names(&rooted_results), unfiltered(&rooted)?);
+        for q in ["wezter", "wezte", "wezt"] {
+            handle.query(q);
+        }
+        assert!(!handle.current_snapshot(&saved));
+        let result = settle(&mut feed, "wezt");
+        assert!(result.results.iter().any(|h| h.relative == "wezt.txt"));
+        handle.query("wezterm");
+        assert!(
+            !handle.current_snapshot(&saved),
+            "A→B→A never revives old permits"
+        );
+        let result = settle(&mut feed, "wezterm");
+        assert!(result.results.iter().all(|h| h.relative != "wezt.txt"));
+        handle.query("");
+        assert!(
+            handle.snapshot().results.is_empty(),
+            "clear synchronously removes rows"
+        );
+        let result = settle(&mut feed, "");
+        assert!(result.results.is_empty() && result.query_note.is_empty());
+        let _ = settle(&mut feed, "");
+        assert!(handle.snapshot().results.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_watcher_delta_renews_without_reranking_and_matching_delta_updates() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        std::fs::write(root.path.join("wezterm-old.txt"), "")?;
+        let handle = Handle::new();
+        let mut live = Live::new(root.clone(), handle.shared.policy.lease());
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+        let mut store = Store::open(cache.path())?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
+        handle.shared.update(|v| v.status = Status::Available);
+        let mut feed = QueryFeed::new();
+        handle.query("wezterm");
+        let settle = |feed: &mut QueryFeed, store: &Store, live: &Live| {
+            for _ in 0..40 {
+                feed.last = Instant::now() - Duration::from_secs(1);
+                feed.tick(&handle.shared, store, [live]);
+                let s = handle.snapshot();
+                if handle.current_snapshot(&s) && !s.searching && s.results.iter().all(Hit::fresh) {
+                    return s;
+                }
+            }
+            panic!("watch query did not settle");
+        };
+        let first = settle(&mut feed, &store, &live);
+        assert_eq!(first.results.len(), 1);
+        let wait = |live: &Live| {
+            for _ in 0..200 {
+                if !live.ready() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("watch notification missing");
+        };
+        for i in 0..3 {
+            std::fs::write(root.path.join(format!("unrelated-{i}.txt")), "")?;
+            wait(&live);
+            feed.tick(&handle.shared, &store, [&live]);
+            // Pending change is not an empty final replacement; stale permits
+            // are still rejected until the original checks succeed.
+            assert_eq!(handle.snapshot().results.len(), 1);
+            assert!(!first.results[0].fresh());
+            let relevant = reconcile_for_query(&mut store, &mut live, || true, Some("wezterm"))?;
+            assert!(!relevant);
+            feed.progress.revisit |= relevant;
+            let after = settle(&mut feed, &store, &live);
+            assert_eq!(after.results[0].relative, first.results[0].relative);
+            assert!(after.query_note.is_empty());
+            assert!(
+                !feed.progress.advanced,
+                "unrelated events cannot launch a new full scan"
+            );
+        }
+        std::fs::write(root.path.join("wezterm.exe"), "")?;
+        wait(&live);
+        assert!(reconcile_for_query(
+            &mut store,
+            &mut live,
+            || true,
+            Some("wezterm")
+        )?);
+        feed.progress.revisit = true;
+        let new = settle(&mut feed, &store, &live);
+        assert!(new.results.iter().any(|h| h.relative == "wezterm.exe"));
+        std::fs::remove_file(root.path.join("wezterm.exe"))?;
+        wait(&live);
+        assert!(reconcile_for_query(
+            &mut store,
+            &mut live,
+            || true,
+            Some("wezterm")
+        )?);
+        feed.progress.revisit = true;
+        let after = settle(&mut feed, &store, &live);
+        assert!(after.results.iter().all(|h| h.relative != "wezterm.exe"));
+        Ok(())
+    }
+
+    #[test]
     fn snapshot_notifications_coalesce_and_idle_checks_stay_silent() -> Result<()> {
         let handle = Handle::new();
         let mut changes = handle.subscribe();
@@ -2795,7 +3369,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_query_streams_fresh_ranked_hits_and_refinement_keeps_shortlist() -> Result<()> {
+    fn cold_query_and_refinement_rank_the_complete_verified_page() -> Result<()> {
         let files = tempfile::tempdir()?;
         let cache = tempfile::tempdir()?;
         let root = generated_root(files.path());
@@ -2816,22 +3390,7 @@ mod tests {
             |_, _, _| {},
         )?;
         let mut progress = SearchProgress::default();
-        let mut first_result = None;
-        search_step_publishing(
-            &store,
-            [&live],
-            "ma",
-            &mut progress,
-            || true,
-            |ranked, _| {
-                assert!(ranked.values().all(Hit::fresh));
-                // Callback runs inside the scan, before a lexically later
-                // better hit is even considered, with no sleep/debounce.
-                first_result
-                    .get_or_insert_with(|| ranked.values().next().unwrap().relative.clone());
-            },
-        )?;
-        assert!(first_result.unwrap().starts_with("a-"));
+        search_step(&store, [&live], "ma", &mut progress, || true)?;
         for _ in 0..20 {
             if progress.finished {
                 break;
@@ -2842,24 +3401,7 @@ mod tests {
         assert_eq!(progress.hits[0].relative, "zzz/main.txt");
         let previous = progress.hits.len();
         assert_eq!(previous, MAX_RESULTS);
-        let mut first_shortlist = None;
-        search_step_publishing(
-            &store,
-            [&live],
-            "main",
-            &mut progress,
-            || true,
-            |ranked, _| {
-                assert!(ranked.values().all(Hit::fresh));
-                first_shortlist.get_or_insert_with(|| {
-                    assert!(ranked.values().any(|hit| hit.relative == "zzz/main.txt"));
-                    ranked.len()
-                });
-            },
-        )?;
-        // Do not replace the surviving old shortlist with a singleton row
-        // during renewal on every keystroke.
-        assert!(first_shortlist.unwrap() >= previous);
+        search_step(&store, [&live], "main", &mut progress, || true)?;
         for _ in 0..20 {
             if progress.finished {
                 break;
@@ -2874,7 +3416,7 @@ mod tests {
     }
 
     #[test]
-    fn first_publication_can_cancel_the_scan_without_more_candidate_work() -> Result<()> {
+    fn cancelled_scan_does_not_complete_or_consume_all_candidates() -> Result<()> {
         use std::cell::Cell;
         let files = tempfile::tempdir()?;
         let cache = tempfile::tempdir()?;
@@ -2893,26 +3435,14 @@ mod tests {
             |_, _, _| {},
         )?;
         let mut progress = SearchProgress::default();
-        let cancelled = Cell::new(false);
-        let mut publications = 0;
-        let partial = search_step_publishing(
-            &store,
-            [&live],
-            "main",
-            &mut progress,
-            || !cancelled.get(),
-            |ranked, _| {
-                assert_eq!(ranked.len(), 1);
-                publications += 1;
-                cancelled.set(true);
-            },
-        )?;
+        let checks = Cell::new(0);
+        let partial = search_step(&store, [&live], "ma", &mut progress, || {
+            checks.set(checks.get() + 1);
+            checks.get() <= 2
+        })?;
         assert!(partial);
-        assert!(progress.advanced);
-        assert_eq!(publications, 1);
-        assert_eq!(progress.hits.len(), 1);
-        assert_eq!(progress.hits[0].relative, "a-main.txt");
         assert!(!progress.finished);
+        assert!(progress.hits.len() < 2);
         Ok(())
     }
 
@@ -2966,36 +3496,19 @@ mod tests {
         live.ready = Some((store.seal(build)?, lease));
         live.complete = true;
 
-        let started = Instant::now();
-        let mut progress = SearchProgress::default();
-        let mut first = None;
-        search_step_publishing(
-            &store,
-            [&live],
-            "main",
-            &mut progress,
-            || true,
-            |_, _| {
-                first.get_or_insert(started.elapsed());
-            },
-        )?;
-        eprintln!(
-            "Synthetic {} entries: first verified event {:?}, first bounded slice {:?}",
-            count + 2,
-            first.expect("interim results"),
-            started.elapsed()
-        );
-
         let handle = Handle::new();
         let mut feed = QueryFeed::new();
-        handle.query("main");
+        handle.query("m");
         feed.tick(&handle.shared, &store, [&live]);
         assert!(!feed.progress.finished);
         assert!(
             feed.continue_now,
             "a productive partial slice must not wait"
         );
-        assert_eq!(handle.snapshot().results[0].relative, "a-m-a-i-n.txt");
+        assert!(
+            handle.snapshot().results.is_empty(),
+            "do not publish an unfinished new query"
+        );
         for _ in 0..40 {
             if feed.progress.finished {
                 break;

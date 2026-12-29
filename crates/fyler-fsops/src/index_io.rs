@@ -416,7 +416,7 @@ pub struct IndexWatch {
 }
 impl IndexWatch {
     pub fn start(root: &IndexRoot, excluded: Exclusions) -> Result<Self> {
-        let journal = Arc::new(notices::Notices::default());
+        let journal = Arc::new(notices::Notices::waking_current_thread());
         #[cfg(windows)]
         let watcher =
             directory_notifications::NativeWatcher::start(root, excluded, journal.clone())?;

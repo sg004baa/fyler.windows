@@ -18,6 +18,11 @@ pub struct IndexLease {
     expected: u64,
 }
 impl IndexLease {
+    /// A pending known change retires an epoch, not the entire watch.
+    /// A gap, overflow or retired watcher remains unhealthy and fails closed.
+    pub fn healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire)
+    }
     pub fn current(&self) -> bool {
         self.healthy.load(Ordering::Acquire) && self.source.load(Ordering::Acquire) == self.expected
     }
@@ -26,6 +31,7 @@ pub(super) struct Notices {
     epoch: Arc<AtomicU64>,
     healthy: Arc<AtomicBool>,
     state: Mutex<State>,
+    wake: Option<std::thread::Thread>,
 }
 impl Default for Notices {
     fn default() -> Self {
@@ -33,6 +39,7 @@ impl Default for Notices {
             epoch: Arc::default(),
             healthy: Arc::new(AtomicBool::new(true)),
             state: Mutex::default(),
+            wake: None,
         }
     }
 }
@@ -42,6 +49,19 @@ struct State {
     error: Option<&'static str>,
 }
 impl Notices {
+    pub(super) fn waking_current_thread() -> Self {
+        Self {
+            wake: Some(std::thread::current()),
+            ..Self::default()
+        }
+    }
+
+    fn wake_worker(&self) {
+        if let Some(worker) = &self.wake {
+            worker.unpark();
+        }
+    }
+
     pub(super) fn lease(&self) -> IndexLease {
         IndexLease {
             source: self.epoch.clone(),
@@ -54,6 +74,7 @@ impl Notices {
         let Ok(mut state) = self.state.lock() else {
             self.healthy.store(false, Ordering::Release);
             self.epoch.fetch_add(1, Ordering::AcqRel);
+            self.wake_worker();
             return;
         };
         self.epoch.fetch_add(1, Ordering::AcqRel);
@@ -74,6 +95,11 @@ impl Notices {
             }
             Ok(_) => {}
         }
+        // Release the journal before waking its sole consumer. The worker
+        // can reconcile and renew a displayed page immediately, rather than
+        // wait out an idle polling interval with its permits invalidated.
+        drop(state);
+        self.wake_worker();
     }
 
     pub(super) fn retire(&self) {
