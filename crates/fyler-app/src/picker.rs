@@ -33,6 +33,14 @@ pub(super) const PICKER_RESULT_LIMIT: usize = 100;
 const PICKER_FIRST_PAGE: usize = 15;
 const PICKER_MORE_ROWS: usize = 30;
 
+pub(crate) fn smart_case(text: &str) -> CaseMatching {
+    if text.chars().any(char::is_uppercase) {
+        CaseMatching::Respect
+    } else {
+        CaseMatching::Ignore
+    }
+}
+
 fn is_publication_boundary(count: usize) -> bool {
     (PICKER_FIRST_PAGE..PICKER_RESULT_LIMIT).contains(&count)
         && (count - PICKER_FIRST_PAGE).is_multiple_of(PICKER_MORE_ROWS)
@@ -1519,9 +1527,37 @@ mod tests {
     }
 
     #[test]
-    fn matching_is_case_insensitive() {
-        let results = matched(vec![file("Foo.txt"), file("bar.txt")], "foo", true);
-        assert_eq!(results, ["Foo.txt"]);
+    fn lowercase_fuzzy_is_insensitive_but_uppercase_fuzzy_is_sensitive() {
+        let files = vec![file("Foo.txt"), file("foo.txt"), file("FOO.txt")];
+        assert_eq!(matched(files.clone(), "foo", true).len(), 3);
+        assert_eq!(matched(files.clone(), "Foo", true), ["Foo.txt"]);
+        assert_eq!(matched(files.clone(), "FOO", true), ["FOO.txt"]);
+        assert!(matched(files, "fOo", true).is_empty());
+    }
+
+    #[test]
+    fn path_fuzzy_smart_case_includes_dot_paths() {
+        let files = vec![
+            file("Src/.Config/file.txt"),
+            file("src/.config/file.txt"),
+            file("src/Config/file.txt"),
+        ];
+        assert_eq!(
+            matched(files.clone(), "path:Src/.Config", true),
+            ["Src/.Config/file.txt"]
+        );
+        assert!(matched(files, "path:SRC/.Config", true).is_empty());
+    }
+
+    #[test]
+    fn explicit_patterns_use_smart_case_without_applying_it_to_attributes() {
+        let files = vec![file("Foo.TXT"), file("foo.txt"), file("FOO.txt")];
+        assert_eq!(matched(files.clone(), "contains:foo", true).len(), 3);
+        assert_eq!(matched(files.clone(), "contains:Foo", true), ["Foo.TXT"]);
+        assert_eq!(matched(files.clone(), "glob:Foo.*", true), ["Foo.TXT"]);
+        assert_eq!(matched(files.clone(), "exact:Foo.TXT", true), ["Foo.TXT"]);
+        assert_eq!(matched(files.clone(), r"re:^Foo\.", true), ["Foo.TXT"]);
+        assert_eq!(matched(files, "ext:TXT foo", true).len(), 3);
     }
 
     #[test]

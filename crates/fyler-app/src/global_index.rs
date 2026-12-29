@@ -852,8 +852,14 @@ enum NameQuery {
         path: bool,
         literal: Option<String>,
     },
-    Exact(String),
-    Contains(String),
+    Exact {
+        text: String,
+        case: CaseMatching,
+    },
+    Contains {
+        text: String,
+        case: CaseMatching,
+    },
     Regex(regex::Regex),
 }
 
@@ -862,9 +868,12 @@ fn plain_name(text: &str) -> bool {
 }
 
 fn fuzzy_sql_filter(text: &str) -> Option<String> {
-    // Short needles match too many rows for LIKE to be useful. Operators,
-    // paths and Unicode queries retain the original complete matcher path.
-    (text.len() >= 3 && plain_name(text)).then(|| {
+    // SQLite filters the basename key, so path queries use the full matcher.
+    (text.len() >= 3
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+    .then(|| {
         let mut pattern = String::from("%");
         for ch in text.chars() {
             pattern.push(ch.to_ascii_lowercase());
@@ -885,15 +894,22 @@ impl NameQuery {
             !["exact:", "contains:", "re:", "glob:"].contains(&text),
             "Enter a search pattern"
         );
+        let case = crate::picker::smart_case(text);
         let query = if let Some(exact) = text.strip_prefix("exact:") {
-            Self::Exact(exact.to_lowercase())
+            Self::Exact {
+                text: exact.to_owned(),
+                case,
+            }
         } else if let Some(p) = text.strip_prefix("contains:") {
-            Self::Contains(p.to_lowercase())
+            Self::Contains {
+                text: p.to_owned(),
+                case,
+            }
         } else if let Some(p) = text.strip_prefix("re:") {
             Self::Regex(
                 regex::RegexBuilder::new(p)
                     .size_limit(256 * 1024)
-                    .case_insensitive(true)
+                    .case_insensitive(case == CaseMatching::Ignore)
                     .build()?,
             )
         } else if let Some(p) = text.strip_prefix("glob:") {
@@ -909,7 +925,7 @@ impl NameQuery {
             Self::Regex(
                 regex::RegexBuilder::new(&pattern)
                     .size_limit(256 * 1024)
-                    .case_insensitive(true)
+                    .case_insensitive(case == CaseMatching::Ignore)
                     .build()?,
             )
         } else {
@@ -922,13 +938,14 @@ impl NameQuery {
                 path |= separator;
                 normalized.push(if separator { '/' } else { ch });
             }
-            let folded = !normalized.contains(['!', '^', '\'', '$']);
+            let folded =
+                case == CaseMatching::Ignore && !normalized.contains(['!', '^', '\'', '$']);
             Self::Fuzzy {
-                pattern: Pattern::parse(&normalized, CaseMatching::Ignore, Normalization::Smart),
+                pattern: Pattern::parse(&normalized, case, Normalization::Smart),
                 folded: folded.then(|| {
                     Pattern::parse(
                         &fuzzy_fold(&normalized).collect::<String>(),
-                        CaseMatching::Ignore,
+                        case,
                         Normalization::Smart,
                     )
                 }),
@@ -957,8 +974,18 @@ impl NameQuery {
     ) -> Option<u32> {
         match self {
             Self::Regex(re) => re.is_match(candidate).then_some(1),
-            Self::Exact(p) => (candidate.to_lowercase() == *p).then_some(1),
-            Self::Contains(p) => candidate.to_lowercase().contains(p).then_some(1),
+            Self::Exact { text, case } => (if *case == CaseMatching::Respect {
+                candidate == text
+            } else {
+                candidate.to_lowercase() == *text
+            })
+            .then_some(1),
+            Self::Contains { text, case } => (if *case == CaseMatching::Respect {
+                candidate.contains(text)
+            } else {
+                candidate.to_lowercase().contains(text)
+            })
+            .then_some(1),
             Self::Fuzzy {
                 pattern,
                 folded,
@@ -968,8 +995,6 @@ impl NameQuery {
                 let score = pattern
                     .score(Utf32Str::new(candidate, wide), matcher)
                     .or_else(|| {
-                        // Preserve original Unicode expansion/final-sigma behavior
-                        // without losing ordinary camel-case scoring bonuses.
                         if candidate.is_ascii() {
                             return None;
                         }
@@ -978,8 +1003,6 @@ impl NameQuery {
                         folded_text.extend(fuzzy_fold(candidate));
                         pattern.score(Utf32Str::new(folded_text, wide), matcher)
                     })?;
-                // A contiguous filename match always outranks a scattered
-                // subsequence. Preserve nucleo's score within each tier.
                 let contiguous = literal.as_ref().is_some_and(|literal| {
                     candidate
                         .as_bytes()
@@ -1173,9 +1196,9 @@ fn search_step<'a>(
     progress.advanced = false;
     let parsed = Query::parse(text)?;
     let exact_name = if !parsed.path
-        && let NameQuery::Exact(name) = &parsed.matcher
+        && let NameQuery::Exact { text, .. } = &parsed.matcher
     {
-        Some(name.as_str())
+        Some(text.to_lowercase())
     } else {
         None
     };
@@ -1360,9 +1383,9 @@ fn search_step<'a>(
                 cache.page(stamp.generation(), after)
             } else {
                 if let Some(filter) = fuzzy_filter.as_deref() {
-                    store.page_filtered(stamp, after, exact_name, Some(filter))?
+                    store.page_filtered(stamp, after, exact_name.as_deref(), Some(filter))?
                 } else {
-                    store.page(stamp, after, exact_name)?
+                    store.page(stamp, after, exact_name.as_deref())?
                 }
             };
             if fuzzy_filter.is_none() {
@@ -3030,6 +3053,7 @@ mod tests {
         let files = tempfile::tempdir()?;
         let cache = tempfile::tempdir()?;
         let root = generated_root(files.path());
+        std::fs::create_dir(root.path.join("src"))?;
         for name in [
             "a-w-e-z-t-e-r-m.txt",
             "wezterm.exe",
@@ -3042,6 +3066,10 @@ mod tests {
             "we.txt",
             "w-e.txt",
             "w.e.txt",
+            "src/Main.rs",
+            "main.rs",
+            "Σigma.txt",
+            "src/ςigma.txt",
         ] {
             std::fs::write(root.path.join(name), "")?;
         }
@@ -3106,6 +3134,45 @@ mod tests {
             let result = settle(&mut feed, query);
             assert!(result.results.iter().any(|hit| hit.relative == expected));
         }
+        for (query, expected) in [
+            ("src/Main.rs", "src/Main.rs"),
+            ("src/main.rs", "src/Main.rs"),
+            (".rs", "src/Main.rs"),
+        ] {
+            handle.query(query);
+            let result = settle(&mut feed, query);
+            assert!(
+                result.results.iter().any(|hit| hit.relative == expected),
+                "{query}"
+            );
+        }
+        handle.query("src/no.rs");
+        assert!(settle(&mut feed, "src/no.rs").results.is_empty());
+        for query in ["exact:Main.rs", "contains:Main"] {
+            handle.query(query);
+            let result = settle(&mut feed, query);
+            assert!(
+                result
+                    .results
+                    .iter()
+                    .any(|hit| hit.relative.ends_with("Main.rs"))
+            );
+            assert!(
+                result
+                    .results
+                    .iter()
+                    .all(|hit| !hit.relative.ends_with("main.rs"))
+            );
+        }
+        handle.query("Σigma");
+        let greek = settle(&mut feed, "Σigma");
+        assert!(
+            greek.results.iter().any(|hit| hit.relative == "Σigma.txt")
+                && greek
+                    .results
+                    .iter()
+                    .all(|hit| hit.relative != "src/ςigma.txt")
+        );
         let query = Query::parse("wezterm")?;
         assert!(
             result
@@ -3657,7 +3724,7 @@ mod tests {
     }
     #[test]
     fn fuzzy_search_folds_greek_sigma_and_unicode_expansions_in_order() {
-        for (query, candidate) in [("ΟΣ", "ΟΣ"), ("οσ", "ος"), ("οΣ", "Ος"), ("i\u{307}", "İ")]
+        for (query, candidate) in [("ΟΣ", "ΟΣ"), ("οσ", "ος"), ("οσ", "ΟΣ"), ("i\u{307}", "İ")]
         {
             assert!(
                 NameQuery::parse(query).unwrap().matches(candidate),
@@ -3667,6 +3734,8 @@ mod tests {
 
         assert!(NameQuery::parse("σxσ").unwrap().matches("Σxς"));
         assert!(!NameQuery::parse("σxσ").unwrap().matches("Σςx"));
+        assert!(NameQuery::parse("οΣ").unwrap().matches("οΣ"));
+        assert!(!NameQuery::parse("οΣ").unwrap().matches("Ος"));
     }
     #[test]
     fn installation_exclusions_are_exact_automatic_paths_not_data_dirs() -> Result<()> {

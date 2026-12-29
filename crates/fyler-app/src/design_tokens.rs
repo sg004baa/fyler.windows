@@ -68,9 +68,9 @@ pub(crate) mod geometry {
     pub const LIST_EDGE_PADDING: f32 = space::MD;
     pub const MARK_SIZE: f32 = space::SM;
     pub const MARK_END_INSET: f32 = 1.;
-    // Match the titlebar in every mode, while reserving the complete command
-    // surface (22px) inside the 4px vertical insets and the one-pixel divider.
-    pub const FOOTER_HEIGHT: f32 = TITLEBAR_HEIGHT;
+    // Keep the command surface tall enough for the 22px grid line, its 4px
+    // vertical insets and the one-pixel top divider.
+    pub const FOOTER_HEIGHT: f32 = 32.;
     pub const DETAIL_DATE_WIDTH: f32 = 136.;
     pub const DETAIL_CELL_INSET: f32 = space::MD;
     pub const DETAIL_KIND_WIDTH: f32 = 88.;
@@ -174,8 +174,7 @@ mod tests {
 
     #[test]
     fn footer_reserves_command_surface_without_clipping() {
-        assert_eq!(geometry::FOOTER_HEIGHT, geometry::TITLEBAR_HEIGHT);
-        assert_eq!(geometry::FOOTER_HEIGHT, 34.);
+        assert_eq!(geometry::FOOTER_HEIGHT, 32.);
         let content = geometry::FOOTER_HEIGHT - 2. * space::SM - 1.;
         assert!(content >= geometry::GRID_TEXT_HEIGHT);
     }

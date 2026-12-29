@@ -78,7 +78,7 @@ justify a different value.
 | Tab starting inset / underline | 8 / 2px |
 | Titlebar / native caption control width | 34 / 46px |
 | Breadcrumb / file row / grid text box | 26 / 28 / 22px |
-| Listing footer (all modes) | 34px (same as titlebar; 4px vertical insets) |
+| Listing footer (all modes) | 32px (22px command surface, 4px vertical insets, 1px divider) |
 | Grid font and popup body font | 15 / 14px |
 | Chrome body / compact labels / metadata | 14 / 13 / 12px |
 | Modal heading / review label | 15 / 13px |
