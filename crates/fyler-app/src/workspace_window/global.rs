@@ -19,7 +19,7 @@ use super::{
     },
 };
 use crate::{
-    global_index::{Control, Handle, History, Hit, Status},
+    global_index::{Control, Handle, History, Hit, RevealError, RevealRequest, Status},
     ime::Target,
 };
 
@@ -45,6 +45,13 @@ struct View {
     enrollment: Option<(PathEdit, String)>,
     shell_menu: Option<(Hit, Vec<ShellMenuEntry>)>,
     subscription: Option<gpui::Task<()>>,
+    reveal: Option<PendingReveal>,
+}
+struct PendingReveal {
+    request: RevealRequest,
+    interaction: u64,
+    pane: Option<fyler_core::PaneId>,
+    _timeout: gpui::Task<()>,
 }
 struct PreviewWork(Arc<AtomicBool>);
 impl Drop for PreviewWork {
@@ -60,6 +67,7 @@ impl View {
         self.marked.clear();
     }
     fn query_changed(&mut self) {
+        self.reveal = None;
         self.interaction = self.interaction.wrapping_add(1);
         self.actionable.set(false);
         self.marked.clear();
@@ -160,6 +168,7 @@ impl WorkspaceWindow {
             enrollment: None,
             shell_menu: None,
             subscription: None,
+            reveal: None,
         });
         global.handle.query("");
         let mut updates = global.handle.subscribe();
@@ -197,6 +206,7 @@ impl WorkspaceWindow {
                         if view.shown.borrow().iter().any(|hit| !hit.fresh()) {
                             view.actionable.set(false);
                         }
+                        this.resolve_pending_reveal(session, window, cx);
                         cx.notify();
                         true
                     })
@@ -243,6 +253,9 @@ impl WorkspaceWindow {
         let Some(view) = global.view.as_mut() else {
             return false;
         };
+        if view.reveal.take().is_some() {
+            view.note = "";
+        }
         if self.workspace.ime.composing() {
             return true;
         }
@@ -420,7 +433,7 @@ impl WorkspaceWindow {
                             "Enter a literal drive folder or UNC share; another request may be pending"
                         };
                     } else {
-                        self.global_result(false, Intent::Reveal, window, cx);
+                        self.request_global_reveal(window, cx);
                     }
                 }
                 "up" => view.selected.set(view.selected.get().saturating_sub(1)),
@@ -499,6 +512,113 @@ impl WorkspaceWindow {
         };
         global.history.remember(&view.query);
         self.dispatch_indexed(hit, preview.then_some(1), action, window, cx);
+    }
+    fn request_global_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(global) = self.global.as_mut() else {
+            return;
+        };
+        let Some(view) = global.view.as_mut() else {
+            return;
+        };
+        let Some(request) = view
+            .shown
+            .borrow()
+            .get(view.selected.get())
+            .map(|hit| global.handle.request_reveal(&view.query, hit))
+        else {
+            view.note = "No displayed candidate";
+            return;
+        };
+        let session = view.session;
+        let interaction = view.interaction;
+        let pane = self.workspace.active();
+        if view.query.trim().is_empty() {
+            return;
+        }
+        match global.handle.resolve_reveal(&request) {
+            Ok(hit) => {
+                global.history.remember(&view.query);
+                self.dispatch_indexed(hit, None, Intent::Reveal, window, cx);
+            }
+            Err(RevealError::Unavailable) => view.note = "Result unavailable or changed",
+            Err(RevealError::Pending) => {
+                let weak = cx.entity().downgrade();
+                let timeout = window.spawn(cx, async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(2))
+                        .await;
+                    let _ = cx.update(|_, cx| {
+                        weak.update(cx, |this, cx| {
+                            let Some(view) = this
+                                .global
+                                .as_mut()
+                                .and_then(|g| g.view.as_mut())
+                                .filter(|v| v.session == session && v.interaction == interaction)
+                            else {
+                                return;
+                            };
+                            if view.reveal.take().is_some() {
+                                view.note = "Result refresh timed out";
+                                cx.notify();
+                            }
+                        })
+                    });
+                });
+                view.reveal = Some(PendingReveal {
+                    request,
+                    interaction,
+                    pane,
+                    _timeout: timeout,
+                });
+            }
+        }
+    }
+
+    fn resolve_pending_reveal(
+        &mut self,
+        session: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(global) = self.global.as_mut() else {
+            return;
+        };
+        let Some(view) = global.view.as_mut().filter(|v| v.session == session) else {
+            return;
+        };
+        let Some(pending) = view.reveal.as_ref() else {
+            return;
+        };
+        if pending.interaction != view.interaction
+            || pending.pane != self.workspace.active()
+            || view.enrollment.is_some()
+            || self.workspace.ime.composing()
+        {
+            view.reveal = None;
+            return;
+        }
+        let still_selected = view
+            .shown
+            .borrow()
+            .get(view.selected.get())
+            .is_some_and(|shown| pending.request.matches(shown));
+        if !still_selected {
+            view.reveal = None;
+            return;
+        }
+        match global.handle.resolve_reveal(&pending.request) {
+            Err(RevealError::Pending) => {}
+            Err(RevealError::Unavailable) => {
+                view.reveal = None;
+                view.note = "Result unavailable or changed";
+                cx.notify();
+            }
+            Ok(hit) => {
+                view.reveal = None;
+                global.history.remember(&view.query);
+                self.dispatch_indexed(hit, None, Intent::Reveal, window, cx);
+            }
+        }
     }
     fn open_indexed_shell(&mut self, hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.global.as_mut().and_then(|g| g.view.as_mut()) else {

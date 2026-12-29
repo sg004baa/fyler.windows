@@ -137,6 +137,27 @@ pub(super) struct Hit {
     policy: PolicyLease,
     revision: u64,
 }
+pub(super) struct RevealRequest {
+    request: u64,
+    page: u64,
+    query: String,
+    displayed: Hit,
+}
+
+impl RevealRequest {
+    pub(super) fn matches(&self, hit: &Hit) -> bool {
+        hit.root == self.displayed.root
+            && hit.relative == self.displayed.relative
+            && hit.kind == self.displayed.kind
+            && hit.id == self.displayed.id
+    }
+}
+
+pub(super) enum RevealError {
+    Pending,
+    Unavailable,
+}
+
 impl Hit {
     pub(super) fn fresh(&self) -> bool {
         self.revision == index_io::revision() && self.lease.current() && self.policy.fresh()
@@ -344,6 +365,53 @@ impl Handle {
             && snapshot.page == self.shared.page.load(Ordering::Acquire)
             && !matches!(self.shared.mode(), Control::Pause | Control::Disable)
     }
+    pub(super) fn request_reveal(&self, query: &str, displayed: &Hit) -> RevealRequest {
+        RevealRequest {
+            request: self.shared.requests.load(Ordering::Acquire),
+            page: self.shared.page.load(Ordering::Acquire),
+            query: query.to_owned(),
+            displayed: displayed.clone(),
+        }
+    }
+
+    pub(super) fn resolve_reveal(&self, request: &RevealRequest) -> Result<Hit, RevealError> {
+        if matches!(self.shared.mode(), Control::Pause | Control::Disable)
+            || !request.displayed.visible()
+            || self.shared.query.lock().expect("index query").as_str() != request.query
+            || self.shared.requests.load(Ordering::Acquire) != request.request
+            || self.shared.page.load(Ordering::Acquire) != request.page
+        {
+            return Err(RevealError::Unavailable);
+        }
+        let view = self.shared.snapshot.lock().expect("index snapshot");
+        if matches!(
+            view.status,
+            Status::Paused | Status::Disabled | Status::Unavailable
+        ) {
+            return Err(RevealError::Unavailable);
+        }
+        if view.request != request.request
+            || view.page != request.page
+            || view.query != request.query
+        {
+            return Err(RevealError::Pending);
+        }
+        if let Some(hit) = view.results.iter().find(|hit| request.matches(hit)) {
+            return if hit.fresh() {
+                Ok(hit.clone())
+            } else if hit.visible() {
+                Err(RevealError::Pending)
+            } else {
+                Err(RevealError::Unavailable)
+            };
+        }
+        if view.searching {
+            Err(RevealError::Pending)
+        } else {
+            Err(RevealError::Unavailable)
+        }
+    }
+
     pub(super) fn query(&self, query: &str) {
         let mut current = self.shared.query.lock().expect("index query");
         let bounded: String = query.chars().take(300).collect();
@@ -3357,6 +3425,9 @@ mod tests {
         };
         let first = settle(&mut feed, &store, &live);
         assert_eq!(first.results.len(), 1);
+        let shown = first.results[0].clone();
+        let request = handle.request_reveal("wezterm", &shown);
+        assert!(handle.resolve_reveal(&request).is_ok());
         let wait = |live: &Live| {
             for _ in 0..200 {
                 if !live.ready() {
@@ -3376,7 +3447,11 @@ mod tests {
             assert_eq!(pending.results.len(), 1);
             assert!(pending.results[0].visible());
             assert!(!pending.results[0].fresh());
-            assert!(!first.results[0].fresh());
+            assert!(!shown.fresh());
+            assert!(matches!(
+                handle.resolve_reveal(&request),
+                Err(RevealError::Pending)
+            ));
             let relevant = reconcile_for_query(&mut store, &mut live, || true, Some("wezterm"))?;
             assert!(!relevant);
             feed.progress.revisit |= relevant;
@@ -3384,6 +3459,12 @@ mod tests {
             let after = settle(&mut feed, &store, &live);
             assert!(after.results[0].fresh());
             assert_eq!(after.results[0].relative, first.results[0].relative);
+            let Ok(current) = handle.resolve_reveal(&request) else {
+                panic!("the original Enter must resolve after reconciliation");
+            };
+            assert!(current.is_same_mark(&after.results[0]));
+            let renewed = handle.request_reveal("wezterm", &pending.results[0]);
+            assert!(handle.resolve_reveal(&renewed).is_ok());
             assert!(after.query_note.is_empty());
             assert!(
                 !feed.progress.advanced,
@@ -3400,9 +3481,18 @@ mod tests {
         )?);
         feed.progress.revisit = true;
         let new = settle(&mut feed, &store, &live);
-        assert!(new.results.iter().any(|h| h.relative == "wezterm.exe"));
+        let deleted = new
+            .results
+            .iter()
+            .find(|h| h.relative == "wezterm.exe")
+            .unwrap();
+        let deleted_request = handle.request_reveal("wezterm", deleted);
         std::fs::remove_file(root.path.join("wezterm.exe"))?;
         wait(&live);
+        assert!(matches!(
+            handle.resolve_reveal(&deleted_request),
+            Err(RevealError::Pending)
+        ));
         assert!(reconcile_for_query(
             &mut store,
             &mut live,
@@ -3412,6 +3502,16 @@ mod tests {
         feed.progress.revisit = true;
         let after = settle(&mut feed, &store, &live);
         assert!(after.results.iter().all(|h| h.relative != "wezterm.exe"));
+        assert!(matches!(
+            handle.resolve_reveal(&deleted_request),
+            Err(RevealError::Unavailable)
+        ));
+        handle.query("wezt");
+        handle.query("wezterm");
+        assert!(matches!(
+            handle.resolve_reveal(&request),
+            Err(RevealError::Unavailable)
+        ));
         Ok(())
     }
 
