@@ -214,8 +214,6 @@ pub fn current_root_identity(path: &Path) -> Option<FileIdentity> {
 }
 
 /// Holds validated directory handles for one index batch.
-///
-/// The caller may use `file` only for direct children of the final directory.
 #[cfg(windows)]
 pub(crate) struct IndexParent {
     directory: PathBuf,
@@ -251,12 +249,18 @@ impl IndexParent {
         })
     }
 
-    pub(crate) fn file(
+    pub(crate) fn child(
         &self,
         path: &Path,
+        kind: EntryKind,
     ) -> Option<(FileIdentity, fyler_core::fileinfo::EntryMeta)> {
         use std::os::windows::io::AsRawHandle;
 
+        let directory = match kind {
+            EntryKind::File => false,
+            EntryKind::Dir => true,
+            EntryKind::Symlink => return None,
+        };
         let parent = path.parent()?;
         if !parent.is_absolute()
             || (parent != self.directory && crate::long_path::to_fs(parent) != self.directory)
@@ -264,9 +268,9 @@ impl IndexParent {
         {
             return None;
         }
-        let file = open_picker_metadata(path, false)?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || super::scan::is_link_or_reparse(&metadata) {
+        let child = open_picker_metadata(path, directory)?;
+        let metadata = child.metadata().ok()?;
+        if super::scan::kind_from_metadata(&metadata) != kind {
             return None;
         }
         let entry_meta = super::scan::meta_from_metadata(path.file_name()?, &metadata);
@@ -274,7 +278,7 @@ impl IndexParent {
             return None;
         }
         let identity = crate::identity::capture_handle_identity(
-            windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+            windows::Win32::Foundation::HANDLE(child.as_raw_handle()),
         )
         .ok()?;
         Some((identity, entry_meta))
@@ -609,7 +613,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn index_parent_reuses_handles_for_direct_files_only() {
+    fn index_parent_reuses_handles_for_direct_children_of_requested_kind() {
         let root = tempdir().unwrap();
         let nested = root.path().join("nested");
         fs::create_dir(&nested).unwrap();
@@ -617,17 +621,28 @@ mod tests {
         let second = nested.join("second.txt");
         fs::write(&first, b"one").unwrap();
         fs::write(&second, b"two").unwrap();
+        let subdir = nested.join("subdir");
+        fs::create_dir(&subdir).unwrap();
         let root_file = root.path().join("root.txt");
         fs::write(&root_file, b"root").unwrap();
 
         let parent = IndexParent::open(root.path(), "nested").unwrap();
-        assert!(parent.file(&first).is_some());
-        assert!(parent.file(&second).is_some());
-        assert!(parent.file(&root_file).is_none());
-        assert!(parent.file(&nested.join("subdir/foreign.txt")).is_none());
+        assert!(parent.child(&first, EntryKind::File).is_some());
+        assert!(parent.child(&second, EntryKind::File).is_some());
+        assert!(parent.child(&first, EntryKind::Dir).is_none());
+        assert!(parent.child(&subdir, EntryKind::File).is_none());
+        assert!(parent.child(&subdir, EntryKind::Dir).is_some());
+        assert!(parent.child(&subdir, EntryKind::Symlink).is_none());
+        assert!(parent.child(&root_file, EntryKind::File).is_none());
+        assert!(
+            parent
+                .child(&nested.join("subdir/foreign.txt"), EntryKind::File)
+                .is_none()
+        );
 
         let root_parent = IndexParent::open(root.path(), "").unwrap();
-        assert!(root_parent.file(&root_file).is_some());
+        assert!(root_parent.child(&root_file, EntryKind::File).is_some());
+        assert!(root_parent.child(&nested, EntryKind::Dir).is_some());
     }
 
     #[cfg(unix)]

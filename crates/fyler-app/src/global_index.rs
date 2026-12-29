@@ -705,10 +705,10 @@ fn apply_changes(
     let paths = coalesce_paths(&live.root, paths)?;
     let current = || permit() && live.revision == index_io::revision() && live.policy.fresh();
     let mut inaccessible = 0;
-    // Only ordinary name queries can safely use the relevance optimization;
-    // scope/attribute/path/regex queries retain conservative invalidation.
+    // Plain fuzzy path/name queries can use the old/new subtree ranking check.
+    // Queries with scope or attributes keep conservative invalidation.
     let parsed = query
-        .filter(|q| plain_name(q))
+        .filter(|q| PrefixCache::eligible(q))
         .and_then(|q| Query::parse(q).ok());
     let mut ranker = Ranker::new();
     let mut relevant = parsed.is_none();
@@ -801,7 +801,6 @@ fn build(
         });
         if batch.len() == CHUNK {
             flush(&mut batch)?;
-            std::thread::sleep(Duration::from_millis(2));
         }
         Ok(())
     })?;
@@ -867,13 +866,26 @@ fn plain_name(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-fn fuzzy_sql_filter(text: &str) -> Option<String> {
-    // SQLite filters the basename key, so path queries use the full matcher.
-    (text.len() >= 3
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
-    .then(|| {
+fn fuzzy_sql_filter<'a>(text: &str, roots: impl Iterator<Item = &'a Path>) -> Option<String> {
+    if !PrefixCache::eligible(text) {
+        return None;
+    }
+    // The matcher also tries absolute paths. Only require the suffix that
+    // cannot be consumed by any root, including its trailing separator.
+    let mut offset = 0;
+    if text.contains('/') {
+        for root in roots {
+            let root = root.to_str().filter(|s| s.is_ascii())?;
+            let mut needle = text.bytes().peekable();
+            for byte in root.bytes().chain(std::iter::once(b'/')) {
+                let byte = if byte == b'\\' { b'/' } else { byte };
+                needle.next_if(|c| c.eq_ignore_ascii_case(&byte));
+            }
+            offset = offset.max(text.len() - needle.len());
+        }
+    }
+    let text = &text[offset..];
+    (text.len() >= 3).then(|| {
         let mut pattern = String::from("%");
         for ch in text.chars() {
             pattern.push(ch.to_ascii_lowercase());
@@ -882,7 +894,6 @@ fn fuzzy_sql_filter(text: &str) -> Option<String> {
         pattern
     })
 }
-
 fn fuzzy_fold(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars()
         .flat_map(char::to_lowercase)
@@ -1202,7 +1213,7 @@ fn search_step<'a>(
     } else {
         None
     };
-    let fuzzy_filter = fuzzy_sql_filter(text);
+    let path_query = parsed.path || matches!(parsed.matcher, NameQuery::Fuzzy { path: true, .. });
     let deadline = Instant::now() + Duration::from_millis(400);
     let mut pages = 0;
     let mut truncated = false;
@@ -1230,6 +1241,10 @@ fn search_step<'a>(
             Some((live, stamp, lease))
         })
         .collect::<Vec<_>>();
+    let fuzzy_filter = fuzzy_sql_filter(
+        text,
+        cursors.iter().map(|(live, _, _)| live.root.path.as_path()),
+    );
     progress.scope_unavailable = truncated || !matched_scope;
     let same_query = progress.text == text;
     let new_pass = !same_query || progress.generations != generations;
@@ -1381,12 +1396,16 @@ fn search_step<'a>(
                     progress.cache_pages += 1;
                 }
                 cache.page(stamp.generation(), after)
+            } else if let Some(filter) = fuzzy_filter.as_deref() {
+                store.page_filtered(
+                    stamp,
+                    after,
+                    exact_name.as_deref(),
+                    Some(filter),
+                    path_query,
+                )?
             } else {
-                if let Some(filter) = fuzzy_filter.as_deref() {
-                    store.page_filtered(stamp, after, exact_name.as_deref(), Some(filter))?
-                } else {
-                    store.page(stamp, after, exact_name.as_deref())?
-                }
+                store.page(stamp, after, exact_name.as_deref())?
             };
             if fuzzy_filter.is_none() {
                 let len = page.len();
@@ -2670,6 +2689,69 @@ mod tests {
         assert!(store.leaf(&stamp, "second.txt")?.is_some());
         Ok(())
     }
+    #[test]
+    fn unrelated_watcher_updates_do_not_withhold_path_query_results() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        let query = ".config/nvim";
+        let target = root.path.join(query);
+        std::fs::create_dir_all(&target)?;
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+        let mut store = Store::open(cache.path())?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
+        let handle = Handle::new();
+        let mut feed = QueryFeed::new();
+        handle.query(query);
+        feed.tick(&handle.shared, &store, [&live]);
+        assert!(!handle.snapshot().searching);
+        assert_eq!(handle.snapshot().results[0].relative, query);
+
+        let (_, old_lease) = live.ready.clone().unwrap();
+        std::fs::write(root.path.join("unrelated.txt"), "")?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while old_lease.current() {
+            ensure!(Instant::now() < deadline, "watcher missed unrelated update");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!reconcile_for_query(
+            &mut store,
+            &mut live,
+            || true,
+            Some(query),
+        )?);
+        feed.continue_now = true;
+        feed.tick(&handle.shared, &store, [&live]);
+        assert!(!handle.snapshot().searching);
+        assert_eq!(handle.snapshot().results[0].relative, query);
+
+        let (_, old_lease) = live.ready.clone().unwrap();
+        std::fs::remove_dir(&target)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while old_lease.current() {
+            ensure!(
+                Instant::now() < deadline,
+                "watcher missed relevant deletion"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let relevant = reconcile_for_query(&mut store, &mut live, || true, Some(query))?;
+        assert!(relevant);
+        feed.progress.revisit |= relevant;
+        feed.continue_now = true;
+        feed.tick(&handle.shared, &store, [&live]);
+        assert!(!handle.snapshot().searching);
+        assert!(handle.snapshot().results.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn watched_file_changes_advance_a_persistent_store_without_replaying_uncertain_events()
@@ -3146,8 +3228,8 @@ mod tests {
                 "{query}"
             );
         }
-        handle.query("src/no.rs");
-        assert!(settle(&mut feed, "src/no.rs").results.is_empty());
+        handle.query("src/MAIN.rs$");
+        assert!(settle(&mut feed, "src/MAIN.rs$").results.is_empty());
         for query in ["exact:Main.rs", "contains:Main"] {
             handle.query(query);
             let result = settle(&mut feed, query);
@@ -3662,7 +3744,6 @@ mod tests {
         assert_eq!(state.hits[0].verify()?, path.join("zzz-last-match.txt"));
         Ok(())
     }
-
     #[test]
     fn generated_worker_can_search_and_recheck_replaced_identity() -> Result<()> {
         let temp = tempfile::tempdir()?;

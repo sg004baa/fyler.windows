@@ -488,10 +488,10 @@ impl Store {
     }
 
     pub(super) fn page(&self, live: &Stamp, after: &str, name: Option<&str>) -> Result<Vec<Leaf>> {
-        self.page_filtered(live, after, name, None)
+        self.page_filtered(live, after, name, None, false)
     }
 
-    /// A conservative ASCII subsequence filter in SQLite. Non-ASCII names
+    /// A conservative ASCII subsequence filter in SQLite. Non-ASCII paths
     /// always reach the Unicode matcher, whose normalization is richer than
     /// SQLite's ASCII LIKE. No schema change or additional index is required.
     pub(super) fn page_filtered(
@@ -500,11 +500,17 @@ impl Store {
         after: &str,
         name: Option<&str>,
         fuzzy: Option<&str>,
+        fuzzy_path: bool,
     ) -> Result<Vec<Leaf>> {
         self.check(live, !live.partial)?;
         let sql = if name.is_some() {
             "SELECT relative,directory,identity,meta FROM leaf
              WHERE generation=?1 AND relative>?2 AND name_key=?4 ORDER BY relative LIMIT ?3"
+        } else if fuzzy.is_some() && fuzzy_path {
+            "SELECT relative,directory,identity,meta FROM leaf
+             WHERE generation=?1 AND relative>?2
+             AND (relative LIKE ?4 OR relative GLOB '*[^ -~]*')
+             ORDER BY relative LIMIT ?3"
         } else if fuzzy.is_some() {
             "SELECT relative,directory,identity,meta FROM leaf
              WHERE generation=?1 AND relative>?2

@@ -9,7 +9,6 @@ pub use continuity::{note_discontinuity, revision};
 pub use notices::IndexLease;
 
 use std::fs::{self, ReadDir};
-use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -55,14 +54,16 @@ pub struct ScanSummary {
 
 struct Level {
     relative: String,
-    children: Peekable<ReadDir>,
+    children: ReadDir,
+    pending: std::vec::IntoIter<Entry>,
 }
 
 impl Level {
     fn new(relative: String, children: ReadDir) -> Self {
         Self {
             relative,
-            children: children.peekable(),
+            children,
+            pending: Vec::new().into_iter(),
         }
     }
 }
@@ -101,42 +102,81 @@ fn walk_from(
 ) -> Result<ScanSummary> {
     while let Some(level) = stack.last_mut() {
         ensure!(still_current(), "Index walk interrupted");
-        let Some(child) = level.children.next() else {
-            stack.pop();
+        let Some(candidate) = level.pending.next() else {
+            let Some(first) = level.children.next() else {
+                stack.pop();
+                continue;
+            };
+            level.pending =
+                prepare_sibling_batch(root, level, first, excluded, &mut summary).into_iter();
             continue;
         };
-        let entry = match child {
-            Ok(entry) => entry,
-            Err(_) => {
+        if candidate.kind == EntryKind::Dir {
+            let absolute = root.path.join(&candidate.relative);
+            if stack.len() + base_depth >= 128
+                || crate::catalog::current_root_identity(&absolute).as_ref()
+                    != Some(&candidate.identity)
+            {
                 summary.inaccessible += 1;
                 continue;
             }
+            match fs::read_dir(crate::long_path::to_fs(&absolute)) {
+                Ok(children) => stack.push(Level::new(candidate.relative.clone(), children)),
+                Err(_) => {
+                    summary.inaccessible += 1;
+                    continue;
+                }
+            }
+        }
+        ensure!(still_current(), "Index walk interrupted");
+        emit(candidate)?;
+        summary.observed += 1;
+    }
+    ensure!(
+        still_current() && root.current(),
+        "Index volume changed while enumerating"
+    );
+    Ok(summary)
+}
+fn prepare_sibling_batch(
+    root: &IndexRoot,
+    level: &mut Level,
+    first: std::io::Result<fs::DirEntry>,
+    excluded: &Exclusions,
+    summary: &mut ScanSummary,
+) -> Vec<Entry> {
+    #[cfg(windows)]
+    let Some(parent) = crate::catalog::IndexParent::open(&root.path, &level.relative) else {
+        summary.inaccessible += 1;
+        return Vec::new();
+    };
+    let mut batch = Vec::with_capacity(32);
+    for child in std::iter::once(first).chain(level.children.by_ref().take(31)) {
+        let Ok(entry) = child else {
+            summary.inaccessible += 1;
+            continue;
         };
+        let absolute = entry.path();
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             summary.inaccessible += 1;
             continue;
         };
-        let at_root = level.relative.is_empty();
-        let relative = if at_root {
+        let relative = if level.relative.is_empty() {
             name.to_owned()
         } else {
             format!("{}/{name}", level.relative)
         };
-        let absolute = entry.path();
-        if excluded.excludes(&root.path, &absolute, false) || (at_root && system_area(name)) {
+        if level.relative.is_empty() && system_area(name) {
             continue;
         }
         if !safe_relative(&relative) {
             summary.inaccessible += 1;
             continue;
         }
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                summary.inaccessible += 1;
-                continue;
-            }
+        let Ok(metadata) = entry.metadata() else {
+            summary.inaccessible += 1;
+            continue;
         };
         if crate::scan::is_link_or_reparse(&metadata) {
             continue;
@@ -148,127 +188,26 @@ fn walk_from(
         } else {
             continue;
         };
-        if kind == EntryKind::Dir && excluded.excludes(&root.path, &absolute, true) {
+        if excluded.excludes(&root.path, &absolute, kind == EntryKind::Dir) {
             continue;
         }
         #[cfg(windows)]
-        if kind == EntryKind::File {
-            let batch = prepare_file_batch(root, level, entry, relative, excluded, &mut summary);
-            for candidate in batch {
-                ensure!(still_current(), "Index walk interrupted");
-                emit(candidate)?;
-                summary.observed += 1;
-            }
-            continue;
-        }
-        let Some((identity, attrs)) =
-            crate::catalog::current_candidate(&root.path, &relative, kind, true)
-        else {
-            summary.inaccessible += 1;
-            continue;
-        };
-        if attrs.is_placeholder || identity.volume != root.identity.volume {
-            continue;
-        }
-        if kind == EntryKind::Dir {
-            if stack.len() + base_depth >= 128
-                || crate::catalog::current_root_identity(&absolute).as_ref() != Some(&identity)
+        let checked = parent.child(&absolute, kind);
+        #[cfg(not(windows))]
+        let checked = crate::catalog::current_candidate(&root.path, &relative, kind, true);
+        match checked {
+            Some((identity, meta))
+                if identity.volume == root.identity.volume && !meta.is_placeholder =>
             {
-                summary.inaccessible += 1;
-                continue;
-            }
-            match fs::read_dir(crate::long_path::to_fs(&absolute)) {
-                Ok(children) => stack.push(Level::new(relative.clone(), children)),
-                Err(_) => {
-                    summary.inaccessible += 1;
-                    continue;
-                }
-            }
-        }
-        ensure!(still_current(), "Index walk interrupted");
-        emit(Entry {
-            relative,
-            kind,
-            identity,
-            meta: attrs,
-        })?;
-        summary.observed += 1;
-    }
-    ensure!(
-        still_current() && root.current(),
-        "Index volume changed while enumerating"
-    );
-    Ok(summary)
-}
-#[cfg(windows)]
-fn prepare_file_batch(
-    root: &IndexRoot,
-    level: &mut Level,
-    first: fs::DirEntry,
-    first_relative: String,
-    excluded: &Exclusions,
-    summary: &mut ScanSummary,
-) -> Vec<Entry> {
-    let Some(parent) = crate::catalog::IndexParent::open(&root.path, &level.relative) else {
-        summary.inaccessible += 1;
-        return Vec::new();
-    };
-    let mut batch = Vec::with_capacity(32);
-    match parent.file(&first.path()) {
-        Some((identity, meta)) if identity.volume == root.identity.volume => {
-            batch.push(Entry {
-                relative: first_relative,
-                kind: EntryKind::File,
-                identity,
-                meta,
-            });
-        }
-        _ => summary.inaccessible += 1,
-    }
-    let mut consumed = 1;
-    while consumed < 32 {
-        let Some(Ok(next)) = level.children.peek() else {
-            break;
-        };
-        let Ok(metadata) = next.metadata() else {
-            break;
-        };
-        if crate::scan::is_link_or_reparse(&metadata) || !metadata.is_file() {
-            break;
-        }
-        let Some(Ok(next)) = level.children.next() else {
-            unreachable!("peeked directory entry disappeared");
-        };
-        consumed += 1;
-        let Some(name) = next.file_name().to_str().map(str::to_owned) else {
-            summary.inaccessible += 1;
-            continue;
-        };
-        let absolute = next.path();
-        if excluded.excludes(&root.path, &absolute, false)
-            || (level.relative.is_empty() && system_area(&name))
-        {
-            continue;
-        }
-        let relative = if level.relative.is_empty() {
-            name.clone()
-        } else {
-            format!("{}/{name}", level.relative)
-        };
-        if !safe_relative(&relative) {
-            summary.inaccessible += 1;
-            continue;
-        }
-        match parent.file(&absolute) {
-            Some((identity, meta)) if identity.volume == root.identity.volume => {
                 batch.push(Entry {
                     relative,
-                    kind: EntryKind::File,
+                    kind,
                     identity,
                     meta,
                 });
             }
-            _ => summary.inaccessible += 1,
+            Some(_) => (),
+            None => summary.inaccessible += 1,
         }
     }
     batch
@@ -402,6 +341,9 @@ impl Exclusions {
 fn same_component(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+    if left.is_ascii() && right.is_ascii() {
+        return left.eq_ignore_ascii_case(right);
+    }
     let left: Vec<_> = left.encode_wide().collect();
     let right: Vec<_> = right.encode_wide().collect();
     // Both slices have explicit lengths and remain live through this call.
@@ -1281,6 +1223,38 @@ mod tests {
             .map(|index| format!("file-{index:02}.txt"))
             .collect();
         assert_eq!(seen, expected);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn index_batch_mixes_files_and_directories_and_descends() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for index in 0..70 {
+            let directory = temp.path().join(format!("dir-{index:02}"));
+            fs::create_dir(&directory)?;
+            fs::write(directory.join("child.txt"), "indexed")?;
+            fs::write(temp.path().join(format!("file-{index:02}.txt")), "indexed")?;
+        }
+        let root = IndexRoot {
+            path: temp.path().to_owned(),
+            identity: crate::catalog::current_root_identity(temp.path()).unwrap(),
+            volume: None,
+        };
+        let mut seen = Vec::new();
+        walk(
+            &root,
+            &Exclusions::new(vec![temp.path().join("dir-03")], false),
+            || true,
+            |entry| {
+                seen.push(entry.relative);
+                Ok(())
+            },
+        )?;
+        assert!(seen.iter().any(|path| path == "file-00.txt"));
+        assert_eq!(seen.len(), 70 + 69 + 69);
+        assert!(seen.iter().any(|path| path == "dir-00/child.txt"));
+        assert!(!seen.iter().any(|path| path.starts_with("dir-03")));
         Ok(())
     }
 }
