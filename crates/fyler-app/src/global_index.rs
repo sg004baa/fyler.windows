@@ -3377,10 +3377,6 @@ mod tests {
         std::fs::write(root.path.join("a-m-a-i-n.txt"), "")?;
         std::fs::create_dir(root.path.join("zzz"))?;
         std::fs::write(root.path.join("zzz/main.txt"), "")?;
-        let mut live = Live::new(root.clone(), Policy::default().lease());
-        let watcher = IndexWatch::start(&root, Exclusions::default())?;
-        let lease = watcher.lease();
-        live.watcher = Some(watcher);
         let mut store = Store::open(cache.path())?;
         let build = store.start(Scope {
             path: root.path.clone(),
@@ -3416,8 +3412,18 @@ mod tests {
             store.append(&build, &leaves)?;
         }
         store.append(&build, &[real("zzz/main.txt")])?;
-        live.ready = Some((store.seal(build)?, lease));
+        let stamp = store.seal(build)?;
+        // This synthetic generation represents an immutable, already built
+        // index. Start watching after the lengthy fixture population and
+        // all candidate identity probes, not before. Real builds reconcile
+        // pending events before sealing; this test intentionally bypasses
+        // the build path to exercise only the bounded query cursor.
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        let watcher = IndexWatch::start(&root, Exclusions::default())?;
+        live.ready = Some((stamp, watcher.lease()));
+        live.watcher = Some(watcher);
         live.complete = true;
+        assert!(live.ready());
 
         let handle = Handle::new();
         let mut feed = QueryFeed::new();
@@ -3432,16 +3438,31 @@ mod tests {
             handle.snapshot().results.is_empty(),
             "do not publish an unfinished new query"
         );
-        for _ in 0..40 {
-            if feed.progress.finished {
+        let mut result = handle.snapshot();
+        for _ in 0..80 {
+            if !live.ready() {
+                // A real Windows watcher may observe a delayed attribute or
+                // security event even on an otherwise static fixture. Like
+                // run_windows, reconcile it rather than assuming the old
+                // permit is still actionable or replacing it without proof.
+                feed.progress.revisit |=
+                    reconcile_for_query(&mut store, &mut live, || true, Some("m"))?;
+                feed.continue_now = true;
+            }
+            if feed.progress.finished
+                && !feed.progress.revisit
+                && result.results.iter().all(Hit::fresh)
+            {
                 break;
             }
             assert!(feed.continue_now);
             // Even if the last slice just ended, no arbitrary 100 ms
             // throttle is allowed to block the next productive slice.
             feed.tick(&handle.shared, &store, [&live]);
+            result = handle.snapshot();
         }
-        assert!(feed.progress.finished);
+        assert!(feed.progress.finished && !feed.progress.revisit);
+        assert!(live.ready(), "fixture watcher must be reconciled");
         let result = handle.snapshot();
         assert!(!result.searching);
         assert_eq!(result.results[0].relative, "zzz/main.txt");

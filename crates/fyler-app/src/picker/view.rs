@@ -283,6 +283,19 @@ mod tests {
     }
 
     #[test]
+    fn reopening_picker_on_same_pane_has_distinct_session_and_rejects_old_results() {
+        let pane = PaneId::new(1);
+        let (first, first_request) = View::open(pane, "main");
+        let (mut reopened, new_request) = View::open(pane, "main");
+        assert_ne!(first.session, reopened.session);
+        reopened.receive(response(&first_request, "outdated.rs"));
+        assert!(reopened.visible().is_none());
+        reopened.receive(response(&new_request, "main.rs"));
+        assert_eq!(reopened.visible().unwrap()[0].display, "main.rs");
+        assert!(reopened.choose(0, false).is_some());
+    }
+
+    #[test]
     fn plain_query_refines_visible_shortlist_without_allowing_stale_actions() {
         let (mut view, initial) = View::open(PaneId::new(1), "m");
         let mut event = response(&initial, "src/main.rs");
