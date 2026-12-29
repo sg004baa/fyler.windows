@@ -34,6 +34,9 @@ use fyler_core::undo::FileIdentity;
 use ignore::{WalkBuilder, WalkState};
 
 const BATCH_SIZE: usize = 4096;
+#[cfg(windows)]
+const MAX_THREADS: usize = 2;
+#[cfg(not(windows))]
 const MAX_THREADS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,16 +454,15 @@ fn make_candidate(
     let dot_name = file_name.as_encoded_bytes().first() == Some(&b'.');
     let file_type = entry.file_type();
 
-    // Symlink metadata must describe the link itself, not its target.
+    // Windows の並列 walker はリンク自体の列挙情報を保持している。
+    #[cfg(not(windows))]
     let metadata = if file_type.is_some_and(|file_type| file_type.is_symlink()) {
-        #[cfg(windows)]
-        let metadata = std::fs::symlink_metadata(crate::long_path::to_fs(entry.path())).ok()?;
-        #[cfg(not(windows))]
-        let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
-        metadata
+        std::fs::symlink_metadata(entry.path()).ok()?
     } else {
         entry.metadata().ok()?
     };
+    #[cfg(windows)]
+    let metadata = entry.metadata().ok()?;
     let own_hidden = dot_name || super::scan::is_hidden(file_name, &metadata);
     let hidden = parent_hidden || own_hidden;
     let kind = if file_type.is_some_and(|file_type| file_type.is_symlink()) {
@@ -473,23 +475,16 @@ fn make_candidate(
     {
         map.insert(display.clone(), hidden);
     }
-    let identity = {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            FileIdentity {
-                volume: metadata.dev(),
-                file: u128::from(metadata.ino()),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            crate::identity::capture_identity(entry.path()).ok()?
-        }
-    };
     let meta = super::scan::meta_from_metadata(file_name, &metadata);
     let mut candidate = SearchCandidate::new(display, kind, hidden);
-    candidate.identity = Some(identity);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        candidate.identity = Some(FileIdentity {
+            volume: metadata.dev(),
+            file: u128::from(metadata.ino()),
+        });
+    }
     candidate.meta = Some(meta);
     Some(candidate)
 }

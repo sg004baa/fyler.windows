@@ -668,7 +668,15 @@ impl PickerSearchWorker {
                                 &mut matcher,
                                 &mut ranks,
                                 cancelled,
-                                |candidate| candidate.identity.clone(),
+                                |candidate| match &candidate.identity {
+                                    Some(id) => Some(id.clone()),
+                                    None => parsed.check(
+                                        &request.catalog.root,
+                                        &candidate.display,
+                                        candidate.kind,
+                                        request.include_hidden,
+                                    ),
+                                },
                                 |hits| {
                                     if !progressive || cancelled() {
                                         return;
@@ -2160,6 +2168,47 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].display, "item-49999.txt");
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_resolves_missing_snapshot_identity_only_for_live_candidates() {
+        let (tx, rx) = mpsc::channel();
+        let worker =
+            PickerSearchWorker::new(CountingSender::new(tx, Arc::new(QueueGauge::new()))).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let live_path = root.path().join("live-item.txt");
+        let stale_path = root.path().join("stale-item.txt");
+        std::fs::write(&live_path, b"live").unwrap();
+        std::fs::write(&stale_path, b"stale").unwrap();
+        let source = Arc::new(SearchCatalog::new(root.path()));
+        assert!(source.readable());
+        fyler_fsops::catalog::build_catalog(
+            root.path(),
+            &source.cancel,
+            |batch| source.append_build_batch(batch),
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        source.complete.store(true, Ordering::Release);
+        std::fs::remove_file(&stale_path).unwrap();
+
+        worker.request(PaneId::new(1), 1, "item".into(), false, source.clone());
+        let event = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let GuiEvent::PickerResults { results, .. } = event else {
+            panic!("unexpected event");
+        };
+        assert_eq!(results.len(), 1);
+        let hit = &results[0].target;
+        assert_eq!(results[0].display, "live-item.txt");
+        let check = || source.check_selection(&hit.root, "live-item.txt", hit.kind, false, "item");
+        assert_eq!(check().as_ref(), Some(&hit.identity));
+        let replacement = root.path().join("replacement.txt");
+        std::fs::write(&replacement, b"replacement").unwrap();
+        std::fs::remove_file(&live_path).unwrap();
+        std::fs::rename(&replacement, &live_path).unwrap();
+        assert_ne!(check().unwrap(), hit.identity);
     }
 
     #[test]
