@@ -889,15 +889,22 @@ mod windows_io {
                 matches!(drive_type, 2 | 3),
                 "Choose a directly mounted drive or use the UNC share name"
             );
+            // mounted_paths() resolves the captured location, including its
+            // relative components. Capture the drive root for the mount
+            // comparison, and independently prove the folder is on that
+            // same volume (not a nested mount, redirected path or alias).
+            let drive_location = crate::drives::VolumeLocation::capture(drive)?;
             let location = crate::drives::VolumeLocation::capture(&path)?;
+            let volume = location.volume_device();
             ensure!(
-                location
-                    .mounted_paths()?
-                    .iter()
-                    .any(|bound| mounted_drive_contains(bound, drive, &path)),
+                drive_location.volume_device() == volume
+                    && drive_location
+                        .mounted_paths()?
+                        .iter()
+                        .any(|bound| mounted_drive_contains(bound, drive, &path)),
                 "Aliased drives and redirected folders are not indexed"
             );
-            Some(location.volume_device())
+            Some(volume)
         };
         let identity = crate::catalog::current_root_identity(&path)
             .context("Index source cannot be listed")?;
