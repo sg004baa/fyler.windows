@@ -1,5 +1,7 @@
 //! Read-only filesystem boundary for the separately scheduled filename index.
 mod continuity;
+#[cfg(any(test, windows))]
+mod directory_notifications;
 mod notices;
 #[cfg(windows)]
 pub use continuity::PowerNotifications;
@@ -12,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::{collections::BTreeSet, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
-use fyler_core::{tree::EntryKind, undo::FileIdentity};
+use fyler_core::{fileinfo::EntryMeta, tree::EntryKind, undo::FileIdentity};
+#[cfg(not(windows))]
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +45,7 @@ pub struct Entry {
     pub relative: String,
     pub kind: EntryKind,
     pub identity: FileIdentity,
+    pub meta: EntryMeta,
 }
 #[derive(Debug, Default)]
 pub struct ScanSummary {
@@ -66,7 +70,7 @@ impl Level {
 /// one record per callback and nothing opening files for their contents.
 pub fn walk(
     root: &IndexRoot,
-    excluded: &[PathBuf],
+    excluded: &Exclusions,
     still_current: impl FnMut() -> bool,
     emit: impl FnMut(Entry) -> Result<()>,
 ) -> Result<ScanSummary> {
@@ -88,7 +92,7 @@ pub fn walk(
 
 fn walk_from(
     root: &IndexRoot,
-    excluded: &[PathBuf],
+    excluded: &Exclusions,
     mut stack: Vec<Level>,
     base_depth: usize,
     mut summary: ScanSummary,
@@ -120,7 +124,7 @@ fn walk_from(
             format!("{}/{name}", level.relative)
         };
         let absolute = entry.path();
-        if is_excluded(&absolute, excluded) || (at_root && system_area(name)) {
+        if excluded.excludes(&root.path, &absolute, false) || (at_root && system_area(name)) {
             continue;
         }
         if !safe_relative(&relative) {
@@ -144,6 +148,9 @@ fn walk_from(
         } else {
             continue;
         };
+        if kind == EntryKind::Dir && excluded.excludes(&root.path, &absolute, true) {
+            continue;
+        }
         #[cfg(windows)]
         if kind == EntryKind::File {
             let batch = prepare_file_batch(root, level, entry, relative, excluded, &mut summary);
@@ -183,6 +190,7 @@ fn walk_from(
             relative,
             kind,
             identity,
+            meta: attrs,
         })?;
         summary.observed += 1;
     }
@@ -198,7 +206,7 @@ fn prepare_file_batch(
     level: &mut Level,
     first: fs::DirEntry,
     first_relative: String,
-    excluded: &[PathBuf],
+    excluded: &Exclusions,
     summary: &mut ScanSummary,
 ) -> Vec<Entry> {
     let Some(parent) = crate::catalog::IndexParent::open(&root.path, &level.relative) else {
@@ -206,15 +214,16 @@ fn prepare_file_batch(
         return Vec::new();
     };
     let mut batch = Vec::with_capacity(32);
-    let first_identity = parent.file(&first.path());
-    if let Some(identity) = first_identity.filter(|id| id.volume == root.identity.volume) {
-        batch.push(Entry {
-            relative: first_relative,
-            kind: EntryKind::File,
-            identity,
-        });
-    } else {
-        summary.inaccessible += 1;
+    match parent.file(&first.path()) {
+        Some((identity, meta)) if identity.volume == root.identity.volume => {
+            batch.push(Entry {
+                relative: first_relative,
+                kind: EntryKind::File,
+                identity,
+                meta,
+            });
+        }
+        _ => summary.inaccessible += 1,
     }
     let mut consumed = 1;
     while consumed < 32 {
@@ -236,11 +245,13 @@ fn prepare_file_batch(
             continue;
         };
         let absolute = next.path();
-        if is_excluded(&absolute, excluded) || (level.relative.is_empty() && system_area(&name)) {
+        if excluded.excludes(&root.path, &absolute, false)
+            || (level.relative.is_empty() && system_area(&name))
+        {
             continue;
         }
         let relative = if level.relative.is_empty() {
-            name
+            name.clone()
         } else {
             format!("{}/{name}", level.relative)
         };
@@ -249,11 +260,14 @@ fn prepare_file_batch(
             continue;
         }
         match parent.file(&absolute) {
-            Some(identity) if identity.volume == root.identity.volume => batch.push(Entry {
-                relative,
-                kind: EntryKind::File,
-                identity,
-            }),
+            Some((identity, meta)) if identity.volume == root.identity.volume => {
+                batch.push(Entry {
+                    relative,
+                    kind: EntryKind::File,
+                    identity,
+                    meta,
+                });
+            }
             _ => summary.inaccessible += 1,
         }
     }
@@ -287,6 +301,13 @@ pub fn within_path(path: &Path, prefix: &Path) -> bool {
     {
         path.starts_with(prefix)
     }
+}
+
+/// Admit a normal folder on the verified directly mounted drive, not an
+/// alias or a different volume mounted within that drive.
+#[cfg(any(windows, test))]
+fn mounted_drive_contains(bound: &Path, drive: &Path, path: &Path) -> bool {
+    within_path(bound, drive) && within_path(drive, bound) && within_path(path, bound)
 }
 
 pub fn valid_exclusion_target(root: &IndexRoot, path: &Path) -> bool {
@@ -337,8 +358,45 @@ pub fn valid_exclusion_target(root: &IndexRoot, path: &Path) -> bool {
     ) && root.current()
 }
 
-fn is_excluded(path: &Path, excluded: &[PathBuf]) -> bool {
-    excluded.iter().any(|root| within_path(path, root))
+/// One exclusion policy for enumeration and notifications. Absolute paths
+/// include manual rules and the cache; automatic fixed-drive scopes also
+/// skip exact directory names wherever they occur below that scope root.
+#[derive(Clone, Default)]
+pub struct Exclusions {
+    paths: Vec<PathBuf>,
+    automatic: bool,
+}
+
+impl Exclusions {
+    pub fn new(paths: Vec<PathBuf>, automatic: bool) -> Self {
+        Self { paths, automatic }
+    }
+
+    /// The last component is a directory only when attested by enumeration.
+    /// Notification paths have no typed leaf: skip known directory ancestors
+    /// but reconcile the last component to distinguish a directory from a
+    /// regular file of the same name (e.g. Git worktree .git files).
+    fn excludes(&self, root: &Path, path: &Path, leaf_is_directory: bool) -> bool {
+        if self.paths.iter().any(|p| within_path(path, p)) {
+            return true;
+        }
+        if !self.automatic || !within_path(path, root) {
+            return false;
+        }
+        let mut relative = path.components().skip(root.components().count()).peekable();
+        while let Some(component) = relative.next() {
+            if (leaf_is_directory || relative.peek().is_some())
+                && component.as_os_str().to_str().is_some_and(|name| {
+                    ["node_modules", "__pycache__", ".git"]
+                        .iter()
+                        .any(|excluded| name.eq_ignore_ascii_case(excluded))
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 #[cfg(windows)]
 fn same_component(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
@@ -356,73 +414,61 @@ fn system_area(name: &str) -> bool {
 
 /// Session-only watcher. One worker atomically drains coalesced paths.
 pub struct IndexWatch {
+    #[cfg(not(windows))]
     _watcher: RecommendedWatcher,
+    #[cfg(windows)]
+    _watcher: directory_notifications::NativeWatcher,
     journal: Arc<notices::Notices>,
 }
 impl IndexWatch {
-    pub fn start(root: &Path, excluded: Vec<PathBuf>) -> Result<Self> {
-        use notify::event::{CreateKind, ModifyKind, RemoveKind};
-        let journal = Arc::new(notices::Notices::default());
-        let writer = journal.clone();
-        let watch_root = root.to_owned();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                let Ok(event) = event else {
-                    writer.record(Err("Windows filesystem watcher reported an error"));
-                    return;
-                };
-                if event.need_rescan() || event.paths.is_empty() || event.paths.len() > 4 {
-                    writer.record(Err(
-                        "watcher requested rescan or returned an invalid path count",
-                    ));
-                    return;
-                }
-                if matches!(
-                    event.kind,
-                    EventKind::Access(_) | EventKind::Modify(ModifyKind::Data(_))
-                ) {
-                    return;
-                }
-                // Windows reports FILE_ACTION_MODIFIED as Any; name events
-                // carry the path changes relevant to indexed names.
-                #[cfg(windows)]
-                if matches!(event.kind, EventKind::Modify(ModifyKind::Any)) {
-                    return;
-                }
-                let known = matches!(
-                    event.kind,
-                    EventKind::Create(CreateKind::File | CreateKind::Folder | CreateKind::Any)
-                        | EventKind::Remove(
-                            RemoveKind::File | RemoveKind::Folder | RemoveKind::Any
-                        )
-                        | EventKind::Modify(ModifyKind::Name(_))
-                );
-                if !known {
-                    writer.record(Err("unknown notification kind"));
-                    return;
-                }
-                let mut paths = Vec::with_capacity(event.paths.len());
-                for path in event.paths {
-                    if is_excluded(&path, &excluded) {
-                        continue;
-                    }
-                    let relative = match notification_leaf_from_root(&watch_root, &path) {
-                        Ok(relative) if path.as_os_str().len() <= 4_096 => relative,
-                        _ => {
-                            writer.record(Err("notification path is outside or exceeds scope"));
-                            return;
-                        }
+    pub fn start(root: &IndexRoot, excluded: Exclusions) -> Result<Self> {
+        let journal = Arc::new(notices::Notices::waking_current_thread());
+        #[cfg(windows)]
+        let watcher =
+            directory_notifications::NativeWatcher::start(root, excluded, journal.clone())?;
+        #[cfg(not(windows))]
+        let watcher = {
+            use notify::event::{CreateKind, MetadataKind, ModifyKind, RemoveKind};
+            let writer = journal.clone();
+            let watch_root = root.path.clone();
+            let mut watcher =
+                notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                    let Ok(event) = event else {
+                        writer.record(Err("filesystem watcher reported an error"));
+                        return;
                     };
-                    if !relative.split('/').next().is_some_and(system_area) {
-                        paths.push(path);
+                    if event.need_rescan() || event.paths.is_empty() || event.paths.len() > 4 {
+                        writer.record(Err(
+                            "watcher requested rescan or returned an invalid path count",
+                        ));
+                        return;
                     }
-                }
-                if !paths.is_empty() {
-                    writer.record(Ok(paths));
-                }
-            })
-            .context("Index notifications are not available")?;
-        watcher.watch(root, RecursiveMode::Recursive)?;
+                    if matches!(event.kind, EventKind::Access(_)) {
+                        return;
+                    }
+                    let known = matches!(
+                        event.kind,
+                        EventKind::Create(CreateKind::File | CreateKind::Folder | CreateKind::Any)
+                            | EventKind::Remove(
+                                RemoveKind::File | RemoveKind::Folder | RemoveKind::Any
+                            )
+                            | EventKind::Modify(ModifyKind::Name(_) | ModifyKind::Data(_))
+                            | EventKind::Modify(ModifyKind::Metadata(
+                                MetadataKind::Permissions
+                                    | MetadataKind::Ownership
+                                    | MetadataKind::WriteTime
+                            ))
+                    );
+                    if !known {
+                        writer.record(Err("unknown notification kind"));
+                        return;
+                    }
+                    record_notification_paths(&writer, &watch_root, &excluded, event.paths);
+                })
+                .context("Index notifications are not available")?;
+            watcher.watch(&root.path, RecursiveMode::Recursive)?;
+            watcher
+        };
         Ok(Self {
             _watcher: watcher,
             journal,
@@ -444,6 +490,48 @@ impl IndexWatch {
 impl Drop for IndexWatch {
     fn drop(&mut self) {
         self.journal.retire();
+    }
+}
+
+/// Both native notification sources use exactly the same scope/exclusion and
+/// bounded-journal checks. An ambiguous batch is never partially admitted.
+fn record_notification_paths(
+    journal: &notices::Notices,
+    root: &Path,
+    excluded: &Exclusions,
+    paths: Vec<PathBuf>,
+) {
+    let mut admitted = Vec::with_capacity(paths.len());
+    for path in paths {
+        // Prove containment and ordinary relative components first. An
+        // excluded, very deep cache path need not satisfy the stored-name
+        // length limit, but malformed paths must never be admitted.
+        if !within_path(&path, root)
+            || path.components().count() <= root.components().count()
+            || !path
+                .components()
+                .skip(root.components().count())
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            journal.record(Err("notification path outside scope or ambiguous"));
+            return;
+        }
+        if excluded.excludes(root, &path, false) {
+            continue;
+        }
+        let relative = match notification_leaf_from_root(root, &path) {
+            Ok(relative) if path.as_os_str().len() <= 4_096 => relative,
+            _ => {
+                journal.record(Err("notification path is outside or exceeds scope"));
+                return;
+            }
+        };
+        if !relative.split('/').next().is_some_and(system_area) {
+            admitted.push(path);
+        }
+    }
+    if !admitted.is_empty() {
+        journal.record(Ok(admitted));
     }
 }
 
@@ -477,7 +565,7 @@ pub fn notification_leaf(root: &IndexRoot, path: &Path) -> Result<String> {
 pub fn walk_change(
     root: &IndexRoot,
     relative: &str,
-    excluded: &[PathBuf],
+    excluded: &Exclusions,
     mut still_current: impl FnMut() -> bool,
     mut emit: impl FnMut(Entry) -> Result<()>,
 ) -> Result<ScanSummary> {
@@ -493,7 +581,9 @@ pub fn walk_change(
     while let Some((depth, component)) = components.next() {
         ensure!(still_current(), "Index scope retired");
         path.push(component);
-        if (depth == 0 && system_area(component)) || is_excluded(&path, excluded) {
+        if (depth == 0 && system_area(component))
+            || excluded.excludes(&root.path, &path, components.peek().is_some())
+        {
             return Ok(ScanSummary::default());
         }
         let metadata = match fs::symlink_metadata(crate::long_path::to_fs(&path)) {
@@ -511,6 +601,9 @@ pub fn walk_change(
         } else {
             return Ok(ScanSummary::default());
         };
+        if kind == EntryKind::Dir && excluded.excludes(&root.path, &path, true) {
+            return Ok(ScanSummary::default());
+        }
         if components.peek().is_some() && kind != EntryKind::Dir {
             return Ok(ScanSummary::default());
         }
@@ -550,6 +643,7 @@ pub fn walk_change(
         relative: relative.to_owned(),
         kind,
         identity,
+        meta: attrs,
     })?;
     if let Some(children) = children {
         let stack = vec![Level::new(relative.to_owned(), children)];
@@ -795,18 +889,22 @@ mod windows_io {
                 matches!(drive_type, 2 | 3),
                 "Choose a directly mounted drive or use the UNC share name"
             );
+            // mounted_paths() resolves the captured location, including its
+            // relative components. Capture the drive root for the mount
+            // comparison, and independently prove the folder is on that
+            // same volume (not a nested mount, redirected path or alias).
+            let drive_location = crate::drives::VolumeLocation::capture(drive)?;
             let location = crate::drives::VolumeLocation::capture(&path)?;
+            let volume = location.volume_device();
             ensure!(
-                location.mounted_paths()?.iter().any(|bound| is_excluded(
-                    &path,
-                    std::slice::from_ref(bound)
-                ) && is_excluded(
-                    bound,
-                    std::slice::from_ref(&path)
-                )),
+                drive_location.volume_device() == volume
+                    && drive_location
+                        .mounted_paths()?
+                        .iter()
+                        .any(|bound| mounted_drive_contains(bound, drive, &path)),
                 "Aliased drives and redirected folders are not indexed"
             );
-            Some(location.volume_device())
+            Some(volume)
         };
         let identity = crate::catalog::current_root_identity(&path)
             .context("Index source cannot be listed")?;
@@ -953,6 +1051,41 @@ mod tests {
     }
 
     #[test]
+    fn registered_directory_stays_on_its_verified_drive() {
+        // Native platform paths exercise component containment. A different
+        // drive/alias or nested volume mount must not be accepted.
+        let root = tempfile::tempdir().unwrap();
+        let drive = root.path().join("drive");
+        let child = drive.join("ordinary/folder");
+        assert!(mounted_drive_contains(&drive, &drive, &child));
+        assert!(!mounted_drive_contains(
+            &root.path().join("alias"),
+            &drive,
+            &child
+        ));
+        assert!(!mounted_drive_contains(
+            &drive.join("mounted"),
+            &drive,
+            &child
+        ));
+        assert!(!mounted_drive_contains(
+            &drive,
+            &drive,
+            &root.path().join("drive-other")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_registration_accepts_a_normal_folder_on_direct_mount() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = explicit_root(dir.path().to_str().context("Non-Unicode test path")?)?;
+        assert!(root.current());
+        assert!(within_path(&root.path, dir.path()) && within_path(dir.path(), &root.path));
+        Ok(())
+    }
+
+    #[test]
     fn index_walker_is_bounded_and_does_not_read_contents_or_excluded_data() -> Result<()> {
         let temp = tempfile::tempdir()?;
         for folder in ["private-cache", "$Recycle.Bin", "visible"] {
@@ -972,7 +1105,7 @@ mod tests {
         let mut seen = Vec::new();
         let summary = walk(
             &root,
-            &[temp.path().join("private-cache")],
+            &Exclusions::new(vec![temp.path().join("private-cache")], false),
             || true,
             |e| {
                 seen.push(e.relative);
@@ -982,7 +1115,7 @@ mod tests {
         seen.sort();
         assert_eq!(seen, ["visible", "visible/test.txt"]);
         assert_eq!(summary.observed, 2);
-        assert!(walk(&root, &[], || false, |_| unreachable!()).is_err());
+        assert!(walk(&root, &Exclusions::default(), || false, |_| unreachable!()).is_err());
         Ok(())
     }
 
@@ -1001,7 +1134,7 @@ mod tests {
         walk_change(
             &root,
             "scope",
-            &[],
+            &Exclusions::default(),
             || true,
             |entry| {
                 seen.push(entry.relative);
@@ -1011,11 +1144,80 @@ mod tests {
         seen.sort();
         assert_eq!(seen, ["scope", "scope/inside"]);
 
-        let summary = walk_change(&root, "removed/child", &[], || true, |_| unreachable!())?;
+        let summary = walk_change(
+            &root,
+            "removed/child",
+            &Exclusions::default(),
+            || true,
+            |_| unreachable!(),
+        )?;
         assert_eq!(summary.inaccessible, 0);
         assert_eq!(summary.observed, 0);
         Ok(())
     }
+    #[test]
+    fn automatic_exclusion_notifications_skip_descendants_not_ambiguous_leaf_files() {
+        let root = Path::new("root");
+        let cache = root.join("profile/.cache");
+        let exclusions = Exclusions::new(vec![cache.clone()], true);
+        let journal = notices::Notices::default();
+        let before = journal.lease();
+        record_notification_paths(
+            &journal,
+            root,
+            &exclusions,
+            vec![
+                root.join("project/NODE_MODULES/pkg/a.txt"),
+                root.join("project/.git/objects/entry"),
+                root.join("project/__pycache__/bytecode"),
+                cache.join("a"),
+                cache.join("x".repeat(4_200)),
+            ],
+        );
+        assert!(before.current());
+        record_notification_paths(
+            &journal,
+            root,
+            &exclusions,
+            vec![
+                root.join("project/.git"), // possible regular file
+                root.join("project/node_modules_backup/a"),
+            ],
+        );
+        assert!(!before.current());
+        assert_eq!(
+            journal.drain().unwrap().1,
+            [
+                root.join("project/.git"),
+                root.join("project/node_modules_backup/a"),
+            ]
+            .into_iter()
+            .collect()
+        );
+        // Explicit roots still respect manual exclusions, but skip no generic
+        // names. An ambiguous path retires the complete lease.
+        let journal = notices::Notices::default();
+        let explicit = Exclusions::new(vec![cache], false);
+        record_notification_paths(
+            &journal,
+            root,
+            &explicit,
+            vec![
+                root.join("project/.git/objects/entry"),
+                root.join("profile/.cache/a"),
+            ],
+        );
+        assert_eq!(
+            journal.drain().unwrap().1,
+            [root.join("project/.git/objects/entry"),]
+                .into_iter()
+                .collect()
+        );
+        record_notification_paths(&journal, root, &explicit, vec![PathBuf::from("outside")]);
+        assert!(!journal.lease().current());
+        assert!(journal.drain().is_err());
+    }
+
     #[cfg(windows)]
     #[test]
     fn index_file_callback_can_rename_after_batch_verification() -> Result<()> {
@@ -1030,7 +1232,7 @@ mod tests {
         let mut renamed = false;
         walk(
             &root,
-            &[],
+            &Exclusions::default(),
             || true,
             |entry| {
                 if !renamed && entry.kind == EntryKind::File {
@@ -1066,7 +1268,7 @@ mod tests {
         let mut seen = Vec::new();
         walk(
             &root,
-            &excluded,
+            &Exclusions::new(excluded, false),
             || true,
             |entry| {
                 seen.push(entry.relative);

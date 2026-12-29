@@ -3469,3 +3469,69 @@ async fn listing_wheel_scrolls_only_its_pane_and_keeps_edit_context() -> anyhow:
     assert!(!after.dirty);
     Ok(())
 }
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a compatible nvim executable"]
+async fn listing_yanks_copy_only_unnamed_text_without_touching_host_clipboard() -> anyhow::Result<()>
+{
+    let _serial = NVIM_TEST_SERIAL.lock().await;
+    let exe = std::env::var_os("FYLER_NVIM_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nvim"));
+    let (engine, mut events) =
+        NvimEngine::start(NvimConfig::new(exe, std::env::current_dir()?)).await?;
+    let entries = vec![
+        EditorLine::new("/001 alpha.txt"),
+        EditorLine::new("/002 beta.txt"),
+        EditorLine::new("/003 gamma.txt"),
+    ];
+    engine.set_initial_lines(entries.clone())?;
+    wait_for_lines(&engine, |lines| lines == entries).await?;
+
+    // Both an operator motion and yy use native Vim semantics and report only
+    // the unnamed register's text through the app clipboard event.
+    for key in [Key::Char('y'), Key::Char('$')] {
+        engine.send(key_command(key))?;
+    }
+    wait_for_event(
+        &mut events,
+        |event| matches!(event, EditorEvent::YankText(text) if text == "alpha.txt"),
+    )
+    .await
+    .context("y$")?;
+    for key in [Key::Char('y'), Key::Char('y')] {
+        engine.send(key_command(key))?;
+    }
+    wait_for_event(
+        &mut events,
+        |event| matches!(event, EditorEvent::YankText(text) if text == "alpha.txt"),
+    )
+    .await
+    .context("yy")?;
+
+    // Explicit registers remain native Vim-only and are not redirected to
+    // the system clipboard.
+    for key in [
+        Key::Char('"'),
+        Key::Char('a'),
+        Key::Char('y'),
+        Key::Char('$'),
+    ] {
+        engine.send(key_command(key))?;
+    }
+    assert_no_event(&mut events, |event| {
+        matches!(event, EditorEvent::YankText(_))
+    })
+    .await?;
+
+    // Visual-line yank copies the selected listing text as well.
+    for key in [Key::Char('j'), Key::Char('V'), Key::Char('y')] {
+        engine.send(key_command(key))?;
+    }
+    wait_for_event(
+        &mut events,
+        |event| matches!(event, EditorEvent::YankText(text) if text == "beta.txt"),
+    )
+    .await
+    .context("visual line yank")?;
+    Ok(())
+}

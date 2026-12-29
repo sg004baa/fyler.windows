@@ -1,22 +1,22 @@
 //! Separate filename-index result view. It never replaces the local Picker.
 use crate::design_tokens::geometry;
-use std::{
-    cell::RefCell,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-
 use fyler_core::editor::{IndexedEdit, IndexedFileAction, IndexedPlacement};
 use fyler_core::shell_menu::ShellMenuEntry;
 use fyler_fsops::preview::Document;
 use gpui::{AnyElement, Context, Keystroke, Window, div, prelude::*, px, rgb};
+use std::{
+    cell::{Cell, RefCell},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use super::{
     WorkspaceWindow,
-    components::{Tone, dialog_body, modal_panel, modal_scrim, selectable_row, surface},
+    components::{
+        Tone, dialog_body, dialog_header, modal_panel, modal_scrim, selectable_row, surface,
+    },
 };
 use crate::{
     global_index::{Control, Handle, History, Hit, Status},
@@ -25,7 +25,6 @@ use crate::{
 
 pub(super) struct Global {
     handle: Handle,
-    frame_scheduled: bool,
     view: Option<View>,
     serial: u64,
     history: History,
@@ -35,7 +34,9 @@ struct View {
     interaction: u64,
     help_open: bool,
     query: String,
-    selected: usize,
+    cursor: usize,
+    selected: Cell<usize>,
+    actionable: Cell<bool>,
     shown: RefCell<Vec<Hit>>,
     marked: Vec<Hit>,
     preview: Option<(Hit, super::preview::Snapshot)>,
@@ -43,6 +44,7 @@ struct View {
     note: &'static str,
     enrollment: Option<(PathEdit, String)>,
     shell_menu: Option<(Hit, Vec<ShellMenuEntry>)>,
+    subscription: Option<gpui::Task<()>>,
 }
 struct PreviewWork(Arc<AtomicBool>);
 impl Drop for PreviewWork {
@@ -52,18 +54,30 @@ impl Drop for PreviewWork {
 }
 impl View {
     fn reset_selection(&mut self) {
-        self.selected = 0;
+        self.selected.set(0);
+        self.actionable.set(false);
         self.shown.get_mut().clear();
         self.marked.clear();
     }
+    fn query_changed(&mut self) {
+        self.interaction = self.interaction.wrapping_add(1);
+        self.actionable.set(false);
+        self.marked.clear();
+    }
     fn selected(&self) -> Option<Hit> {
+        if !self.actionable.get() {
+            return None;
+        }
         self.shown
             .borrow()
-            .get(self.selected)
+            .get(self.selected.get())
             .filter(|hit| hit.fresh())
             .cloned()
     }
     fn checked_selection(&self) -> Option<Vec<Hit>> {
+        if !self.actionable.get() {
+            return None;
+        }
         if self.marked.is_empty() {
             Some(self.selected().into_iter().collect())
         } else {
@@ -103,11 +117,13 @@ impl Global {
     pub(super) fn new() -> Self {
         Self {
             handle: Handle::new(),
-            frame_scheduled: false,
             view: None,
             serial: 0,
             history: History::default(),
         }
+    }
+    pub(super) fn catalog_ready(&mut self) {
+        self.handle.start_after_display();
     }
     pub(super) fn session(&self) -> Option<u64> {
         self.view.as_ref().map(|v| v.session)
@@ -119,39 +135,6 @@ impl WorkspaceWindow {
             view.interaction = view.interaction.wrapping_add(1);
             view.clear_preview(window);
         }
-    }
-    pub(super) fn maybe_start_global(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(global) = self.global.as_mut() else {
-            return;
-        };
-        if global.frame_scheduled || !window.is_window_active() || self.workspace.active().is_none()
-        {
-            return;
-        }
-        global.frame_scheduled = true;
-        // The root window has rendered with an active pane. No discovery or
-        // cache request is issued during window construction.
-        cx.on_next_frame(window, |_, window, cx| {
-            let weak = cx.entity().downgrade();
-            window
-                .spawn(cx, async move |cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(200))
-                        .await;
-                    let _ = cx.update(|window, cx| {
-                        weak.update(cx, |this, _| {
-                            if let Some(global) = this.global.as_mut() {
-                                if window.is_window_active() && this.workspace.active().is_some() {
-                                    global.handle.start_after_display();
-                                } else {
-                                    global.frame_scheduled = false;
-                                }
-                            }
-                        })
-                    });
-                })
-                .detach();
-        });
     }
 
     pub(super) fn open_global(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -166,7 +149,9 @@ impl WorkspaceWindow {
             interaction: 0,
             help_open: false,
             query: String::new(),
-            selected: 0,
+            cursor: 0,
+            selected: Cell::new(0),
+            actionable: Cell::new(false),
             shown: RefCell::default(),
             marked: vec![],
             preview: None,
@@ -174,40 +159,56 @@ impl WorkspaceWindow {
             note: "",
             enrollment: None,
             shell_menu: None,
+            subscription: None,
         });
         global.handle.query("");
+        let mut updates = global.handle.subscribe();
         self.workspace.ime.interrupt();
         if let Some(focus) = self.workspace.input_focus() {
             window.focus(&focus, cx);
         }
         let entity = cx.entity().downgrade();
-        window
-            .spawn(cx, async move |cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(180))
-                        .await;
-                    let active = cx.update(|window, cx| {
-                        entity.update(cx, |this, cx| {
-                            if this.global.as_ref().and_then(Global::session) != Some(session) {
-                                return false;
-                            }
-                            if let Some(view) = this.global.as_mut().and_then(|g| g.view.as_mut())
-                                && view.preview.as_ref().is_some_and(|(hit, _)| !hit.fresh())
-                            {
-                                view.clear_preview(window);
-                                view.note = "Preview expired or its scope changed";
-                            }
-                            cx.notify();
-                            true
-                        })
-                    });
-                    if !matches!(active, Ok(Ok(true))) {
-                        break;
-                    }
+        let subscription = window.spawn(cx, async move |cx| {
+            loop {
+                if updates.changed().await.is_err() {
+                    break;
                 }
-            })
-            .detach();
+                let active = cx.update(|window, cx| {
+                    entity.update(cx, |this, cx| {
+                        let Some(view) = this
+                            .global
+                            .as_mut()
+                            .and_then(|g| g.view.as_mut())
+                            .filter(|v| v.session == session)
+                        else {
+                            return false;
+                        };
+                        if view.preview.as_ref().is_some_and(|(hit, _)| !hit.fresh()) {
+                            view.clear_preview(window);
+                            view.note = "Preview expired or its scope changed";
+                        }
+                        if view
+                            .shell_menu
+                            .as_ref()
+                            .is_some_and(|(hit, _)| !hit.fresh())
+                        {
+                            view.shell_menu = None;
+                        }
+                        if view.shown.borrow().iter().any(|hit| !hit.fresh()) {
+                            view.actionable.set(false);
+                        }
+                        cx.notify();
+                        true
+                    })
+                });
+                if !matches!(active, Ok(Ok(true))) {
+                    break;
+                }
+            }
+        });
+        if let Some(view) = global.view.as_mut().filter(|v| v.session == session) {
+            view.subscription = Some(subscription);
+        }
         cx.notify();
     }
     pub(super) fn commit_global(&mut self, session: u64, text: &str, window: &mut Window) {
@@ -220,15 +221,13 @@ impl WorkspaceWindow {
                 }
                 return;
             }
-            if view.query.chars().count() + text.chars().count() > 300 {
-                return;
+            if super::search_input::insert(&mut view.query, &mut view.cursor, text, 300) {
+                global.history.reset();
+                view.query_changed();
+                view.clear_preview(window);
+                view.note = "";
+                global.handle.query(&view.query);
             }
-            global.history.reset();
-            view.query.extend(text.chars().filter(|c| !c.is_control()));
-            view.reset_selection();
-            view.clear_preview(window);
-            view.note = "";
-            global.handle.query(&view.query);
         }
     }
 
@@ -299,7 +298,8 @@ impl WorkspaceWindow {
                 "up" | "down" if view.enrollment.is_none() => {
                     if let Some(query) = global.history.recall(&view.query, code == "up") {
                         view.query = query;
-                        view.reset_selection();
+                        view.cursor = view.query.len();
+                        view.query_changed();
                         view.note = "";
                         global.handle.query(&view.query);
                     }
@@ -423,7 +423,7 @@ impl WorkspaceWindow {
                         self.global_result(false, Intent::Reveal, window, cx);
                     }
                 }
-                "up" => view.selected = view.selected.saturating_sub(1),
+                "up" => view.selected.set(view.selected.get().saturating_sub(1)),
                 "pagedown" if view.enrollment.is_none() => {
                     if global.handle.next_page() {
                         view.reset_selection();
@@ -432,7 +432,23 @@ impl WorkspaceWindow {
                 }
                 "down" => {
                     let available = view.shown.borrow().len();
-                    view.selected = (view.selected + 1).min(available.saturating_sub(1));
+                    view.selected
+                        .set((view.selected.get() + 1).min(available.saturating_sub(1)));
+                }
+                "left" if view.enrollment.is_none() => {
+                    super::search_input::left(&view.query, &mut view.cursor);
+                }
+                "right" if view.enrollment.is_none() => {
+                    super::search_input::right(&view.query, &mut view.cursor);
+                }
+                "delete" if view.enrollment.is_none() => {
+                    if super::search_input::delete(&mut view.query, view.cursor) {
+                        global.history.reset();
+                        view.query_changed();
+                        view.clear_preview(window);
+                        view.note = "";
+                        global.handle.query(&view.query);
+                    }
                 }
                 "backspace" => {
                     if let Some((_, path)) = view.enrollment.as_mut() {
@@ -440,12 +456,13 @@ impl WorkspaceWindow {
                         cx.notify();
                         return true;
                     }
-                    global.history.reset();
-                    view.query.pop();
-                    view.reset_selection();
-                    view.clear_preview(window);
-                    view.note = "";
-                    global.handle.query(&view.query);
+                    if super::search_input::backspace(&mut view.query, &mut view.cursor) {
+                        global.history.reset();
+                        view.query_changed();
+                        view.clear_preview(window);
+                        view.note = "";
+                        global.handle.query(&view.query);
+                    }
                 }
                 _ if !key.modifiers.alt && !key.modifiers.platform => {
                     let text = key
@@ -483,7 +500,7 @@ impl WorkspaceWindow {
         global.history.remember(&view.query);
         self.dispatch_indexed(hit, preview.then_some(1), action, window, cx);
     }
-    fn open_indexed_shell(&mut self, mut hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_indexed_shell(&mut self, hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.global.as_mut().and_then(|g| g.view.as_mut()) else {
             return;
         };
@@ -659,7 +676,7 @@ impl WorkspaceWindow {
 
     fn dispatch_indexed(
         &mut self,
-        mut hit: Hit,
+        hit: Hit,
         page: Option<u32>,
         action: Intent,
         window: &mut Window,
@@ -792,28 +809,48 @@ impl WorkspaceWindow {
         let global = self.global.as_ref()?;
         let view = global.view.as_ref()?;
         let snapshot = global.handle.snapshot();
-        let rows = if view.enrollment.is_none()
+        let ready = view.enrollment.is_none()
+            && global.handle.current_snapshot(&snapshot)
             && snapshot.query == view.query
-            && !self.workspace.ime.composing()
-        {
+            && !view.query.trim().is_empty()
+            && !self.workspace.ime.composing();
+        let rows = if ready {
             snapshot
                 .results
                 .iter()
-                .filter(|h| h.fresh())
+                .filter(|h| h.visible())
+                .cloned()
                 .collect::<Vec<_>>()
+        } else if view.enrollment.is_none()
+            && !view.query.trim().is_empty()
+            && !self.workspace.ime.composing()
+        {
+            crate::global_index::provisional_hits(&view.query, &snapshot.results)
         } else {
             vec![]
         };
-        // Bind input to the exact capabilities displayed in the last
-        // frame, not to ordinals in a newer worker snapshot.
-        *view.shown.borrow_mut() = rows.iter().map(|hit| (**hit).clone()).collect();
+        // Keep the selected identity through ranking changes, not merely the
+        // old ordinal. Provisional rows have no action permits for this query.
+        let old = view.shown.borrow().get(view.selected.get()).cloned();
+        let selected = old
+            .as_ref()
+            .and_then(|old| {
+                rows.iter().position(|new| {
+                    old.path() == new.path() && old.id == new.id && old.kind == new.kind
+                })
+            })
+            .unwrap_or_else(|| view.selected.get().min(rows.len().saturating_sub(1)));
+        view.selected.set(selected);
+        view.actionable.set(ready);
+        *view.shown.borrow_mut() = rows.clone();
         let shown = self.workspace.ime.owns(Target::Global(view.session));
         let caret = self.workspace.input_focus().map(|focus| {
             let entity = cx.entity();
             div()
                 .relative()
                 .flex_none()
-                .w(px(geometry::RAIL_WIDTH))
+                .min_w(px(geometry::INSERT_CARET_WIDTH))
+                .when(shown, |mark| mark.child(self.workspace.ime.marked.clone()))
                 .h(px(geometry::INDEX_CARET_HEIGHT))
                 .child(
                     gpui::canvas(
@@ -833,31 +870,35 @@ impl WorkspaceWindow {
                     .h(px(geometry::INDEX_CARET_HEIGHT)),
                 )
         });
-        let prompt = match &view.enrollment {
-            Some((edit, path)) => format!("{}: {path} (Enter / Esc)", edit.label()),
-            None => crate::workspace_studio::view::search_prompt(&view.query),
-        };
         // Keep the query and its real IME input bounds visible while the results scroll.
         let query = super::components::search_query_line()
             .px_4()
-            .pt_4()
             .pb_2()
             .min_w_0()
-            .child(div().min_w_0().truncate().child(prompt))
-            .when(shown, |row| row.child(self.workspace.ime.marked.clone()))
-            .children(caret);
+            .child(match &view.enrollment {
+                Some((edit, path)) => div()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("{}: {path} (Enter / Esc)", edit.label()))
+                    .children(caret),
+                None => super::search_input::prompt(
+                    &view.query,
+                    view.cursor,
+                    self.search_blink_on && !shown,
+                    caret,
+                ),
+            });
         let status_tone = match snapshot.status {
             Status::Waiting | Status::Building => Tone::Info,
             Status::Available => Tone::Text,
-            Status::Degraded => Tone::Warning,
+            Status::CompleteWithSkips | Status::Degraded => Tone::Warning,
             Status::Unavailable => Tone::Error,
             Status::Paused | Status::Disabled => Tone::Muted,
         };
         let body = dialog_body()
-            .when(snapshot.status != Status::Available, |d| {
+            .when(!matches!(snapshot.status, Status::Available | Status::CompleteWithSkips), |d| {
                 d.child(div().text_color(rgb(status_tone.color())).child(snapshot.status.label()))
             })
-            .when(snapshot.more, |d| d.child("More · PgDn"))
             .when(view.help_open, |d| d.child(surface().flex().flex_col().gap_1().p_2()
             .child("Enter: reveal · PgDn: next page · Esc: back / close")
             .child("Ctrl+P: preview (PDF ←/→) · Ctrl+X: pause · Ctrl+D: disable · Ctrl+R: resume")
@@ -865,7 +906,7 @@ impl WorkspaceWindow {
             .child("Ctrl+N: rename · Ctrl+Delete: mark for deletion (opens reviewed edit in pane; :w to review)")
             .child("↑/↓: select · Ctrl+T: new tab · Ctrl+S: split · Ctrl+W: new window")
             .child("Ctrl+Shift+X: stage an in-app cut · Ctrl+Shift+Backspace: clear cut")
-            .child("Default: fuzzy name · exact: · contains: · glob: · re: · path:")
+            .child("Fuzzy name · / for path · exact: · contains: · glob: · re: · path:")
             .child(r#"Scopes: scope:pc · scope:registered · drive:D · in:"C:\folder" · under:"C:\folder""#)
             .child("Add attributes before the pattern (e.g. ext:pdf size:>1MB) · Ctrl+Enter: remember · Ctrl+↑/↓: history · Ctrl+H: clear")
             .child("Ctrl+L/U: register/remove scope · Ctrl+E: exclude · Ctrl+Shift+E: remove exclusion")
@@ -878,21 +919,29 @@ impl WorkspaceWindow {
                 view.note,
                 snapshot.action_note,
                 snapshot.startup_detail.as_deref(),
-                if snapshot.query == view.query || snapshot.status != Status::Available {
+                if snapshot.query == view.query || !matches!(snapshot.status, Status::Available | Status::CompleteWithSkips) {
                     snapshot.query_note
                 } else {
                     ""
                 },
             ).into_iter().map(|text| div().child(text)))
-            .when(view.enrollment.is_none() && rows.is_empty() && !view.query.is_empty()
-                && snapshot.status==Status::Available && snapshot.query==view.query
-                && snapshot.query_note.is_empty() && snapshot.results.is_empty() && !shown,
-                |d| d.child("No verified candidates in the current pass"))
-            .children(rows.iter().skip(view.selected.saturating_sub(5)).take(12).enumerate().map(|(i,h)|{
-                let selected=i+view.selected.saturating_sub(5)==view.selected;
-                let marked = view.marked.iter().any(|m| m.is_same_mark(h));
-                let hit = (**h).clone();
+            .when(
+                ready && !shown && !snapshot.searching && snapshot.query_note.is_empty()
+                    && matches!(snapshot.status, Status::Available | Status::CompleteWithSkips)
+                    && snapshot.results.is_empty(),
+                |d| d.child("No matches"),
+            )
+            .children(rows.iter().enumerate().skip(super::search_input::result_page_start(
+                view.selected.get(),
+                rows.len(),
+                12,
+                5,
+            )).take(12).map(|(i, h)| {
+                let selected = i == view.selected.get();
+                let marked = view.marked.iter().any(|mark| mark.is_same_mark(h));
+                let hit = h.clone();
                 let session = view.session;
+                let interaction = view.interaction;
                 let path = h.path();
                 let name = path.file_name().map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| h.display());
@@ -904,10 +953,10 @@ impl WorkspaceWindow {
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                         if this.workspace.ime.composing() { return; }
                         let Some(view) = this.global.as_mut().and_then(|g| g.view.as_mut())
-                            .filter(|view| view.session == session && view.enrollment.is_none()) else { return; };
+                            .filter(|view| view.session == session && view.interaction == interaction && view.enrollment.is_none() && view.actionable.get()) else { return; };
                         let position = view.shown.borrow().iter().position(|on_screen| hit.is_same_mark(on_screen));
                         let Some(index) = position else { return; };
-                        view.selected = index;
+                        view.selected.set(index);
                         view.interaction = view.interaction.wrapping_add(1);
                         view.clear_preview(window);
                         if event.is_right_click() {
@@ -941,6 +990,7 @@ impl WorkspaceWindow {
                 d.child(div().pt_2().child(preview.draw()))
             });
         let panel = modal_panel("global-filename-search", geometry::INDEX_WIDTH)
+            .child(dialog_header("Filename index"))
             .child(query)
             .child(body);
         Some(modal_scrim(false).child(panel).into_any_element())

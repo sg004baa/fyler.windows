@@ -968,7 +968,7 @@ fn handle_yank_path(
         );
     };
     let path = path.to_fs_path(root);
-    gui_event_tx.send(GuiEvent::CopyPath(path.to_string_lossy().into_owned()))
+    gui_event_tx.send(GuiEvent::CopyText(path.to_string_lossy().into_owned()))
 }
 
 /// Copy/Cut(`Ctrl+C`/`Ctrl+X`)を実行する。実在entry(IDなし行を除く)を絶対パスへ

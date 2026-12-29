@@ -10,6 +10,7 @@ mod help;
 mod input;
 mod preview;
 mod recycle_bin;
+mod search_input;
 mod workspace;
 
 use std::{
@@ -43,6 +44,8 @@ pub struct WorkspaceWindow {
     workspace: Workspace,
     hidden_caption_canvas: Option<u32>,
     insert_blink_task: Option<gpui::Task<()>>,
+    search_blink_on: bool,
+    search_blink_active: bool,
     events: async_channel::Sender<BridgeMessage>,
     paired: bool,
     preview: preview::View,
@@ -441,7 +444,14 @@ impl WorkspaceWindow {
         if self.workspace.insert_blink.update(target) {
             self.insert_blink_task = None;
         }
-        if target.is_none() || self.insert_blink_task.is_some() {
+        let search_active = self.global.as_ref().is_some_and(|g| g.session().is_some())
+            || self.dialogs.picker_session().is_some();
+        if search_active != self.search_blink_active {
+            self.search_blink_active = search_active;
+            self.search_blink_on = true;
+            self.insert_blink_task = None;
+        }
+        if (target.is_none() && !search_active) || self.insert_blink_task.is_some() {
             return;
         }
         let view = cx.entity().downgrade();
@@ -452,7 +462,11 @@ impl WorkspaceWindow {
             let _ = cx.update(|_, cx| {
                 view.update(cx, |this, cx| {
                     this.insert_blink_task = None;
-                    if this.workspace.insert_blink.tick() {
+                    let pane_changed = this.workspace.insert_blink.tick();
+                    if this.search_blink_active {
+                        this.search_blink_on = !this.search_blink_on;
+                    }
+                    if pane_changed || this.search_blink_active {
                         cx.notify();
                     }
                 })
@@ -553,37 +567,14 @@ impl WorkspaceWindow {
                     self.send(GuiAction::PickerClosed { pane_id });
                     return;
                 }
-                let (session, initial) = self.dialogs.open_picker(pane_id, initial_query);
+                let (_, initial) = self.dialogs.open_picker(pane_id, initial_query);
                 self.send(initial);
                 cx.notify();
-                let weak = cx.entity().downgrade();
-                window
-                    .spawn(cx, async move |cx| {
-                        loop {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(200))
-                                .await;
-                            let active = cx.update(|_, cx| {
-                                weak.update(cx, |this, cx| {
-                                    let Some((expired, action)) = this.dialogs.picker_tick(session)
-                                    else {
-                                        return false;
-                                    };
-                                    if expired {
-                                        cx.notify();
-                                    }
-                                    if let Some(action) = action {
-                                        this.send(action);
-                                    }
-                                    true
-                                })
-                            });
-                            if !matches!(active, Ok(Ok(true))) {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
+            }
+            GuiEvent::FilenameIndexReady => {
+                if let Some(global) = self.global.as_mut() {
+                    global.catalog_ready();
+                }
             }
             GuiEvent::ActivateWindow(_) => window.activate_window(),
             GuiEvent::PreviewSource {
@@ -682,8 +673,8 @@ impl WorkspaceWindow {
                         .detach();
                 }
             }
-            GuiEvent::CopyPath(path) => {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(path));
+            GuiEvent::CopyText(text) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             }
             event => {
                 let prior_running = self.dialogs.has_running_operation();
@@ -860,7 +851,6 @@ impl Render for WorkspaceWindow {
             fyler_fsops::window_caption::set_native_caption_palette(hwnd, canvas, canvas);
             self.hidden_caption_canvas = Some(canvas);
         }
-        self.maybe_start_global(window, cx);
         self.record_geometry(window);
         let global = self.render_global(cx);
         let popup = self.draw_preview(window, cx);
@@ -883,6 +873,7 @@ impl Render for WorkspaceWindow {
             self.workspace.input_focus(),
             &self.workspace.ime,
             self.workspace.confirm_detail(),
+            self.search_blink_on,
             cx,
         );
         for key in self.workspace.icon_requests() {
@@ -892,6 +883,41 @@ impl Render for WorkspaceWindow {
             .size_full()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
+                let search_active = matches!(
+                    this.input_target(window),
+                    Some(crate::ime::Target::Picker(_) | crate::ime::Target::Global(_))
+                ) && !this.workspace.ime.composing()
+                    && !this.operation_in_flight();
+                let paste_requested = search_active
+                    && key.modifiers.control
+                    && key.modifiers.number_of_modifiers() == 1
+                    && key.key.eq_ignore_ascii_case("v");
+                if paste_requested
+                    && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                {
+                    if let Some(session) = this.global.as_ref().and_then(global::Global::session) {
+                        this.commit_global(session, &text, window);
+                    } else if let Some((_, session)) = this.dialogs.picker_session()
+                        && let Some(action) = this.dialogs.commit_picker(session, &text)
+                    {
+                        this.dialog_action(action, cx);
+                    }
+                    this.search_blink_on = true;
+                    this.insert_blink_task = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if search_active
+                    && (key.key_char.is_some()
+                        || matches!(key.key.as_str(), "left" | "right" | "backspace" | "delete"))
+                    && !key.modifiers.control
+                    && !key.modifiers.alt
+                    && !key.modifiers.platform
+                {
+                    this.search_blink_on = true;
+                    this.insert_blink_task = None;
+                }
                 if window.is_window_active() && this.preview_browse_key(key) {
                     cx.stop_propagation();
                     cx.notify();
@@ -1207,6 +1233,8 @@ pub(super) fn run(
                     workspace: Workspace::new(gui_options, cx),
                     hidden_caption_canvas: None,
                     insert_blink_task: None,
+                    search_blink_on: true,
+                    search_blink_active: false,
                     preview: Default::default(),
                     dialogs: Dialogs::new(),
                     action_tx,

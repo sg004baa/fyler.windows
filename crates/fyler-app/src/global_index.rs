@@ -8,18 +8,21 @@ use query::Query;
 mod diagnostics;
 mod store;
 
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU8, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use exclusion::{Policy, PolicyLease, Rule};
 use fyler_core::{tree::EntryKind, undo::FileIdentity};
-use fyler_fsops::index_io::{self, IndexLease, IndexRoot, IndexWatch};
+use fyler_fsops::index_io::{self, Exclusions, IndexLease, IndexRoot, IndexWatch};
 use store::{CHUNK, Leaf, Scope, Stamp, Store};
 
 /// Regex and glob queries need to be able to type a literal question-mark
@@ -35,7 +38,6 @@ pub(super) fn query_uses_question_mark(text: &str) -> bool {
     }) || matches!(first, "re" | "glob")
 }
 
-const READ_LEASE: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(15);
 const MAX_RESULTS: usize = 60;
 const PAGE_LIMIT: usize = 256;
@@ -45,6 +47,7 @@ pub(super) enum Status {
     Waiting,
     Building,
     Available,
+    CompleteWithSkips,
     Degraded,
     Unavailable,
     Paused,
@@ -56,11 +59,34 @@ impl Status {
             Self::Waiting => "Waiting for the main window",
             Self::Building => "Indexing local fixed drives; results are incomplete",
             Self::Available => "Indexed scopes available",
+            Self::CompleteWithSkips => "Index complete; some entries were skipped",
             Self::Degraded => "Some scopes or entries are unavailable; results are incomplete",
             Self::Unavailable => "Filename index unavailable",
             Self::Paused => "Indexing paused",
             Self::Disabled => "Filename index disabled",
         }
+    }
+}
+fn index_status(
+    ready: usize,
+    total: usize,
+    missing: usize,
+    skipped: bool,
+    build_due: bool,
+    blocked: bool,
+) -> Status {
+    if total == 0 {
+        Status::Unavailable
+    } else if ready == total && missing == 0 {
+        if skipped {
+            Status::CompleteWithSkips
+        } else {
+            Status::Available
+        }
+    } else if build_due && !blocked {
+        Status::Building
+    } else {
+        Status::Degraded
     }
 }
 #[derive(Clone)]
@@ -73,7 +99,9 @@ pub(super) struct Snapshot {
     pub(super) results: Vec<Hit>,
     pub(super) more: bool,
     pub(super) page: u64,
+    request: u64,
     pub(super) query_note: &'static str,
+    pub(super) searching: bool,
     pub(super) action_note: &'static str,
     pub(super) startup_detail: Option<String>,
     pub(super) exclusions: Arc<[PathBuf]>,
@@ -89,7 +117,9 @@ impl Default for Snapshot {
             results: vec![],
             more: false,
             page: 0,
+            request: u64::MAX,
             query_note: "",
+            searching: false,
             action_note: "",
             startup_detail: None,
             exclusions: Arc::from([]),
@@ -102,24 +132,21 @@ pub(super) struct Hit {
     pub(super) relative: String,
     pub(super) kind: EntryKind,
     pub(super) id: FileIdentity,
+    meta: fyler_core::fileinfo::EntryMeta,
     lease: IndexLease,
     policy: PolicyLease,
-    until: Instant,
     revision: u64,
 }
 impl Hit {
     pub(super) fn fresh(&self) -> bool {
-        self.admitted() && Instant::now() < self.until
-    }
-
-    fn admitted(&self) -> bool {
         self.revision == index_io::revision() && self.lease.current() && self.policy.fresh()
     }
-
-    /// A mark can be kept while the same proven name is renewed on screen.
-    /// It cannot transfer to a refreshed notification generation or new ID.
+    pub(super) fn visible(&self) -> bool {
+        self.revision == index_io::revision() && self.lease.healthy() && self.policy.fresh()
+    }
+    /// Marks cannot transfer across an index generation or identity change.
     pub(super) fn is_same_mark(&self, current: &Self) -> bool {
-        self.admitted()
+        self.fresh()
             && current.fresh()
             && self.root == current.root
             && self.relative == current.relative
@@ -136,15 +163,12 @@ impl Hit {
         }
         path
     }
-    pub(super) fn begin_preview(&mut self) -> Result<fyler_fsops::preview::IndexedSource> {
+    pub(super) fn begin_preview(&self) -> Result<fyler_fsops::preview::IndexedSource> {
         self.verify()?;
         ensure!(
             matches!(self.kind, EntryKind::File | EntryKind::Dir),
             "Only files and folders can be previewed"
         );
-        // A specific preview can run for up to four seconds. Extend its
-        // request proof only after checking the live hit, never from elapsed I/O.
-        self.until = Instant::now() + Duration::from_secs(5);
         Ok(fyler_fsops::preview::IndexedSource {
             scope: self.root.path.clone(),
             scope_id: self.root.identity.clone(),
@@ -153,9 +177,8 @@ impl Hit {
             kind: self.kind,
         })
     }
-    pub(super) fn finish_preview(&mut self) -> Result<()> {
+    pub(super) fn finish_preview(&self) -> Result<()> {
         self.verify()?;
-        self.until = Instant::now() + READ_LEASE;
         Ok(())
     }
     pub(super) fn reveal(&self) -> Result<fyler_core::editor::IndexedLocation> {
@@ -192,19 +215,17 @@ impl Hit {
         let mut ticket = self.reveal()?;
         let expiry = Instant::now() + Duration::from_secs(12);
         let hit = self.clone();
-        ticket.permit = fyler_core::editor::IndexedPermit::new(move || {
-            hit.admitted() && Instant::now() < expiry
-        });
+        ticket.permit =
+            fyler_core::editor::IndexedPermit::new(move || hit.fresh() && Instant::now() < expiry);
         Ok(ticket)
     }
 
-    pub(super) fn begin_shell_menu(&mut self) -> Result<PathBuf> {
+    pub(super) fn begin_shell_menu(&self) -> Result<PathBuf> {
         let path = self.verify()?;
         ensure!(
             self.kind == EntryKind::File,
             "Indexed Shell menu requires an ordinary file"
         );
-        self.until = Instant::now() + Duration::from_secs(20);
         Ok(path)
     }
     pub(super) fn cut_ticket(&self) -> Result<fyler_core::editor::IndexedLocation> {
@@ -215,9 +236,8 @@ impl Hit {
         let mut ticket = self.location(true)?;
         let expiry = Instant::now() + Duration::from_secs(120);
         let hit = self.clone();
-        ticket.permit = fyler_core::editor::IndexedPermit::new(move || {
-            hit.admitted() && Instant::now() < expiry
-        });
+        ticket.permit =
+            fyler_core::editor::IndexedPermit::new(move || hit.fresh() && Instant::now() < expiry);
         Ok(ticket)
     }
     pub(super) fn verify(&self) -> Result<PathBuf> {
@@ -256,11 +276,12 @@ impl Hit {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
 pub(super) enum Control {
-    Auto,
-    Pause,
-    Disable,
-    Resume,
+    Auto = 0,
+    Pause = 1,
+    Disable = 2,
+    Resume = 3,
 }
 
 struct Enrollment {
@@ -272,10 +293,13 @@ pub(super) struct Handle {
     shared: Arc<Shared>,
     #[cfg(all(windows, target_env = "msvc"))]
     worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(all(windows, target_env = "msvc"))]
+    catalog_ready: bool,
 }
 struct Shared {
     snapshot: Mutex<Snapshot>,
-    desired: Mutex<Control>,
+    changed: tokio::sync::watch::Sender<()>,
+    desired: AtomicU8,
     query: Mutex<String>,
     requests: AtomicU64,
     page: AtomicU64,
@@ -289,9 +313,12 @@ impl Handle {
         Self {
             #[cfg(all(windows, target_env = "msvc"))]
             worker: None,
+            #[cfg(all(windows, target_env = "msvc"))]
+            catalog_ready: false,
             shared: Arc::new(Shared {
                 snapshot: Mutex::new(Snapshot::default()),
-                desired: Mutex::new(Control::Auto),
+                changed: tokio::sync::watch::channel(()).0,
+                desired: AtomicU8::new(Control::Auto as u8),
                 query: Mutex::new(String::new()),
                 requests: AtomicU64::new(0),
                 page: AtomicU64::new(0),
@@ -305,6 +332,18 @@ impl Handle {
     pub(super) fn snapshot(&self) -> Snapshot {
         self.shared.snapshot.lock().expect("index snapshot").clone()
     }
+    /// Coalesced, latest-value notification. A slow UI has at most one
+    /// pending wake, and never holds the worker's snapshot lock while drawing.
+    #[cfg(any(test, all(windows, target_env = "msvc")))]
+    pub(super) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.shared.changed.subscribe()
+    }
+    #[cfg(any(test, all(windows, target_env = "msvc")))]
+    pub(super) fn current_snapshot(&self, snapshot: &Snapshot) -> bool {
+        snapshot.request == self.shared.requests.load(Ordering::Acquire)
+            && snapshot.page == self.shared.page.load(Ordering::Acquire)
+            && !matches!(self.shared.mode(), Control::Pause | Control::Disable)
+    }
     pub(super) fn query(&self, query: &str) {
         let mut current = self.shared.query.lock().expect("index query");
         let bounded: String = query.chars().take(300).collect();
@@ -313,7 +352,11 @@ impl Handle {
             self.shared.page.store(0, Ordering::Release);
             self.shared.requests.fetch_add(1, Ordering::AcqRel);
             self.shared.update(|view| {
-                view.results.clear();
+                if current.trim().is_empty() {
+                    view.results.clear();
+                }
+                view.searching = !current.trim().is_empty();
+                view.query_note = "";
                 view.more = false;
                 view.page = 0;
             });
@@ -332,7 +375,12 @@ impl Handle {
 
     pub(super) fn next_page(&self) -> bool {
         let mut view = self.shared.snapshot.lock().expect("index snapshot");
-        if !view.more || view.page != self.shared.page.load(Ordering::Acquire) {
+        if view.searching
+            || !view.more
+            || view.request != self.shared.requests.load(Ordering::Acquire)
+            || view.page != self.shared.page.load(Ordering::Acquire)
+            || !view.results.last().is_some_and(Hit::fresh)
+        {
             return false;
         }
         let Some(next) = view.page.checked_add(1) else {
@@ -342,6 +390,7 @@ impl Handle {
         view.more = false;
         view.results.clear();
         drop(view);
+        self.shared.notify();
         self.wake_worker();
         true
     }
@@ -400,7 +449,7 @@ impl Handle {
         if control != Control::Resume && self.worker_stopped() {
             return;
         }
-        *self.shared.desired.lock().expect("index control") = control;
+        self.shared.desired.store(control as u8, Ordering::Release);
         self.shared.policy.invalidate();
         if control == Control::Resume {
             self.shared.resume_requests.fetch_add(1, Ordering::AcqRel);
@@ -416,9 +465,11 @@ impl Handle {
             _ => Status::Building,
         };
         drop(view);
+        self.shared.notify();
+        self.wake_worker();
         #[cfg(all(windows, target_env = "msvc"))]
-        if control == Control::Resume {
-            self.start_after_display();
+        if control == Control::Resume && self.catalog_ready {
+            self.start_worker();
         }
     }
 
@@ -433,6 +484,14 @@ impl Handle {
 
     #[cfg(all(windows, target_env = "msvc"))]
     pub(super) fn start_after_display(&mut self) {
+        if self.catalog_ready {
+            return;
+        }
+        self.catalog_ready = true;
+        self.start_worker();
+    }
+    #[cfg(all(windows, target_env = "msvc"))]
+    fn start_worker(&mut self) {
         if self
             .worker
             .as_ref()
@@ -441,7 +500,11 @@ impl Handle {
             return;
         }
         self.shared.update(|view| {
-            view.status = Status::Waiting;
+            view.status = match self.shared.mode() {
+                Control::Pause => Status::Paused,
+                Control::Disable => Status::Disabled,
+                Control::Auto | Control::Resume => Status::Waiting,
+            };
             view.action_note = "";
             view.query_note = "";
             view.startup_detail = None;
@@ -499,16 +562,37 @@ impl Shared {
         self.update(|view| {
             view.more = false;
             view.page = 0;
+            view.request = u64::MAX;
             view.results.clear();
         });
         *feed = QueryFeed::new();
     }
 
+    fn notify(&self) {
+        self.changed.send_replace(());
+    }
     fn update(&self, f: impl FnOnce(&mut Snapshot)) {
-        f(&mut self.snapshot.lock().expect("index snapshot"));
+        self.update_if(|view| {
+            f(view);
+            true
+        });
+    }
+    fn update_if(&self, f: impl FnOnce(&mut Snapshot) -> bool) {
+        let changed = f(&mut self.snapshot.lock().expect("index snapshot"));
+        if changed {
+            self.notify();
+        }
     }
     fn mode(&self) -> Control {
-        *self.desired.lock().expect("index control")
+        // Cancellation checks run per candidate during broad fuzzy scans.
+        // The control is a single enum; no mutex acquisition is necessary.
+        match self.desired.load(Ordering::Acquire) {
+            0 => Control::Auto,
+            1 => Control::Pause,
+            2 => Control::Disable,
+            3 => Control::Resume,
+            _ => unreachable!("Only Control variants are stored"),
+        }
     }
 }
 
@@ -518,11 +602,11 @@ struct Live {
     policy: PolicyLease,
     ready: Option<(Stamp, IndexLease)>,
     complete: bool,
-    excluded: Vec<PathBuf>,
-    verified_at: Option<Instant>,
+    excluded: Exclusions,
     inaccessible: u64,
     retry_after: Instant,
     registered: bool,
+    automatic: bool,
     revision: u64,
 }
 impl Live {
@@ -533,14 +617,20 @@ impl Live {
             policy,
             ready: None,
             complete: false,
-            excluded: Vec::new(),
-            verified_at: None,
+            excluded: Exclusions::default(),
             inaccessible: 0,
             retry_after: Instant::now(),
             registered: false,
+            automatic: false,
             revision: index_io::revision(),
         }
     }
+    fn needs_build(&self, now: Instant) -> bool {
+        // Healthy generations change only through reconciliation. A whole
+        // build is due after initial discovery or an explicit retirement.
+        !self.complete && now >= self.retry_after
+    }
+
     fn identity_current(&self) -> bool {
         self.revision == index_io::revision() && self.policy.fresh() && self.root.current()
     }
@@ -549,6 +639,29 @@ impl Live {
             && self.complete
             && self.ready.as_ref().is_some_and(|(_, l)| l.current())
     }
+}
+
+/// Only an automatically discovered drive skips the resolved installation
+/// and exact per-profile cache directories. An explicitly registered subdirectory is a separate scope
+/// and can opt in. Never exclude similarly named folders on another drive,
+/// or an entire root if a Known Folder happens to resolve to that root.
+fn default_automatic_exclusions(
+    root: &IndexRoot,
+    automatic: bool,
+    default_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    if !automatic {
+        return Vec::new();
+    }
+    default_dirs
+        .iter()
+        .filter(|path| {
+            path.is_absolute()
+                && index_io::within_path(path, &root.path)
+                && !index_io::within_path(&root.path, path)
+        })
+        .cloned()
+        .collect()
 }
 
 fn coalesce_paths(root: &IndexRoot, paths: BTreeSet<PathBuf>) -> Result<BTreeSet<String>> {
@@ -572,6 +685,7 @@ fn apply_changes(
     live: &mut Live,
     build: Option<&store::Build>,
     permit: impl Fn() -> bool,
+    query: Option<&str>,
 ) -> Result<(IndexLease, bool)> {
     let watcher = live.watcher.as_ref().context("Index watcher lost")?;
     let (lease, paths) = watcher.drain().map_err(anyhow::Error::msg)?;
@@ -591,16 +705,42 @@ fn apply_changes(
     let paths = coalesce_paths(&live.root, paths)?;
     let current = || permit() && live.revision == index_io::revision() && live.policy.fresh();
     let mut inaccessible = 0;
+    // Only ordinary name queries can safely use the relevance optimization;
+    // scope/attribute/path/regex queries retain conservative invalidation.
+    let parsed = query
+        .filter(|q| plain_name(q))
+        .and_then(|q| Query::parse(q).ok());
+    let mut ranker = Ranker::new();
+    let mut relevant = parsed.is_none();
+    if let (Some(parsed), None) = (&parsed, build) {
+        let stamp = &live
+            .ready
+            .as_ref()
+            .context("Index generation unavailable")?
+            .0;
+        for relative in &paths {
+            if store.subtree_matches(stamp, relative, |name| {
+                ranker.score(parsed, &live.root, name).is_some()
+            })? {
+                relevant = true;
+                break;
+            }
+        }
+    }
     store.replace_subtrees(
         target,
         paths.iter().map(String::as_str),
         |relative, emit| {
             let report =
                 index_io::walk_change(&live.root, relative, &live.excluded, current, |entry| {
+                    if let Some(parsed) = &parsed {
+                        relevant |= ranker.score(parsed, &live.root, &entry.relative).is_some();
+                    }
                     emit(Leaf {
                         relative: entry.relative,
                         kind: entry.kind,
                         id: entry.identity,
+                        meta: entry.meta,
                     })
                 })?;
             ensure!(
@@ -612,20 +752,20 @@ fn apply_changes(
         },
     )?;
     live.inaccessible += inaccessible;
-    Ok((lease, true))
+    Ok((lease, relevant))
 }
 
 fn build(
     store: &mut Store,
     live: &mut Live,
-    excluded: &[PathBuf],
+    excluded: &Exclusions,
     permit: impl Fn() -> bool,
     mut check_space: impl FnMut() -> Result<()>,
     mut progress: impl FnMut(&Store, usize, &Live),
 ) -> Result<()> {
     live.complete = false;
     live.inaccessible = 0;
-    live.excluded = excluded.to_vec();
+    live.excluded = excluded.clone();
     let policy = live.policy.clone();
     let expected = live.revision;
     let permit = || expected == index_io::revision() && policy.fresh() && permit();
@@ -646,7 +786,7 @@ fn build(
             "Index construction permission or generation retired"
         );
         store.append(&build, batch)?;
-        let (lease, _) = apply_changes(store, live, Some(&build), permit)?;
+        let (lease, _) = apply_changes(store, live, Some(&build), permit, None)?;
         live.ready = Some((store.building_stamp(&build), lease));
         progress(store, batch.len(), live);
         batch.clear();
@@ -657,6 +797,7 @@ fn build(
             relative: e.relative,
             kind: e.kind,
             id: e.identity,
+            meta: e.meta,
         });
         if batch.len() == CHUNK {
             flush(&mut batch)?;
@@ -667,7 +808,7 @@ fn build(
     if !batch.is_empty() {
         flush(&mut batch)?;
     }
-    let (lease, _) = apply_changes(store, live, Some(&build), permit)?;
+    let (lease, _) = apply_changes(store, live, Some(&build), permit, None)?;
     ensure!(
         permit() && root.current(),
         "Index construction permission or generation retired before sealing"
@@ -677,13 +818,21 @@ fn build(
     live.inaccessible += report.inaccessible;
     live.ready = Some((stamp, lease));
     live.complete = true;
-    live.verified_at = Some(Instant::now());
     Ok(())
 }
 
 /// Apply queued changed subtrees atomically. Newly arriving events remain in
 /// the watcher's journal for the next worker turn.
+#[cfg(test)]
 fn reconcile(store: &mut Store, live: &mut Live, permit: impl Fn() -> bool) -> Result<bool> {
+    reconcile_for_query(store, live, permit, None)
+}
+fn reconcile_for_query(
+    store: &mut Store,
+    live: &mut Live,
+    permit: impl Fn() -> bool,
+    query: Option<&str>,
+) -> Result<bool> {
     ensure!(live.identity_current() && permit(), "Index scope retired");
     let Some((_, lease)) = live.ready.as_ref() else {
         return Ok(false);
@@ -691,16 +840,38 @@ fn reconcile(store: &mut Store, live: &mut Live, permit: impl Fn() -> bool) -> R
     if lease.current() {
         return Ok(false);
     }
-    let (lease, changed) = apply_changes(store, live, None, permit)?;
+    let (lease, changed) = apply_changes(store, live, None, permit, query)?;
     live.ready.as_mut().expect("existing generation").1 = lease;
     Ok(changed)
 }
 
 enum NameQuery {
-    Fuzzy(String),
+    Fuzzy {
+        pattern: Pattern,
+        folded: Option<Pattern>,
+        path: bool,
+        literal: Option<String>,
+    },
     Exact(String),
     Contains(String),
     Regex(regex::Regex),
+}
+
+fn plain_name(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn fuzzy_sql_filter(text: &str) -> Option<String> {
+    // Short needles match too many rows for LIKE to be useful. Operators,
+    // paths and Unicode queries retain the original complete matcher path.
+    (text.len() >= 3 && plain_name(text)).then(|| {
+        let mut pattern = String::from("%");
+        for ch in text.chars() {
+            pattern.push(ch.to_ascii_lowercase());
+            pattern.push('%');
+        }
+        pattern
+    })
 }
 
 fn fuzzy_fold(text: &str) -> impl Iterator<Item = char> + '_ {
@@ -742,20 +913,233 @@ impl NameQuery {
                     .build()?,
             )
         } else {
-            Self::Fuzzy(fuzzy_fold(text).collect())
+            let mut path = false;
+            let mut chars = text.chars().peekable();
+            let mut normalized = String::with_capacity(text.len());
+            while let Some(ch) = chars.next() {
+                let separator = ch == '/'
+                    || (ch == '\\' && !matches!(chars.peek(), Some(' ' | '!' | '^' | '\'' | '$')));
+                path |= separator;
+                normalized.push(if separator { '/' } else { ch });
+            }
+            let folded = !normalized.contains(['!', '^', '\'', '$']);
+            Self::Fuzzy {
+                pattern: Pattern::parse(&normalized, CaseMatching::Ignore, Normalization::Smart),
+                folded: folded.then(|| {
+                    Pattern::parse(
+                        &fuzzy_fold(&normalized).collect::<String>(),
+                        CaseMatching::Ignore,
+                        Normalization::Smart,
+                    )
+                }),
+                path,
+                literal: plain_name(&normalized).then(|| normalized.to_ascii_lowercase()),
+            }
         };
         Ok(query)
     }
+    #[cfg(test)]
     fn matches(&self, candidate: &str) -> bool {
+        self.score(
+            candidate,
+            &mut Matcher::new(Config::DEFAULT.match_paths()),
+            &mut Vec::new(),
+            &mut String::new(),
+        )
+        .is_some()
+    }
+    fn score(
+        &self,
+        candidate: &str,
+        matcher: &mut Matcher,
+        wide: &mut Vec<char>,
+        folded_text: &mut String,
+    ) -> Option<u32> {
         match self {
-            Self::Regex(re) => re.is_match(candidate),
-            Self::Exact(p) => candidate.to_lowercase() == *p,
-            Self::Contains(p) => candidate.to_lowercase().contains(p),
-            Self::Fuzzy(p) => {
-                let mut input = fuzzy_fold(candidate);
-                p.chars().all(|c| input.any(|v| v == c))
+            Self::Regex(re) => re.is_match(candidate).then_some(1),
+            Self::Exact(p) => (candidate.to_lowercase() == *p).then_some(1),
+            Self::Contains(p) => candidate.to_lowercase().contains(p).then_some(1),
+            Self::Fuzzy {
+                pattern,
+                folded,
+                literal,
+                ..
+            } => {
+                let score = pattern
+                    .score(Utf32Str::new(candidate, wide), matcher)
+                    .or_else(|| {
+                        // Preserve original Unicode expansion/final-sigma behavior
+                        // without losing ordinary camel-case scoring bonuses.
+                        if candidate.is_ascii() {
+                            return None;
+                        }
+                        let pattern = folded.as_ref()?;
+                        folded_text.clear();
+                        folded_text.extend(fuzzy_fold(candidate));
+                        pattern.score(Utf32Str::new(folded_text, wide), matcher)
+                    })?;
+                // A contiguous filename match always outranks a scattered
+                // subsequence. Preserve nucleo's score within each tier.
+                let contiguous = literal.as_ref().is_some_and(|literal| {
+                    candidate
+                        .as_bytes()
+                        .windows(literal.len())
+                        .any(|part| part.eq_ignore_ascii_case(literal.as_bytes()))
+                });
+                Some(score.saturating_add(if contiguous { 1 << 24 } else { 0 }))
             }
         }
+    }
+}
+
+type Rank = (Reverse<u32>, PathBuf, String);
+
+/// Reuse matching scratch for an entire search slice. In particular,
+/// non-ASCII filenames do not allocate a new UTF-32 buffer for every query hit.
+struct Ranker {
+    matcher: Matcher,
+    wide: Vec<char>,
+    folded: String,
+    full: String,
+    root: PathBuf,
+    normalized_root: String,
+}
+impl Ranker {
+    fn new() -> Self {
+        Self {
+            matcher: Matcher::new(Config::DEFAULT.match_paths()),
+            wide: Vec::new(),
+            folded: String::new(),
+            full: String::new(),
+            root: PathBuf::new(),
+            normalized_root: String::new(),
+        }
+    }
+    fn score(&mut self, parsed: &Query, root: &IndexRoot, relative: &str) -> Option<u32> {
+        let candidate =
+            if parsed.path || matches!(parsed.matcher, NameQuery::Fuzzy { path: true, .. }) {
+                relative
+            } else {
+                relative.rsplit('/').next().unwrap_or(relative)
+            };
+        let score = parsed.matcher.score(
+            candidate,
+            &mut self.matcher,
+            &mut self.wide,
+            &mut self.folded,
+        );
+        if score.is_some() || !matches!(parsed.matcher, NameQuery::Fuzzy { path: true, .. }) {
+            return score;
+        }
+        if self.root != root.path {
+            self.root.clone_from(&root.path);
+            self.normalized_root = root.path.to_string_lossy().replace('\\', "/");
+        }
+        self.full.clear();
+        self.full
+            .push_str(self.normalized_root.trim_end_matches('/'));
+        self.full.push('/');
+        self.full.push_str(relative);
+        parsed.matcher.score(
+            &self.full,
+            &mut self.matcher,
+            &mut self.wide,
+            &mut self.folded,
+        )
+    }
+    fn rank(&mut self, parsed: &Query, root: &IndexRoot, relative: &str) -> Option<Rank> {
+        self.score(parsed, root, relative)
+            .map(|score| (Reverse(score), root.path.clone(), relative.to_owned()))
+    }
+}
+
+fn borrowed_rank(rank: &Rank) -> (Reverse<u32>, &Path, &str) {
+    (rank.0, rank.1.as_path(), rank.2.as_str())
+}
+
+/// Cheap visual narrowing only. These rows are never a new query's permits.
+#[cfg(all(windows, target_env = "msvc"))]
+pub(super) fn provisional_hits(text: &str, hits: &[Hit]) -> Vec<Hit> {
+    let Ok(parsed) = Query::parse(text) else {
+        return vec![];
+    };
+    if text.trim().is_empty()
+        || !matches!(parsed.matcher, NameQuery::Fuzzy { .. })
+        || (text.contains(':') && !text.as_bytes().get(1).is_some_and(|c| *c == b':'))
+    {
+        return vec![];
+    }
+    let mut ranker = Ranker::new();
+    let mut ranks = hits
+        .iter()
+        .filter(|h| {
+            h.visible()
+                && (!plain_name(text)
+                    || h.relative
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&h.relative)
+                        .as_bytes()
+                        .windows(text.len())
+                        .any(|part| part.eq_ignore_ascii_case(text.as_bytes())))
+        })
+        .filter_map(|h| {
+            ranker
+                .rank(&parsed, &h.root, &h.relative)
+                .map(|key| (key, h.clone()))
+        })
+        .collect::<Vec<_>>();
+    ranks.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    ranks.into_iter().map(|(_, h)| h).collect()
+}
+
+// Only complete candidate-name matches, not access proofs. Broad queries
+// overflow this budget and fall back to the ordinary SQLite cursor. This
+// cache never caps search results, and is invalidated by any notification.
+const PREFIX_CACHE_COUNT: usize = 16_384;
+const PREFIX_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+struct PrefixCache {
+    text: String,
+    generations: BTreeSet<i64>,
+    leases: Vec<IndexLease>,
+    rows: BTreeMap<i64, Vec<Leaf>>,
+    count: usize,
+    bytes: usize,
+}
+impl PrefixCache {
+    fn eligible(text: &str) -> bool {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    }
+    fn refines(&self, text: &str) -> bool {
+        Self::eligible(text)
+            && text.starts_with(&self.text)
+            && text.contains('/') == self.text.contains('/')
+    }
+    fn valid(&self, generations: &BTreeSet<i64>, unavailable: bool) -> bool {
+        !unavailable
+            && &self.generations == generations
+            && self.leases.iter().all(IndexLease::current)
+    }
+    fn page(&self, generation: i64, after: &str) -> Vec<Leaf> {
+        let Some(rows) = self.rows.get(&generation) else {
+            return vec![];
+        };
+        let start = rows.partition_point(|row| row.relative.as_str() <= after);
+        rows[start..(start + CHUNK).min(rows.len())].to_vec()
+    }
+    fn add(&mut self, generation: i64, leaf: &Leaf) -> bool {
+        let bytes = leaf.relative.len() + std::mem::size_of::<Leaf>();
+        if self.count >= PREFIX_CACHE_COUNT || self.bytes + bytes > PREFIX_CACHE_BYTES {
+            return false;
+        }
+        self.count += 1;
+        self.bytes += bytes;
+        self.rows.entry(generation).or_default().push(leaf.clone());
+        true
     }
 }
 
@@ -764,6 +1148,19 @@ struct SearchProgress {
     cursors: BTreeMap<i64, (String, bool)>,
     hits: Vec<Hit>,
     generations: BTreeSet<i64>,
+    // Only the bounded top page and one lookahead are retained.
+    extra: Option<Hit>,
+    boundary: Option<Rank>,
+    finished: bool,
+    revisit: bool,
+    scope_unavailable: bool,
+    advanced: bool,
+    text: String,
+    ready_cache: Option<PrefixCache>,
+    source_cache: Option<PrefixCache>,
+    collecting_cache: Option<PrefixCache>,
+    #[cfg(test)]
+    cache_pages: usize,
 }
 
 fn search_step<'a>(
@@ -773,6 +1170,7 @@ fn search_step<'a>(
     progress: &mut SearchProgress,
     current: impl Fn() -> bool,
 ) -> Result<bool> {
+    progress.advanced = false;
     let parsed = Query::parse(text)?;
     let exact_name = if !parsed.path
         && let NameQuery::Exact(name) = &parsed.matcher
@@ -781,12 +1179,14 @@ fn search_step<'a>(
     } else {
         None
     };
+    let fuzzy_filter = fuzzy_sql_filter(text);
     let deadline = Instant::now() + Duration::from_millis(400);
-    let until = Instant::now() + READ_LEASE;
     let mut pages = 0;
     let mut truncated = false;
     let mut matched_scope = false;
     let now = std::time::SystemTime::now();
+    let mut ranker = Ranker::new();
+    let mut generations = BTreeSet::new();
     let mut cursors = lives
         .into_iter()
         .filter_map(|live| {
@@ -798,56 +1198,148 @@ fn search_step<'a>(
                 truncated = true;
                 return None;
             };
+            generations.insert(stamp.generation());
             truncated |= !live.complete;
-            if !live.identity_current() || !lease.current() {
+            if live.revision != index_io::revision() || !live.policy.fresh() || !lease.healthy() {
                 truncated = true;
                 return None;
             }
             Some((live, stamp, lease))
         })
         .collect::<Vec<_>>();
-    let generations = cursors
-        .iter()
-        .map(|(_, stamp, _)| stamp.generation())
-        .collect::<BTreeSet<_>>();
-    if progress.generations != generations {
-        progress.cursors.clear();
+    progress.scope_unavailable = truncated || !matched_scope;
+    let same_query = progress.text == text;
+    let new_pass = !same_query || progress.generations != generations;
+    let mut collect = new_pass;
+    if new_pass {
         progress.hits.clear();
-        progress.generations = generations;
+        progress.extra = None;
+        // During rapid prefix typing, the previous source may itself be a
+        // complete broader pass even if its current refinement is unfinished.
+        let prior = progress
+            .ready_cache
+            .take()
+            .or_else(|| progress.source_cache.take());
+        progress.source_cache = prior.filter(|cache| {
+            cache.refines(text) && cache.valid(&generations, progress.scope_unavailable)
+        });
+        progress.collecting_cache = None;
+    } else if progress
+        .source_cache
+        .as_ref()
+        .is_some_and(|cache| !cache.valid(&generations, progress.scope_unavailable))
+    {
+        // A name may have become newly eligible outside the cached subset.
+        // Fall back to a complete SQLite pass, not a truncated prefix set.
+        progress.source_cache = None;
+        progress.collecting_cache = None;
+        progress.cursors.clear();
+        progress.finished = false;
+        progress.hits.clear();
+        progress.extra = None;
+        collect = true;
     }
-    // A later batch may sort before the cursor. Finish the current pass
-    // before revisiting earlier rows, so rare matches remain reachable.
-    for (live, stamp, _) in &cursors {
-        if !live.complete
-            && progress
-                .cursors
-                .get(&stamp.generation())
-                .is_some_and(|(_, done)| *done)
-        {
-            progress.cursors.remove(&stamp.generation());
-        }
+    if progress
+        .collecting_cache
+        .as_ref()
+        .is_some_and(|cache| !cache.valid(&generations, progress.scope_unavailable))
+    {
+        progress.collecting_cache = None;
     }
-    // Re-prove already displayed hits before extending their display window.
-    progress.hits.retain_mut(|hit| {
-        if !current() || Instant::now() >= deadline || !hit.lease.current() {
-            return false;
+    if progress
+        .ready_cache
+        .as_ref()
+        .is_some_and(|cache| !cache.valid(&generations, progress.scope_unavailable))
+    {
+        progress.ready_cache = None;
+    }
+    if !same_query || progress.generations != generations {
+        progress.cursors.clear();
+        progress.boundary = None;
+        progress.finished = false;
+        progress.revisit = false;
+        progress.text = text.to_owned();
+        progress.generations = generations.clone();
+    }
+    // Complete the current pass before restarting for concurrent deltas.
+    // Otherwise a busy volume can perpetually starve later names.
+    if progress.finished && (progress.revisit || cursors.iter().any(|(live, _, _)| !live.complete))
+    {
+        progress.cursors.clear();
+        progress.finished = false;
+        progress.revisit = false;
+        progress.source_cache = None;
+        progress.collecting_cache = None;
+        progress.hits.clear();
+        progress.extra = None;
+        collect = true;
+    }
+    if collect
+        && progress.boundary.is_none()
+        && !progress.scope_unavailable
+        && PrefixCache::eligible(text)
+    {
+        progress.collecting_cache = Some(PrefixCache {
+            text: text.to_owned(),
+            generations: generations.clone(),
+            leases: cursors
+                .iter()
+                .map(|(_, _, lease)| (*lease).clone())
+                .collect(),
+            rows: BTreeMap::new(),
+            count: 0,
+            bytes: 0,
+        });
+    }
+    let mut ranked = BTreeMap::new();
+    let previous = std::mem::take(&mut progress.hits)
+        .into_iter()
+        .chain(progress.extra.take());
+    for mut hit in previous {
+        if !current() {
+            break;
         }
-        hit.until = until;
-        hit.verify_metadata().is_ok_and(|(_, meta)| {
-            parsed
+        let Some((live, stamp, lease)) = cursors.iter().find(|(live, _, _)| live.root == hit.root)
+        else {
+            continue;
+        };
+        let Some(key) = ranker.rank(&parsed, &hit.root, &hit.relative) else {
+            continue;
+        };
+        if progress
+            .boundary
+            .as_ref()
+            .is_some_and(|bound| key <= *bound)
+            || !parsed.includes(&hit.path())
+            || !parsed.attributes.matches_name(
+                hit.relative.rsplit('/').next().unwrap_or(&hit.relative),
+                hit.kind,
+            )
+            || !parsed
                 .attributes
-                .matches_metadata(hit.kind, Some(&meta), now)
-        })
-    });
-    // Round-robin bounded slices and a cursor for every scope. A rare match
-    // late in a large volume remains reachable in subsequent worker turns.
-    'all: while !cursors.is_empty() {
+                .matches_metadata(hit.kind, Some(&hit.meta), now)
+        {
+            continue;
+        }
+        if !hit.fresh() && live.complete {
+            let Some(leaf) = store.leaf(stamp, &hit.relative)? else {
+                progress.revisit = true;
+                continue;
+            };
+            if leaf.id != hit.id || leaf.kind != hit.kind {
+                progress.revisit = true;
+                continue;
+            }
+            hit.meta = leaf.meta;
+        }
+        hit.lease = (*lease).clone();
+        hit.policy = live.policy.clone();
+        hit.revision = live.revision;
+        ranked.insert(key, hit);
+    }
+    'all: while !progress.finished && !cursors.is_empty() {
         for (live, stamp, lease) in &cursors {
-            if !current()
-                || Instant::now() >= deadline
-                || pages >= PAGE_LIMIT
-                || progress.hits.len() >= MAX_RESULTS
-            {
+            if !current() || Instant::now() >= deadline || pages >= PAGE_LIMIT {
                 truncated = true;
                 break 'all;
             }
@@ -855,65 +1347,163 @@ fn search_step<'a>(
             if *done {
                 continue;
             }
-            if !lease.current() {
+            if !lease.healthy() {
                 truncated = true;
-                *done = true;
-                continue;
+                break 'all;
             }
             pages += 1;
-            let page = store.page(stamp, after, exact_name)?;
+            let page = if let Some(cache) = progress.source_cache.as_ref() {
+                #[cfg(test)]
+                {
+                    progress.cache_pages += 1;
+                }
+                cache.page(stamp.generation(), after)
+            } else {
+                if let Some(filter) = fuzzy_filter.as_deref() {
+                    store.page_filtered(stamp, after, exact_name, Some(filter))?
+                } else {
+                    store.page(stamp, after, exact_name)?
+                }
+            };
+            if fuzzy_filter.is_none() {
+                let len = page.len();
+                for leaf in page {
+                    if !current() || Instant::now() >= deadline || !lease.healthy() {
+                        truncated = true;
+                        break 'all;
+                    }
+                    *after = leaf.relative.clone();
+                    progress.advanced = true;
+                    let name = after.rsplit('/').next().unwrap_or(after);
+                    if !parsed.attributes.matches_name(name, leaf.kind) {
+                        continue;
+                    }
+                    let Some(score) = ranker.score(&parsed, &live.root, after) else {
+                        continue;
+                    };
+                    if let Some(cache) = progress.collecting_cache.as_mut()
+                        && !cache.add(stamp.generation(), &leaf)
+                    {
+                        progress.collecting_cache = None;
+                    }
+                    // Broad queries can match hundreds of thousands of rows.
+                    // Reject ranks below the indexed page using borrowed paths,
+                    // rather than allocate a PathBuf and String for every match.
+                    let key_ref = (Reverse(score), live.root.path.as_path(), after.as_str());
+                    if progress
+                        .boundary
+                        .as_ref()
+                        .is_some_and(|bound| key_ref <= borrowed_rank(bound))
+                        || (ranked.len() > MAX_RESULTS
+                            && ranked
+                                .last_key_value()
+                                .is_some_and(|(worst, _)| key_ref >= borrowed_rank(worst)))
+                    {
+                        continue;
+                    }
+                    let key = (Reverse(score), live.root.path.clone(), after.clone());
+                    if ranked.contains_key(&key) {
+                        continue;
+                    }
+                    let hit = Hit {
+                        root: live.root.clone(),
+                        relative: after.clone(),
+                        kind: leaf.kind,
+                        id: leaf.id,
+                        meta: leaf.meta,
+                        lease: (*lease).clone(),
+                        policy: live.policy.clone(),
+                        revision: live.revision,
+                    };
+                    if parsed.includes(&hit.path())
+                        && parsed
+                            .attributes
+                            .matches_metadata(hit.kind, Some(&hit.meta), now)
+                    {
+                        ranked.insert(key, hit);
+                        if ranked.len() > MAX_RESULTS + 1 {
+                            ranked.pop_last();
+                        }
+                    }
+                }
+                *done = len < CHUNK;
+                continue;
+            }
             let len = page.len();
+            let next_after = page.last().map(|leaf| leaf.relative.clone());
+            let mut candidates = Vec::new();
+            // Sort bounded candidate batches before applying indexed metadata
+            // and ranking, advancing only after the full batch is handled.
             for leaf in page {
-                if !current() || Instant::now() >= deadline || progress.hits.len() >= MAX_RESULTS {
+                if !current() || !lease.healthy() {
                     truncated = true;
                     break 'all;
                 }
-                if !lease.current() {
-                    truncated = true;
-                    break;
+                let relative = &leaf.relative;
+                let name = relative.rsplit('/').next().unwrap_or(relative);
+                if !parsed.attributes.matches_name(name, leaf.kind) {
+                    continue;
                 }
-                *after = leaf.relative;
-                let name = after.rsplit('/').next().unwrap_or(after);
-                let candidate = if parsed.path { after.as_str() } else { name };
-                if !parsed.matcher.matches(candidate)
-                    || !parsed.attributes.matches_name(name, leaf.kind)
+                let Some(score) = ranker.score(&parsed, &live.root, relative) else {
+                    continue;
+                };
+                if let Some(cache) = progress.collecting_cache.as_mut()
+                    && !cache.add(stamp.generation(), &leaf)
+                {
+                    progress.collecting_cache = None;
+                }
+                let key = (Reverse(score), live.root.path.clone(), relative.clone());
+                if progress
+                    .boundary
+                    .as_ref()
+                    .is_some_and(|bound| key <= *bound)
                 {
                     continue;
                 }
-                if !live.complete
-                    && progress
-                        .hits
-                        .iter()
-                        .any(|hit| hit.relative == *after && hit.root == live.root)
+                candidates.push((key, leaf));
+            }
+            candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (key, leaf) in candidates {
+                if !current() || !lease.healthy() {
+                    truncated = true;
+                    break 'all;
+                }
+                if ranked.len() > MAX_RESULTS
+                    && ranked
+                        .last_key_value()
+                        .is_some_and(|(worst, _)| &key >= worst)
                 {
+                    break;
+                }
+                if ranked.contains_key(&key) {
                     continue;
                 }
                 let hit = Hit {
                     root: live.root.clone(),
-                    relative: after.clone(),
+                    relative: leaf.relative,
                     kind: leaf.kind,
                     id: leaf.id,
+                    meta: leaf.meta,
                     lease: (*lease).clone(),
                     policy: live.policy.clone(),
-                    until,
                     revision: live.revision,
                 };
-                if !parsed.includes(&hit.path()) {
-                    continue;
-                }
-                match hit.verify_metadata() {
-                    Ok((_, meta))
-                        if parsed
-                            .attributes
-                            .matches_metadata(hit.kind, Some(&meta), now) =>
-                    {
-                        progress.hits.push(hit)
+                if parsed.includes(&hit.path())
+                    && parsed
+                        .attributes
+                        .matches_metadata(hit.kind, Some(&hit.meta), now)
+                {
+                    ranked.insert(key, hit);
+                    if ranked.len() > MAX_RESULTS + 1 {
+                        ranked.pop_last();
                     }
-                    Ok(_) => (),
-                    Err(_) => truncated = true,
                 }
             }
-            *done = len < CHUNK || !lease.current();
+            if let Some(next_after) = next_after {
+                *after = next_after;
+                progress.advanced = true;
+            }
+            *done = len < CHUNK;
         }
         cursors.retain(|(_, s, _)| {
             !progress
@@ -922,22 +1512,44 @@ fn search_step<'a>(
                 .is_some_and(|(_, done)| *done)
         });
     }
-    progress.hits.retain(Hit::fresh);
-    Ok(truncated || !matched_scope)
+    if cursors.is_empty() {
+        progress.finished = progress
+            .generations
+            .iter()
+            .all(|g| progress.cursors.get(g).is_some_and(|(_, done)| *done));
+    }
+    if progress.finished && current() {
+        if !progress.revisit
+            && let Some(cache) = progress.collecting_cache.take()
+            && cache.valid(&progress.generations, progress.scope_unavailable)
+        {
+            progress.ready_cache = Some(cache);
+        }
+        progress.source_cache = None;
+    }
+    progress.hits = ranked.into_values().collect();
+    if progress.hits.len() > MAX_RESULTS {
+        progress.extra = progress.hits.pop();
+    }
+    Ok(truncated || !matched_scope || progress.revisit)
 }
 
 struct QueryFeed {
     serial: u64,
-    last: Instant,
     page: u64,
+    continue_now: bool,
+    status: Option<Status>,
+    lifecycle: Vec<(PathBuf, bool, Option<i64>)>,
     progress: SearchProgress,
 }
 impl QueryFeed {
     fn new() -> Self {
         Self {
             serial: u64::MAX,
-            last: Instant::now(),
             page: 0,
+            continue_now: false,
+            status: None,
+            lifecycle: Vec::new(),
             progress: SearchProgress::default(),
         }
     }
@@ -947,56 +1559,183 @@ impl QueryFeed {
         store: &Store,
         lives: impl IntoIterator<Item = &'a Live>,
     ) {
+        let lives = lives.into_iter().collect::<Vec<_>>();
         let request = shared.requests.load(Ordering::Acquire);
         let page = shared.page.load(Ordering::Acquire);
+        let status = shared.snapshot.lock().expect("index snapshot").status;
+        let lifecycle_changed = self.lifecycle.len() != lives.len()
+            || lives
+                .iter()
+                .zip(&self.lifecycle)
+                .any(|(live, (root, complete, generation))| {
+                    &live.root.path != root
+                        || live.complete != *complete
+                        || live.ready.as_ref().map(|(stamp, _)| stamp.generation()) != *generation
+                });
         if request == self.serial
             && self.page == page
-            && self.last.elapsed() < Duration::from_millis(600)
+            && !self.continue_now
+            && self.progress.finished
+            && !self.progress.revisit
+            && self.status == Some(status)
+            && !lifecycle_changed
         {
             return;
         }
+        self.status = Some(status);
+        if lifecycle_changed {
+            self.lifecycle = lives
+                .iter()
+                .map(|live| {
+                    (
+                        live.root.path.clone(),
+                        live.complete,
+                        live.ready.as_ref().map(|(stamp, _)| stamp.generation()),
+                    )
+                })
+                .collect();
+        }
         if request != self.serial {
-            self.progress = SearchProgress::default();
+            // Keep the previous shortlist only as candidates for fresh
+            // matching and authorization, never as new-query permits.
+            self.progress.extra = None;
+            self.progress.boundary = None;
+            self.progress.text.clear();
+            self.progress.cursors.clear();
+            self.progress.finished = false;
+            self.progress.revisit = false;
         } else if page != self.page {
+            self.progress.boundary = self.progress.hits.last().and_then(|hit| {
+                let query = shared.query.lock().ok()?;
+                Ranker::new().rank(&Query::parse(&query).ok()?, &hit.root, &hit.relative)
+            });
             self.progress.hits.clear();
+            self.progress.extra = None;
+            self.progress.collecting_cache = None;
+            self.progress.source_cache = None;
+            self.progress.cursors.clear();
+            self.progress.finished = false;
         }
         self.serial = request;
         self.page = page;
-        self.last = Instant::now();
+        self.continue_now = false;
         let query = shared.query.lock().expect("index query").clone();
         let current = || {
             shared.requests.load(Ordering::Acquire) == request
                 && shared.page.load(Ordering::Acquire) == page
                 && !matches!(shared.mode(), Control::Pause | Control::Disable)
         };
-        let result = if query.is_empty() {
+        if !query.trim().is_empty() && (!self.progress.finished || self.progress.revisit) {
+            shared.update_if(|view| {
+                if !current() {
+                    return false;
+                }
+                let changed = !view.searching || view.more;
+                view.searching = true;
+                view.more = false;
+                changed
+            });
+        }
+        let result = if query.trim().is_empty() {
+            let cache = self
+                .progress
+                .ready_cache
+                .take()
+                .or_else(|| self.progress.source_cache.take());
+            self.progress = SearchProgress::default();
+            self.progress.ready_cache = cache;
+            self.progress.finished = true;
             Ok(false)
         } else {
-            search_step(store, lives, &query, &mut self.progress, current)
+            search_step(
+                store,
+                lives.iter().copied(),
+                &query,
+                &mut self.progress,
+                current,
+            )
         };
-        shared.update(|view| {
+        if result.is_err() {
+            self.progress.finished = true;
+            self.progress.revisit = false;
+        }
+        // Only continue without an idle delay when advancing through actual
+        // candidates. Missing or invalid scopes must still wait for discovery
+        // or reconciliation rather than spin on an empty pass.
+        self.continue_now = current()
+            && result.is_ok()
+            && ((!self.progress.finished && self.progress.advanced)
+                || (self.progress.finished && self.progress.revisit));
+        shared.update_if(|view| {
             if !current() {
-                return;
+                return false;
             }
+            let before = (
+                view.request,
+                view.page,
+                view.searching,
+                view.more,
+                view.query_note,
+            );
+            // A new input must never install an unfinished page. The UI can
+            // narrow its previous verified page provisionally, but actions
+            // remain disabled until the latest request's ranking is complete.
+            if result.is_ok() && (!self.progress.finished || self.progress.revisit) {
+                let changed = !view.searching;
+                view.searching = true;
+                return changed;
+            }
+            let old = std::mem::take(&mut view.results);
             view.query = query;
+            view.request = request;
             view.page = page;
             view.more = false;
+            view.searching = !self.progress.finished;
             match result {
-                Ok(partial) => {
-                    view.results = self.progress.hits.clone();
-                    view.more = partial && view.results.len() >= MAX_RESULTS;
-                    view.query_note = if partial {
-                        "Matching scopes may be unavailable, still indexing, or results are capped"
-                    } else {
-                        ""
-                    };
+                Ok(_) => {
+                    view.results = self
+                        .progress
+                        .hits
+                        .iter()
+                        .filter(|hit| hit.visible())
+                        .cloned()
+                        .collect();
+                    view.more = self.progress.finished
+                        && !self.progress.revisit
+                        && self.progress.extra.as_ref().is_some_and(Hit::fresh);
+                    // The scope status already explains an unfinished or
+                    // unavailable build. Paging is documented in Help, not
+                    // another persistent "capped" warning beside the query.
+                    view.query_note = incomplete_note(self.progress.scope_unavailable, view.status);
                 }
                 Err(_) => {
                     view.results.clear();
+                    view.searching = false;
                     view.query_note = "Query or index unavailable";
                 }
             }
+            before
+                != (
+                    view.request,
+                    view.page,
+                    view.searching,
+                    view.more,
+                    view.query_note,
+                )
+                || old.len() != view.results.len()
+                || old
+                    .iter()
+                    .zip(&view.results)
+                    .any(|(a, b)| !a.is_same_mark(b))
         });
+    }
+}
+
+fn incomplete_note(incomplete: bool, status: Status) -> &'static str {
+    if incomplete && matches!(status, Status::Available | Status::CompleteWithSkips) {
+        "Search results may be incomplete"
+    } else {
+        ""
     }
 }
 
@@ -1107,10 +1846,14 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
     let mut next_space_check = Instant::now();
     let mut last_resume = 0;
     let mut scopes = Vec::<Live>::new();
+    let mut previous_discovery = None;
+    let mut default_dirs = fyler_fsops::known_folders::index_installation_dirs();
+    default_dirs.extend(fyler_fsops::known_folders::index_profile_cache_dirs());
 
     let mut control = None;
     let mut feed = QueryFeed::new();
     let mut next_source_poll = Instant::now();
+    let mut next_cleanup = Instant::now();
     let mut rules = store.exclusions().context(IndexStartup(
         "Could not load the filename index exclusion settings.",
     ))?;
@@ -1154,6 +1897,7 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             }
             next_space_check = Instant::now() + RETRY;
         }
+        let manual_retry = resume != last_resume;
         last_resume = resume;
         let actual = index_io::revision();
         if revision != actual {
@@ -1230,7 +1974,9 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             shared.restart_feed(&mut feed);
         }
         let mode = shared.mode();
-        if control != Some(mode) {
+        if control != Some(mode)
+            || (mode == Control::Resume && manual_retry && blocked_free.is_none())
+        {
             control = Some(mode);
             scopes.clear();
             next_source_poll = Instant::now();
@@ -1272,25 +2018,32 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
         let disabled_on_disk =
             mode == Control::Auto && std::fs::symlink_metadata(&disabled).is_ok();
         if disabled_on_disk || matches!(mode, Control::Pause | Control::Disable) {
-            shared.update(|view| {
+            shared.update_if(|view| {
+                let previous = view.status;
                 view.status = if mode == Control::Pause {
                     Status::Paused
                 } else {
                     Status::Disabled
-                }
+                };
+                view.status != previous
             });
             drop(shared);
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
         if Instant::now() >= next_source_poll {
-            let mut seen = index_io::fixed_roots();
+            let automatic_roots = index_io::fixed_roots();
+            let mut seen = automatic_roots.clone();
             let admitted = store.registrations()?;
-            diagnostics.record(format_args!(
-                "discovery: fixed_roots={} registered_roots={}",
-                seen.len(),
-                admitted.len()
-            ));
+            let discovery = (automatic_roots.clone(), admitted.clone());
+            if previous_discovery.as_ref() != Some(&discovery) {
+                diagnostics.record(format_args!(
+                    "discovery: fixed_roots={} registered_roots={}",
+                    seen.len(),
+                    admitted.len()
+                ));
+                previous_discovery = Some(discovery);
+            }
             let mut missing = 0;
             for root in &admitted {
                 if !root.current() {
@@ -1308,13 +2061,20 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             });
             missing_registered = missing;
             let kept = scopes.len();
-            scopes.retain(|s| seen.contains(&s.root));
+            // A scope surviving as an explicit registration after its
+            // automatic classification changes must not retain the old
+            // automatic exclusion policy forever. Retire that generation.
+            scopes.retain(|s| {
+                seen.contains(&s.root) && s.automatic == automatic_roots.contains(&s.root)
+            });
             if scopes.len() != kept {
                 shared.restart_feed(&mut feed);
             }
             for root in seen {
                 if !scopes.iter().any(|s| s.root == root) {
-                    scopes.push(Live::new(root, shared.policy.lease()));
+                    let mut scope = Live::new(root, shared.policy.lease());
+                    scope.automatic = automatic_roots.contains(&scope.root);
+                    scopes.push(scope);
                 }
             }
             for scope in &mut scopes {
@@ -1338,13 +2098,21 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                     next_space_check = Instant::now() + RETRY;
                     continue;
                 }
-                match reconcile(&mut store, live, || {
-                    weak.strong_count() > 1
-                        && !matches!(shared.mode(), Control::Pause | Control::Disable)
-                        && shared.exclusion.lock().expect("index exclusion").is_none()
-                }) {
-                    Ok(true) => shared.restart_feed(&mut feed),
-                    Ok(false) => (),
+                let query_text = shared.query.lock().expect("index query").clone();
+                match reconcile_for_query(
+                    &mut store,
+                    live,
+                    || {
+                        weak.strong_count() > 1
+                            && !matches!(shared.mode(), Control::Pause | Control::Disable)
+                            && shared.exclusion.lock().expect("index exclusion").is_none()
+                    },
+                    Some(&query_text),
+                ) {
+                    Ok(relevant) => {
+                        feed.progress.revisit |= relevant;
+                        feed.continue_now = true;
+                    }
                     Err(error) if space_failure(&error) => {
                         let free = index_io::local_cache_available(&cache)?;
                         log_space(
@@ -1372,39 +2140,45 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 }
             }
         }
-        let ready = scopes.iter().filter(|s| s.ready()).count();
-        let next = scopes.iter().position(|s| {
-            (!s.complete
-                || s.verified_at
-                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(30 * 60)))
-                && Instant::now() >= s.retry_after
-        });
-        shared.update(|view| {
+        let ready = scopes
+            .iter()
+            .filter(|s| {
+                s.identity_current()
+                    && s.complete
+                    && s.ready.as_ref().is_some_and(|(_, lease)| {
+                        lease.healthy() && (blocked_free.is_none() || lease.current())
+                    })
+            })
+            .count();
+        let now = Instant::now();
+        let next = scopes.iter().position(|s| s.needs_build(now));
+        shared.update_if(|view| {
+            let before = (view.status, view.action_note);
             view.roots_ready = ready;
             view.roots_total = scopes.len() + missing_registered;
-            view.status = match (ready, scopes.len(), next) {
-                (_, 0, _) => Status::Unavailable,
-                (n, m, _)
-                    if n == m
-                        && missing_registered == 0
-                        && !scopes.iter().any(|s| s.inaccessible != 0) =>
-                {
-                    Status::Available
-                }
-                (_, _, Some(_)) if blocked_free.is_none() => Status::Building,
-                _ => Status::Degraded,
-            };
+            view.status = index_status(
+                ready,
+                scopes.len(),
+                missing_registered,
+                scopes.iter().any(|s| s.inaccessible != 0),
+                next.is_some(),
+                blocked_free.is_some(),
+            );
             if blocked_free.is_some() {
                 view.action_note = "Index paused until free disk space recovers or Ctrl+R retries";
             }
+            before != (view.status, view.action_note)
         });
         feed.tick(&shared, &store, &scopes);
-        if let Some(i) = next.filter(|_| blocked_free.is_none()) {
+        // Retire stale generations even when no new build is due. Otherwise a
+        // completed replacement keeps the previous full-volume copy until
+        // the next scan. One bounded deletion per turn keeps input responsive.
+        if blocked_free.is_none() && (next.is_some() || Instant::now() >= next_cleanup) {
             let free = index_io::local_cache_available(&cache)?;
             if free < FREE_RESERVE {
                 log_space(
                     &mut diagnostics,
-                    "preflight",
+                    "cleanup",
                     "low space",
                     Some(free),
                     store.space(),
@@ -1418,8 +2192,12 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 .filter_map(|s| s.ready.as_ref().map(|(stamp, _)| stamp))
                 .collect::<Vec<_>>();
             match store.trim_one(&keep) {
-                Ok(true) => continue,
-                Ok(false) => (),
+                Ok(true) => {
+                    next_cleanup = Instant::now();
+                    std::thread::park_timeout(Duration::from_millis(2));
+                    continue;
+                }
+                Ok(false) => next_cleanup = Instant::now() + RETRY,
                 Err(error) if space_failure(&error) => {
                     let free = index_io::local_cache_available(&cache)?;
                     log_space(
@@ -1429,12 +2207,37 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                         Some(free),
                         store.space(),
                     );
-                    diagnostics.record(format_args!("cleanup paused: {error:#}"));
                     blocked_free = Some(free);
                     next_space_check = Instant::now() + RETRY;
                     continue;
                 }
                 Err(error) => return Err(error),
+            }
+            // Startup's discarded generations have no live reader. Compact the
+            // empty disposable candidate database before building it again;
+            // never VACUUM live candidates or the policy database.
+            if next.is_some()
+                && keep.is_empty()
+                && let Err(error) = store.compact_empty_candidates()
+            {
+                diagnostics.record(format_args!(
+                    "empty candidate compaction skipped: {error:#}"
+                ));
+            }
+        }
+        if let Some(i) = next.filter(|_| blocked_free.is_none()) {
+            let free = index_io::local_cache_available(&cache)?;
+            if free < FREE_RESERVE {
+                log_space(
+                    &mut diagnostics,
+                    "preflight",
+                    "low space",
+                    Some(free),
+                    store.space(),
+                );
+                blocked_free = Some(free);
+                next_space_check = Instant::now() + RETRY;
+                continue;
             }
             let space = match store.configure_space(free, FREE_RESERVE) {
                 Ok(space) => space,
@@ -1465,21 +2268,29 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             let (live, after) = after.split_first_mut().expect("valid scope slot");
             live.retry_after = Instant::now() + RETRY;
             let mut excluded = vec![cache.clone()];
+            excluded.extend(default_automatic_exclusions(
+                &live.root,
+                live.automatic,
+                &default_dirs,
+            ));
             excluded.extend(
                 rules
                     .iter()
                     .filter(|r| r.overlaps(&live.root))
                     .map(|r| r.path.clone()),
             );
+            let excluded = Exclusions::new(excluded, live.automatic);
             diagnostics.record(format_args!(
                 "build started: scope={i} registered={}",
                 live.registered
             ));
             let started = Instant::now();
             let mut scanned = 0_u64;
+            let mut next_build_refresh = CHUNK as u64;
             let mut replacement = Live::new(live.root.clone(), live.policy.clone());
             replacement.registered = live.registered;
-            replacement.watcher = match IndexWatch::start(&live.root.path, excluded.clone()) {
+            replacement.automatic = live.automatic;
+            replacement.watcher = match IndexWatch::start(&live.root, excluded.clone()) {
                 Ok(watcher) => Some(watcher),
                 Err(error) => {
                     diagnostics.record(format_args!("watcher start failed: {error:#}"));
@@ -1503,7 +2314,13 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 capacity,
                 |db, n, current| {
                     scanned += n as u64;
-                    shared.update(|view| view.scanned += n as u64);
+                    if scanned >= next_build_refresh {
+                        next_build_refresh = next_build_refresh.saturating_mul(2);
+                        if feed.progress.finished && !feed.progress.text.is_empty() {
+                            feed.progress.revisit = true;
+                        }
+                    }
+                    shared.snapshot.lock().expect("index snapshot").scanned += n as u64;
                     feed.tick(
                         &shared,
                         db,
@@ -1529,6 +2346,7 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 )),
             }
             shared.restart_feed(&mut feed);
+            next_cleanup = Instant::now();
             live.retry_after = Instant::now()
                 + if outcome.is_ok() {
                     RETRY
@@ -1552,7 +2370,13 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             }
         }
         drop(shared);
-        std::thread::park_timeout(Duration::from_millis(100));
+        if feed.continue_now {
+            // A productive query is already bounded by its time/page slice.
+            // Let other threads run without inserting another fixed idle gap.
+            std::thread::yield_now();
+        } else {
+            std::thread::park_timeout(Duration::from_millis(100));
+        }
     }
     Ok(())
 }
@@ -1560,6 +2384,95 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Opt-in benchmark on an immutable, locally captured database. The
+    /// live candidate metadata checks are real; the watcher is isolated so
+    /// unrelated host activity cannot change the input between versions.
+    #[cfg(all(windows, target_env = "msvc"))]
+    #[test]
+    #[ignore = "requires an explicitly supplied read-only filename index snapshot"]
+    fn benchmark_immutable_native_index() -> Result<()> {
+        let path = PathBuf::from(
+            std::env::var_os("FYLER_INDEX_BENCH_SNAPSHOT").context("snapshot required")?,
+        );
+        let (store, stamp, count) = Store::benchmark_snapshot(&path)?;
+        let root = IndexRoot {
+            path: stamp.scope.path.clone(),
+            identity: stamp.scope.id.clone(),
+            volume: None,
+        };
+        ensure!(root.current(), "snapshot root not current");
+        let watch_dir = tempfile::tempdir()?;
+        let watcher = IndexWatch::start(&generated_root(watch_dir.path()), Exclusions::default())?;
+        let handle = Handle::new();
+        let mut live = Live::new(root, handle.shared.policy.lease());
+        live.ready = Some((stamp, watcher.lease()));
+        live.watcher = Some(watcher);
+        live.complete = true;
+        handle.shared.update(|v| v.status = Status::Available);
+        let mut feed = QueryFeed::new();
+        for round in 0..4 {
+            handle.query("");
+            feed.tick(&handle.shared, &store, [&live]);
+            let started = Instant::now();
+            handle.query("wezterm");
+            let shared = handle.shared.clone();
+            let monitor = std::thread::spawn(move || {
+                let mut first = None;
+                let mut last = Vec::new();
+                let mut updates = 0;
+                loop {
+                    let snap = shared.snapshot.lock().unwrap().clone();
+                    if snap.query == "wezterm"
+                        && snap.request == shared.requests.load(Ordering::Acquire)
+                    {
+                        let rows = snap
+                            .results
+                            .iter()
+                            .filter(|h| h.fresh())
+                            .map(|h| h.relative.clone())
+                            .collect::<Vec<_>>();
+                        if !rows.is_empty() {
+                            first.get_or_insert(started.elapsed().as_micros());
+                        }
+                        if rows != last {
+                            updates += 1;
+                            last = rows;
+                        }
+                        if !snap.searching {
+                            return (
+                                first,
+                                started.elapsed().as_micros(),
+                                updates,
+                                last.len(),
+                                snap.query_note,
+                            );
+                        }
+                    }
+                    if started.elapsed() > Duration::from_secs(30) {
+                        panic!("benchmark exceeded 30s");
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            loop {
+                feed.tick(&handle.shared, &store, [&live]);
+                if (feed.progress.finished && !feed.progress.revisit)
+                    || started.elapsed() > Duration::from_secs(30)
+                {
+                    break;
+                }
+                if !feed.continue_now {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            let (first, stable, updates, hits, note) = monitor.join().expect("benchmark monitor");
+            eprintln!(
+                "INDEXBENCH rows={count} round={round} first_us={first:?} stable_us={stable} updates={updates} visible={hits} note={note:?}"
+            );
+        }
+        Ok(())
+    }
+
     fn generated_root(path: &std::path::Path) -> IndexRoot {
         IndexRoot {
             path: path.to_owned(),
@@ -1593,7 +2506,7 @@ mod tests {
         }
         let policy = Policy::default();
         let mut live = Live::new(root.clone(), policy.lease());
-        let watcher = IndexWatch::start(&root.path, vec![])?;
+        let watcher = IndexWatch::start(&root, Exclusions::default())?;
         let before = watcher.lease();
         live.watcher = Some(watcher);
         let mut store = Store::open(cache.path())?;
@@ -1602,7 +2515,7 @@ mod tests {
         build(
             &mut store,
             &mut live,
-            &[],
+            &Exclusions::default(),
             || true,
             || {
                 if !wrote {
@@ -1648,13 +2561,13 @@ mod tests {
             std::fs::write(root.path.join(format!("partial-{i:04}.txt")), "partial")?;
         }
         let mut live = Live::new(root.clone(), Policy::default().lease());
-        live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
         let mut store = Store::open(cache.path())?;
         let mut found = false;
         build(
             &mut store,
             &mut live,
-            &[],
+            &Exclusions::default(),
             || true,
             || Ok(()),
             |db, _, provisional| {
@@ -1689,9 +2602,16 @@ mod tests {
         let cache = tempfile::tempdir()?;
         let root = generated_root(files.path());
         let mut live = Live::new(root.clone(), Policy::default().lease());
-        live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
         let mut store = Store::open(cache.path())?;
-        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
         let (stamp, lease) = live.ready.clone().unwrap();
         std::fs::write(root.path.join("first.txt"), "first")?;
         let wait = |lease: &IndexLease| {
@@ -1707,13 +2627,19 @@ mod tests {
         wait(&lease);
         let next = live.watcher.as_ref().unwrap().lease();
         let wrote = std::cell::Cell::new(false);
-        let (applied, changed) = apply_changes(&mut store, &mut live, None, || {
-            if !wrote.replace(true) {
-                std::fs::write(root.path.join("second.txt"), "second").unwrap();
-                wait(&next);
-            }
-            true
-        })?;
+        let (applied, changed) = apply_changes(
+            &mut store,
+            &mut live,
+            None,
+            || {
+                if !wrote.replace(true) {
+                    std::fs::write(root.path.join("second.txt"), "second").unwrap();
+                    wait(&next);
+                }
+                true
+            },
+            None,
+        )?;
         assert!(changed && !applied.current());
         live.ready = Some((stamp.clone(), applied));
         assert!(reconcile(&mut store, &mut live, || true)?);
@@ -1735,9 +2661,16 @@ mod tests {
         std::fs::create_dir_all(root.path.join("nested/deep"))?;
         std::fs::write(root.path.join("nested/deep/remove.txt"), "gone")?;
         std::fs::write(root.path.join("nested/deep/keep.txt"), "kept")?;
-        live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
         let mut store = Store::open(cache.path())?;
-        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
         let stamp = live.ready.as_ref().unwrap().0.clone();
         let mut old = SearchProgress::default();
         search_step(
@@ -1771,7 +2704,8 @@ mod tests {
         );
         assert!(store.leaf(&stamp, "delete.txt")?.is_none());
         assert!(store.leaf(&stamp, "old.txt")?.is_none());
-        assert!(store.leaf(&stamp, "renamed.txt")?.is_some());
+        std::fs::write(root.path.join("old.txt"), "replacement")?;
+        assert!(held.verify().is_err());
         assert!(store.leaf(&stamp, "new.txt")?.is_some());
         assert!(store.leaf(&stamp, "nested/deep/keep.txt")?.is_none());
 
@@ -1800,9 +2734,16 @@ mod tests {
         let mut live = Live::new(root.clone(), policy.lease());
         // A generated old epoch rather than touching global state used by other tests.
         let mut hit = {
-            live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+            live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
             let mut store = Store::open(cache.path())?;
-            build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+            build(
+                &mut store,
+                &mut live,
+                &Exclusions::default(),
+                || true,
+                || Ok(()),
+                |_, _, _| {},
+            )?;
             let mut result = SearchProgress::default();
             search_step(&store, [&live], "exact:fixture.txt", &mut result, || true)?;
             result.hits.remove(0)
@@ -1819,7 +2760,7 @@ mod tests {
             build(
                 &mut reopened,
                 &mut live,
-                &[],
+                &Exclusions::default(),
                 || true,
                 || Ok(()),
                 |_, _, _| {}
@@ -1829,11 +2770,11 @@ mod tests {
         drop(live);
         std::fs::rename(root.path.join("fixture.txt"), root.path.join("offline.txt"))?;
         let mut rebuilt = Live::new(root.clone(), policy.lease());
-        rebuilt.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        rebuilt.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
         build(
             &mut reopened,
             &mut rebuilt,
-            &[],
+            &Exclusions::default(),
             || true,
             || Ok(()),
             |_, _, _| {},
@@ -1875,9 +2816,16 @@ mod tests {
         }
         std::fs::write(root.path.join("報告-tiny.pdf"), "x")?;
         std::fs::write(root.path.join("報告-large.txt"), "bounded generated data")?;
-        live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
         let mut store = Store::open(cache.path())?;
-        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
         let handle = Handle::new();
         let mut feed = QueryFeed::new();
         let query = "scope:registered ext:pdf size:>1B contains:報告";
@@ -1925,9 +2873,16 @@ mod tests {
         let policy = Policy::default();
         let first = policy.lease();
         let mut live = Live::new(root.clone(), first);
-        live.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
         let mut db = Store::open(cache.path())?;
-        build(&mut db, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+        build(
+            &mut db,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
         let mut state = SearchProgress::default();
         search_step(
             &db,
@@ -1937,7 +2892,7 @@ mod tests {
             || true,
         )?;
         assert_eq!(state.hits.len(), 2);
-        let mut held = state
+        let held = state
             .hits
             .iter()
             .find(|h| h.path().starts_with(&excluded))
@@ -1945,13 +2900,11 @@ mod tests {
             .clone();
         let reveal = held.reveal()?;
         assert!(reveal.permit.current());
-        let mut expired = held.clone();
-        expired.until = Instant::now();
-        assert!(!expired.fresh());
-        assert!(expired.is_same_mark(&held));
+        assert!(held.fresh());
+        assert!(held.is_same_mark(&held));
         let mut replaced = held.clone();
         replaced.id.file ^= 1;
-        assert!(!expired.is_same_mark(&replaced));
+        assert!(!held.is_same_mark(&replaced));
         let source = held.begin_preview()?;
         let doc = fyler_fsops::preview::read_indexed(&source, 1, 0)?;
         assert_eq!(doc.data, b"generated private fixture");
@@ -1974,11 +2927,14 @@ mod tests {
         let mut db = Store::open(cache.path())?;
         assert_eq!(db.exclusions()?.as_slice(), std::slice::from_ref(&rule));
         let mut modified = Live::new(root.clone(), policy.lease());
-        modified.watcher = Some(IndexWatch::start(&root.path, vec![excluded.clone()])?);
+        modified.watcher = Some(IndexWatch::start(
+            &root,
+            Exclusions::new(vec![excluded.clone()], false),
+        )?);
         build(
             &mut db,
             &mut modified,
-            std::slice::from_ref(&excluded),
+            &Exclusions::new(vec![excluded.clone()], false),
             || true,
             || Ok(()),
             |_, _, _| {},
@@ -1998,11 +2954,11 @@ mod tests {
         policy.invalidate();
         assert!(db.exclusions()?.is_empty());
         let mut restored = Live::new(root.clone(), policy.lease());
-        restored.watcher = Some(IndexWatch::start(&root.path, vec![])?);
+        restored.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
         build(
             &mut db,
             &mut restored,
-            &[],
+            &Exclusions::default(),
             || true,
             || Ok(()),
             |_, _, _| {},
@@ -2016,6 +2972,572 @@ mod tests {
         )?;
         assert_eq!(state.hits.len(), 2);
         assert!(excluded.join("same.txt").is_file());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn completed_prefix_cache_refines_without_sqlite_and_invalidates_on_events() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        for name in ["main.txt", "many.txt", "unrelated.txt"] {
+            std::fs::write(root.path.join(name), "")?;
+        }
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+        let mut store = Store::open(cache.path())?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
+        let mut progress = SearchProgress::default();
+        search_step(&store, [&live], "ma", &mut progress, || true)?;
+        assert!(progress.finished);
+        assert_eq!(progress.ready_cache.as_ref().unwrap().count, 2);
+        assert_eq!(progress.cache_pages, 0);
+        search_step(&store, [&live], "main", &mut progress, || true)?;
+        assert!(progress.cache_pages > 0);
+        assert_eq!(progress.hits[0].relative, "main.txt");
+        let cached = progress.cache_pages;
+        std::fs::write(root.path.join("main-new.txt"), "")?;
+        for _ in 0..200 {
+            if !live.ready() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!live.ready());
+        assert!(reconcile(&mut store, &mut live, || true)?);
+        progress.revisit = true;
+        search_step(&store, [&live], "mainnew", &mut progress, || true)?;
+        assert_eq!(progress.cache_pages, cached);
+        assert_eq!(progress.hits[0].relative, "main-new.txt");
+        // Backspace and the first slash also change the candidate universe.
+        search_step(&store, [&live], "main", &mut progress, || true)?;
+        assert_eq!(progress.cache_pages, cached);
+        search_step(&store, [&live], "main/", &mut progress, || true)?;
+        assert_eq!(progress.cache_pages, cached);
+        Ok(())
+    }
+
+    #[test]
+    fn latest_query_is_atomic_and_contiguous_names_win() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        for name in [
+            "a-w-e-z-t-e-r-m.txt",
+            "wezterm.exe",
+            "wezterm.txt",
+            "wézterm.txt",
+            "other.txt",
+            "wezt.txt",
+            "fyle.txt",
+            "fyler.txt",
+            "we.txt",
+            "w-e.txt",
+            "w.e.txt",
+        ] {
+            std::fs::write(root.path.join(name), "")?;
+        }
+        let handle = Handle::new();
+        let mut live = Live::new(root.clone(), handle.shared.policy.lease());
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+        let mut store = Store::open(cache.path())?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
+        handle.shared.update(|v| v.status = Status::Available);
+        let mut feed = QueryFeed::new();
+        let settle = |feed: &mut QueryFeed, text: &str| {
+            for _ in 0..40 {
+                feed.tick(&handle.shared, &store, [&live]);
+                let snap = handle.snapshot();
+                if handle.current_snapshot(&snap) && snap.query == text && !snap.searching {
+                    return snap;
+                }
+                assert!(!handle.current_snapshot(&snap) || snap.query == text);
+            }
+            panic!("latest query did not settle");
+        };
+        // Rapid typing must not authorize a result from an earlier request.
+        for q in ["w", "we", "wez", "wezt", "wezte", "wezter", "wezterm"] {
+            handle.query(q);
+        }
+        let result = settle(&mut feed, "wezterm");
+        assert!(result.results[0].relative.starts_with("wezterm"));
+        assert!(
+            result.results.iter().any(|h| h.relative == "wézterm.txt"),
+            "SQL prefilter must not lose Unicode normalization"
+        );
+        handle.query("fyle");
+        let fyle = settle(&mut feed, "fyle");
+        assert!(
+            fyle.results.iter().any(|hit| hit.relative == "fyle.txt")
+                && fyle.results.iter().any(|hit| hit.relative == "fyler.txt")
+        );
+        handle.query("fyler");
+        let fyler = settle(&mut feed, "fyler");
+        assert!(fyler.results.iter().any(|hit| hit.relative == "fyler.txt"));
+        feed.tick(&handle.shared, &store, [&live]);
+        let fyler = handle.snapshot();
+        assert!(handle.current_snapshot(&fyler) && !fyler.searching);
+        assert!(
+            fyler
+                .results
+                .iter()
+                .any(|hit| hit.relative == "fyler.txt" && hit.visible())
+        );
+        handle.query("we");
+        let we = settle(&mut feed, "we");
+        assert!(we.results.iter().any(|hit| hit.relative == "we.txt"));
+        for (query, expected) in [("w-e", "w-e.txt"), ("w.e", "w.e.txt")] {
+            handle.query(query);
+            let result = settle(&mut feed, query);
+            assert!(result.results.iter().any(|hit| hit.relative == expected));
+        }
+        let query = Query::parse("wezterm")?;
+        assert!(
+            result
+                .results
+                .iter()
+                .all(|h| h.fresh() && Ranker::new().rank(&query, &h.root, &h.relative).is_some())
+        );
+        let unfiltered = |text: &str| -> Result<Vec<String>> {
+            let parsed = Query::parse(text)?;
+            let mut ranker = Ranker::new();
+            let stamp = &live.ready.as_ref().unwrap().0;
+            let mut all = store
+                .page(stamp, "", None)?
+                .into_iter()
+                .filter_map(|leaf| {
+                    ranker
+                        .rank(&parsed, &root, &leaf.relative)
+                        .map(|rank| (rank, leaf.relative))
+                })
+                .collect::<Vec<_>>();
+            all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            Ok(all.into_iter().map(|(_, relative)| relative).collect())
+        };
+        let names = |snapshot: &Snapshot| {
+            snapshot
+                .results
+                .iter()
+                .map(|hit| hit.relative.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&result), unfiltered("wezterm")?);
+        assert!(
+            result
+                .results
+                .iter()
+                .any(|hit| hit.relative == "a-w-e-z-t-e-r-m.txt"),
+            "gapped fuzzy matches remain available"
+        );
+        let saved = result.clone();
+        let rooted = format!("{}/wezterm", root.path.to_string_lossy().replace('\\', "/"));
+        handle.query(&rooted);
+        let rooted_results = settle(&mut feed, &rooted);
+        assert!(!rooted_results.results.is_empty());
+        assert_eq!(names(&rooted_results), unfiltered(&rooted)?);
+        for q in ["wezter", "wezte", "wezt"] {
+            handle.query(q);
+        }
+        assert!(!handle.current_snapshot(&saved));
+        let result = settle(&mut feed, "wezt");
+        assert!(result.results.iter().any(|h| h.relative == "wezt.txt"));
+        handle.query("wezterm");
+        assert!(
+            !handle.current_snapshot(&saved),
+            "A→B→A never revives old permits"
+        );
+        let result = settle(&mut feed, "wezterm");
+        assert!(result.results.iter().all(|h| h.relative != "wezt.txt"));
+        handle.query("");
+        assert!(
+            handle.snapshot().results.is_empty(),
+            "clear synchronously removes rows"
+        );
+        let result = settle(&mut feed, "");
+        assert!(result.results.is_empty() && result.query_note.is_empty());
+        let _ = settle(&mut feed, "");
+        assert!(handle.snapshot().results.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_watcher_delta_renews_without_reranking_and_matching_delta_updates() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        std::fs::write(root.path.join("wezterm-old.txt"), "")?;
+        let handle = Handle::new();
+        let mut live = Live::new(root.clone(), handle.shared.policy.lease());
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+        let mut store = Store::open(cache.path())?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
+        handle.shared.update(|v| v.status = Status::Available);
+        let mut feed = QueryFeed::new();
+        handle.query("wezterm");
+        let settle = |feed: &mut QueryFeed, store: &Store, live: &Live| {
+            for _ in 0..40 {
+                feed.tick(&handle.shared, store, [live]);
+                let s = handle.snapshot();
+                if handle.current_snapshot(&s) && !s.searching && s.results.iter().all(Hit::fresh) {
+                    return s;
+                }
+            }
+            panic!("watch query did not settle");
+        };
+        let first = settle(&mut feed, &store, &live);
+        assert_eq!(first.results.len(), 1);
+        let wait = |live: &Live| {
+            for _ in 0..200 {
+                if !live.ready() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("watch notification missing");
+        };
+        for i in 0..3 {
+            std::fs::write(root.path.join(format!("unrelated-{i}.txt")), "")?;
+            wait(&live);
+            feed.tick(&handle.shared, &store, [&live]);
+            // Pending change is not an empty final replacement; stale permits
+            // are still rejected until the original checks succeed.
+            let pending = handle.snapshot();
+            assert_eq!(pending.results.len(), 1);
+            assert!(pending.results[0].visible());
+            assert!(!pending.results[0].fresh());
+            assert!(!first.results[0].fresh());
+            let relevant = reconcile_for_query(&mut store, &mut live, || true, Some("wezterm"))?;
+            assert!(!relevant);
+            feed.progress.revisit |= relevant;
+            feed.continue_now = true;
+            let after = settle(&mut feed, &store, &live);
+            assert!(after.results[0].fresh());
+            assert_eq!(after.results[0].relative, first.results[0].relative);
+            assert!(after.query_note.is_empty());
+            assert!(
+                !feed.progress.advanced,
+                "unrelated events cannot launch a new full scan"
+            );
+        }
+        std::fs::write(root.path.join("wezterm.exe"), "")?;
+        wait(&live);
+        assert!(reconcile_for_query(
+            &mut store,
+            &mut live,
+            || true,
+            Some("wezterm")
+        )?);
+        feed.progress.revisit = true;
+        let new = settle(&mut feed, &store, &live);
+        assert!(new.results.iter().any(|h| h.relative == "wezterm.exe"));
+        std::fs::remove_file(root.path.join("wezterm.exe"))?;
+        wait(&live);
+        assert!(reconcile_for_query(
+            &mut store,
+            &mut live,
+            || true,
+            Some("wezterm")
+        )?);
+        feed.progress.revisit = true;
+        let after = settle(&mut feed, &store, &live);
+        assert!(after.results.iter().all(|h| h.relative != "wezterm.exe"));
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_notifications_coalesce_and_idle_checks_stay_silent() -> Result<()> {
+        let handle = Handle::new();
+        let mut changes = handle.subscribe();
+        assert!(!changes.has_changed()?);
+        handle.shared.update_if(|_| false);
+        assert!(!changes.has_changed()?);
+        handle.query("m");
+        handle.query("ma");
+        handle.query("main");
+        assert!(changes.has_changed()?);
+        changes.borrow_and_update();
+        assert!(!changes.has_changed()?);
+        // An idle completed query has no reason to repaint.
+        let cache = tempfile::tempdir()?;
+        let store = Store::open(cache.path())?;
+        let mut feed = QueryFeed::new();
+        handle.query("");
+        feed.tick(&handle.shared, &store, []);
+        changes.borrow_and_update();
+        feed.tick(&handle.shared, &store, []);
+        assert!(!changes.has_changed()?);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_query_and_refinement_rank_the_complete_verified_page() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        for n in 0..(MAX_RESULTS + 10) {
+            std::fs::write(root.path.join(format!("a-{n:04}-m-a-i-n.txt")), "")?;
+        }
+        std::fs::create_dir(root.path.join("zzz"))?;
+        std::fs::write(root.path.join("zzz/main.txt"), "")?;
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+        let mut store = Store::open(cache.path())?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
+        let mut progress = SearchProgress::default();
+        search_step(&store, [&live], "ma", &mut progress, || true)?;
+        for _ in 0..20 {
+            if progress.finished {
+                break;
+            }
+            search_step(&store, [&live], "ma", &mut progress, || true)?;
+        }
+        assert!(progress.finished);
+        assert_eq!(progress.hits[0].relative, "zzz/main.txt");
+        let previous = progress.hits.len();
+        assert_eq!(previous, MAX_RESULTS);
+        search_step(&store, [&live], "main", &mut progress, || true)?;
+        for _ in 0..20 {
+            if progress.finished {
+                break;
+            }
+            search_step(&store, [&live], "main", &mut progress, || true)?;
+        }
+        assert!(progress.finished);
+        assert_eq!(progress.hits[0].relative, "zzz/main.txt");
+        assert_eq!(progress.hits.len(), MAX_RESULTS);
+        assert!(progress.extra.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_scan_does_not_complete_or_consume_all_candidates() -> Result<()> {
+        use std::cell::Cell;
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        std::fs::write(root.path.join("a-main.txt"), "")?;
+        std::fs::write(root.path.join("zzz-main.txt"), "")?;
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+        let mut store = Store::open(cache.path())?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
+        let mut progress = SearchProgress::default();
+        let checks = Cell::new(0);
+        let partial = search_step(&store, [&live], "ma", &mut progress, || {
+            checks.set(checks.get() + 1);
+            checks.get() <= 2
+        })?;
+        assert!(partial);
+        assert!(!progress.finished);
+        assert!(progress.hits.len() < 2);
+        Ok(())
+    }
+
+    #[test]
+    fn productive_global_scan_continues_without_waiting_for_idle_tick() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        std::fs::write(root.path.join("a-m-a-i-n.txt"), "")?;
+        std::fs::create_dir(root.path.join("zzz"))?;
+        std::fs::write(root.path.join("zzz/main.txt"), "")?;
+        let mut store = Store::open(cache.path())?;
+        let build = store.start(Scope {
+            path: root.path.clone(),
+            id: root.identity.clone(),
+        })?;
+        let real = |relative: &str| -> Leaf {
+            Leaf {
+                relative: relative.into(),
+                kind: EntryKind::File,
+                id: fyler_fsops::catalog::current_candidate_identity(
+                    &root.path,
+                    relative,
+                    EntryKind::File,
+                    true,
+                )
+                .unwrap(),
+                meta: Default::default(),
+            }
+        };
+        store.append(&build, &[real("a-m-a-i-n.txt")])?;
+        // Exercise the full SQLite cursor without creating nonmatching files.
+        let count = PAGE_LIMIT * CHUNK + CHUNK;
+        for batch in (0..count).collect::<Vec<_>>().chunks(CHUNK) {
+            let leaves = batch
+                .iter()
+                .map(|index| Leaf {
+                    relative: format!("x/{index:06}.bin"),
+                    kind: EntryKind::File,
+                    id: root.identity.clone(),
+                    meta: Default::default(),
+                })
+                .collect::<Vec<_>>();
+            store.append(&build, &leaves)?;
+        }
+        store.append(&build, &[real("zzz/main.txt")])?;
+        let stamp = store.seal(build)?;
+        // This synthetic generation represents an immutable, already built
+        // index. Start watching after the lengthy fixture population and
+        // all candidate identity probes, not before. Real builds reconcile
+        // pending events before sealing; this test intentionally bypasses
+        // the build path to exercise only the bounded query cursor.
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        let watcher = IndexWatch::start(&root, Exclusions::default())?;
+        live.ready = Some((stamp, watcher.lease()));
+        live.watcher = Some(watcher);
+        live.complete = true;
+        assert!(live.ready());
+
+        let handle = Handle::new();
+        let mut feed = QueryFeed::new();
+        handle.query("m");
+        feed.tick(&handle.shared, &store, [&live]);
+        assert!(!feed.progress.finished);
+        assert!(
+            feed.continue_now,
+            "a productive partial slice must not wait"
+        );
+        assert!(
+            handle.snapshot().results.is_empty(),
+            "do not publish an unfinished new query"
+        );
+        let mut result = handle.snapshot();
+        for _ in 0..80 {
+            if !live.ready() {
+                // A real Windows watcher may observe a delayed attribute or
+                // security event even on an otherwise static fixture. Like
+                // run_windows, reconcile it rather than assuming the old
+                // permit is still actionable or replacing it without proof.
+                feed.progress.revisit |=
+                    reconcile_for_query(&mut store, &mut live, || true, Some("m"))?;
+                feed.continue_now = true;
+            }
+            if feed.progress.finished
+                && !feed.progress.revisit
+                && result.results.iter().all(Hit::fresh)
+            {
+                break;
+            }
+            assert!(feed.continue_now);
+            // Even if the last slice just ended, no arbitrary 100 ms
+            // throttle is allowed to block the next productive slice.
+            feed.tick(&handle.shared, &store, [&live]);
+            result = handle.snapshot();
+        }
+        assert!(feed.progress.finished && !feed.progress.revisit);
+        assert!(live.ready(), "fixture watcher must be reconciled");
+        let result = handle.snapshot();
+        assert!(!result.searching);
+        assert_eq!(result.results[0].relative, "zzz/main.txt");
+        assert_eq!(result.results.len(), 2);
+        assert!(result.results.iter().all(Hit::fresh));
+        Ok(())
+    }
+
+    #[test]
+    fn ranked_search_reaches_better_late_match_and_pages_without_duplicates() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        for n in 0..(MAX_RESULTS + 10) {
+            std::fs::write(root.path.join(format!("a-{n:04}-m-a-i-n.txt")), "")?;
+        }
+        std::fs::create_dir(root.path.join("zzz"))?;
+        std::fs::write(root.path.join("zzz/main.txt"), "")?;
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+        let mut store = Store::open(cache.path())?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
+        let handle = Handle::new();
+        let mut feed = QueryFeed::new();
+        handle.query("main");
+        for _ in 0..20 {
+            feed.tick(&handle.shared, &store, [&live]);
+            if feed.progress.finished {
+                break;
+            }
+        }
+        let first = handle.snapshot();
+        assert_eq!(first.results.len(), MAX_RESULTS);
+        assert_eq!(first.results[0].relative, "zzz/main.txt");
+        assert!(first.more);
+        assert!(handle.current_snapshot(&first));
+        assert!(handle.next_page());
+        assert!(!handle.current_snapshot(&first));
+        for _ in 0..20 {
+            feed.tick(&handle.shared, &store, [&live]);
+            if feed.progress.finished {
+                break;
+            }
+        }
+        let second = handle.snapshot();
+        assert_eq!(second.results.len(), 11);
+        assert!(
+            second
+                .results
+                .iter()
+                .all(|h| first.results.iter().all(|old| h.path() != old.path()))
+        );
+        handle.query("zzz/main");
+        feed.tick(&handle.shared, &store, [&live]);
+        assert_eq!(handle.snapshot().results[0].relative, "zzz/main.txt");
+        handle.query(r"zzz\main");
+        feed.tick(&handle.shared, &store, [&live]);
+        let saved = handle.snapshot();
+        assert_eq!(saved.results[0].relative, "zzz/main.txt");
+        handle.query("different");
+        handle.query(r"zzz\main");
+        assert!(
+            !handle.current_snapshot(&saved),
+            "A→B→A must not revive an old request"
+        );
+        handle.query(" ");
+        feed.tick(&handle.shared, &store, [&live]);
+        assert!(handle.snapshot().results.is_empty());
         Ok(())
     }
 
@@ -2038,9 +3560,16 @@ mod tests {
             },
             Policy::default().lease(),
         );
-        live.watcher = Some(IndexWatch::start(&path, vec![])?);
+        live.watcher = Some(IndexWatch::start(&live.root, Exclusions::default())?);
         let mut store = Store::open(cache.path())?;
-        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
         let mut state = SearchProgress::default();
         for round in 0..12 {
             let checks = Cell::new(0);
@@ -2082,9 +3611,16 @@ mod tests {
             },
             Policy::default().lease(),
         );
-        live.watcher = Some(IndexWatch::start(&path, vec![])?);
+        live.watcher = Some(IndexWatch::start(&live.root, Exclusions::default())?);
         let mut store = Store::open(cache.path())?;
-        build(&mut store, &mut live, &[], || true, || Ok(()), |_, _, _| {})?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
         assert!(live.ready());
         let mut state = SearchProgress::default();
         let partial = search_step(
@@ -2108,8 +3644,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!hits[0].fresh());
-        search_step(&store, &[live], "exact:資料.txt", &mut state, || true)?;
-        assert!(state.hits.is_empty());
+        search_step(&store, [&live], "exact:資料.txt", &mut state, || true)?;
+        assert_eq!(state.hits.len(), 1);
+        assert!(state.hits[0].visible());
+        assert!(state.hits[0].verify().is_err());
         let mut handle = Handle::new();
         assert_eq!(handle.snapshot().status, Status::Waiting);
         handle.query("name");
@@ -2130,6 +3668,288 @@ mod tests {
         assert!(NameQuery::parse("σxσ").unwrap().matches("Σxς"));
         assert!(!NameQuery::parse("σxσ").unwrap().matches("Σςx"));
     }
+    #[test]
+    fn installation_exclusions_are_exact_automatic_paths_not_data_dirs() -> Result<()> {
+        let drive = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        for name in [
+            "Windows",
+            "Program Files",
+            "Program Files (x86)",
+            "ProgramData",
+            "AppData",
+            "work",
+        ] {
+            std::fs::create_dir(drive.path().join(name))?;
+            std::fs::write(drive.path().join(name).join("sample.txt"), "x")?;
+        }
+        let known = ["Windows", "Program Files", "Program Files (x86)"]
+            .iter()
+            .map(|name| drive.path().join(name))
+            .chain([drive.path().to_owned(), other.path().join("Windows")])
+            .collect::<Vec<_>>();
+        let root = generated_root(drive.path());
+        let excluded = default_automatic_exclusions(&root, true, &known);
+        assert_eq!(excluded.len(), 3);
+        let mut seen = Vec::new();
+        index_io::walk(
+            &root,
+            &Exclusions::new(excluded, true),
+            || true,
+            |entry| {
+                seen.push(entry.relative);
+                Ok(())
+            },
+        )?;
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                "AppData",
+                "AppData/sample.txt",
+                "ProgramData",
+                "ProgramData/sample.txt",
+                "work",
+                "work/sample.txt"
+            ]
+        );
+        let explicit = generated_root(&drive.path().join("Windows"));
+        assert!(default_automatic_exclusions(&explicit, false, &known).is_empty());
+        let mut explicit_names = Vec::new();
+        index_io::walk(
+            &explicit,
+            &Exclusions::default(),
+            || true,
+            |entry| {
+                explicit_names.push(entry.relative);
+                Ok(())
+            },
+        )?;
+        assert_eq!(explicit_names, ["sample.txt"]);
+        assert!(
+            default_automatic_exclusions(&generated_root(other.path()), true, &known[..4])
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_exclusions_apply_to_initial_and_changed_subtrees_with_explicit_opt_in()
+    -> Result<()> {
+        let drive = tempfile::tempdir()?;
+        let profile = drive.path().join("Users/example");
+        let local = profile.join("AppData/Local");
+        let known = [
+            profile.join(".rustup/toolchains"),
+            profile.join(".cargo/registry"),
+            profile.join(".cargo/git"),
+            profile.join(".cache"),
+            local.join("Temp"),
+        ];
+        let generated = [
+            profile.join("proj/node_modules"),
+            profile.join("proj/__PYCACHE__"),
+            profile.join("proj/.git"),
+        ];
+        let retained = [
+            profile.join(".rustup/settings"),
+            profile.join(".cargo/config"),
+            profile.join(".config"),
+            local.join("other"),
+            drive.path().join("ProgramData/keep"),
+            profile.join("proj/.gitignore"),
+            profile.join("proj/node_modules_backup"),
+            profile.join("proj/target"),
+            profile.join("other-/.cache"),
+        ];
+        for folder in known.iter().chain(&generated).chain(&retained) {
+            std::fs::create_dir_all(folder)?;
+            std::fs::write(folder.join("fixture.txt"), "x")?;
+        }
+        // A Git worktree's .git file is not a directory and must remain visible.
+        std::fs::create_dir_all(profile.join("worktree"))?;
+        std::fs::write(profile.join("worktree/.git"), "gitdir: ../repo")?;
+        let root = generated_root(drive.path());
+        let rules = Exclusions::new(default_automatic_exclusions(&root, true, &known), true);
+        let mut indexed = Vec::new();
+        index_io::walk(
+            &root,
+            &rules,
+            || true,
+            |entry| {
+                indexed.push(root.path.join(entry.relative));
+                Ok(())
+            },
+        )?;
+        for folder in known.iter().chain(&generated) {
+            assert!(
+                !indexed.iter().any(|entry| entry.starts_with(folder)),
+                "{folder:?}"
+            );
+            let relative = folder
+                .strip_prefix(&root.path)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let update = index_io::walk_change(
+                &root,
+                &relative,
+                &rules,
+                || true,
+                |_| anyhow::bail!("excluded subtree emitted an entry"),
+            )?;
+            assert_eq!(update.observed, 0);
+            let explicit = generated_root(folder);
+            let opted_in = Exclusions::new(
+                default_automatic_exclusions(&explicit, false, &known),
+                false,
+            );
+            let mut count = 0;
+            index_io::walk(
+                &explicit,
+                &opted_in,
+                || true,
+                |_| {
+                    count += 1;
+                    Ok(())
+                },
+            )?;
+            assert_eq!(count, 1, "explicit opt-in for {folder:?}");
+        }
+        for folder in retained {
+            assert!(indexed.contains(&folder.join("fixture.txt")), "{folder:?}");
+        }
+        assert!(indexed.contains(&profile.join("worktree/.git")));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn acl_grant_and_revoke_reconcile_without_a_full_rebuild() -> Result<()> {
+        use std::process::Command;
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let parent = files.path().join("parent");
+        std::fs::create_dir(&parent)?;
+        std::fs::write(parent.join("item.txt"), "fixture")?;
+        let whoami = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()?;
+        ensure!(whoami.status.success(), "Could not resolve fixture user");
+        let name = String::from_utf8_lossy(&whoami.stdout);
+        let (_, sid) = name
+            .trim()
+            .rsplit_once(',')
+            .context("Missing fixture SID")?;
+        let sid = format!("*{}", sid.trim_matches('"'));
+        struct RestoreAcl(PathBuf, String);
+        impl Drop for RestoreAcl {
+            fn drop(&mut self) {
+                let _ = Command::new("icacls")
+                    .arg(&self.0)
+                    .arg("/remove:d")
+                    .arg(&self.1)
+                    .status();
+            }
+        }
+        let _restore = RestoreAcl(parent.clone(), sid.clone());
+        let deny = || -> Result<()> {
+            ensure!(
+                Command::new("icacls")
+                    .arg(&parent)
+                    .arg("/deny")
+                    .arg(format!("{sid}:(RD)"))
+                    .status()?
+                    .success(),
+                "Fixture ACL deny failed"
+            );
+            Ok(())
+        };
+        let allow = || -> Result<()> {
+            ensure!(
+                Command::new("icacls")
+                    .arg(&parent)
+                    .arg("/remove:d")
+                    .arg(&sid)
+                    .status()?
+                    .success(),
+                "Fixture ACL restore failed"
+            );
+            Ok(())
+        };
+        deny()?;
+        let root = generated_root(files.path());
+        let rules = Exclusions::default();
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        live.watcher = Some(IndexWatch::start(&root, rules.clone())?);
+        let mut store = Store::open(cache.path())?;
+        build(
+            &mut store,
+            &mut live,
+            &rules,
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
+        let stamp = live.ready.as_ref().context("Missing generation")?.0.clone();
+        assert!(store.leaf(&stamp, "parent/item.txt")?.is_none());
+        let wait = |live: &mut Live, store: &mut Store, present: bool| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                reconcile(store, live, || true)?;
+                if store.leaf(&stamp, "parent/item.txt")?.is_some() == present {
+                    assert!(live.complete);
+                    assert!(!live.needs_build(Instant::now() + Duration::from_secs(24 * 60 * 60)));
+                    return Ok(());
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "No reconciled security notification"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        allow()?;
+        wait(&mut live, &mut store, true)?;
+        deny()?;
+        wait(&mut live, &mut store, false)?;
+        allow()?;
+        Ok(())
+    }
+
+    #[test]
+    fn completed_index_with_skipped_entries_is_not_still_building() {
+        assert_eq!(
+            index_status(1, 1, 0, true, false, false),
+            Status::CompleteWithSkips
+        );
+        assert_eq!(
+            index_status(1, 1, 0, false, false, false),
+            Status::Available
+        );
+        assert_eq!(index_status(0, 1, 0, false, true, false), Status::Building);
+        assert_eq!(index_status(0, 1, 0, false, true, true), Status::Degraded);
+        assert_eq!(index_status(1, 1, 1, false, false, false), Status::Degraded);
+    }
+
+    #[test]
+    fn healthy_completed_index_never_rebuilds_just_because_time_passes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let policy = Policy::default();
+        let mut live = Live::new(generated_root(root.path()), policy.lease());
+        let now = Instant::now();
+        assert!(live.needs_build(now));
+        live.complete = true;
+        assert!(!live.needs_build(now + Duration::from_secs(30 * 60)));
+        assert!(!live.needs_build(now + Duration::from_secs(24 * 60 * 60)));
+        assert!(!live.needs_build(now + Duration::from_secs(365 * 24 * 60 * 60)));
+        // Loss of continuity still requires a rebuild, subject to backoff.
+        live.complete = false;
+        live.retry_after = now + RETRY;
+        assert!(!live.needs_build(now));
+        assert!(live.needs_build(now + RETRY));
+        Ok(())
+    }
+
     #[test]
     fn blocked_index_retries_only_after_space_recovery_or_explicit_retry() {
         let reserve = 256 * 1024 * 1024;

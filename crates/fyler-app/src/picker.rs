@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use fyler_core::pane::PaneId;
 use fyler_core::path::TreePath;
@@ -30,6 +29,14 @@ use super::AppEvent;
 use crate::queue_stats::CountingSender;
 
 pub(super) const PICKER_RESULT_LIMIT: usize = 100;
+// Publish the first visible page before extending the ranked shortlist.
+const PICKER_FIRST_PAGE: usize = 15;
+const PICKER_MORE_ROWS: usize = 30;
+
+fn is_publication_boundary(count: usize) -> bool {
+    (PICKER_FIRST_PAGE..PICKER_RESULT_LIMIT).contains(&count)
+        && (count - PICKER_FIRST_PAGE).is_multiple_of(PICKER_MORE_ROWS)
+}
 
 #[derive(Default)]
 struct CatalogOverlay {
@@ -112,11 +119,35 @@ impl SearchCatalog {
         hidden: bool,
         query: &str,
     ) -> Option<FileIdentity> {
-        if !self.owns(root) || !self.readable() {
+        if !self.readable() {
+            return None;
+        }
+        if !self.owns(root) {
+            return None;
+        }
+        if query.trim().is_empty() {
             return None;
         }
         let parsed = Query::parse(workspace_query(query).unwrap_or(query)).ok()?;
-        let identity = self.validate_hit(&parsed, relative, kind, hidden)?;
+        let candidate = SearchCandidate::new(relative.to_owned(), kind, false);
+        let haystack = Utf32String::from(if parsed.path {
+            relative
+        } else {
+            relative.rsplit('/').next().unwrap_or(relative)
+        });
+        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+        if !parsed.empty() {
+            parsed.score(&candidate, haystack.slice(..), &mut matcher)?;
+        }
+        let identity = parsed.check(&self.root, relative, kind, hidden)?;
+        #[cfg(feature = "sqlite-index-prototype")]
+        if self
+            .prototype
+            .as_ref()
+            .is_some_and(|coverage| !coverage.matches(relative, &identity))
+        {
+            return None;
+        }
         self.readable().then_some(identity)
     }
 
@@ -130,25 +161,6 @@ impl SearchCatalog {
             return false;
         }
         !self.cancel.load(Ordering::Acquire) && !self.failed.load(Ordering::Acquire)
-    }
-
-    fn validate_hit(
-        &self,
-        query: &Query,
-        path: &str,
-        kind: EntryKind,
-        hidden: bool,
-    ) -> Option<FileIdentity> {
-        let identity = query.check(&self.root, path, kind, hidden)?;
-        #[cfg(feature = "sqlite-index-prototype")]
-        if self
-            .prototype
-            .as_ref()
-            .is_some_and(|coverage| !coverage.matches(path, &identity))
-        {
-            return None;
-        }
-        Some(identity)
     }
 
     fn readable(&self) -> bool {
@@ -257,6 +269,24 @@ pub(super) struct CatalogService {
     event_tx: CountingSender<AppEvent>,
 }
 
+pub(super) struct FilenameIndexStartupGuard {
+    gui_event_tx: CountingSender<GuiEvent>,
+}
+
+impl FilenameIndexStartupGuard {
+    pub(super) fn new(gui_event_tx: CountingSender<GuiEvent>) -> Self {
+        Self { gui_event_tx }
+    }
+}
+
+impl Drop for FilenameIndexStartupGuard {
+    fn drop(&mut self) {
+        let _ = self.gui_event_tx.send(GuiEvent::FilenameIndexReady);
+    }
+}
+
+pub(super) type StartupScanGuard = Arc<FilenameIndexStartupGuard>;
+
 impl CatalogService {
     pub(super) fn new(event_tx: CountingSender<AppEvent>) -> Self {
         Self {
@@ -276,6 +306,26 @@ impl CatalogService {
         root: PathBuf,
         identity: Option<FileIdentity>,
     ) {
+        self.register_pane_with_startup_guard(pane_id, root, identity, None);
+    }
+
+    pub(super) fn register_initial_pane(
+        &mut self,
+        pane_id: PaneId,
+        root: PathBuf,
+        identity: Option<FileIdentity>,
+        startup_guard: StartupScanGuard,
+    ) {
+        self.register_pane_with_startup_guard(pane_id, root, identity, Some(startup_guard));
+    }
+
+    fn register_pane_with_startup_guard(
+        &mut self,
+        pane_id: PaneId,
+        root: PathBuf,
+        identity: Option<FileIdentity>,
+        startup_guard: Option<StartupScanGuard>,
+    ) {
         if let Some(identity) = identity {
             self.pane_roots.insert(
                 pane_id,
@@ -288,7 +338,7 @@ impl CatalogService {
             self.pane_roots.remove(&pane_id);
         }
         self.drop_unreferenced();
-        self.ensure_for(pane_id);
+        self.ensure_for_with_startup_guard(pane_id, startup_guard);
     }
 
     pub(super) fn remove_pane(&mut self, pane_id: PaneId) {
@@ -307,6 +357,14 @@ impl CatalogService {
     }
 
     pub(super) fn ensure_for(&mut self, owner: PaneId) {
+        self.ensure_for_with_startup_guard(owner, None);
+    }
+
+    fn ensure_for_with_startup_guard(
+        &mut self,
+        owner: PaneId,
+        startup_guard: Option<StartupScanGuard>,
+    ) {
         let Some(key) = self.pane_roots.get(&owner).cloned() else {
             return;
         };
@@ -320,7 +378,7 @@ impl CatalogService {
         catalog.source = OnceLock::from(key.identity.clone());
         let catalog = Arc::new(catalog);
         self.catalogs.insert(key.clone(), catalog.clone());
-        self.spawn_build(key.path, catalog);
+        self.spawn_build(key.path, catalog, startup_guard);
     }
 
     pub(super) fn get_for(&self, owner: PaneId, root: &Path) -> Option<Arc<SearchCatalog>> {
@@ -328,7 +386,12 @@ impl CatalogService {
         self.catalogs.get(key).cloned()
     }
 
-    fn spawn_build(&self, root: PathBuf, catalog: Arc<SearchCatalog>) {
+    fn spawn_build(
+        &self,
+        root: PathBuf,
+        catalog: Arc<SearchCatalog>,
+        startup_guard: Option<StartupScanGuard>,
+    ) {
         let event_tx = self.event_tx.clone();
         let worker_catalog = Arc::clone(&catalog);
         let worker_root = root.clone();
@@ -336,6 +399,7 @@ impl CatalogService {
             .name("fyler-catalog-scan".to_owned())
             // filesystem再帰の深さが読めないため既定stackを維持する。
             .spawn(move || {
+                let _startup_guard = startup_guard;
                 if !worker_catalog.readable() {
                     worker_catalog.failed.store(true, Ordering::Release);
                     worker_catalog.complete.store(true, Ordering::Release);
@@ -449,11 +513,29 @@ struct SearchRequest {
     catalog: Arc<SearchCatalog>,
 }
 
+struct PriorPublication {
+    generation: u64,
+    query: Arc<str>,
+    root: Weak<SearchCatalog>,
+    include_hidden: bool,
+    count: usize,
+}
+
+impl PriorPublication {
+    fn has_full_viewport(&self, job: &Job) -> bool {
+        self.count > PICKER_FIRST_PAGE
+            && job.request.generation.saturating_sub(self.generation) <= 1
+            && self.query == job.original_query
+            && Weak::ptr_eq(&self.root, &Arc::downgrade(&job.request.catalog))
+            && self.include_hidden == job.request.include_hidden
+    }
+}
+
 struct Publication {
     source: Arc<SearchCatalog>,
     hits: Vec<PickerHit>,
-    until: Option<Instant>,
     pending: bool,
+    retrieving: bool,
     unavailable: bool,
 }
 
@@ -465,41 +547,38 @@ struct Job {
 
 impl Job {
     fn publish(&self, lane: usize, result: Publication, tx: &CountingSender<GuiEvent>) {
-        // Publish on each completion. Slow (e.g. remote) roots neither stall
-        // the local lane nor prolong the display lease of another root.
         let Ok(mut batch) = self.publications.lock() else {
             return;
         };
         batch[lane] = Some(result);
-        let now = Instant::now();
         let live = batch
             .iter()
             .flatten()
-            .filter(|p| {
-                p.source.owns(&p.source.root) && p.until.is_some_and(|deadline| deadline > now)
-            })
+            .filter(|publication| publication.source.owns(&publication.source.root))
             .collect::<Vec<_>>();
-        let indexing = live.len() != batch.len() || live.iter().any(|p| p.pending);
-        let fresh_until = live.iter().filter_map(|p| p.until).min();
+        let indexing =
+            live.len() != batch.len() || live.iter().any(|publication| publication.pending);
+        let retrieving = batch
+            .iter()
+            .any(|publication| publication.as_ref().is_none_or(|p| p.retrieving));
         let mut results = Vec::new();
-        // Preserve per-root ranking and ensure even a full local result set
-        // leaves room for an equally named file from another pane.
+        // Interleave panes so a full local page cannot crowd out other roots.
         'rows: for row in 0..live.iter().map(|p| p.hits.len()).max().unwrap_or(0) {
-            for root in &live {
-                if let Some(hit) = root.hits.get(row) {
-                    let mut hit = hit.clone();
-                    if workspace_query(&self.original_query).is_some() {
-                        hit.display = hit
-                            .target
-                            .path
-                            .to_fs_path(&hit.target.root)
-                            .display()
-                            .to_string();
-                    }
-                    results.push(hit);
-                    if results.len() == PICKER_RESULT_LIMIT {
-                        break 'rows;
-                    }
+            for publication in &live {
+                let Some(mut hit) = publication.hits.get(row).cloned() else {
+                    continue;
+                };
+                if workspace_query(&self.original_query).is_some() {
+                    hit.display = hit
+                        .target
+                        .path
+                        .to_fs_path(&hit.target.root)
+                        .display()
+                        .to_string();
+                }
+                results.push(hit);
+                if results.len() == PICKER_RESULT_LIMIT {
+                    break 'rows;
                 }
             }
         }
@@ -516,8 +595,8 @@ impl Job {
             query: self.original_query.to_string(),
             indexed_count: results.len(),
             results,
-            fresh_until,
             indexing,
+            retrieving,
         });
     }
 }
@@ -539,6 +618,8 @@ impl PickerSearchWorker {
                 .spawn(move || {
                     let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
                     let mut ranks = RankCache::default();
+                    // Catalog updates must not shrink a full viewport to the first page.
+                    let mut last_publication: Option<PriorPublication> = None;
                     while let Ok(mut job) = request_rx.recv() {
                         while let Ok(latest) = request_rx.try_recv() {
                             job = latest;
@@ -561,27 +642,50 @@ impl PickerSearchWorker {
                                         results: vec![],
                                         indexed_count: 0,
                                         indexing: false,
-                                        fresh_until: None,
+                                        retrieving: false,
                                     });
                                 }
                                 continue;
                             }
                         };
-                        let readable = request.catalog.readable();
-                        let mut hits = if readable {
-                            let Some(results) = run_search_cached(
+                        let readable = request.catalog.active();
+                        let progressive = !last_publication
+                            .as_ref()
+                            .is_some_and(|prior| prior.has_full_viewport(&job));
+                        let mut published = false;
+                        let result = if readable {
+                            let Some(results) = run_search_cached_progressive(
                                 request,
                                 &parsed,
                                 &mut matcher,
                                 &mut ranks,
                                 cancelled,
-                                |candidate| {
-                                    request.catalog.validate_hit(
-                                        &parsed,
-                                        &candidate.display,
-                                        candidate.kind,
-                                        request.include_hidden,
-                                    )
+                                |candidate| candidate.identity.clone(),
+                                |hits| {
+                                    if !progressive || cancelled() {
+                                        return;
+                                    }
+                                    if !cancelled() && (!hits.is_empty() || published) {
+                                        let snapshot = Publication {
+                                            source: Arc::clone(&request.catalog),
+                                            hits: hits.to_vec(),
+                                            pending: !request
+                                                .catalog
+                                                .complete
+                                                .load(Ordering::Acquire),
+                                            retrieving: true,
+                                            unavailable: false,
+                                        };
+                                        job.publish(lane, snapshot, &tx);
+                                        published = true;
+                                        last_publication = Some(PriorPublication {
+                                            generation: request.generation,
+                                            query: job.original_query.clone(),
+                                            root: Arc::downgrade(&request.catalog),
+                                            include_hidden: request.include_hidden,
+                                            count: hits.len(),
+                                        });
+                                    }
                                 },
                             ) else {
                                 continue;
@@ -590,26 +694,26 @@ impl PickerSearchWorker {
                         } else {
                             vec![]
                         };
-                        if cancelled() {
-                            continue;
-                        }
-                        let until = if readable {
-                            validate_publication(request, &parsed, &mut hits, cancelled)
-                        } else {
-                            None
-                        };
                         if !cancelled() {
+                            let count = result.len();
                             job.publish(
                                 lane,
                                 Publication {
-                                    source: request.catalog.clone(),
-                                    hits,
-                                    until,
+                                    source: Arc::clone(&request.catalog),
+                                    hits: result,
                                     pending: !request.catalog.complete.load(Ordering::Acquire),
+                                    retrieving: false,
                                     unavailable: !readable,
                                 },
                                 &tx,
                             );
+                            last_publication = Some(PriorPublication {
+                                generation: request.generation,
+                                query: job.original_query.clone(),
+                                root: Arc::downgrade(&request.catalog),
+                                include_hidden: request.include_hidden,
+                                count,
+                            });
                         }
                     }
                 })
@@ -677,7 +781,10 @@ impl PickerSearchWorker {
                 generation,
                 pane_id,
                 request_id,
-                query: workspace_query(query).unwrap_or(query).to_owned(),
+                query: workspace_query(query)
+                    .map(|q| if q.trim().is_empty() { "under:." } else { q })
+                    .unwrap_or(query)
+                    .to_owned(),
                 include_hidden,
                 catalog,
             };
@@ -698,10 +805,10 @@ impl PickerSearchWorker {
             query_error: Some(
                 "Search unavailable: the active folder has no verified catalog".into(),
             ),
-            fresh_until: None,
             results: vec![],
             indexed_count: 0,
             indexing: false,
+            retrieving: false,
         });
     }
 
@@ -712,39 +819,8 @@ impl PickerSearchWorker {
     }
 }
 
-fn validate_publication(
-    request: &SearchRequest,
-    parsed: &Query,
-    results: &mut Vec<PickerHit>,
-    cancelled: impl Fn() -> bool,
-) -> Option<Instant> {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    #[cfg(feature = "sqlite-index-prototype")]
-    let deadline = request
-        .catalog
-        .prototype
-        .as_ref()
-        .map_or(deadline, |coverage| deadline.min(coverage.expires()));
-    results.retain(|hit| {
-        !cancelled()
-            && Instant::now() < deadline
-            && request.catalog.validate_hit(
-                parsed,
-                &hit.display,
-                hit.target.kind,
-                request.include_hidden,
-            ) == Some(hit.target.identity.clone())
-    });
-    if cancelled() || !request.catalog.readable() || Instant::now() >= deadline {
-        results.clear();
-        None
-    } else {
-        Some(deadline)
-    }
-}
-
-/// Only immutable catalog scores are cached, never access/identity probes.
-// Bound retained scores to roughly 8 MiB per lane (plus chunk bookkeeping).
+/// Immutable catalog ranks and candidate identity/metadata are cached, never
+/// filesystem probes. Bound retained scores to roughly 8 MiB per lane.
 const MAX_CACHED_RANKS: usize = 500_000;
 
 struct ChunkRanks {
@@ -775,20 +851,25 @@ impl RankCache {
         if self.query == query {
             return Some(Reuse::Exact);
         }
-        // Only a single plain ASCII alphanumeric fuzzy atom is proven
-        // monotonic under append. Operators, fields, negation, whitespace,
-        // regex/glob, Unicode and backspace must perform a full name scan.
+        // Only an appended plain ASCII fuzzy atom is proven monotonic.
+        // The first separator changes basename matching to path matching,
+        // so it must rescan every name. Operators/fields and backspace also
+        // require a full scan.
+        let path = |q: &str| q.contains(['/', '\\']);
         (!self.query.is_empty()
             && query.starts_with(&self.query)
-            && query.bytes().all(|b| b.is_ascii_alphanumeric()))
+            && path(query) == path(&self.query)
+            && query.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'\\' | b'.' | b'_' | b'-')
+            }))
         .then_some(Reuse::Narrower)
     }
 }
 
 /// sealed chunk + overlayをnucleoで照合し、上位`PICKER_RESULT_LIMIT`件を返す。
 ///
-/// scoreは降順、同点はpath昇順で安定させる(並列scan下でも決定的)。空queryは
-/// 走査順の先頭N件をscore 0で返す。matchのみをsortし、候補全体はsortしない。
+/// scoreは降順、同点はpath昇順で安定させる(並列scan下でも決定的)。
+/// 明示的な絞り込み条件だけの場合は走査順の先頭N件を返す。空入力は候補なし。
 #[cfg(test)]
 fn run_search(
     request: &SearchRequest,
@@ -807,16 +888,42 @@ fn run_search(
     )
 }
 
+#[cfg(test)]
 fn run_search_cached(
+    request: &SearchRequest,
+    parsed: &Query,
+    matcher: &mut Matcher,
+    cache: &mut RankCache,
+    is_cancelled: impl FnMut() -> bool,
+    accepts: impl FnMut(&SearchCandidate) -> Option<FileIdentity>,
+) -> Option<Vec<PickerHit>> {
+    run_search_cached_progressive(
+        request,
+        parsed,
+        matcher,
+        cache,
+        is_cancelled,
+        accepts,
+        |_| {},
+    )
+}
+
+fn run_search_cached_progressive(
     request: &SearchRequest,
     parsed: &Query,
     matcher: &mut Matcher,
     cache: &mut RankCache,
     mut is_cancelled: impl FnMut() -> bool,
     mut accepts: impl FnMut(&SearchCandidate) -> Option<FileIdentity>,
+    mut progress: impl FnMut(&[PickerHit]),
 ) -> Option<Vec<PickerHit>> {
     if is_cancelled() {
         return None;
+    }
+    // Empty input is not an instruction to enumerate the catalog. Explicit
+    // scope and attribute-only searches retain their existing semantics.
+    if request.query.trim().is_empty() {
+        return Some(Vec::new());
     }
     let chunks = request.catalog.chunks();
     let mut overlay_entries = HashMap::new();
@@ -874,7 +981,7 @@ fn run_search_cached(
     };
 
     let path_scope = parsed.path;
-    // 空query: 走査順の先頭N件。sortしない。
+    // Explicit attribute/scope-only query: bounded enumeration, no sort.
     if parsed.empty() {
         let mut hits = Vec::with_capacity(PICKER_RESULT_LIMIT);
         for chunk in &chunks {
@@ -891,6 +998,12 @@ fn run_search_cached(
                     }
                     if let Some(identity) = identity {
                         hits.push(picker_hit(&request.catalog.root, candidate, identity));
+                        if is_publication_boundary(hits.len()) {
+                            progress(&hits);
+                        }
+                        if is_cancelled() {
+                            return None;
+                        }
                         if hits.len() >= PICKER_RESULT_LIMIT {
                             return (!is_cancelled()).then_some(hits);
                         }
@@ -911,6 +1024,12 @@ fn run_search_cached(
                 }
                 if let Some(identity) = identity {
                     hits.push(picker_hit(&request.catalog.root, candidate, identity));
+                    if is_publication_boundary(hits.len()) {
+                        progress(&hits);
+                    }
+                    if is_cancelled() {
+                        return None;
+                    }
                     if hits.len() >= PICKER_RESULT_LIMIT {
                         return (!is_cancelled()).then_some(hits);
                     }
@@ -1047,6 +1166,12 @@ fn run_search_cached(
             }
             if let Some(identity) = identity {
                 hits.push(picker_hit(&request.catalog.root, candidate, identity));
+                if is_publication_boundary(hits.len()) {
+                    progress(&hits);
+                }
+                if is_cancelled() {
+                    return None;
+                }
                 if hits.len() == PICKER_RESULT_LIMIT {
                     return Some(hits);
                 }
@@ -1124,6 +1249,15 @@ mod tests {
     use super::*;
 
     fn catalog(candidates: Vec<SearchCandidate>) -> Arc<SearchCatalog> {
+        let candidates = candidates
+            .into_iter()
+            .map(|mut candidate| {
+                if candidate.identity.is_none() {
+                    candidate.identity = Some(FileIdentity { volume: 0, file: 0 });
+                }
+                candidate
+            })
+            .collect::<Vec<_>>();
         let dir_index = candidates
             .iter()
             .filter(|candidate| candidate.kind == EntryKind::Dir)
@@ -1144,7 +1278,9 @@ mod tests {
     }
 
     fn file(path: &str) -> SearchCandidate {
-        SearchCandidate::new(path.to_owned(), EntryKind::File, false)
+        let mut candidate = SearchCandidate::new(path.to_owned(), EntryKind::File, false);
+        candidate.identity = Some(FileIdentity { volume: 0, file: 0 });
+        candidate
     }
 
     fn searched(catalog: &Arc<SearchCatalog>, query: &str, include_hidden: bool) -> Vec<PickerHit> {
@@ -1162,7 +1298,7 @@ mod tests {
             &Query::parse(&request.query).unwrap(),
             &mut matcher,
             || false,
-            |_| Some(FileIdentity { volume: 0, file: 0 }),
+            |candidate| candidate.identity.clone(),
         )
         .unwrap()
     }
@@ -1191,6 +1327,82 @@ mod tests {
     }
 
     #[test]
+    fn plain_path_fuzzy_search_normalizes_separators_without_rewriting_explicit_modes() {
+        let candidates = vec![
+            file("src/main.rs"),
+            file("src/domain/main.rs"),
+            file("tests/main.rs"),
+            file("src/lib.rs"),
+            file("docs/two words.txt"),
+            file("docs/!note.txt"),
+        ];
+        let result = matched(candidates.clone(), "src/ma", true);
+        assert_eq!(result.first().map(String::as_str), Some("src/main.rs"));
+        assert!(result.contains(&"src/domain/main.rs".into()));
+        assert!(!result.contains(&"tests/main.rs".into()));
+        assert_eq!(matched(candidates.clone(), r"src\ma", true), result);
+        assert_eq!(
+            matched(candidates.clone(), "exact:src/main.rs", true),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            matched(candidates.clone(), "path:exact:src/main.rs", true),
+            ["src/main.rs"]
+        );
+        assert_eq!(
+            matched(candidates.clone(), r"path:re:^src/main\.rs$", true),
+            ["src/main.rs"]
+        );
+        assert_eq!(
+            matched(candidates.clone(), r"two\ words", true),
+            ["docs/two words.txt"]
+        );
+        assert_eq!(matched(candidates, r"\!note", true), ["docs/!note.txt"]);
+    }
+
+    #[test]
+    fn first_slash_rescans_basename_misses_and_subsequent_path_extension_reuses_cache() {
+        let catalog = catalog(vec![
+            file("src/main.rs"),
+            file("other/src.txt"),
+            file("src/lib.rs"),
+        ]);
+        let mut request = SearchRequest {
+            generation: 0,
+            pane_id: PaneId::new(1),
+            request_id: 0,
+            query: "src".into(),
+            include_hidden: true,
+            catalog: catalog.clone(),
+        };
+        let mut cache = RankCache::default();
+        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+        let mut search = |request: &SearchRequest, cache: &mut RankCache| {
+            run_search_cached(
+                request,
+                &Query::parse(&request.query).unwrap(),
+                &mut matcher,
+                cache,
+                || false,
+                |candidate| candidate.identity.clone(),
+            )
+            .unwrap()
+        };
+        assert_eq!(search(&request, &mut cache)[0].display, "other/src.txt");
+        request.query.push('/');
+        assert_eq!(search(&request, &mut cache).len(), 2);
+        assert_eq!(cache.score_calls, 3);
+        request.query.push_str("ma");
+        assert_eq!(search(&request, &mut cache)[0].display, "src/main.rs");
+        assert_eq!(cache.score_calls, 2);
+        assert_eq!(
+            search(&request, &mut cache),
+            searched(&catalog, &request.query, true)
+        );
+        assert_eq!(cache.score_calls, 0);
+    }
+
+    #[test]
     fn removed_directory_prefixes_filter_sealed_and_overlay_paths_exactly() {
         let c = catalog(vec![
             file("deleted/child.txt"),
@@ -1214,7 +1426,7 @@ mod tests {
             }
         }
 
-        let mut results = searched(&c, "", true)
+        let mut results = searched(&c, "under:.", true)
             .into_iter()
             .map(|hit| hit.display)
             .collect::<Vec<_>>();
@@ -1318,8 +1530,8 @@ mod tests {
             SearchCandidate::new("visible.txt".to_owned(), EntryKind::File, false),
             SearchCandidate::new(".hidden.txt".to_owned(), EntryKind::File, true),
         ];
-        assert_eq!(matched(candidates.clone(), "", false).len(), 1);
-        assert_eq!(matched(candidates.clone(), "", true).len(), 2);
+        assert_eq!(matched(candidates.clone(), "under:.", false).len(), 1);
+        assert_eq!(matched(candidates.clone(), "under:.", true).len(), 2);
         assert!(matched(candidates, "hidden", false).is_empty());
     }
 
@@ -1335,11 +1547,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_query_returns_first_n_in_iteration_order() {
+    fn empty_query_returns_no_results_and_explicit_scope_returns_bounded_rows() {
         let candidates = (0..(PICKER_RESULT_LIMIT + 50))
             .map(|index| file(&format!("item-{index:04}.txt")))
             .collect::<Vec<_>>();
-        let results = matched(candidates, "", true);
+        assert!(matched(candidates.clone(), "", true).is_empty());
+        assert!(matched(candidates.clone(), "  ", true).is_empty());
+        let results = matched(candidates, "under:.", true);
         assert_eq!(results.len(), PICKER_RESULT_LIMIT);
         assert_eq!(results[0], "item-0000.txt");
         assert_eq!(results[1], "item-0001.txt");
@@ -1472,7 +1686,7 @@ mod tests {
                 &mut matcher,
                 cache,
                 || false,
-                |_| Some(FileIdentity { volume: 0, file: 0 }),
+                |candidate| candidate.identity.clone(),
             )
             .unwrap()
         };
@@ -1637,7 +1851,7 @@ mod tests {
             &[root.path().join("built-dir")].into_iter().collect(),
         );
 
-        for query in ["", "built"] {
+        for query in ["under:.", "built"] {
             assert!(searched(&catalog, query, true).is_empty());
         }
     }
@@ -1672,7 +1886,7 @@ mod tests {
             .collect(),
         );
 
-        let hits = searched(&catalog, "", false);
+        let hits = searched(&catalog, "under:.", false);
         assert_eq!(
             hits.iter()
                 .map(|hit| hit.display.as_str())
@@ -1719,7 +1933,7 @@ mod tests {
             .collect(),
         );
 
-        for query in ["", "txt"] {
+        for query in ["under:.", "txt"] {
             let visible = searched(&catalog, query, false);
             assert_eq!(visible.len(), 1);
             assert_eq!(visible[0].display, "visible.txt");
@@ -1745,7 +1959,7 @@ mod tests {
         for _ in 0..2 {
             catalog.update_overlay(root.path(), &paths);
             assert!(searched(&catalog, "child", true).is_empty());
-            assert_eq!(searched(&catalog, "", true)[0].display, "item");
+            assert_eq!(searched(&catalog, "under:.", true)[0].display, "item");
         }
     }
 
@@ -1765,7 +1979,7 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        for query in ["", "path:X"] {
+        for query in ["under:.", "path:X"] {
             let mut visible = searched(&catalog, query, true)
                 .into_iter()
                 .map(|hit| hit.display)
@@ -1777,7 +1991,7 @@ mod tests {
         std::fs::remove_dir_all(root.path().join("X")).unwrap();
         catalog.update_overlay(root.path(), &[root.path().join("X")].into_iter().collect());
 
-        for query in ["", "path:X"] {
+        for query in ["under:.", "path:X"] {
             let hits = searched(&catalog, query, true);
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].display, "XY/kept");
@@ -1810,7 +2024,7 @@ mod tests {
 
     #[test]
     fn superseded_search_aborts_mid_scan_for_chunks_and_overlay() {
-        for query in ["", "item"] {
+        for query in ["under:.", "item"] {
             for overlay_only in [false, true] {
                 let candidates = (0..1_024)
                     .map(|index| {
@@ -1859,7 +2073,7 @@ mod tests {
                         }
                         generation.load(Ordering::Acquire) != request.generation
                     },
-                    |_| Some(FileIdentity { volume: 0, file: 0 }),
+                    |candidate| candidate.identity.clone(),
                 );
 
                 assert!(result.is_none(), "query={query:?}, overlay={overlay_only}");
@@ -1913,101 +2127,32 @@ mod tests {
     }
 
     #[test]
-    fn publication_drops_changed_names_and_rejects_root_replacement() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("root");
-        std::fs::create_dir(&root).unwrap();
-        let mut catalog = catalog(vec![]);
-        Arc::get_mut(&mut catalog).unwrap().root = Arc::from(root.as_path());
-        assert!(catalog.readable());
-        let request = SearchRequest {
-            generation: 1,
-            pane_id: PaneId::new(1),
-            request_id: 1,
-            query: String::new(),
-            include_hidden: false,
-            catalog,
-        };
-        let mut hits = vec![];
-        for name in ["old.txt", "control.txt"] {
-            std::fs::write(root.join(name), b"fixture").unwrap();
-            let id = fyler_fsops::catalog::current_candidate_identity(
-                &root,
-                name,
-                EntryKind::File,
-                false,
-            )
+    fn stale_snapshot_row_is_shown_but_rejected_when_selected() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("stale.txt");
+        std::fs::write(&path, b"snapshot entry").unwrap();
+        let candidate = fyler_fsops::catalog::candidate_for_path(root.path(), &path)
+            .unwrap()
             .unwrap();
-            hits.push(picker_hit(&request.catalog.root, &file(name), id));
-        }
-        std::fs::rename(root.join("old.txt"), root.join("renamed")).unwrap();
-        std::fs::write(root.join("old.txt"), b"new file").unwrap();
-        assert!(
-            validate_publication(&request, &Query::parse("").unwrap(), &mut hits, || false)
-                .is_some()
-        );
+        let identity = candidate.identity.clone().unwrap();
+        let mut source = catalog(vec![candidate]);
+        Arc::get_mut(&mut source).unwrap().root = Arc::from(root.path());
+        std::fs::remove_file(&path).unwrap();
+
+        let hits = searched(&source, "stale", true);
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].display, "control.txt");
-        std::fs::rename(&root, dir.path().join("previous")).unwrap();
-        std::fs::create_dir(&root).unwrap();
-        // Even matching file identity (a hard link) doesn't authorize a different root.
-        std::fs::hard_link(
-            dir.path().join("previous/control.txt"),
-            root.join("control.txt"),
-        )
-        .unwrap();
+        assert_eq!(hits[0].target.identity, identity);
         assert!(
-            validate_publication(&request, &Query::parse("").unwrap(), &mut hits, || false)
+            source
+                .check_selection(
+                    &hits[0].target.root,
+                    "stale.txt",
+                    hits[0].target.kind,
+                    true,
+                    "stale",
+                )
                 .is_none()
         );
-        assert!(hits.is_empty());
-    }
-
-    #[test]
-    fn worker_filters_stale_top_ranks_and_backfills_live_hit() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("a-deleted")).unwrap();
-        std::fs::write(root.path().join("a-deleted/item.txt"), b"x").unwrap();
-        std::fs::remove_file(root.path().join("a-deleted/item.txt")).unwrap();
-        std::fs::write(root.path().join("b-replaced"), b"x").unwrap();
-        std::fs::create_dir(root.path().join("c-live")).unwrap();
-        std::fs::write(root.path().join("c-live/item.txt"), b"x").unwrap();
-        let candidates = (0..PICKER_RESULT_LIMIT)
-            .map(|index| file(&format!("{index:03}-missing/item.txt")))
-            .chain([
-                file("a-deleted/item.txt"),
-                file("b-replaced/item.txt"),
-                file("c-live/item.txt"),
-            ])
-            .collect();
-        let mut catalog = catalog(candidates);
-        Arc::get_mut(&mut catalog).unwrap().root = Arc::from(root.path());
-        let gauge = Arc::new(QueueGauge::new());
-        let (tx, rx) = mpsc::channel();
-        let worker = PickerSearchWorker::new(CountingSender::new(tx, gauge)).unwrap();
-        for (id, query) in [(1, "item"), (2, "")] {
-            worker.request(
-                PaneId::new(1),
-                id,
-                query.to_owned(),
-                false,
-                Arc::clone(&catalog),
-            );
-            let event = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            let GuiEvent::PickerResults {
-                results,
-                indexed_count,
-                fresh_until,
-                ..
-            } = event
-            else {
-                panic!("unexpected event");
-            };
-            assert_eq!(results.len(), 1);
-            assert_eq!(results[0].display, "c-live/item.txt");
-            assert_eq!(indexed_count, 1);
-            assert!(fresh_until.is_some());
-        }
     }
 
     #[test]
@@ -2023,7 +2168,10 @@ mod tests {
         for (n, dir) in dirs.iter().enumerate() {
             let root = dir.path().to_owned();
             std::fs::write(root.join("same.txt"), b"test").unwrap();
-            let mut source = catalog(vec![file("same.txt")]);
+            let entry = fyler_fsops::catalog::candidate_for_path(&root, &root.join("same.txt"))
+                .unwrap()
+                .unwrap();
+            let mut source = catalog(vec![entry]);
             Arc::get_mut(&mut source).unwrap().root = Arc::from(root.as_path());
             let key = RootKey {
                 identity: fyler_fsops::catalog::current_root_identity(&root).unwrap(),
@@ -2050,11 +2198,9 @@ mod tests {
                 results,
                 indexed_count,
                 query,
-                fresh_until,
                 ..
             } => {
                 assert_eq!(indexed_count, results.len());
-                assert!(fresh_until.is_some());
                 (query, results)
             }
             _ => panic!("unexpected event"),
@@ -2115,5 +2261,52 @@ mod tests {
         let hits = receive().1;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].target.root.as_ref(), dirs[0].path());
+    }
+    #[test]
+    fn filename_index_start_gate_waits_for_all_initial_scans() {
+        let (tx, rx) = mpsc::channel();
+        let gui_tx = CountingSender::new(tx, Arc::new(QueueGauge::new()));
+        let guard = Arc::new(FilenameIndexStartupGuard::new(gui_tx));
+        let first_scan = Arc::clone(&guard);
+        let second_scan = Arc::clone(&guard);
+        drop(guard);
+        assert!(rx.try_recv().is_err());
+        drop(first_scan);
+        assert!(rx.try_recv().is_err());
+        drop(second_scan);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Ok(GuiEvent::FilenameIndexReady)
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn filename_index_start_gate_signals_without_initial_scans() {
+        let (tx, rx) = mpsc::channel();
+        drop(FilenameIndexStartupGuard::new(CountingSender::new(
+            tx,
+            Arc::new(QueueGauge::new()),
+        )));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Ok(GuiEvent::FilenameIndexReady)
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn filename_index_start_gate_signals_when_initial_scan_is_canceled() {
+        let (tx, rx) = mpsc::channel();
+        let gui_tx = CountingSender::new(tx, Arc::new(QueueGauge::new()));
+        let guard = Arc::new(FilenameIndexStartupGuard::new(gui_tx));
+        let canceled_scan = Arc::clone(&guard);
+        drop(guard);
+        drop(canceled_scan);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Ok(GuiEvent::FilenameIndexReady)
+        ));
+        assert!(rx.try_recv().is_err());
     }
 }

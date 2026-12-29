@@ -1,6 +1,5 @@
 //! Parsing and matching run on the search lanes, never in the paint callback.
-//! Only names and kinds can be cheaply excluded using the catalog. Size,
-//! cloud and timestamp checks use metadata from the live identity probe.
+//! Attribute filters use immutable metadata captured by the catalog.
 use super::*;
 use crate::save_flow::filter::Query as Attributes;
 use anyhow::{Result, bail, ensure};
@@ -58,6 +57,7 @@ pub(super) struct Query {
     pub path: bool,
     attrs: Attributes,
     mode: Mode,
+    parsed_at: SystemTime,
 }
 impl Query {
     pub fn parse(input: &str) -> Result<Self> {
@@ -123,8 +123,22 @@ impl Query {
         }
         let attrs = Attributes::parse(&fields.join(" "))?;
         let mode = explicit.unwrap_or_else(|| {
+            let words = words.join(" ");
+            // A slash in the fuzzy pattern opts into the relative path.
+            // Do not reinterpret regex/glob/exact modes or directory fields.
+            let mut chars = words.chars().peekable();
+            let mut normalized = String::with_capacity(words.len());
+            while let Some(ch) = chars.next() {
+                // Preserve Nucleo's escaped whitespace and atom operators.
+                // Other backslashes act as Windows directory separators.
+                // Forward slash remains unambiguous before a special name.
+                let escape = matches!(chars.peek(), Some(' ' | '!' | '^' | '\'' | '$'));
+                let separator = ch == '/' || (ch == '\\' && !escape);
+                path |= separator;
+                normalized.push(if separator { '/' } else { ch });
+            }
             Mode::Fuzzy(Pattern::parse(
-                &words.join(" "),
+                &normalized,
                 CaseMatching::Ignore,
                 Normalization::Smart,
             ))
@@ -134,6 +148,7 @@ impl Query {
             path,
             attrs,
             mode,
+            parsed_at: SystemTime::now(),
         })
     }
 
@@ -148,6 +163,9 @@ impl Query {
             && self
                 .attrs
                 .matches_name(basename(&candidate.display), candidate.kind)
+            && self
+                .attrs
+                .matches_metadata(candidate.kind, candidate.meta.as_ref(), self.parsed_at)
     }
     pub fn score(
         &self,

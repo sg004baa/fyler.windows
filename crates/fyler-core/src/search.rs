@@ -4,8 +4,9 @@
 //! 依存境界=std/anyhow/thiserrorに反するため持ち込めない)。この`fyler-core`型は、
 //! `fyler-fsops`のcatalog walkerが生成し`fyler-app`のpicker workerが照合する、
 //! クレート間で共有する最小の候補データだけを保持する。
-
+use crate::fileinfo::EntryMeta;
 use crate::tree::EntryKind;
+use crate::undo::FileIdentity;
 
 /// 検索候補。`display`はソート・照合に使う`/`区切りのルート相対パス。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +16,10 @@ pub struct SearchCandidate {
     pub hidden: bool,
     /// `/` 区切りのルート相対パス。照合のhaystackでもある。
     pub display: Box<str>,
+    /// 実ファイルシステム候補の実体識別子。合成fixtureでは`None`。
+    pub identity: Option<FileIdentity>,
+    /// 列挙時に取得した表示用メタデータ。合成fixtureでは`None`。
+    pub meta: Option<EntryMeta>,
 }
 
 impl SearchCandidate {
@@ -23,6 +28,8 @@ impl SearchCandidate {
             kind,
             hidden,
             display: display.into_boxed_str(),
+            identity: None,
+            meta: None,
         }
     }
 }

@@ -74,6 +74,8 @@ impl Desktop {
                     workspace: main.workspace.mirror(cx),
                     hidden_caption_canvas: None,
                     insert_blink_task: None,
+                    search_blink_on: true,
+                    search_blink_active: false,
                     preview: Default::default(),
                     dialogs: Dialogs::new(),
                     events: tx,
@@ -305,6 +307,9 @@ impl Desktop {
             }
             other => other,
         };
+        if matches!(&event, GuiEvent::FilenameIndexReady) {
+            return main.receive(event, window, cx);
+        }
         if let GuiEvent::Editor {
             pane_id,
             event: EditorEvent::MoveTabWindow,

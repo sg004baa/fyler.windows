@@ -899,6 +899,11 @@ impl NvimEngine {
                                     ),
                                 }
                             }
+                            "fyler_yank_text" => {
+                                if let Some(text) = notification.args.first().and_then(Value::as_str) {
+                                    let _ = event_tx.send(EditorEvent::YankText(text.to_owned()));
+                                }
+                            }
                             "fyler_clipboard_paste" => {
                                 let line = notification.args.first()
                                     .and_then(value_as_u64)

@@ -47,9 +47,7 @@ pub struct CatalogSummary {
     pub skipped_directories: usize,
 }
 
-/// watcherが報告した論理パスを1回だけ再statし、overlay用候補へ変換する。
-///
-/// hiddenは自身の名前/属性だけを判定する。祖先hiddenの再計算は行わない。
+/// 変更通知の候補にも初回走査と同じ祖先の隠し属性を反映する。
 pub fn candidate_for_path(root: &Path, path: &Path) -> anyhow::Result<Option<SearchCandidate>> {
     let relative = match path.strip_prefix(root) {
         Ok(relative) if !relative.as_os_str().is_empty() => relative,
@@ -58,22 +56,50 @@ pub fn candidate_for_path(root: &Path, path: &Path) -> anyhow::Result<Option<Sea
     let Some(display) = join_relative(relative) else {
         return Ok(None);
     };
+    let Some(file_name) = path.file_name() else {
+        return Ok(None);
+    };
+    let mut parent = root.to_path_buf();
+    let mut parent_hidden = false;
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        if components.peek().is_none() {
+            break;
+        }
+        parent.push(component.as_os_str());
+        let parent_metadata = match std::fs::symlink_metadata(crate::long_path::to_fs(&parent)) {
+            Ok(metadata) if metadata.is_dir() && !super::scan::is_link_or_reparse(&metadata) => {
+                metadata
+            }
+            _ => return Ok(None),
+        };
+        parent_hidden |= super::scan::is_hidden(component.as_os_str(), &parent_metadata);
+    }
     let metadata = match std::fs::symlink_metadata(crate::long_path::to_fs(path)) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let Some(file_name) = path.file_name() else {
+    let kind = super::scan::kind_from_metadata(&metadata);
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        FileIdentity {
+            volume: metadata.dev(),
+            file: u128::from(metadata.ino()),
+        }
+    };
+    #[cfg(not(unix))]
+    let Some(identity) = crate::identity::capture_identity(path).ok() else {
         return Ok(None);
     };
-    Ok(Some(SearchCandidate::new(
-        display,
-        super::scan::kind_from_metadata(&metadata),
-        super::scan::is_hidden(file_name, &metadata),
-    )))
+    let meta = super::scan::meta_from_metadata(file_name, &metadata);
+    let mut candidate = SearchCandidate::new(display, kind, parent_hidden || meta.hidden);
+    candidate.identity = Some(identity);
+    candidate.meta = Some(meta);
+    Ok(Some(candidate))
 }
-/// Recheck a relative candidate and return the identity observed at its path.
-///
+
 /// Filesystem errors are expected during concurrent edits and therefore fail closed.
 pub fn current_candidate_identity(
     root: &Path,
@@ -225,7 +251,10 @@ impl IndexParent {
         })
     }
 
-    pub(crate) fn file(&self, path: &Path) -> Option<FileIdentity> {
+    pub(crate) fn file(
+        &self,
+        path: &Path,
+    ) -> Option<(FileIdentity, fyler_core::fileinfo::EntryMeta)> {
         use std::os::windows::io::AsRawHandle;
 
         let parent = path.parent()?;
@@ -244,10 +273,11 @@ impl IndexParent {
         if entry_meta.is_placeholder {
             return None;
         }
-        crate::identity::capture_handle_identity(windows::Win32::Foundation::HANDLE(
-            file.as_raw_handle(),
-        ))
-        .ok()
+        let identity = crate::identity::capture_handle_identity(
+            windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+        )
+        .ok()?;
+        Some((identity, entry_meta))
     }
 }
 
@@ -417,15 +447,16 @@ fn make_candidate(
     let dot_name = file_name.as_encoded_bytes().first() == Some(&b'.');
     let file_type = entry.file_type();
 
-    // Unixのsymlinkはlink先を追わずbroken linkでも候補として残すため、metadataを
-    // 呼ばずdot名だけでhiddenを判定する。
-    #[cfg(not(windows))]
-    if file_type.is_some_and(|file_type| file_type.is_symlink()) {
-        let hidden = parent_hidden || dot_name;
-        return Some(SearchCandidate::new(display, EntryKind::Symlink, hidden));
-    }
-
-    let metadata = entry.metadata().ok()?;
+    // Symlink metadata must describe the link itself, not its target.
+    let metadata = if file_type.is_some_and(|file_type| file_type.is_symlink()) {
+        #[cfg(windows)]
+        let metadata = std::fs::symlink_metadata(crate::long_path::to_fs(entry.path())).ok()?;
+        #[cfg(not(windows))]
+        let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
+        metadata
+    } else {
+        entry.metadata().ok()?
+    };
     let own_hidden = dot_name || super::scan::is_hidden(file_name, &metadata);
     let hidden = parent_hidden || own_hidden;
     let kind = if file_type.is_some_and(|file_type| file_type.is_symlink()) {
@@ -438,7 +469,25 @@ fn make_candidate(
     {
         map.insert(display.clone(), hidden);
     }
-    Some(SearchCandidate::new(display, kind, hidden))
+    let identity = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            FileIdentity {
+                volume: metadata.dev(),
+                file: u128::from(metadata.ino()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            crate::identity::capture_identity(entry.path()).ok()?
+        }
+    };
+    let meta = super::scan::meta_from_metadata(file_name, &metadata);
+    let mut candidate = SearchCandidate::new(display, kind, hidden);
+    candidate.identity = Some(identity);
+    candidate.meta = Some(meta);
+    Some(candidate)
 }
 
 /// worker毎のbatch蓄積。満杯でchannelへ送り、drop時に残りをflushする。

@@ -4,7 +4,7 @@ use crate::explorer_registration::{
     settings::{Key as ExplorerKey, View as Explorer},
 };
 use crate::picker::view::{History as PickerHistory, View as PickerView};
-use std::{fmt, path::PathBuf, time::Instant};
+use std::{fmt, path::PathBuf};
 
 use super::components::{self as ui, ButtonKind, Tone};
 use fyler_core::{
@@ -182,15 +182,8 @@ impl Dialogs {
         if view.session != session {
             return None;
         }
-        view.query.push_str(text);
-        Some(view.edited())
-    }
-
-    pub fn picker_tick(&mut self, session: u64) -> Option<(bool, Option<GuiAction>)> {
-        let Some(Dialog::Picker(view)) = &mut self.dialog else {
-            return None;
-        };
-        (view.session == session).then(|| view.tick(Instant::now()))
+        super::search_input::insert(&mut view.query, &mut view.cursor, text, 300)
+            .then(|| view.edited())
     }
 
     pub fn show_locations(&mut self, pane_id: PaneId, items: Vec<(String, String)>) {
@@ -566,7 +559,7 @@ impl Dialogs {
             }
             event @ GuiEvent::PickerResults { .. } => {
                 if let Some(Dialog::Picker(view)) = &mut self.dialog {
-                    view.receive(event, Instant::now());
+                    view.receive(event);
                 }
             }
             GuiEvent::ShowFeedback => {
@@ -923,8 +916,29 @@ impl Dialogs {
                     view.step(key == "down");
                     None
                 }
-                "enter" => view.choose(view.selected, stroke.modifiers.control, Instant::now()),
-                _ => edit_text(&mut view.query, stroke).then(|| view.edited()),
+                "left" => {
+                    super::search_input::left(&view.query, &mut view.cursor);
+                    None
+                }
+                "right" => {
+                    super::search_input::right(&view.query, &mut view.cursor);
+                    None
+                }
+                "backspace" => super::search_input::backspace(&mut view.query, &mut view.cursor)
+                    .then(|| view.edited()),
+                "delete" => {
+                    super::search_input::delete(&mut view.query, view.cursor).then(|| view.edited())
+                }
+                "enter" => view.choose(view.selected, stroke.modifiers.control),
+                _ if !stroke.modifiers.control
+                    && !stroke.modifiers.alt
+                    && !stroke.modifiers.platform
+                    && (stroke.key_char.is_some() || key.chars().count() == 1) =>
+                {
+                    super::search_input::insert(&mut view.query, &mut view.cursor, character, 300)
+                        .then(|| view.edited())
+                }
+                _ => None,
             },
             Dialog::Feedback {
                 kind,
@@ -1018,6 +1032,7 @@ impl Dialogs {
         focus: Option<gpui::FocusHandle>,
         ime: &crate::ime::Composition,
         confirm_detail: ConfirmDetail,
+        search_blink_on: bool,
         cx: &mut Context<super::WorkspaceWindow>,
     ) -> Option<AnyElement> {
         let dialog = self.dialog.as_ref()?;
@@ -1050,7 +1065,7 @@ impl Dialogs {
             Dialog::Explorer(view) => view.section.display().0,
             Dialog::UndoRecovery { .. } => "Undo recovery",
             Dialog::CloseUnsaved { .. } => "Close with unsaved edits?",
-            Dialog::Picker(_) => "",
+            Dialog::Picker(_) => "Find file",
             Dialog::Feedback { .. } => "Send feedback",
             Dialog::Choices { .. } => "",
             _ => return None,
@@ -1146,25 +1161,27 @@ impl Dialogs {
                     ))
             ),
             Dialog::Picker(picker) => {
-                let now = Instant::now();
                 let composing=ime.owns(crate::ime::Target::Picker(picker.session));
-                let rows = if composing {None}else{picker.visible(now)};
+                let rows = if composing {None}else{picker.visible()};
                 let caret=focus.map(|focus|{
                     let input=cx.entity();
-                    div().relative().flex_none().min_w(px(geometry::RAIL_WIDTH)).h(px(geometry::PICKER_CARET_HEIGHT))
+                    div().relative().flex_none().min_w(px(geometry::INSERT_CARET_WIDTH)).h(px(geometry::PICKER_CARET_HEIGHT))
                     .when(composing,|mark|mark.bg(rgb(color::IME_BACKGROUND)).text_color(rgb(color::IME_TEXT)).child(ime.marked.clone()))
                     .child(gpui::canvas(|_,_,_|(),move|bounds,(),window,cx|{
                         window.handle_input(&focus,gpui::ElementInputHandler::new(bounds,input),cx);
                     }).absolute().left_0().top_0().w(px(geometry::RAIL_WIDTH)).h(px(geometry::PICKER_CARET_HEIGHT)))
                 });
                 let mut view = panel
-                    .child(ui::search_query_line().mt_2().pb_2().child(div().min_w_0().truncate().child(crate::workspace_studio::view::search_prompt(&picker.query))).children(caret));
+                    .pt_0()
+                    .child(ui::search_query_line().pb_2().child(super::search_input::prompt(
+                        &picker.query, picker.cursor, search_blink_on && !composing, caret)));
                 let label = match rows {
                     None if composing => None,
                     None => picker.query_error.clone(),
-                    Some(rows) if !rows.is_empty() && picker.selected >= rows.len() => Some("Selection changed · reselect".into()),
-                    Some(_) if picker.indexing => Some("Indexing · results incomplete".into()),
-                    Some([]) => Some("No matches".into()),
+                    Some(_) if picker.pending || picker.query.trim().is_empty() => None,
+                    Some(rows) if !picker.retrieving && !rows.is_empty() && picker.selected >= rows.len() => Some("Selection changed · reselect".into()),
+                    Some(_) if picker.indexing && !picker.retrieving => Some("Indexing · results incomplete".into()),
+                    Some([]) if !picker.retrieving => Some("No matches".into()),
                     Some(_) => None,
                 };
                 view = view.children(label.map(|label| ui::status_text(if picker.query_error.is_some() {Tone::Error} else {Tone::Muted}, label)));
@@ -1172,12 +1189,12 @@ impl Dialogs {
                     .unwrap_or_default()
                     .iter()
                     .enumerate()
-                    .skip(
-                        picker
-                            .selected
-                            .min(rows.unwrap_or_default().len())
-                            .saturating_sub(7),
-                    )
+                    .skip(super::search_input::result_page_start(
+                        picker.selected,
+                        rows.unwrap_or_default().len(),
+                        15,
+                        7,
+                    ))
                     .take(15)
                 {
                     let expected = hit.target.clone();
@@ -1188,14 +1205,14 @@ impl Dialogs {
                         .unwrap_or_default();
                     view = view.child(
                             ui::selectable_row(index == picker.selected).id(format!("picker-result-{index}"))
-                                .cursor_pointer().hover(ui::row_hover)
+                                .when(!picker.pending, |row| row.cursor_pointer().hover(ui::row_hover))
                                 .child(ui::path_result(name, location))
                                 .on_click(cx.listener(move |window, _, _, cx| {
                                     if let Some(Dialog::Picker(current)) = &window.dialogs.dialog
                                         && !window.workspace.ime.composing()
                                         && current.session == session
-                                        && let Some(action @ GuiAction::PickerSelect {..}) = current.choose(index, false, Instant::now())
-                                        && matches!(&action,GuiAction::PickerSelect {target,..} if target == &expected)
+                                        && let Some(action @ GuiAction::PickerSelect {..}) = current.choose(index, false)
+                                        && matches!(&action,GuiAction::PickerSelect {target,..} if target == &expected && std::sync::Arc::ptr_eq(&target.root,&expected.root))
                                     { window.dialog_action(action, cx) }
                                 })),
                         );
