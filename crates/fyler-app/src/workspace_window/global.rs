@@ -1,18 +1,16 @@
 //! Separate filename-index result view. It never replaces the local Picker.
 use crate::design_tokens::geometry;
+use fyler_core::editor::{IndexedEdit, IndexedFileAction, IndexedPlacement};
+use fyler_core::shell_menu::ShellMenuEntry;
+use fyler_fsops::preview::Document;
+use gpui::{AnyElement, Context, Keystroke, Window, div, prelude::*, px, rgb};
 use std::{
     cell::{Cell, RefCell},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
-
-use fyler_core::editor::{IndexedEdit, IndexedFileAction, IndexedPlacement};
-use fyler_core::shell_menu::ShellMenuEntry;
-use fyler_fsops::preview::Document;
-use gpui::{AnyElement, Context, Keystroke, Window, div, prelude::*, px, rgb};
 
 use super::{
     WorkspaceWindow,
@@ -27,7 +25,6 @@ use crate::{
 
 pub(super) struct Global {
     handle: Handle,
-    frame_scheduled: bool,
     view: Option<View>,
     serial: u64,
     history: History,
@@ -37,6 +34,7 @@ struct View {
     interaction: u64,
     help_open: bool,
     query: String,
+    cursor: usize,
     selected: Cell<usize>,
     actionable: Cell<bool>,
     shown: RefCell<Vec<Hit>>,
@@ -46,6 +44,7 @@ struct View {
     note: &'static str,
     enrollment: Option<(PathEdit, String)>,
     shell_menu: Option<(Hit, Vec<ShellMenuEntry>)>,
+    subscription: Option<gpui::Task<()>>,
 }
 struct PreviewWork(Arc<AtomicBool>);
 impl Drop for PreviewWork {
@@ -118,11 +117,13 @@ impl Global {
     pub(super) fn new() -> Self {
         Self {
             handle: Handle::new(),
-            frame_scheduled: false,
             view: None,
             serial: 0,
             history: History::default(),
         }
+    }
+    pub(super) fn catalog_ready(&mut self) {
+        self.handle.start_after_display();
     }
     pub(super) fn session(&self) -> Option<u64> {
         self.view.as_ref().map(|v| v.session)
@@ -134,39 +135,6 @@ impl WorkspaceWindow {
             view.interaction = view.interaction.wrapping_add(1);
             view.clear_preview(window);
         }
-    }
-    pub(super) fn maybe_start_global(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(global) = self.global.as_mut() else {
-            return;
-        };
-        if global.frame_scheduled || !window.is_window_active() || self.workspace.active().is_none()
-        {
-            return;
-        }
-        global.frame_scheduled = true;
-        // The root window has rendered with an active pane. No discovery or
-        // cache request is issued during window construction.
-        cx.on_next_frame(window, |_, window, cx| {
-            let weak = cx.entity().downgrade();
-            window
-                .spawn(cx, async move |cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(200))
-                        .await;
-                    let _ = cx.update(|window, cx| {
-                        weak.update(cx, |this, _| {
-                            if let Some(global) = this.global.as_mut() {
-                                if window.is_window_active() && this.workspace.active().is_some() {
-                                    global.handle.start_after_display();
-                                } else {
-                                    global.frame_scheduled = false;
-                                }
-                            }
-                        })
-                    });
-                })
-                .detach();
-        });
     }
 
     pub(super) fn open_global(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -181,6 +149,7 @@ impl WorkspaceWindow {
             interaction: 0,
             help_open: false,
             query: String::new(),
+            cursor: 0,
             selected: Cell::new(0),
             actionable: Cell::new(false),
             shown: RefCell::default(),
@@ -190,6 +159,7 @@ impl WorkspaceWindow {
             note: "",
             enrollment: None,
             shell_menu: None,
+            subscription: None,
         });
         global.handle.query("");
         let mut updates = global.handle.subscribe();
@@ -198,59 +168,47 @@ impl WorkspaceWindow {
             window.focus(&focus, cx);
         }
         let entity = cx.entity().downgrade();
-        window
-            .spawn(cx, async move |cx| {
-                loop {
-                    // Worker publications wake the window immediately. The
-                    // timer is solely a safety net for time-based lease expiry
-                    // and watcher invalidation before the next publication.
-                    let changed = tokio::select! {
-                        result = updates.changed() => {
-                            if result.is_err() { break; }
-                            true
-                        }
-                        _ = cx.background_executor().timer(Duration::from_millis(180)) => false,
-                    };
-                    let active = cx.update(|window, cx| {
-                        entity.update(cx, |this, cx| {
-                            let Some(view) = this
-                                .global
-                                .as_mut()
-                                .and_then(|g| g.view.as_mut())
-                                .filter(|v| v.session == session)
-                            else {
-                                return false;
-                            };
-                            let mut redraw = changed;
-                            if view.preview.as_ref().is_some_and(|(hit, _)| !hit.fresh()) {
-                                view.clear_preview(window);
-                                view.note = "Preview expired or its scope changed";
-                                redraw = true;
-                            }
-                            // A stale shell menu must not linger either.
-                            if view
-                                .shell_menu
-                                .as_ref()
-                                .is_some_and(|(hit, _)| !hit.fresh())
-                            {
-                                view.shell_menu = None;
-                                redraw = true;
-                            }
-                            if view.shown.borrow().iter().any(|hit| !hit.fresh()) {
-                                redraw = true;
-                            }
-                            if redraw {
-                                cx.notify();
-                            }
-                            true
-                        })
-                    });
-                    if !matches!(active, Ok(Ok(true))) {
-                        break;
-                    }
+        let subscription = window.spawn(cx, async move |cx| {
+            loop {
+                if updates.changed().await.is_err() {
+                    break;
                 }
-            })
-            .detach();
+                let active = cx.update(|window, cx| {
+                    entity.update(cx, |this, cx| {
+                        let Some(view) = this
+                            .global
+                            .as_mut()
+                            .and_then(|g| g.view.as_mut())
+                            .filter(|v| v.session == session)
+                        else {
+                            return false;
+                        };
+                        if view.preview.as_ref().is_some_and(|(hit, _)| !hit.fresh()) {
+                            view.clear_preview(window);
+                            view.note = "Preview expired or its scope changed";
+                        }
+                        if view
+                            .shell_menu
+                            .as_ref()
+                            .is_some_and(|(hit, _)| !hit.fresh())
+                        {
+                            view.shell_menu = None;
+                        }
+                        if view.shown.borrow().iter().any(|hit| !hit.fresh()) {
+                            view.actionable.set(false);
+                        }
+                        cx.notify();
+                        true
+                    })
+                });
+                if !matches!(active, Ok(Ok(true))) {
+                    break;
+                }
+            }
+        });
+        if let Some(view) = global.view.as_mut().filter(|v| v.session == session) {
+            view.subscription = Some(subscription);
+        }
         cx.notify();
     }
     pub(super) fn commit_global(&mut self, session: u64, text: &str, window: &mut Window) {
@@ -263,15 +221,13 @@ impl WorkspaceWindow {
                 }
                 return;
             }
-            if view.query.chars().count() + text.chars().count() > 300 {
-                return;
+            if super::search_input::insert(&mut view.query, &mut view.cursor, text, 300) {
+                global.history.reset();
+                view.query_changed();
+                view.clear_preview(window);
+                view.note = "";
+                global.handle.query(&view.query);
             }
-            global.history.reset();
-            view.query.extend(text.chars().filter(|c| !c.is_control()));
-            view.query_changed();
-            view.clear_preview(window);
-            view.note = "";
-            global.handle.query(&view.query);
         }
     }
 
@@ -342,6 +298,7 @@ impl WorkspaceWindow {
                 "up" | "down" if view.enrollment.is_none() => {
                     if let Some(query) = global.history.recall(&view.query, code == "up") {
                         view.query = query;
+                        view.cursor = view.query.len();
                         view.query_changed();
                         view.note = "";
                         global.handle.query(&view.query);
@@ -478,18 +435,34 @@ impl WorkspaceWindow {
                     view.selected
                         .set((view.selected.get() + 1).min(available.saturating_sub(1)));
                 }
+                "left" if view.enrollment.is_none() => {
+                    super::search_input::left(&view.query, &mut view.cursor);
+                }
+                "right" if view.enrollment.is_none() => {
+                    super::search_input::right(&view.query, &mut view.cursor);
+                }
+                "delete" if view.enrollment.is_none() => {
+                    if super::search_input::delete(&mut view.query, view.cursor) {
+                        global.history.reset();
+                        view.query_changed();
+                        view.clear_preview(window);
+                        view.note = "";
+                        global.handle.query(&view.query);
+                    }
+                }
                 "backspace" => {
                     if let Some((_, path)) = view.enrollment.as_mut() {
                         path.pop();
                         cx.notify();
                         return true;
                     }
-                    global.history.reset();
-                    view.query.pop();
-                    view.query_changed();
-                    view.clear_preview(window);
-                    view.note = "";
-                    global.handle.query(&view.query);
+                    if super::search_input::backspace(&mut view.query, &mut view.cursor) {
+                        global.history.reset();
+                        view.query_changed();
+                        view.clear_preview(window);
+                        view.note = "";
+                        global.handle.query(&view.query);
+                    }
                 }
                 _ if !key.modifiers.alt && !key.modifiers.platform => {
                     let text = key
@@ -527,7 +500,7 @@ impl WorkspaceWindow {
         global.history.remember(&view.query);
         self.dispatch_indexed(hit, preview.then_some(1), action, window, cx);
     }
-    fn open_indexed_shell(&mut self, mut hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_indexed_shell(&mut self, hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.global.as_mut().and_then(|g| g.view.as_mut()) else {
             return;
         };
@@ -703,7 +676,7 @@ impl WorkspaceWindow {
 
     fn dispatch_indexed(
         &mut self,
-        mut hit: Hit,
+        hit: Hit,
         page: Option<u32>,
         action: Intent,
         window: &mut Window,
@@ -845,7 +818,7 @@ impl WorkspaceWindow {
             snapshot
                 .results
                 .iter()
-                .filter(|h| h.fresh())
+                .filter(|h| h.visible())
                 .cloned()
                 .collect::<Vec<_>>()
         } else if view.enrollment.is_none()
@@ -876,7 +849,8 @@ impl WorkspaceWindow {
             div()
                 .relative()
                 .flex_none()
-                .w(px(geometry::RAIL_WIDTH))
+                .min_w(px(geometry::INSERT_CARET_WIDTH))
+                .when(shown, |mark| mark.child(self.workspace.ime.marked.clone()))
                 .h(px(geometry::INDEX_CARET_HEIGHT))
                 .child(
                     gpui::canvas(
@@ -896,18 +870,24 @@ impl WorkspaceWindow {
                     .h(px(geometry::INDEX_CARET_HEIGHT)),
                 )
         });
-        let prompt = match &view.enrollment {
-            Some((edit, path)) => format!("{}: {path} (Enter / Esc)", edit.label()),
-            None => crate::workspace_studio::view::search_prompt(&view.query),
-        };
         // Keep the query and its real IME input bounds visible while the results scroll.
         let query = super::components::search_query_line()
             .px_4()
             .pb_2()
             .min_w_0()
-            .child(div().min_w_0().truncate().child(prompt))
-            .when(shown, |row| row.child(self.workspace.ime.marked.clone()))
-            .children(caret);
+            .child(match &view.enrollment {
+                Some((edit, path)) => div()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("{}: {path} (Enter / Esc)", edit.label()))
+                    .children(caret),
+                None => super::search_input::prompt(
+                    &view.query,
+                    view.cursor,
+                    self.search_blink_on && !shown,
+                    caret,
+                ),
+            });
         let status_tone = match snapshot.status {
             Status::Waiting | Status::Building => Tone::Info,
             Status::Available => Tone::Text,
@@ -945,13 +925,20 @@ impl WorkspaceWindow {
                     ""
                 },
             ).into_iter().map(|text| div().child(text)))
-            .when(view.enrollment.is_none() && rows.is_empty() && !view.query.is_empty()
-                && matches!(snapshot.status, Status::Available | Status::CompleteWithSkips) && snapshot.query==view.query
-                && ready && !snapshot.searching && snapshot.query_note.is_empty() && snapshot.results.is_empty() && !shown,
-                |d| d.child("No verified candidates in the current pass"))
-            .children(rows.iter().skip(view.selected.get().saturating_sub(5)).take(12).enumerate().map(|(i,h)|{
-                let selected=i+view.selected.get().saturating_sub(5)==view.selected.get();
-                let marked = view.marked.iter().any(|m| m.is_same_mark(h));
+            .when(
+                ready && !shown && !snapshot.searching && snapshot.query_note.is_empty()
+                    && matches!(snapshot.status, Status::Available | Status::CompleteWithSkips)
+                    && snapshot.results.is_empty(),
+                |d| d.child("No matches"),
+            )
+            .children(rows.iter().enumerate().skip(super::search_input::result_page_start(
+                view.selected.get(),
+                rows.len(),
+                12,
+                5,
+            )).take(12).map(|(i, h)| {
+                let selected = i == view.selected.get();
+                let marked = view.marked.iter().any(|mark| mark.is_same_mark(h));
                 let hit = h.clone();
                 let session = view.session;
                 let interaction = view.interaction;

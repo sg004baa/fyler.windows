@@ -337,18 +337,19 @@ pub enum GuiEvent {
     ShowRecycleBin {
         drive: Option<char>,
     },
+    /// The initial recursive catalog completed and filename indexing may start.
+    FilenameIndexReady,
+
     /// 検索workerが返した最新のpicker結果。
     PickerResults {
         query_error: Option<Box<str>>,
-        /// None when list permission or root identity cannot be confirmed.
-        fresh_until: Option<std::time::Instant>,
         pane_id: PaneId,
         request_id: u64,
         query: String,
         results: Vec<PickerHit>,
         indexed_count: usize,
         indexing: bool,
-        /// More independently verified rows may follow for this exact request.
+        /// More ranked rows may follow for this exact request.
         /// Unlike indexing, this does not mean the catalog is incomplete.
         retrieving: bool,
     },
@@ -359,8 +360,8 @@ pub enum GuiEvent {
         outcome: FeedbackResultKind,
         message: &'static str,
     },
-    /// 指定された表示用パスをクリップボードへコピーする。
-    CopyPath(String),
+    /// 指定された表示用テキストをクリップボードへコピーする。
+    CopyText(String),
     NativeDropFinished {
         id: u64,
         success: bool,
@@ -953,7 +954,7 @@ impl FylerApp {
                     | EditorEvent::Properties { .. }
                     | EditorEvent::RootProperties
                     | EditorEvent::EjectRequested => {}
-                    EditorEvent::YankPath { .. } => {}
+                    EditorEvent::YankPath { .. } | EditorEvent::YankText(_) => {}
                     EditorEvent::NavigateInto { .. } => {}
                     EditorEvent::OpenTerminal { .. } => {}
                     EditorEvent::NavigateParent => {}
@@ -1065,7 +1066,8 @@ impl FylerApp {
                 GuiEvent::ActivateWindow(_)
                 | GuiEvent::MoveGroup(..)
                 | GuiEvent::TabDetails { .. }
-                | GuiEvent::ReviewTabs { .. } => {}
+                | GuiEvent::ReviewTabs { .. }
+                | GuiEvent::FilenameIndexReady => {}
                 GuiEvent::PreviewSource { .. } => {}
                 GuiEvent::PaneHealth {
                     pane_id,
@@ -1122,7 +1124,6 @@ impl FylerApp {
                 }
                 GuiEvent::PickerResults {
                     query_error: _,
-                    fresh_until,
                     pane_id,
                     request_id,
                     query,
@@ -1145,11 +1146,18 @@ impl FylerApp {
                         && *current_request_id == request_id
                         && *current_query == query
                     {
-                        let fresh = fresh_until.is_some_and(|t| t > std::time::Instant::now());
-                        *current = if fresh { results } else { Vec::new() };
-                        *current_count = if fresh { indexed_count } else { 0 };
+                        let prior_selection = current.get(*selected).map(|hit| hit.target.clone());
+                        *current = results;
+                        *current_count = indexed_count;
                         *current_indexing = indexing;
-                        *selected = (*selected).min(current.len().saturating_sub(1));
+                        if let Some(target) = prior_selection {
+                            *selected = current
+                                .iter()
+                                .position(|hit| hit.target == target)
+                                .unwrap_or(usize::MAX);
+                        } else {
+                            *selected = (*selected).min(current.len().saturating_sub(1));
+                        }
                     }
                 }
                 GuiEvent::ShowFeedback => {
@@ -1171,7 +1179,7 @@ impl FylerApp {
                         };
                     }
                 }
-                GuiEvent::CopyPath(path) => self.pending_copy = Some(path),
+                GuiEvent::CopyText(path) => self.pending_copy = Some(path),
                 GuiEvent::NativeDropFinished { id, success } => {
                     if let Some(drop) = &mut self.native_drop {
                         drop.finish(id, success);
@@ -5834,7 +5842,6 @@ mod tests {
         event_tx
             .send(GuiEvent::PickerResults {
                 query_error: None,
-                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: 1,
                 query: String::new(),
@@ -5870,7 +5877,6 @@ mod tests {
         event_tx
             .send(GuiEvent::PickerResults {
                 query_error: None,
-                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: 1,
                 query: String::new(),
@@ -5988,7 +5994,6 @@ mod tests {
         event_tx
             .send(GuiEvent::PickerResults {
                 query_error: None,
-                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: first_id,
                 query: String::new(),
@@ -6039,7 +6044,6 @@ mod tests {
         event_tx
             .send(GuiEvent::PickerResults {
                 query_error: None,
-                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: old_id,
                 query: "a".to_owned(),
@@ -6078,7 +6082,6 @@ mod tests {
         event_tx
             .send(GuiEvent::PickerResults {
                 query_error: None,
-                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: current_id,
                 query: "a".to_owned(),
@@ -6126,7 +6129,6 @@ mod tests {
         event_tx
             .send(GuiEvent::PickerResults {
                 query_error: None,
-                fresh_until: Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
                 pane_id: pane,
                 request_id: old_id,
                 query: String::new(),

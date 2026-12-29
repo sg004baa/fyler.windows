@@ -252,6 +252,20 @@ local function name_start_col(line)
   return #prefix + line_depth(line)
 end
 
+vim.api.nvim_create_autocmd("TextYankPost", {
+  group = group,
+  buffer = buffer,
+  callback = function()
+    local event = vim.v.event
+    if event.operator ~= "y" or event.regname ~= "" then return end
+    local lines = event.regcontents
+    if event.regtype == "V" then
+      lines = vim.tbl_map(function(line) return line:sub(name_start_col(line) + 1) end, lines)
+    end
+    vim.rpcnotify(channel, "fyler_yank_text", table.concat(lines, "\n"))
+  end,
+})
+
 local function open_line_with_current_depth(command)
   local row = vim.api.nvim_win_get_cursor(0)[1] - 1
   local line = vim.api.nvim_buf_get_lines(buffer, row, row + 1, false)[1] or ""

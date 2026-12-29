@@ -187,26 +187,26 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
   and other searches display `> ` using the
   shared search prompt. Real Neovim search/command mode, IME and invocation
   keys are unchanged. Give all search prompts the same monospace styling.
+  In Find file and Filename index, show a blinking insertion bar. Left and
+  Right move it through the query. Ctrl+V inserts text at the bar.
   Use a 28px minimum selectable row, a 5px rounded selection with a 2px
   vertical inset and a focus rail; name first, secondary location in its own
-  column, and a fixed mark slot where marking exists. Routine access renewal
-  is silent and retains only still-valid results; genuine unavailable, partial
-  and no-match states remain explicit, but do not show a historical skipped-entry
-  warning once the index has finished. Find File and Index start with an empty
-  result list for an empty query. Fuzzy matches are ranked, with stable
-  tie-breaking and selection identity; typing an extended query narrows the
-  visible still-matching shortlist while the worker ranks the larger corpus.
-  Never authorize a retained visual row until the current query has a valid
-  proof. A plain fuzzy pattern containing `/` searches the path (e.g. `src/main`),
-  while explicit scope, attribute and matching modes retain their meanings.
-  Cache only immutable ranking work, never permission/identity proofs.
-  Publish verified local results starting with the visible 15 rows, then
-  extend the ranked shortlist without restarting it. In Index, publish
-  verified intermediate rankings during the scan and notify the window on
-  publication rather than waiting for a periodic UI refresh. Do not add a fixed wait before
-  the first verified results or the final result just to batch repaint work.
-  Keep lease expiry, source invalidation, cancellation and final ranking
-  checks independent of repaint timing. Optimize the fuzzy matcher in
+  column, and a fixed mark slot where marking exists. Both searches rank
+  catalog snapshots. Verify access and identity when acting on a result.
+  Catalog changes update visible results without polling or
+  time-based filtering. Genuine unavailable, partial and no-match states remain
+  explicit, but do not show a historical skipped-entry warning once the index
+  has finished. Find File and Index start with an empty result list for an empty
+  query. Fuzzy matches are ranked, with stable tie-breaking and selection
+  identity; typing an extended query narrows the visible still-matching
+  shortlist while the worker ranks the larger corpus. Never authorize a
+  retained visual row until the current query has a valid proof. A plain fuzzy
+  pattern containing `/` searches the path (e.g. `src/main`), while explicit
+  scope, attribute and matching modes retain their meanings. Cache only
+  immutable ranking work, never permission/identity proofs. Publish local
+  results starting with the visible 15 rows, then extend the ranked shortlist
+  without restarting it. Keep source invalidation, cancellation and final
+  ranking checks independent of repaint timing. Optimize the fuzzy matcher in
   development builds as well as release builds.
   Keep `?` help and explicit scope
   registration/editing paths. Keep paging available via PgDn in Index without
@@ -281,12 +281,12 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
 
 ### Filename index result stability
 
-The latest input owns the result page. Keep verified matches from the previous
-page provisional while typing (only contiguous survivors for simple name input);
+The latest input owns the result page. Keep matches from the previous page
+provisional while typing (only contiguous survivors for simple name input);
 do not publish intermediate rank lists or authorize them for the new request.
 Prefer contiguous simple name matches over scattered fuzzy matches, and keep
 the complete fuzzy result set (including Unicode normalization and explicit
 operators). An empty query clears immediately. Apply ordinary changed subtrees
-without reranking unrelated name queries; renew access proofs, and invalidate
-on unavailable/uncertain scopes as before. Expected rejected individual entries
-are not an incomplete-scope warning. No additional persistent UI hints.
+without reranking unrelated name queries, and invalidate on unavailable or
+uncertain scopes. Expected rejected individual entries are not an incomplete-
+scope warning. No additional persistent UI hints.

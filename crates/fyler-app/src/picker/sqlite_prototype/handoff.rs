@@ -8,7 +8,6 @@ struct Selection {
     target: PickerTarget,
     query: String,
     request_id: u64,
-    lease_until: Instant,
 }
 impl Selection {
     fn from_row(source: Arc<SearchCatalog>, results: &GuiEvent, row: usize) -> Result<Self> {
@@ -18,7 +17,6 @@ impl Selection {
             query,
             query_error: None,
             indexing: false,
-            fresh_until: Some(lease_until),
             ..
         } = results
         else {
@@ -42,7 +40,6 @@ impl Selection {
             target,
             query: query.clone(),
             request_id: *request_id,
-            lease_until: *lease_until,
         })
     }
 
@@ -50,7 +47,7 @@ impl Selection {
     // check after asynchronous work, using its then-current request ID.
     fn verified_path(&self, latest: u64) -> Result<PathBuf> {
         ensure!(
-            latest == self.request_id && Instant::now() < self.lease_until,
+            latest == self.request_id,
             "Generated result is no longer current"
         );
         let relative = self.target.path.to_string();

@@ -85,7 +85,8 @@ mod native {
         Storage::FileSystem::{
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
             FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
-            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_SECURITY,
+            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE,
             FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
             ReadDirectoryChangesW,
         },
@@ -95,14 +96,11 @@ mod native {
         },
     };
 
-    // FILE_ACTION_MODIFIED can now only be a security descriptor or file
-    // attribute change (e.g. placeholder/reparse eligibility), not routine
-    // content or last-write events. An archive-bit transition can still cause
-    // a single-file refresh, and directory ACL/attribute changes refresh its
-    // entire subtree. Never broaden the filter to LAST_WRITE or SIZE.
     const FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
         | FILE_NOTIFY_CHANGE_DIR_NAME
         | FILE_NOTIFY_CHANGE_SECURITY
+        | FILE_NOTIFY_CHANGE_SIZE
+        | FILE_NOTIFY_CHANGE_LAST_WRITE
         | FILE_NOTIFY_CHANGE_ATTRIBUTES;
     // DWORD aligned and no larger than 64 KiB, also valid for network scopes.
     const WORDS: usize = 64 * 1024 / 4;
@@ -281,29 +279,6 @@ mod native {
                 SetEvent(handle(&*self.stop));
             }
         }
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn filename_filter_tracks_security_and_attributes_not_content() {
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_NOTIFY_CHANGE_LAST_ACCESS, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-        };
-        assert_eq!(
-            FILTER & FILE_NOTIFY_CHANGE_SECURITY,
-            FILE_NOTIFY_CHANGE_SECURITY
-        );
-        assert_eq!(
-            FILTER & FILE_NOTIFY_CHANGE_ATTRIBUTES,
-            FILE_NOTIFY_CHANGE_ATTRIBUTES
-        );
-        assert_eq!(
-            FILTER
-                & (FILE_NOTIFY_CHANGE_LAST_ACCESS
-                    | FILE_NOTIFY_CHANGE_LAST_WRITE
-                    | FILE_NOTIFY_CHANGE_SIZE),
-            0
-        );
     }
 
     fn run(

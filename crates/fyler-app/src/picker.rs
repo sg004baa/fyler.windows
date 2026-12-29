@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use fyler_core::pane::PaneId;
 use fyler_core::path::TreePath;
@@ -30,8 +29,7 @@ use super::AppEvent;
 use crate::queue_stats::CountingSender;
 
 pub(super) const PICKER_RESULT_LIMIT: usize = 100;
-// The GPUI finder shows at most 15 rows at once. Deliver that ranked
-// viewport before obtaining the remaining action proofs for the shortlist.
+// Publish the first visible page before extending the ranked shortlist.
 const PICKER_FIRST_PAGE: usize = 15;
 const PICKER_MORE_ROWS: usize = 30;
 
@@ -121,7 +119,10 @@ impl SearchCatalog {
         hidden: bool,
         query: &str,
     ) -> Option<FileIdentity> {
-        if !self.owns(root) || !self.readable() {
+        if !self.readable() {
+            return None;
+        }
+        if !self.owns(root) {
             return None;
         }
         if query.trim().is_empty() {
@@ -138,7 +139,15 @@ impl SearchCatalog {
         if !parsed.empty() {
             parsed.score(&candidate, haystack.slice(..), &mut matcher)?;
         }
-        let identity = self.validate_hit(&parsed, relative, kind, hidden)?;
+        let identity = parsed.check(&self.root, relative, kind, hidden)?;
+        #[cfg(feature = "sqlite-index-prototype")]
+        if self
+            .prototype
+            .as_ref()
+            .is_some_and(|coverage| !coverage.matches(relative, &identity))
+        {
+            return None;
+        }
         self.readable().then_some(identity)
     }
 
@@ -152,25 +161,6 @@ impl SearchCatalog {
             return false;
         }
         !self.cancel.load(Ordering::Acquire) && !self.failed.load(Ordering::Acquire)
-    }
-
-    fn validate_hit(
-        &self,
-        query: &Query,
-        path: &str,
-        kind: EntryKind,
-        hidden: bool,
-    ) -> Option<FileIdentity> {
-        let identity = query.check(&self.root, path, kind, hidden)?;
-        #[cfg(feature = "sqlite-index-prototype")]
-        if self
-            .prototype
-            .as_ref()
-            .is_some_and(|coverage| !coverage.matches(path, &identity))
-        {
-            return None;
-        }
-        Some(identity)
     }
 
     fn readable(&self) -> bool {
@@ -279,6 +269,24 @@ pub(super) struct CatalogService {
     event_tx: CountingSender<AppEvent>,
 }
 
+pub(super) struct FilenameIndexStartupGuard {
+    gui_event_tx: CountingSender<GuiEvent>,
+}
+
+impl FilenameIndexStartupGuard {
+    pub(super) fn new(gui_event_tx: CountingSender<GuiEvent>) -> Self {
+        Self { gui_event_tx }
+    }
+}
+
+impl Drop for FilenameIndexStartupGuard {
+    fn drop(&mut self) {
+        let _ = self.gui_event_tx.send(GuiEvent::FilenameIndexReady);
+    }
+}
+
+pub(super) type StartupScanGuard = Arc<FilenameIndexStartupGuard>;
+
 impl CatalogService {
     pub(super) fn new(event_tx: CountingSender<AppEvent>) -> Self {
         Self {
@@ -298,6 +306,26 @@ impl CatalogService {
         root: PathBuf,
         identity: Option<FileIdentity>,
     ) {
+        self.register_pane_with_startup_guard(pane_id, root, identity, None);
+    }
+
+    pub(super) fn register_initial_pane(
+        &mut self,
+        pane_id: PaneId,
+        root: PathBuf,
+        identity: Option<FileIdentity>,
+        startup_guard: StartupScanGuard,
+    ) {
+        self.register_pane_with_startup_guard(pane_id, root, identity, Some(startup_guard));
+    }
+
+    fn register_pane_with_startup_guard(
+        &mut self,
+        pane_id: PaneId,
+        root: PathBuf,
+        identity: Option<FileIdentity>,
+        startup_guard: Option<StartupScanGuard>,
+    ) {
         if let Some(identity) = identity {
             self.pane_roots.insert(
                 pane_id,
@@ -310,7 +338,7 @@ impl CatalogService {
             self.pane_roots.remove(&pane_id);
         }
         self.drop_unreferenced();
-        self.ensure_for(pane_id);
+        self.ensure_for_with_startup_guard(pane_id, startup_guard);
     }
 
     pub(super) fn remove_pane(&mut self, pane_id: PaneId) {
@@ -329,6 +357,14 @@ impl CatalogService {
     }
 
     pub(super) fn ensure_for(&mut self, owner: PaneId) {
+        self.ensure_for_with_startup_guard(owner, None);
+    }
+
+    fn ensure_for_with_startup_guard(
+        &mut self,
+        owner: PaneId,
+        startup_guard: Option<StartupScanGuard>,
+    ) {
         let Some(key) = self.pane_roots.get(&owner).cloned() else {
             return;
         };
@@ -342,7 +378,7 @@ impl CatalogService {
         catalog.source = OnceLock::from(key.identity.clone());
         let catalog = Arc::new(catalog);
         self.catalogs.insert(key.clone(), catalog.clone());
-        self.spawn_build(key.path, catalog);
+        self.spawn_build(key.path, catalog, startup_guard);
     }
 
     pub(super) fn get_for(&self, owner: PaneId, root: &Path) -> Option<Arc<SearchCatalog>> {
@@ -350,7 +386,12 @@ impl CatalogService {
         self.catalogs.get(key).cloned()
     }
 
-    fn spawn_build(&self, root: PathBuf, catalog: Arc<SearchCatalog>) {
+    fn spawn_build(
+        &self,
+        root: PathBuf,
+        catalog: Arc<SearchCatalog>,
+        startup_guard: Option<StartupScanGuard>,
+    ) {
         let event_tx = self.event_tx.clone();
         let worker_catalog = Arc::clone(&catalog);
         let worker_root = root.clone();
@@ -358,6 +399,7 @@ impl CatalogService {
             .name("fyler-catalog-scan".to_owned())
             // filesystem再帰の深さが読めないため既定stackを維持する。
             .spawn(move || {
+                let _startup_guard = startup_guard;
                 if !worker_catalog.readable() {
                     worker_catalog.failed.store(true, Ordering::Release);
                     worker_catalog.complete.store(true, Ordering::Release);
@@ -471,23 +513,18 @@ struct SearchRequest {
     catalog: Arc<SearchCatalog>,
 }
 
-/// Only a display-sizing hint for the next unchanged request, never a proof.
 struct PriorPublication {
     generation: u64,
     query: Arc<str>,
     root: Weak<SearchCatalog>,
     include_hidden: bool,
     count: usize,
-    until: Option<Instant>,
 }
 
 impl PriorPublication {
     fn has_full_viewport(&self, job: &Job) -> bool {
         self.count > PICKER_FIRST_PAGE
-            // A → B → A can skip B in the latest-wins queue. In that case A
-            // is a new typed query, not an unchanged renewal of visible rows.
             && job.request.generation.saturating_sub(self.generation) <= 1
-            && self.until.is_some_and(|deadline| Instant::now() < deadline)
             && self.query == job.original_query
             && Weak::ptr_eq(&self.root, &Arc::downgrade(&job.request.catalog))
             && self.include_hidden == job.request.include_hidden
@@ -497,7 +534,6 @@ impl PriorPublication {
 struct Publication {
     source: Arc<SearchCatalog>,
     hits: Vec<PickerHit>,
-    until: Option<Instant>,
     pending: bool,
     retrieving: bool,
     unavailable: bool,
@@ -511,44 +547,38 @@ struct Job {
 
 impl Job {
     fn publish(&self, lane: usize, result: Publication, tx: &CountingSender<GuiEvent>) {
-        // Publish on each completion. Slow (e.g. remote) roots neither stall
-        // the local lane nor prolong the display lease of another root.
         let Ok(mut batch) = self.publications.lock() else {
             return;
         };
         batch[lane] = Some(result);
-        let now = Instant::now();
         let live = batch
             .iter()
             .flatten()
-            .filter(|p| {
-                p.source.owns(&p.source.root) && p.until.is_some_and(|deadline| deadline > now)
-            })
+            .filter(|publication| publication.source.owns(&publication.source.root))
             .collect::<Vec<_>>();
-        let indexing = live.len() != batch.len() || live.iter().any(|p| p.pending);
+        let indexing =
+            live.len() != batch.len() || live.iter().any(|publication| publication.pending);
         let retrieving = batch
             .iter()
-            .any(|p| p.as_ref().is_none_or(|p| p.retrieving));
-        let fresh_until = live.iter().filter_map(|p| p.until).min();
+            .any(|publication| publication.as_ref().is_none_or(|p| p.retrieving));
         let mut results = Vec::new();
-        // Preserve per-root ranking and ensure even a full local result set
-        // leaves room for an equally named file from another pane.
+        // Interleave panes so a full local page cannot crowd out other roots.
         'rows: for row in 0..live.iter().map(|p| p.hits.len()).max().unwrap_or(0) {
-            for root in &live {
-                if let Some(hit) = root.hits.get(row) {
-                    let mut hit = hit.clone();
-                    if workspace_query(&self.original_query).is_some() {
-                        hit.display = hit
-                            .target
-                            .path
-                            .to_fs_path(&hit.target.root)
-                            .display()
-                            .to_string();
-                    }
-                    results.push(hit);
-                    if results.len() == PICKER_RESULT_LIMIT {
-                        break 'rows;
-                    }
+            for publication in &live {
+                let Some(mut hit) = publication.hits.get(row).cloned() else {
+                    continue;
+                };
+                if workspace_query(&self.original_query).is_some() {
+                    hit.display = hit
+                        .target
+                        .path
+                        .to_fs_path(&hit.target.root)
+                        .display()
+                        .to_string();
+                }
+                results.push(hit);
+                if results.len() == PICKER_RESULT_LIMIT {
+                    break 'rows;
                 }
             }
         }
@@ -565,7 +595,6 @@ impl Job {
             query: self.original_query.to_string(),
             indexed_count: results.len(),
             results,
-            fresh_until,
             indexing,
             retrieving,
         });
@@ -589,8 +618,7 @@ impl PickerSearchWorker {
                 .spawn(move || {
                     let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
                     let mut ranks = RankCache::default();
-                    // An unchanged renewal must not replace its fully populated
-                    // viewport with a smaller first page. Never retain proofs here.
+                    // Catalog updates must not shrink a full viewport to the first page.
                     let mut last_publication: Option<PriorPublication> = None;
                     while let Ok(mut job) = request_rx.recv() {
                         while let Ok(latest) = request_rx.try_recv() {
@@ -615,17 +643,15 @@ impl PickerSearchWorker {
                                         indexed_count: 0,
                                         indexing: false,
                                         retrieving: false,
-                                        fresh_until: None,
                                     });
                                 }
                                 continue;
                             }
                         };
-                        let readable = request.catalog.readable();
+                        let readable = request.catalog.active();
                         let progressive = !last_publication
                             .as_ref()
                             .is_some_and(|prior| prior.has_full_viewport(&job));
-                        let mut publication = PublicationBuffer::default();
                         let mut published = false;
                         let result = if readable {
                             let Some(results) = run_search_cached_progressive(
@@ -634,33 +660,30 @@ impl PickerSearchWorker {
                                 &mut matcher,
                                 &mut ranks,
                                 cancelled,
-                                |candidate| {
-                                    request.catalog.validate_hit(
-                                        &parsed,
-                                        &candidate.display,
-                                        candidate.kind,
-                                        request.include_hidden,
-                                    )
-                                },
+                                |candidate| candidate.identity.clone(),
                                 |hits| {
                                     if !progressive || cancelled() {
                                         return;
                                     }
-                                    publication.verify(request, &parsed, hits, cancelled);
-                                    if !cancelled() && (!publication.hits.is_empty() || published) {
-                                        job.publish(
-                                            lane,
-                                            publication.snapshot(request, true, false),
-                                            &tx,
-                                        );
+                                    if !cancelled() && (!hits.is_empty() || published) {
+                                        let snapshot = Publication {
+                                            source: Arc::clone(&request.catalog),
+                                            hits: hits.to_vec(),
+                                            pending: !request
+                                                .catalog
+                                                .complete
+                                                .load(Ordering::Acquire),
+                                            retrieving: true,
+                                            unavailable: false,
+                                        };
+                                        job.publish(lane, snapshot, &tx);
                                         published = true;
                                         last_publication = Some(PriorPublication {
                                             generation: request.generation,
                                             query: job.original_query.clone(),
                                             root: Arc::downgrade(&request.catalog),
                                             include_hidden: request.include_hidden,
-                                            count: publication.hits.len(),
-                                            until: publication.until,
+                                            count: hits.len(),
                                         });
                                     }
                                 },
@@ -671,21 +694,25 @@ impl PickerSearchWorker {
                         } else {
                             vec![]
                         };
-                        if cancelled() {
-                            continue;
-                        }
-                        if readable {
-                            publication.verify(request, &parsed, &result, cancelled);
-                        }
                         if !cancelled() {
-                            job.publish(lane, publication.snapshot(request, false, !readable), &tx);
+                            let count = result.len();
+                            job.publish(
+                                lane,
+                                Publication {
+                                    source: Arc::clone(&request.catalog),
+                                    hits: result,
+                                    pending: !request.catalog.complete.load(Ordering::Acquire),
+                                    retrieving: false,
+                                    unavailable: !readable,
+                                },
+                                &tx,
+                            );
                             last_publication = Some(PriorPublication {
                                 generation: request.generation,
                                 query: job.original_query.clone(),
                                 root: Arc::downgrade(&request.catalog),
                                 include_hidden: request.include_hidden,
-                                count: publication.hits.len(),
-                                until: publication.until,
+                                count,
                             });
                         }
                     }
@@ -778,7 +805,6 @@ impl PickerSearchWorker {
             query_error: Some(
                 "Search unavailable: the active folder has no verified catalog".into(),
             ),
-            fresh_until: None,
             results: vec![],
             indexed_count: 0,
             indexing: false,
@@ -793,114 +819,8 @@ impl PickerSearchWorker {
     }
 }
 
-fn publication_deadline(request: &SearchRequest) -> Instant {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    #[cfg(feature = "sqlite-index-prototype")]
-    let deadline = request
-        .catalog
-        .prototype
-        .as_ref()
-        .map_or(deadline, |coverage| deadline.min(coverage.expires()));
-    // Used only with the generated index on that configuration.
-    #[cfg(not(feature = "sqlite-index-prototype"))]
-    let _ = request;
-    deadline
-}
-
-fn revalidate_hits(
-    request: &SearchRequest,
-    parsed: &Query,
-    results: &mut Vec<PickerHit>,
-    deadline: Instant,
-    cancelled: impl Fn() -> bool,
-) -> bool {
-    results.retain(|hit| {
-        !cancelled()
-            && Instant::now() < deadline
-            && request.catalog.validate_hit(
-                parsed,
-                &hit.display,
-                hit.target.kind,
-                request.include_hidden,
-            ) == Some(hit.target.identity.clone())
-    });
-    if cancelled() || !request.catalog.readable() || Instant::now() >= deadline {
-        results.clear();
-        false
-    } else {
-        true
-    }
-}
-
-/// A single query's first and subsequent verified pages share the earliest
-/// publication deadline. Never renew an already displayed name just because
-/// another batch was checked. An expired lease requires fresh revalidation.
-#[derive(Default)]
-struct PublicationBuffer {
-    hits: Vec<PickerHit>,
-    checked: usize,
-    until: Option<Instant>,
-}
-
-impl PublicationBuffer {
-    fn verify(
-        &mut self,
-        request: &SearchRequest,
-        parsed: &Query,
-        observed: &[PickerHit],
-        cancelled: impl Fn() -> bool,
-    ) {
-        let deadline = match self.until {
-            Some(until) if Instant::now() < until => until,
-            _ => {
-                self.hits.clear();
-                self.checked = 0;
-                publication_deadline(request)
-            }
-        };
-        // Each new name is revalidated against the identity observed during
-        // candidate acceptance. Prior batches are not re-probed until their
-        // actual deadline expires, or a new query starts.
-        let mut next = observed[self.checked..].to_vec();
-        if revalidate_hits(request, parsed, &mut next, deadline, cancelled) {
-            self.hits.extend(next);
-            self.checked = observed.len();
-            self.until = Some(deadline);
-        } else {
-            *self = Self::default();
-        }
-    }
-
-    fn snapshot(
-        &self,
-        request: &SearchRequest,
-        retrieving: bool,
-        unavailable: bool,
-    ) -> Publication {
-        Publication {
-            source: request.catalog.clone(),
-            hits: self.hits.clone(),
-            until: self.until,
-            pending: !request.catalog.complete.load(Ordering::Acquire),
-            retrieving,
-            unavailable,
-        }
-    }
-}
-
-#[cfg(test)]
-fn validate_publication(
-    request: &SearchRequest,
-    parsed: &Query,
-    results: &mut Vec<PickerHit>,
-    cancelled: impl Fn() -> bool,
-) -> Option<Instant> {
-    let deadline = publication_deadline(request);
-    revalidate_hits(request, parsed, results, deadline, cancelled).then_some(deadline)
-}
-
-/// Only immutable catalog scores are cached, never access/identity probes.
-// Bound retained scores to roughly 8 MiB per lane (plus chunk bookkeeping).
+/// Immutable catalog ranks and candidate identity/metadata are cached, never
+/// filesystem probes. Bound retained scores to roughly 8 MiB per lane.
 const MAX_CACHED_RANKS: usize = 500_000;
 
 struct ChunkRanks {
@@ -1329,6 +1249,15 @@ mod tests {
     use super::*;
 
     fn catalog(candidates: Vec<SearchCandidate>) -> Arc<SearchCatalog> {
+        let candidates = candidates
+            .into_iter()
+            .map(|mut candidate| {
+                if candidate.identity.is_none() {
+                    candidate.identity = Some(FileIdentity { volume: 0, file: 0 });
+                }
+                candidate
+            })
+            .collect::<Vec<_>>();
         let dir_index = candidates
             .iter()
             .filter(|candidate| candidate.kind == EntryKind::Dir)
@@ -1349,7 +1278,9 @@ mod tests {
     }
 
     fn file(path: &str) -> SearchCandidate {
-        SearchCandidate::new(path.to_owned(), EntryKind::File, false)
+        let mut candidate = SearchCandidate::new(path.to_owned(), EntryKind::File, false);
+        candidate.identity = Some(FileIdentity { volume: 0, file: 0 });
+        candidate
     }
 
     fn searched(catalog: &Arc<SearchCatalog>, query: &str, include_hidden: bool) -> Vec<PickerHit> {
@@ -1367,7 +1298,7 @@ mod tests {
             &Query::parse(&request.query).unwrap(),
             &mut matcher,
             || false,
-            |_| Some(FileIdentity { volume: 0, file: 0 }),
+            |candidate| candidate.identity.clone(),
         )
         .unwrap()
     }
@@ -1453,7 +1384,7 @@ mod tests {
                 &mut matcher,
                 cache,
                 || false,
-                |_| Some(FileIdentity { volume: 0, file: 0 }),
+                |candidate| candidate.identity.clone(),
             )
             .unwrap()
         };
@@ -1755,7 +1686,7 @@ mod tests {
                 &mut matcher,
                 cache,
                 || false,
-                |_| Some(FileIdentity { volume: 0, file: 0 }),
+                |candidate| candidate.identity.clone(),
             )
             .unwrap()
         };
@@ -2142,7 +2073,7 @@ mod tests {
                         }
                         generation.load(Ordering::Acquire) != request.generation
                     },
-                    |_| Some(FileIdentity { volume: 0, file: 0 }),
+                    |candidate| candidate.identity.clone(),
                 );
 
                 assert!(result.is_none(), "query={query:?}, overlay={overlay_only}");
@@ -2196,307 +2127,31 @@ mod tests {
     }
 
     #[test]
-    fn ranked_first_page_does_not_wait_for_lower_ranked_acceptance_and_can_cancel() {
-        use std::cell::Cell;
+    fn stale_snapshot_row_is_shown_but_rejected_when_selected() {
         let root = tempfile::tempdir().unwrap();
-        let names = (0..200)
-            .rev()
-            .map(|n| format!("item-{n:03}.txt"))
-            .collect::<Vec<_>>();
-        for name in &names {
-            std::fs::write(root.path().join(name), b"fixture").unwrap();
-        }
-        let mut catalog = catalog(names.iter().map(|name| file(name)).collect());
-        Arc::get_mut(&mut catalog).unwrap().root = Arc::from(root.path());
-        assert!(catalog.readable());
-        let request = SearchRequest {
-            generation: 0,
-            pane_id: PaneId::new(1),
-            request_id: 0,
-            query: "item".into(),
-            include_hidden: true,
-            catalog,
-        };
-        let stop = AtomicBool::new(false);
-        thread::scope(|scope| {
-            let (blocked_tx, blocked_rx) = mpsc::channel();
-            let (release_tx, release_rx) = mpsc::channel();
-            let (page_tx, page_rx) = mpsc::channel();
-            let cancelled = || stop.load(Ordering::Acquire);
-            let thread = scope.spawn(move || {
-                let accepted = Cell::new(0);
-                let parsed = Query::parse(&request.query).unwrap();
-                let mut publication = PublicationBuffer::default();
-                run_search_cached_progressive(
-                    &request,
-                    &parsed,
-                    &mut Matcher::new(Config::DEFAULT.match_paths()),
-                    &mut RankCache::default(),
-                    cancelled,
-                    |candidate| {
-                        if accepted.get() == PICKER_FIRST_PAGE {
-                            blocked_tx.send(()).unwrap();
-                            release_rx.recv().unwrap();
-                        }
-                        accepted.set(accepted.get() + 1);
-                        request.catalog.validate_hit(
-                            &parsed,
-                            &candidate.display,
-                            candidate.kind,
-                            true,
-                        )
-                    },
-                    |observed| {
-                        // Real second-pass checks create the first page's proof.
-                        publication.verify(&request, &parsed, observed, cancelled);
-                        assert!(publication.until.is_some());
-                        page_tx.send(publication.hits.clone()).unwrap();
-                    },
-                )
-            });
-            blocked_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-            // The next filesystem acceptance is blocked on our message, not
-            // a timer. A verified first page must already be available.
-            let first = page_rx.try_recv().unwrap();
-            assert_eq!(first.len(), PICKER_FIRST_PAGE);
-            assert_eq!(first[0].display, "item-000.txt");
-            stop.store(true, Ordering::Release);
-            release_tx.send(()).unwrap();
-            assert!(thread.join().unwrap().is_none());
-            assert!(
-                page_rx.try_recv().is_err(),
-                "cancelled query published another page"
-            );
-        });
-    }
-
-    #[test]
-    fn worker_publishes_verified_prefixes_and_unchanged_renewal_does_not_shrink() {
-        let root = tempfile::tempdir().unwrap();
-        let names = (0..140)
-            .rev()
-            .map(|n| format!("item-{n:03}.txt"))
-            .collect::<Vec<_>>();
-        for name in &names {
-            std::fs::write(root.path().join(name), b"fixture").unwrap();
-        }
-        let mut catalog = catalog(names.iter().map(|name| file(name)).collect());
-        Arc::get_mut(&mut catalog).unwrap().root = Arc::from(root.path());
-        let (tx, rx) = mpsc::channel();
-        let worker =
-            PickerSearchWorker::new(CountingSender::new(tx, Arc::new(QueueGauge::new()))).unwrap();
-        for (request_id, query) in [(1, "item"), (3, "under:.")] {
-            let expected = searched(&catalog, query, false)
-                .into_iter()
-                .map(|hit| hit.display)
-                .collect::<Vec<_>>();
-            worker.request(
-                PaneId::new(1),
-                request_id,
-                query.into(),
-                false,
-                catalog.clone(),
-            );
-            let mut initial_deadline = None;
-            for count in [15, 45, 75, PICKER_RESULT_LIMIT] {
-                let GuiEvent::PickerResults {
-                    request_id: response_id,
-                    results,
-                    retrieving,
-                    indexing,
-                    fresh_until: Some(until),
-                    query_error: None,
-                    ..
-                } = rx.recv_timeout(Duration::from_secs(3)).unwrap()
-                else {
-                    panic!("picker did not publish a verified page");
-                };
-                assert_eq!(response_id, request_id);
-                assert_eq!(retrieving, count < PICKER_RESULT_LIMIT);
-                assert!(!indexing);
-                assert_eq!(results.len(), count);
-                assert_eq!(
-                    results.iter().map(|hit| &hit.display).collect::<Vec<_>>(),
-                    expected[..count].iter().collect::<Vec<_>>()
-                );
-                assert!(Instant::now() < until);
-                // Appending lower matches must not extend the first page's proof.
-                assert_eq!(*initial_deadline.get_or_insert(until), until);
-            }
-            worker.request(
-                PaneId::new(1),
-                request_id + 1,
-                query.into(),
-                false,
-                catalog.clone(),
-            );
-            assert!(matches!(
-                rx.recv_timeout(Duration::from_secs(3)).unwrap(),
-                GuiEvent::PickerResults {
-                    retrieving: false,
-                    results,
-                    ..
-                } if results.len() == PICKER_RESULT_LIMIT
-            ));
-        }
-    }
-
-    #[test]
-    fn publication_buffer_never_renews_old_proofs_and_rechecks_expired_or_new_rows() {
-        let root = tempfile::tempdir().unwrap();
-        let mut catalog = catalog(vec![]);
-        Arc::get_mut(&mut catalog).unwrap().root = Arc::from(root.path());
-        assert!(catalog.readable());
-        let request = SearchRequest {
-            generation: 1,
-            pane_id: PaneId::new(1),
-            request_id: 1,
-            query: "item".into(),
-            include_hidden: false,
-            catalog,
-        };
-        let observed = ["item-a", "item-b", "item-c"]
-            .into_iter()
-            .map(|name| {
-                std::fs::write(root.path().join(name), b"fixture").unwrap();
-                let id = fyler_fsops::catalog::current_candidate_identity(
-                    root.path(),
-                    name,
-                    EntryKind::File,
-                    false,
-                )
-                .unwrap();
-                picker_hit(&request.catalog.root, &file(name), id)
-            })
-            .collect::<Vec<_>>();
-        let parsed = Query::parse("item").unwrap();
-        let mut buffer = PublicationBuffer::default();
-        buffer.verify(&request, &parsed, &observed[..1], || false);
-        let until = buffer.until.unwrap();
-        // Replace an unshown candidate after its first observation. It has no
-        // published proof and must not be included by the incremental pass.
-        std::fs::rename(root.path().join("item-b"), root.path().join("previous-b")).unwrap();
-        std::fs::write(root.path().join("item-b"), b"replacement").unwrap();
-        buffer.verify(&request, &parsed, &observed, || false);
-        assert_eq!(buffer.until, Some(until));
-        assert_eq!(buffer.hits, [observed[0].clone(), observed[2].clone()]);
-        // Expiry requires actual revalidation of all rows, not simply a new
-        // timestamp. A previously authorized row may no longer exist.
-        std::fs::rename(root.path().join("item-a"), root.path().join("previous-a")).unwrap();
-        buffer.until = Some(Instant::now() - Duration::from_millis(1));
-        buffer.verify(&request, &parsed, &observed, || false);
-        assert_eq!(buffer.hits, [observed[2].clone()]);
-        assert!(
-            buffer
-                .until
-                .is_some_and(|deadline| deadline > Instant::now())
-        );
-        // A canceled query can never emit an accumulated list.
-        buffer.verify(&request, &parsed, &observed, || true);
-        assert!(buffer.hits.is_empty());
-        assert!(buffer.until.is_none());
-    }
-
-    #[test]
-    fn publication_drops_changed_names_and_rejects_root_replacement() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("root");
-        std::fs::create_dir(&root).unwrap();
-        let mut catalog = catalog(vec![]);
-        Arc::get_mut(&mut catalog).unwrap().root = Arc::from(root.as_path());
-        assert!(catalog.readable());
-        let request = SearchRequest {
-            generation: 1,
-            pane_id: PaneId::new(1),
-            request_id: 1,
-            query: String::new(),
-            include_hidden: false,
-            catalog,
-        };
-        let mut hits = vec![];
-        for name in ["old.txt", "control.txt"] {
-            std::fs::write(root.join(name), b"fixture").unwrap();
-            let id = fyler_fsops::catalog::current_candidate_identity(
-                &root,
-                name,
-                EntryKind::File,
-                false,
-            )
+        let path = root.path().join("stale.txt");
+        std::fs::write(&path, b"snapshot entry").unwrap();
+        let candidate = fyler_fsops::catalog::candidate_for_path(root.path(), &path)
+            .unwrap()
             .unwrap();
-            hits.push(picker_hit(&request.catalog.root, &file(name), id));
-        }
-        std::fs::rename(root.join("old.txt"), root.join("renamed")).unwrap();
-        std::fs::write(root.join("old.txt"), b"new file").unwrap();
-        assert!(
-            validate_publication(&request, &Query::parse("").unwrap(), &mut hits, || false)
-                .is_some()
-        );
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].display, "control.txt");
-        std::fs::rename(&root, dir.path().join("previous")).unwrap();
-        std::fs::create_dir(&root).unwrap();
-        // Even matching file identity (a hard link) doesn't authorize a different root.
-        std::fs::hard_link(
-            dir.path().join("previous/control.txt"),
-            root.join("control.txt"),
-        )
-        .unwrap();
-        assert!(
-            validate_publication(&request, &Query::parse("").unwrap(), &mut hits, || false)
-                .is_none()
-        );
-        assert!(hits.is_empty());
-    }
+        let identity = candidate.identity.clone().unwrap();
+        let mut source = catalog(vec![candidate]);
+        Arc::get_mut(&mut source).unwrap().root = Arc::from(root.path());
+        std::fs::remove_file(&path).unwrap();
 
-    #[test]
-    fn worker_filters_stale_top_ranks_and_backfills_live_hit() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("a-deleted")).unwrap();
-        std::fs::write(root.path().join("a-deleted/item.txt"), b"x").unwrap();
-        std::fs::remove_file(root.path().join("a-deleted/item.txt")).unwrap();
-        std::fs::write(root.path().join("b-replaced"), b"x").unwrap();
-        std::fs::create_dir(root.path().join("c-live")).unwrap();
-        std::fs::write(root.path().join("c-live/item.txt"), b"x").unwrap();
-        let candidates = (0..PICKER_RESULT_LIMIT)
-            .map(|index| file(&format!("{index:03}-missing/item.txt")))
-            .chain([
-                file("a-deleted/item.txt"),
-                file("b-replaced/item.txt"),
-                file("c-live/item.txt"),
-            ])
-            .collect();
-        let mut catalog = catalog(candidates);
-        Arc::get_mut(&mut catalog).unwrap().root = Arc::from(root.path());
-        let gauge = Arc::new(QueueGauge::new());
-        let (tx, rx) = mpsc::channel();
-        let worker = PickerSearchWorker::new(CountingSender::new(tx, gauge)).unwrap();
-        for (id, query) in [(1, "item"), (2, "under:.")] {
-            worker.request(
-                PaneId::new(1),
-                id,
-                query.to_owned(),
-                false,
-                Arc::clone(&catalog),
-            );
-            let event = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            let GuiEvent::PickerResults {
-                results,
-                indexed_count,
-                fresh_until,
-                ..
-            } = event
-            else {
-                panic!("unexpected event");
-            };
-            assert_eq!(results.len(), 1);
-            assert_eq!(results[0].display, "c-live/item.txt");
-            assert_eq!(indexed_count, 1);
-            assert!(fresh_until.is_some());
-        }
-        worker.request(PaneId::new(1), 3, " ".into(), false, catalog);
-        let event = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let hits = searched(&source, "stale", true);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].target.identity, identity);
         assert!(
-            matches!(event, GuiEvent::PickerResults { request_id: 3, results, indexed_count: 0, .. } if results.is_empty())
+            source
+                .check_selection(
+                    &hits[0].target.root,
+                    "stale.txt",
+                    hits[0].target.kind,
+                    true,
+                    "stale",
+                )
+                .is_none()
         );
     }
 
@@ -2513,7 +2168,10 @@ mod tests {
         for (n, dir) in dirs.iter().enumerate() {
             let root = dir.path().to_owned();
             std::fs::write(root.join("same.txt"), b"test").unwrap();
-            let mut source = catalog(vec![file("same.txt")]);
+            let entry = fyler_fsops::catalog::candidate_for_path(&root, &root.join("same.txt"))
+                .unwrap()
+                .unwrap();
+            let mut source = catalog(vec![entry]);
             Arc::get_mut(&mut source).unwrap().root = Arc::from(root.as_path());
             let key = RootKey {
                 identity: fyler_fsops::catalog::current_root_identity(&root).unwrap(),
@@ -2540,11 +2198,9 @@ mod tests {
                 results,
                 indexed_count,
                 query,
-                fresh_until,
                 ..
             } => {
                 assert_eq!(indexed_count, results.len());
-                assert!(fresh_until.is_some());
                 (query, results)
             }
             _ => panic!("unexpected event"),
@@ -2605,5 +2261,52 @@ mod tests {
         let hits = receive().1;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].target.root.as_ref(), dirs[0].path());
+    }
+    #[test]
+    fn filename_index_start_gate_waits_for_all_initial_scans() {
+        let (tx, rx) = mpsc::channel();
+        let gui_tx = CountingSender::new(tx, Arc::new(QueueGauge::new()));
+        let guard = Arc::new(FilenameIndexStartupGuard::new(gui_tx));
+        let first_scan = Arc::clone(&guard);
+        let second_scan = Arc::clone(&guard);
+        drop(guard);
+        assert!(rx.try_recv().is_err());
+        drop(first_scan);
+        assert!(rx.try_recv().is_err());
+        drop(second_scan);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Ok(GuiEvent::FilenameIndexReady)
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn filename_index_start_gate_signals_without_initial_scans() {
+        let (tx, rx) = mpsc::channel();
+        drop(FilenameIndexStartupGuard::new(CountingSender::new(
+            tx,
+            Arc::new(QueueGauge::new()),
+        )));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Ok(GuiEvent::FilenameIndexReady)
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn filename_index_start_gate_signals_when_initial_scan_is_canceled() {
+        let (tx, rx) = mpsc::channel();
+        let gui_tx = CountingSender::new(tx, Arc::new(QueueGauge::new()));
+        let guard = Arc::new(FilenameIndexStartupGuard::new(gui_tx));
+        let canceled_scan = Arc::clone(&guard);
+        drop(guard);
+        drop(canceled_scan);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Ok(GuiEvent::FilenameIndexReady)
+        ));
+        assert!(rx.try_recv().is_err());
     }
 }

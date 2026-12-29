@@ -46,7 +46,7 @@ use super::extract_flow::{
 use super::feedback::{FeedbackOutcome, resolve_endpoint, send_feedback};
 use super::import_flow::{self, ImportController, ImportFlowResult};
 use super::nvim_locate;
-use super::picker::{ActivePicker, CatalogService, PickerSearchWorker};
+use super::picker::{ActivePicker, CatalogService, FilenameIndexStartupGuard, PickerSearchWorker};
 use super::save_flow::{FoldResult, SaveController, SaveFlowResult};
 use super::save_host;
 use super::session::{self, SessionPane, SessionState};
@@ -1412,9 +1412,19 @@ fn run_session(
             let mut deferred_launches=VecDeque::new();
             let mut git = GitRefresher::new(event_tx.clone());
             let mut catalogs = CatalogService::new(event_tx.clone());
+            let startup_guard = Arc::new(FilenameIndexStartupGuard::new(gui_event_tx.clone()));
             for (pane_id, pane) in &panes {
-                if pane.unavailable.is_none() { catalogs.register_pane(*pane_id, pane.root.clone(),pane.save_controller.bound_root_identity()); }
+                if pane.unavailable.is_none() {
+                    catalogs.register_initial_pane(
+                        *pane_id,
+                        pane.root.clone(),
+                        pane.save_controller.bound_root_identity(),
+                        Arc::clone(&startup_guard),
+                    );
+                }
             }
+            drop(startup_guard);
+
             let mut active_picker: Option<ActivePicker> = None;
             let mut picker_selection_pending = false;
             let mut dialog_owner = None;
@@ -1964,6 +1974,11 @@ fn run_session(
                         .is_err()
                         {
                             return;
+                        }
+                    }
+                    AppEvent::Editor(pane_id, EditorEvent::YankText(text)) => {
+                        if pane_id == active {
+                            let _ = gui_event_tx.send(GuiEvent::CopyText(text));
                         }
                     }
                     AppEvent::Editor(pane_id, EditorEvent::ClipboardCopyRequested { lines }) => {
@@ -4953,22 +4968,20 @@ fn run_session(
                     }
                     AppEvent::CatalogChanged { root, error } => {
                         if let Some(error) = error
-                            && catalogs.current_source(active,&root)
-                            && send_gui_message(
-                                &gui_event_tx,
-                                active,
-                                MessageKind::Warn,
-                                error,
-                            )
-                            .is_err()
+                            && catalogs.current_source(active, &root)
+                            && send_gui_message(&gui_event_tx, active, MessageKind::Warn, error)
+                                .is_err()
                         {
                             return;
                         }
                         let Some(picker) = active_picker.as_ref() else {
                             continue;
                         };
-                        if picker.owner(&root).is_some_and(|(owner,_)|catalogs.current_source(owner,&root)) {
-                            picker.refresh(&catalogs,&picker_search);
+                        if picker
+                            .owner(&root)
+                            .is_some_and(|(owner, _)| catalogs.current_source(owner, &root))
+                        {
+                            picker.refresh(&catalogs, &picker_search);
                         }
                     }
                     AppEvent::Confirm(choice) => {

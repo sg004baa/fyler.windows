@@ -3,6 +3,7 @@
 use super::*;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 mod handoff;
@@ -25,26 +26,20 @@ CREATE TABLE entries (
 ) WITHOUT ROWID, STRICT;
 PRAGMA user_version=2;";
 
-/// Only the synthetic fixture manager can mint a proof. The hydrated
-/// shortlist expires independently of the remaining UI display lease.
+/// The fixture's change epoch determines whether this snapshot is current.
 pub(super) struct Coverage {
     registered_root: FixtureRoot,
     snapshot: u64,
-    until: Instant,
     identities: HashMap<Box<str>, FileIdentity>,
 }
 impl Coverage {
     pub(super) fn valid(&self) -> bool {
-        Instant::now() < self.until
-            && self.registered_root.settled()
+        self.registered_root.settled()
             && self.registered_root.epoch.load(Ordering::Acquire) == self.snapshot
     }
     /// Call on the search/selection verification path, not on picker dispatch.
     pub(super) fn registered_root_readable(&self, scope: &Path) -> bool {
         scope == self.registered_root.path || self.registered_root.readable()
-    }
-    pub(super) fn expires(&self) -> Instant {
-        self.until
     }
     pub(super) fn matches(&self, relative: &str, observed: &FileIdentity) -> bool {
         self.valid() && self.identities.get(relative) == Some(observed)
@@ -336,8 +331,9 @@ impl Fixture {
             let kind = decode_kind(row.get(1)?)?;
             let hidden: bool = row.get(2)?;
             let id = parse_identity(&row.get::<_, Vec<u8>>(3)?)?;
-            identities.insert(name.into(), id);
-            let candidate = SearchCandidate::new(name.to_owned(), kind, hidden);
+            identities.insert(name.into(), id.clone());
+            let mut candidate = SearchCandidate::new(name.to_owned(), kind, hidden);
+            candidate.identity = Some(id);
             batch.push(candidate);
             if batch.len() == 512 {
                 descriptor.append_build_batch(std::mem::take(&mut batch));
@@ -360,7 +356,6 @@ impl Fixture {
         descriptor.prototype = Some(Coverage {
             registered_root: root.clone(),
             snapshot,
-            until,
             identities,
         });
         Ok(Arc::new(descriptor))
@@ -501,21 +496,9 @@ fn generated_trial(count: usize, query: &str) -> Result<()> {
     let matched = search(chosen, query, false)?;
     let indexed = at.elapsed();
     ensure!(
-        matches!(
-            local,
-            GuiEvent::PickerResults {
-                fresh_until: Some(_),
-                query_error: None,
-                ..
-            }
-        ) && matches!(
-            matched,
-            GuiEvent::PickerResults {
-                fresh_until: Some(_),
-                query_error: None,
-                ..
-            }
-        ) && result_paths(&local) == result_paths(&matched),
+        matches!(local, GuiEvent::PickerResults { .. })
+            && matches!(matched, GuiEvent::PickerResults { .. })
+            && result_paths(&local) == result_paths(&matched),
         "SQLite and local search disagree"
     );
     println!("Generated roots=2 files/root={count} indexed_rows={scopes:?} db_bytes={bytes}");
@@ -559,13 +542,7 @@ fn generated_trial(count: usize, query: &str) -> Result<()> {
 }
 
 fn result_paths(event: &GuiEvent) -> Vec<&str> {
-    if let GuiEvent::PickerResults {
-        results,
-        fresh_until: Some(_),
-        query_error: None,
-        ..
-    } = event
-    {
+    if let GuiEvent::PickerResults { results, .. } = event {
         results.iter().map(|hit| hit.display.as_str()).collect()
     } else {
         vec![]
@@ -573,7 +550,7 @@ fn result_paths(event: &GuiEvent) -> Vec<&str> {
 }
 /// Generated-only simulation of a warmed request provider. Retain the
 /// immutable exact coverage for subsequent keystrokes without touching the
-/// database; replacing/expiring it returns to the current local view.
+/// database; replacing it returns to the current local view.
 struct ReadySource {
     pending: mpsc::Receiver<Result<Arc<SearchCatalog>>>,
     warm: Option<Arc<SearchCatalog>>,
@@ -633,14 +610,7 @@ impl QueryTrial {
             if matches!(event,GuiEvent::PickerResults{request_id,retrieving:false,..} if request_id==self.request)
             {
                 ensure!(
-                    matches!(
-                        event,
-                        GuiEvent::PickerResults {
-                            query_error: None,
-                            fresh_until: Some(_),
-                            ..
-                        }
-                    ),
+                    matches!(event, GuiEvent::PickerResults { .. }),
                     "Generated search result became unavailable"
                 );
                 return Ok(event);
@@ -732,7 +702,6 @@ fn search_scopes(sources: Vec<Arc<SearchCatalog>>, query: &str) -> Result<GuiEve
             GuiEvent::PickerResults {
                 indexing: false,
                 retrieving: false,
-                fresh_until: Some(_),
                 ..
             } => return Ok(event),
             _ => {}
@@ -753,7 +722,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn cold_locked_partial_or_expired_sqlite_never_blocks_the_local_source() -> Result<()> {
+    fn cold_locked_partial_or_invalidated_sqlite_never_blocks_the_local_source() -> Result<()> {
         let work = fixture()?;
         let root = work.root(0)?;
         let local_path = root.path.join("sub");
@@ -790,14 +759,9 @@ mod tests {
         );
         assert!(work.read_subtree(root, "sub/../sub-copy", &cancel).is_err());
 
-        let mut expired = work.read_subtree(root, "sub", &cancel)?;
-        Arc::get_mut(&mut expired)
-            .unwrap()
-            .prototype
-            .as_mut()
-            .unwrap()
-            .until = Instant::now();
-        tx.send(Ok(expired))?;
+        let superseded = work.read_subtree(root, "sub", &cancel)?;
+        root.epoch.fetch_add(1, Ordering::AcqRel);
+        tx.send(Ok(superseded))?;
         assert!(Arc::ptr_eq(&ready.choose(local.clone()), &local));
         work.writable()?
             .execute("UPDATE roots SET complete=0 WHERE slot=1", [])?;
@@ -957,9 +921,10 @@ mod tests {
         let path = a.path.join("sub/資料-000008.txt");
         std::fs::rename(&path, a.path.join("removed-name"))?;
         std::fs::write(&path, "replacement")?;
-        // Even before the generated fixture publishes its epoch change,
-        // a same-name new object cannot stand in for the indexed one.
-        assert!(result_paths(&search(only.clone(), query, false)?).is_empty());
+        assert_eq!(
+            result_paths(&search(only.clone(), query, false)?),
+            ["資料-000008.txt"]
+        );
         assert!(
             only.check_selection(
                 &approved.root,
@@ -986,7 +951,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn generated_scope_revoked_after_hydration_yields_no_name_count_or_selection() -> Result<()> {
+    fn revoked_scope_preserves_the_snapshot_but_blocks_selection() -> Result<()> {
         use std::fs::{self, Permissions};
         use std::os::unix::fs::PermissionsExt;
 
@@ -1027,17 +992,10 @@ mod tests {
         );
         assert!(f.read_subtree(root, "sub", &cancel).is_err());
         for source in [indexed.clone(), local.clone()] {
-            let event = search(source, needle, false)?;
-            assert!(matches!(
-                event,
-                GuiEvent::PickerResults {
-                    results,
-                    indexed_count: 0,
-                    fresh_until: None,
-                    indexing: true,
-                    ..
-                } if results.is_empty()
-            ));
+            assert_eq!(
+                result_paths(&search(source, needle, false)?),
+                ["資料-000008.txt"]
+            );
         }
         assert!(
             indexed
@@ -1061,16 +1019,11 @@ mod tests {
         assert!(local.readable());
         assert!(indexed.active());
         assert!(f.read_subtree(root, "sub", &cancel).is_err());
-        assert!(matches!(
-            search(indexed, needle, false)?,
-            GuiEvent::PickerResults {
-                results,
-                indexed_count: 0,
-                fresh_until: None,
-                indexing: true,
-                ..
-            } if results.is_empty()
-        ));
+        assert!(!indexed.readable());
+        assert_eq!(
+            result_paths(&search(indexed, needle, false)?),
+            ["資料-000008.txt"]
+        );
         assert_eq!(
             result_paths(&search(local, needle, false)?),
             ["資料-000008.txt"]

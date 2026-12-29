@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::{collections::BTreeSet, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
-use fyler_core::{tree::EntryKind, undo::FileIdentity};
+use fyler_core::{fileinfo::EntryMeta, tree::EntryKind, undo::FileIdentity};
 #[cfg(not(windows))]
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -45,6 +45,7 @@ pub struct Entry {
     pub relative: String,
     pub kind: EntryKind,
     pub identity: FileIdentity,
+    pub meta: EntryMeta,
 }
 #[derive(Debug, Default)]
 pub struct ScanSummary {
@@ -189,6 +190,7 @@ fn walk_from(
             relative,
             kind,
             identity,
+            meta: attrs,
         })?;
         summary.observed += 1;
     }
@@ -212,15 +214,16 @@ fn prepare_file_batch(
         return Vec::new();
     };
     let mut batch = Vec::with_capacity(32);
-    let first_identity = parent.file(&first.path());
-    if let Some(identity) = first_identity.filter(|id| id.volume == root.identity.volume) {
-        batch.push(Entry {
-            relative: first_relative,
-            kind: EntryKind::File,
-            identity,
-        });
-    } else {
-        summary.inaccessible += 1;
+    match parent.file(&first.path()) {
+        Some((identity, meta)) if identity.volume == root.identity.volume => {
+            batch.push(Entry {
+                relative: first_relative,
+                kind: EntryKind::File,
+                identity,
+                meta,
+            });
+        }
+        _ => summary.inaccessible += 1,
     }
     let mut consumed = 1;
     while consumed < 32 {
@@ -248,7 +251,7 @@ fn prepare_file_batch(
             continue;
         }
         let relative = if level.relative.is_empty() {
-            name
+            name.clone()
         } else {
             format!("{}/{name}", level.relative)
         };
@@ -257,11 +260,14 @@ fn prepare_file_batch(
             continue;
         }
         match parent.file(&absolute) {
-            Some(identity) if identity.volume == root.identity.volume => batch.push(Entry {
-                relative,
-                kind: EntryKind::File,
-                identity,
-            }),
+            Some((identity, meta)) if identity.volume == root.identity.volume => {
+                batch.push(Entry {
+                    relative,
+                    kind: EntryKind::File,
+                    identity,
+                    meta,
+                });
+            }
             _ => summary.inaccessible += 1,
         }
     }
@@ -437,10 +443,7 @@ impl IndexWatch {
                         ));
                         return;
                     }
-                    if matches!(
-                        event.kind,
-                        EventKind::Access(_) | EventKind::Modify(ModifyKind::Data(_))
-                    ) {
+                    if matches!(event.kind, EventKind::Access(_)) {
                         return;
                     }
                     let known = matches!(
@@ -449,9 +452,11 @@ impl IndexWatch {
                             | EventKind::Remove(
                                 RemoveKind::File | RemoveKind::Folder | RemoveKind::Any
                             )
-                            | EventKind::Modify(ModifyKind::Name(_))
+                            | EventKind::Modify(ModifyKind::Name(_) | ModifyKind::Data(_))
                             | EventKind::Modify(ModifyKind::Metadata(
-                                MetadataKind::Permissions | MetadataKind::Ownership
+                                MetadataKind::Permissions
+                                    | MetadataKind::Ownership
+                                    | MetadataKind::WriteTime
                             ))
                     );
                     if !known {
@@ -638,6 +643,7 @@ pub fn walk_change(
         relative: relative.to_owned(),
         kind,
         identity,
+        meta: attrs,
     })?;
     if let Some(children) = children {
         let stack = vec![Level::new(relative.to_owned(), children)];

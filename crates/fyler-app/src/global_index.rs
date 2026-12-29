@@ -38,7 +38,6 @@ pub(super) fn query_uses_question_mark(text: &str) -> bool {
     }) || matches!(first, "re" | "glob")
 }
 
-const READ_LEASE: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(15);
 const MAX_RESULTS: usize = 60;
 const PAGE_LIMIT: usize = 256;
@@ -133,24 +132,21 @@ pub(super) struct Hit {
     pub(super) relative: String,
     pub(super) kind: EntryKind,
     pub(super) id: FileIdentity,
+    meta: fyler_core::fileinfo::EntryMeta,
     lease: IndexLease,
     policy: PolicyLease,
-    until: Instant,
     revision: u64,
 }
 impl Hit {
     pub(super) fn fresh(&self) -> bool {
-        self.admitted() && Instant::now() < self.until
-    }
-
-    fn admitted(&self) -> bool {
         self.revision == index_io::revision() && self.lease.current() && self.policy.fresh()
     }
-
-    /// A mark can be kept while the same proven name is renewed on screen.
-    /// It cannot transfer to a refreshed notification generation or new ID.
+    pub(super) fn visible(&self) -> bool {
+        self.revision == index_io::revision() && self.lease.healthy() && self.policy.fresh()
+    }
+    /// Marks cannot transfer across an index generation or identity change.
     pub(super) fn is_same_mark(&self, current: &Self) -> bool {
-        self.admitted()
+        self.fresh()
             && current.fresh()
             && self.root == current.root
             && self.relative == current.relative
@@ -167,15 +163,12 @@ impl Hit {
         }
         path
     }
-    pub(super) fn begin_preview(&mut self) -> Result<fyler_fsops::preview::IndexedSource> {
+    pub(super) fn begin_preview(&self) -> Result<fyler_fsops::preview::IndexedSource> {
         self.verify()?;
         ensure!(
             matches!(self.kind, EntryKind::File | EntryKind::Dir),
             "Only files and folders can be previewed"
         );
-        // A specific preview can run for up to four seconds. Extend its
-        // request proof only after checking the live hit, never from elapsed I/O.
-        self.until = Instant::now() + Duration::from_secs(5);
         Ok(fyler_fsops::preview::IndexedSource {
             scope: self.root.path.clone(),
             scope_id: self.root.identity.clone(),
@@ -184,9 +177,8 @@ impl Hit {
             kind: self.kind,
         })
     }
-    pub(super) fn finish_preview(&mut self) -> Result<()> {
+    pub(super) fn finish_preview(&self) -> Result<()> {
         self.verify()?;
-        self.until = Instant::now() + READ_LEASE;
         Ok(())
     }
     pub(super) fn reveal(&self) -> Result<fyler_core::editor::IndexedLocation> {
@@ -223,19 +215,17 @@ impl Hit {
         let mut ticket = self.reveal()?;
         let expiry = Instant::now() + Duration::from_secs(12);
         let hit = self.clone();
-        ticket.permit = fyler_core::editor::IndexedPermit::new(move || {
-            hit.admitted() && Instant::now() < expiry
-        });
+        ticket.permit =
+            fyler_core::editor::IndexedPermit::new(move || hit.fresh() && Instant::now() < expiry);
         Ok(ticket)
     }
 
-    pub(super) fn begin_shell_menu(&mut self) -> Result<PathBuf> {
+    pub(super) fn begin_shell_menu(&self) -> Result<PathBuf> {
         let path = self.verify()?;
         ensure!(
             self.kind == EntryKind::File,
             "Indexed Shell menu requires an ordinary file"
         );
-        self.until = Instant::now() + Duration::from_secs(20);
         Ok(path)
     }
     pub(super) fn cut_ticket(&self) -> Result<fyler_core::editor::IndexedLocation> {
@@ -246,9 +236,8 @@ impl Hit {
         let mut ticket = self.location(true)?;
         let expiry = Instant::now() + Duration::from_secs(120);
         let hit = self.clone();
-        ticket.permit = fyler_core::editor::IndexedPermit::new(move || {
-            hit.admitted() && Instant::now() < expiry
-        });
+        ticket.permit =
+            fyler_core::editor::IndexedPermit::new(move || hit.fresh() && Instant::now() < expiry);
         Ok(ticket)
     }
     pub(super) fn verify(&self) -> Result<PathBuf> {
@@ -304,6 +293,8 @@ pub(super) struct Handle {
     shared: Arc<Shared>,
     #[cfg(all(windows, target_env = "msvc"))]
     worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(all(windows, target_env = "msvc"))]
+    catalog_ready: bool,
 }
 struct Shared {
     snapshot: Mutex<Snapshot>,
@@ -322,6 +313,8 @@ impl Handle {
         Self {
             #[cfg(all(windows, target_env = "msvc"))]
             worker: None,
+            #[cfg(all(windows, target_env = "msvc"))]
+            catalog_ready: false,
             shared: Arc::new(Shared {
                 snapshot: Mutex::new(Snapshot::default()),
                 changed: tokio::sync::watch::channel(()).0,
@@ -475,8 +468,8 @@ impl Handle {
         self.shared.notify();
         self.wake_worker();
         #[cfg(all(windows, target_env = "msvc"))]
-        if control == Control::Resume {
-            self.start_after_display();
+        if control == Control::Resume && self.catalog_ready {
+            self.start_worker();
         }
     }
 
@@ -491,6 +484,14 @@ impl Handle {
 
     #[cfg(all(windows, target_env = "msvc"))]
     pub(super) fn start_after_display(&mut self) {
+        if self.catalog_ready {
+            return;
+        }
+        self.catalog_ready = true;
+        self.start_worker();
+    }
+    #[cfg(all(windows, target_env = "msvc"))]
+    fn start_worker(&mut self) {
         if self
             .worker
             .as_ref()
@@ -499,7 +500,11 @@ impl Handle {
             return;
         }
         self.shared.update(|view| {
-            view.status = Status::Waiting;
+            view.status = match self.shared.mode() {
+                Control::Pause => Status::Paused,
+                Control::Disable => Status::Disabled,
+                Control::Auto | Control::Resume => Status::Waiting,
+            };
             view.action_note = "";
             view.query_note = "";
             view.startup_detail = None;
@@ -629,14 +634,6 @@ impl Live {
     fn identity_current(&self) -> bool {
         self.revision == index_io::revision() && self.policy.fresh() && self.root.current()
     }
-    fn pending_change(&self) -> bool {
-        self.complete
-            && self
-                .ready
-                .as_ref()
-                .is_some_and(|(_, lease)| !lease.current() && lease.healthy())
-            && self.identity_current()
-    }
     fn ready(&self) -> bool {
         self.identity_current()
             && self.complete
@@ -743,6 +740,7 @@ fn apply_changes(
                         relative: entry.relative,
                         kind: entry.kind,
                         id: entry.identity,
+                        meta: entry.meta,
                     })
                 })?;
             ensure!(
@@ -799,6 +797,7 @@ fn build(
             relative: e.relative,
             kind: e.kind,
             id: e.identity,
+            meta: e.meta,
         });
         if batch.len() == CHUNK {
             flush(&mut batch)?;
@@ -1073,16 +1072,16 @@ pub(super) fn provisional_hits(text: &str, hits: &[Hit]) -> Vec<Hit> {
     let mut ranker = Ranker::new();
     let mut ranks = hits
         .iter()
-        .filter(|h| h.fresh())
         .filter(|h| {
-            !plain_name(text)
-                || h.relative
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&h.relative)
-                    .as_bytes()
-                    .windows(text.len())
-                    .any(|part| part.eq_ignore_ascii_case(text.as_bytes()))
+            h.visible()
+                && (!plain_name(text)
+                    || h.relative
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&h.relative)
+                        .as_bytes()
+                        .windows(text.len())
+                        .any(|part| part.eq_ignore_ascii_case(text.as_bytes())))
         })
         .filter_map(|h| {
             ranker
@@ -1132,18 +1131,14 @@ impl PrefixCache {
         let start = rows.partition_point(|row| row.relative.as_str() <= after);
         rows[start..(start + CHUNK).min(rows.len())].to_vec()
     }
-    fn add(&mut self, generation: i64, relative: &str, kind: EntryKind, id: &FileIdentity) -> bool {
-        let bytes = relative.len() + std::mem::size_of::<Leaf>();
+    fn add(&mut self, generation: i64, leaf: &Leaf) -> bool {
+        let bytes = leaf.relative.len() + std::mem::size_of::<Leaf>();
         if self.count >= PREFIX_CACHE_COUNT || self.bytes + bytes > PREFIX_CACHE_BYTES {
             return false;
         }
         self.count += 1;
         self.bytes += bytes;
-        self.rows.entry(generation).or_default().push(Leaf {
-            relative: relative.to_owned(),
-            kind,
-            id: id.clone(),
-        });
+        self.rows.entry(generation).or_default().push(leaf.clone());
         true
     }
 }
@@ -1153,7 +1148,7 @@ struct SearchProgress {
     cursors: BTreeMap<i64, (String, bool)>,
     hits: Vec<Hit>,
     generations: BTreeSet<i64>,
-    // Only a bounded, independently verified top page + one lookahead.
+    // Only the bounded top page and one lookahead are retained.
     extra: Option<Hit>,
     boundary: Option<Rank>,
     finished: bool,
@@ -1186,7 +1181,6 @@ fn search_step<'a>(
     };
     let fuzzy_filter = fuzzy_sql_filter(text);
     let deadline = Instant::now() + Duration::from_millis(400);
-    let until = Instant::now() + READ_LEASE;
     let mut pages = 0;
     let mut truncated = false;
     let mut matched_scope = false;
@@ -1206,7 +1200,7 @@ fn search_step<'a>(
             };
             generations.insert(stamp.generation());
             truncated |= !live.complete;
-            if !live.identity_current() || !lease.current() {
+            if live.revision != index_io::revision() || !live.policy.fresh() || !lease.healthy() {
                 truncated = true;
                 return None;
             }
@@ -1218,6 +1212,8 @@ fn search_step<'a>(
     let new_pass = !same_query || progress.generations != generations;
     let mut collect = new_pass;
     if new_pass {
+        progress.hits.clear();
+        progress.extra = None;
         // During rapid prefix typing, the previous source may itself be a
         // complete broader pass even if its current refinement is unfinished.
         let prior = progress
@@ -1239,6 +1235,8 @@ fn search_step<'a>(
         progress.collecting_cache = None;
         progress.cursors.clear();
         progress.finished = false;
+        progress.hits.clear();
+        progress.extra = None;
         collect = true;
     }
     if progress
@@ -1254,12 +1252,6 @@ fn search_step<'a>(
         .is_some_and(|cache| !cache.valid(&generations, progress.scope_unavailable))
     {
         progress.ready_cache = None;
-    }
-    if progress.generations != generations {
-        // A newly admitted generation must be read from its own store, not
-        // reauthorize cached identities using a new root lease.
-        progress.hits.clear();
-        progress.extra = None;
     }
     if !same_query || progress.generations != generations {
         progress.cursors.clear();
@@ -1278,6 +1270,8 @@ fn search_step<'a>(
         progress.revisit = false;
         progress.source_cache = None;
         progress.collecting_cache = None;
+        progress.hits.clear();
+        progress.extra = None;
         collect = true;
     }
     if collect
@@ -1301,13 +1295,6 @@ fn search_step<'a>(
     let previous = std::mem::take(&mut progress.hits)
         .into_iter()
         .chain(progress.extra.take());
-    let verify = |hit: &Hit| {
-        hit.verify_metadata().is_ok_and(|(_, meta)| {
-            parsed
-                .attributes
-                .matches_metadata(hit.kind, Some(&meta), now)
-        })
-    };
     for mut hit in previous {
         if !current() {
             break;
@@ -1328,46 +1315,27 @@ fn search_step<'a>(
                 hit.relative.rsplit('/').next().unwrap_or(&hit.relative),
                 hit.kind,
             )
+            || !parsed
+                .attributes
+                .matches_metadata(hit.kind, Some(&hit.meta), now)
         {
             continue;
         }
-        if same_query
-            && hit.fresh()
-            && hit.until.saturating_duration_since(Instant::now()) > Duration::from_millis(600)
-        {
-            ranked.insert(key, hit);
-            continue;
-        }
-        if Instant::now() >= deadline {
-            if same_query && hit.fresh() {
-                ranked.insert(key, hit);
-            } else {
+        if !hit.fresh() && live.complete {
+            let Some(leaf) = store.leaf(stamp, &hit.relative)? else {
                 progress.revisit = true;
+                continue;
+            };
+            if leaf.id != hit.id || leaf.kind != hit.kind {
+                progress.revisit = true;
+                continue;
             }
-            continue;
-        }
-        if !hit.admitted()
-            && (!live.complete
-                || !store
-                    .leaf(stamp, &hit.relative)?
-                    .is_some_and(|leaf| leaf.id == hit.id && leaf.kind == hit.kind))
-        {
-            progress.revisit = true;
-            continue;
+            hit.meta = leaf.meta;
         }
         hit.lease = (*lease).clone();
         hit.policy = live.policy.clone();
         hit.revision = live.revision;
-        hit.until = until;
-        // Keep an internal candidate across an ordinary notification race;
-        // it is not published until its new lease and metadata are verified.
-        if verify(&hit) || !lease.current() {
-            ranked.insert(key, hit);
-        } else {
-            // A dropped previous winner may expose a previously discarded
-            // candidate; fill that hole on a subsequent pass.
-            progress.revisit = true;
-        }
+        ranked.insert(key, hit);
     }
     'all: while !progress.finished && !cursors.is_empty() {
         for (live, stamp, lease) in &cursors {
@@ -1379,7 +1347,7 @@ fn search_step<'a>(
             if *done {
                 continue;
             }
-            if !lease.current() {
+            if !lease.healthy() {
                 truncated = true;
                 break 'all;
             }
@@ -1400,11 +1368,11 @@ fn search_step<'a>(
             if fuzzy_filter.is_none() {
                 let len = page.len();
                 for leaf in page {
-                    if !current() || Instant::now() >= deadline || !lease.current() {
+                    if !current() || Instant::now() >= deadline || !lease.healthy() {
                         truncated = true;
                         break 'all;
                     }
-                    *after = leaf.relative;
+                    *after = leaf.relative.clone();
                     progress.advanced = true;
                     let name = after.rsplit('/').next().unwrap_or(after);
                     if !parsed.attributes.matches_name(name, leaf.kind) {
@@ -1414,12 +1382,12 @@ fn search_step<'a>(
                         continue;
                     };
                     if let Some(cache) = progress.collecting_cache.as_mut()
-                        && !cache.add(stamp.generation(), after, leaf.kind, &leaf.id)
+                        && !cache.add(stamp.generation(), &leaf)
                     {
                         progress.collecting_cache = None;
                     }
                     // Broad queries can match hundreds of thousands of rows.
-                    // Reject ranks below the verified page using borrowed paths,
+                    // Reject ranks below the indexed page using borrowed paths,
                     // rather than allocate a PathBuf and String for every match.
                     let key_ref = (Reverse(score), live.root.path.as_path(), after.as_str());
                     if progress
@@ -1442,31 +1410,20 @@ fn search_step<'a>(
                         relative: after.clone(),
                         kind: leaf.kind,
                         id: leaf.id,
+                        meta: leaf.meta,
                         lease: (*lease).clone(),
                         policy: live.policy.clone(),
-                        until,
                         revision: live.revision,
                     };
-                    if !parsed.includes(&hit.path()) {
-                        continue;
-                    }
-                    match hit.verify_metadata() {
-                        Ok((_, meta))
-                            if parsed
-                                .attributes
-                                .matches_metadata(hit.kind, Some(&meta), now) =>
-                        {
-                            ranked.insert(key, hit);
-                            if ranked.len() > MAX_RESULTS + 1 {
-                                ranked.pop_last();
-                            }
+                    if parsed.includes(&hit.path())
+                        && parsed
+                            .attributes
+                            .matches_metadata(hit.kind, Some(&hit.meta), now)
+                    {
+                        ranked.insert(key, hit);
+                        if ranked.len() > MAX_RESULTS + 1 {
+                            ranked.pop_last();
                         }
-                        Ok(_) => (),
-                        Err(_) if !lease.current() => {
-                            truncated = true;
-                            break 'all;
-                        }
-                        Err(_) => (),
                     }
                 }
                 *done = len < CHUNK;
@@ -1475,11 +1432,10 @@ fn search_step<'a>(
             let len = page.len();
             let next_after = page.last().map(|leaf| leaf.relative.clone());
             let mut candidates = Vec::new();
-            // Sort bounded candidate batches before costly filesystem checks.
-            // The cursor advances only once the complete batch has been handled.
-            // This avoids verifying a succession of progressively better ranks.
+            // Sort bounded candidate batches before applying indexed metadata
+            // and ranking, advancing only after the full batch is handled.
             for leaf in page {
-                if !current() || !lease.current() {
+                if !current() || !lease.healthy() {
                     truncated = true;
                     break 'all;
                 }
@@ -1492,7 +1448,7 @@ fn search_step<'a>(
                     continue;
                 };
                 if let Some(cache) = progress.collecting_cache.as_mut()
-                    && !cache.add(stamp.generation(), relative, leaf.kind, &leaf.id)
+                    && !cache.add(stamp.generation(), &leaf)
                 {
                     progress.collecting_cache = None;
                 }
@@ -1508,7 +1464,7 @@ fn search_step<'a>(
             }
             candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             for (key, leaf) in candidates {
-                if !current() || !lease.current() {
+                if !current() || !lease.healthy() {
                     truncated = true;
                     break 'all;
                 }
@@ -1527,33 +1483,20 @@ fn search_step<'a>(
                     relative: leaf.relative,
                     kind: leaf.kind,
                     id: leaf.id,
+                    meta: leaf.meta,
                     lease: (*lease).clone(),
                     policy: live.policy.clone(),
-                    until: Instant::now() + READ_LEASE,
                     revision: live.revision,
                 };
-                if !parsed.includes(&hit.path()) {
-                    continue;
-                }
-                match hit.verify_metadata() {
-                    Ok((_, meta))
-                        if parsed
-                            .attributes
-                            .matches_metadata(hit.kind, Some(&meta), now) =>
-                    {
-                        ranked.insert(key, hit);
-                        if ranked.len() > MAX_RESULTS + 1 {
-                            ranked.pop_last();
-                        }
+                if parsed.includes(&hit.path())
+                    && parsed
+                        .attributes
+                        .matches_metadata(hit.kind, Some(&hit.meta), now)
+                {
+                    ranked.insert(key, hit);
+                    if ranked.len() > MAX_RESULTS + 1 {
+                        ranked.pop_last();
                     }
-                    Ok(_) => (),
-                    Err(_) if !lease.current() => {
-                        truncated = true;
-                        break 'all;
-                    }
-                    // A missing, changed, or inaccessible individual candidate
-                    // is rejected, not evidence that the indexed scope is unavailable.
-                    Err(_) => (),
                 }
             }
             if let Some(next_after) = next_after {
@@ -1593,18 +1536,20 @@ fn search_step<'a>(
 
 struct QueryFeed {
     serial: u64,
-    last: Instant,
     page: u64,
     continue_now: bool,
+    status: Option<Status>,
+    lifecycle: Vec<(PathBuf, bool, Option<i64>)>,
     progress: SearchProgress,
 }
 impl QueryFeed {
     fn new() -> Self {
         Self {
             serial: u64::MAX,
-            last: Instant::now(),
             page: 0,
             continue_now: false,
+            status: None,
+            lifecycle: Vec::new(),
             progress: SearchProgress::default(),
         }
     }
@@ -1615,28 +1560,40 @@ impl QueryFeed {
         lives: impl IntoIterator<Item = &'a Live>,
     ) {
         let lives = lives.into_iter().collect::<Vec<_>>();
-        // Do not turn a known pending notification into an empty completed
-        // search. Reconciliation runs at the start of the next worker turn.
-        let ordinary_pending = || {
-            lives.iter().any(|live| live.pending_change())
-                && matches!(
-                    shared.snapshot.lock().expect("index snapshot").status,
-                    Status::Available | Status::CompleteWithSkips
-                )
-        };
-        if ordinary_pending() {
-            self.continue_now = false;
-            return;
-        }
         let request = shared.requests.load(Ordering::Acquire);
         let page = shared.page.load(Ordering::Acquire);
+        let status = shared.snapshot.lock().expect("index snapshot").status;
+        let lifecycle_changed = self.lifecycle.len() != lives.len()
+            || lives
+                .iter()
+                .zip(&self.lifecycle)
+                .any(|(live, (root, complete, generation))| {
+                    &live.root.path != root
+                        || live.complete != *complete
+                        || live.ready.as_ref().map(|(stamp, _)| stamp.generation()) != *generation
+                });
         if request == self.serial
             && self.page == page
             && !self.continue_now
-            && self.last.elapsed()
-                < Duration::from_millis(if self.progress.finished { 600 } else { 100 })
+            && self.progress.finished
+            && !self.progress.revisit
+            && self.status == Some(status)
+            && !lifecycle_changed
         {
             return;
+        }
+        self.status = Some(status);
+        if lifecycle_changed {
+            self.lifecycle = lives
+                .iter()
+                .map(|live| {
+                    (
+                        live.root.path.clone(),
+                        live.complete,
+                        live.ready.as_ref().map(|(stamp, _)| stamp.generation()),
+                    )
+                })
+                .collect();
         }
         if request != self.serial {
             // Keep the previous shortlist only as candidates for fresh
@@ -1662,7 +1619,6 @@ impl QueryFeed {
         self.serial = request;
         self.page = page;
         self.continue_now = false;
-        self.last = Instant::now();
         let query = shared.query.lock().expect("index query").clone();
         let current = || {
             shared.requests.load(Ordering::Acquire) == request
@@ -1678,77 +1634,6 @@ impl QueryFeed {
                 view.searching = true;
                 view.more = false;
                 changed
-            });
-        }
-        let previous = shared.snapshot.lock().expect("index snapshot").clone();
-        if !query.trim().is_empty()
-            && previous.request == request
-            && previous.page == page
-            && previous.query == query
-            && previous.results.iter().any(|hit| !hit.fresh())
-            && let Ok(parsed) = Query::parse(&query)
-        {
-            let mut renewed = Vec::with_capacity(previous.results.len());
-            for mut hit in previous.results {
-                if !current() {
-                    break;
-                }
-                if hit.fresh() {
-                    renewed.push(hit);
-                    continue;
-                }
-                let Some(live) = lives
-                    .iter()
-                    .find(|live| live.root == hit.root && live.ready())
-                else {
-                    continue;
-                };
-                let Some((stamp, lease)) = &live.ready else {
-                    continue;
-                };
-                if !store.leaf(stamp, &hit.relative).is_ok_and(|leaf| {
-                    leaf.is_some_and(|leaf| leaf.id == hit.id && leaf.kind == hit.kind)
-                }) {
-                    continue;
-                }
-                hit.lease = lease.clone();
-                hit.policy = live.policy.clone();
-                hit.revision = live.revision;
-                hit.until = Instant::now() + READ_LEASE;
-                if parsed.includes_root(&live.root.path, live.registered)
-                    && parsed.includes(&hit.path())
-                    && hit.verify_metadata().is_ok_and(|(_, meta)| {
-                        parsed.attributes.matches_metadata(
-                            hit.kind,
-                            Some(&meta),
-                            std::time::SystemTime::now(),
-                        )
-                    })
-                {
-                    // Reuse the same proof in the renewal/ranking pass below.
-                    if let Some(old) = self.progress.hits.iter_mut().find(|old| {
-                        old.root == hit.root
-                            && old.relative == hit.relative
-                            && old.id == hit.id
-                            && old.kind == hit.kind
-                    }) {
-                        *old = hit.clone();
-                    }
-                    renewed.push(hit);
-                }
-            }
-            let pending = ordinary_pending();
-            shared.update_if(|view| {
-                if pending
-                    || !current()
-                    || view.request != request
-                    || view.page != page
-                    || renewed.iter().any(|hit| !hit.fresh())
-                {
-                    return false;
-                }
-                view.results = renewed;
-                true
             });
         }
         let result = if query.trim().is_empty() {
@@ -1770,9 +1655,9 @@ impl QueryFeed {
                 current,
             )
         };
-        if !query.trim().is_empty() && ordinary_pending() {
-            self.continue_now = false;
-            return;
+        if result.is_err() {
+            self.progress.finished = true;
+            self.progress.revisit = false;
         }
         // Only continue without an idle delay when advancing through actual
         // candidates. Missing or invalid scopes must still wait for discovery
@@ -1812,7 +1697,7 @@ impl QueryFeed {
                         .progress
                         .hits
                         .iter()
-                        .filter(|hit| hit.fresh())
+                        .filter(|hit| hit.visible())
                         .cloned()
                         .collect();
                     view.more = self.progress.finished
@@ -1841,7 +1726,7 @@ impl QueryFeed {
                 || old
                     .iter()
                     .zip(&view.results)
-                    .any(|(a, b)| a.until != b.until || !a.is_same_mark(b))
+                    .any(|(a, b)| !a.is_same_mark(b))
         });
     }
 }
@@ -2226,7 +2111,7 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 ) {
                     Ok(relevant) => {
                         feed.progress.revisit |= relevant;
-                        feed.last = Instant::now() - Duration::from_secs(1);
+                        feed.continue_now = true;
                     }
                     Err(error) if space_failure(&error) => {
                         let free = index_io::local_cache_available(&cache)?;
@@ -2401,6 +2286,7 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             ));
             let started = Instant::now();
             let mut scanned = 0_u64;
+            let mut next_build_refresh = CHUNK as u64;
             let mut replacement = Live::new(live.root.clone(), live.policy.clone());
             replacement.registered = live.registered;
             replacement.automatic = live.automatic;
@@ -2428,7 +2314,12 @@ fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 capacity,
                 |db, n, current| {
                     scanned += n as u64;
-                    // Diagnostic counter, not displayed; don't wake the UI.
+                    if scanned >= next_build_refresh {
+                        next_build_refresh = next_build_refresh.saturating_mul(2);
+                        if feed.progress.finished && !feed.progress.text.is_empty() {
+                            feed.progress.revisit = true;
+                        }
+                    }
                     shared.snapshot.lock().expect("index snapshot").scanned += n as u64;
                     feed.tick(
                         &shared,
@@ -2813,7 +2704,8 @@ mod tests {
         );
         assert!(store.leaf(&stamp, "delete.txt")?.is_none());
         assert!(store.leaf(&stamp, "old.txt")?.is_none());
-        assert!(store.leaf(&stamp, "renamed.txt")?.is_some());
+        std::fs::write(root.path.join("old.txt"), "replacement")?;
+        assert!(held.verify().is_err());
         assert!(store.leaf(&stamp, "new.txt")?.is_some());
         assert!(store.leaf(&stamp, "nested/deep/keep.txt")?.is_none());
 
@@ -3000,7 +2892,7 @@ mod tests {
             || true,
         )?;
         assert_eq!(state.hits.len(), 2);
-        let mut held = state
+        let held = state
             .hits
             .iter()
             .find(|h| h.path().starts_with(&excluded))
@@ -3008,13 +2900,11 @@ mod tests {
             .clone();
         let reveal = held.reveal()?;
         assert!(reveal.permit.current());
-        let mut expired = held.clone();
-        expired.until = Instant::now();
-        assert!(!expired.fresh());
-        assert!(expired.is_same_mark(&held));
+        assert!(held.fresh());
+        assert!(held.is_same_mark(&held));
         let mut replaced = held.clone();
         replaced.id.file ^= 1;
-        assert!(!expired.is_same_mark(&replaced));
+        assert!(!held.is_same_mark(&replaced));
         let source = held.begin_preview()?;
         let doc = fyler_fsops::preview::read_indexed(&source, 1, 0)?;
         assert_eq!(doc.data, b"generated private fixture");
@@ -3147,6 +3037,11 @@ mod tests {
             "wézterm.txt",
             "other.txt",
             "wezt.txt",
+            "fyle.txt",
+            "fyler.txt",
+            "we.txt",
+            "w-e.txt",
+            "w.e.txt",
         ] {
             std::fs::write(root.path.join(name), "")?;
         }
@@ -3166,7 +3061,6 @@ mod tests {
         let mut feed = QueryFeed::new();
         let settle = |feed: &mut QueryFeed, text: &str| {
             for _ in 0..40 {
-                feed.last = Instant::now() - Duration::from_secs(1);
                 feed.tick(&handle.shared, &store, [&live]);
                 let snap = handle.snapshot();
                 if handle.current_snapshot(&snap) && snap.query == text && !snap.searching {
@@ -3186,6 +3080,32 @@ mod tests {
             result.results.iter().any(|h| h.relative == "wézterm.txt"),
             "SQL prefilter must not lose Unicode normalization"
         );
+        handle.query("fyle");
+        let fyle = settle(&mut feed, "fyle");
+        assert!(
+            fyle.results.iter().any(|hit| hit.relative == "fyle.txt")
+                && fyle.results.iter().any(|hit| hit.relative == "fyler.txt")
+        );
+        handle.query("fyler");
+        let fyler = settle(&mut feed, "fyler");
+        assert!(fyler.results.iter().any(|hit| hit.relative == "fyler.txt"));
+        feed.tick(&handle.shared, &store, [&live]);
+        let fyler = handle.snapshot();
+        assert!(handle.current_snapshot(&fyler) && !fyler.searching);
+        assert!(
+            fyler
+                .results
+                .iter()
+                .any(|hit| hit.relative == "fyler.txt" && hit.visible())
+        );
+        handle.query("we");
+        let we = settle(&mut feed, "we");
+        assert!(we.results.iter().any(|hit| hit.relative == "we.txt"));
+        for (query, expected) in [("w-e", "w-e.txt"), ("w.e", "w.e.txt")] {
+            handle.query(query);
+            let result = settle(&mut feed, query);
+            assert!(result.results.iter().any(|hit| hit.relative == expected));
+        }
         let query = Query::parse("wezterm")?;
         assert!(
             result
@@ -3278,7 +3198,6 @@ mod tests {
         handle.query("wezterm");
         let settle = |feed: &mut QueryFeed, store: &Store, live: &Live| {
             for _ in 0..40 {
-                feed.last = Instant::now() - Duration::from_secs(1);
                 feed.tick(&handle.shared, store, [live]);
                 let s = handle.snapshot();
                 if handle.current_snapshot(&s) && !s.searching && s.results.iter().all(Hit::fresh) {
@@ -3304,12 +3223,17 @@ mod tests {
             feed.tick(&handle.shared, &store, [&live]);
             // Pending change is not an empty final replacement; stale permits
             // are still rejected until the original checks succeed.
-            assert_eq!(handle.snapshot().results.len(), 1);
+            let pending = handle.snapshot();
+            assert_eq!(pending.results.len(), 1);
+            assert!(pending.results[0].visible());
+            assert!(!pending.results[0].fresh());
             assert!(!first.results[0].fresh());
             let relevant = reconcile_for_query(&mut store, &mut live, || true, Some("wezterm"))?;
             assert!(!relevant);
             feed.progress.revisit |= relevant;
+            feed.continue_now = true;
             let after = settle(&mut feed, &store, &live);
+            assert!(after.results[0].fresh());
             assert_eq!(after.results[0].relative, first.results[0].relative);
             assert!(after.query_note.is_empty());
             assert!(
@@ -3362,7 +3286,6 @@ mod tests {
         handle.query("");
         feed.tick(&handle.shared, &store, []);
         changes.borrow_and_update();
-        feed.last = Instant::now() - Duration::from_secs(1);
         feed.tick(&handle.shared, &store, []);
         assert!(!changes.has_changed()?);
         Ok(())
@@ -3474,12 +3397,11 @@ mod tests {
                     true,
                 )
                 .unwrap(),
+                meta: Default::default(),
             }
         };
         store.append(&build, &[real("a-m-a-i-n.txt")])?;
-        // Generated nonmatching records exercise the full SQLite cursor
-        // without writing tens of thousands of files; no synthetic identity
-        // can appear in the UI because matching candidates are still verified.
+        // Exercise the full SQLite cursor without creating nonmatching files.
         let count = PAGE_LIMIT * CHUNK + CHUNK;
         for batch in (0..count).collect::<Vec<_>>().chunks(CHUNK) {
             let leaves = batch
@@ -3488,6 +3410,7 @@ mod tests {
                     relative: format!("x/{index:06}.bin"),
                     kind: EntryKind::File,
                     id: root.identity.clone(),
+                    meta: Default::default(),
                 })
                 .collect::<Vec<_>>();
             store.append(&build, &leaves)?;
@@ -3516,7 +3439,6 @@ mod tests {
             assert!(feed.continue_now);
             // Even if the last slice just ended, no arbitrary 100 ms
             // throttle is allowed to block the next productive slice.
-            feed.last = Instant::now();
             feed.tick(&handle.shared, &store, [&live]);
         }
         assert!(feed.progress.finished);
@@ -3557,7 +3479,6 @@ mod tests {
             if feed.progress.finished {
                 break;
             }
-            feed.last = Instant::now() - Duration::from_secs(1);
         }
         let first = handle.snapshot();
         assert_eq!(first.results.len(), MAX_RESULTS);
@@ -3571,7 +3492,6 @@ mod tests {
             if feed.progress.finished {
                 break;
             }
-            feed.last = Instant::now() - Duration::from_secs(1);
         }
         let second = handle.snapshot();
         assert_eq!(second.results.len(), 11);
@@ -3703,8 +3623,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!hits[0].fresh());
-        search_step(&store, &[live], "exact:資料.txt", &mut state, || true)?;
-        assert!(state.hits.is_empty());
+        search_step(&store, [&live], "exact:資料.txt", &mut state, || true)?;
+        assert_eq!(state.hits.len(), 1);
+        assert!(state.hits[0].visible());
+        assert!(state.hits[0].verify().is_err());
         let mut handle = Handle::new();
         assert_eq!(handle.snapshot().status, Status::Waiting);
         handle.query("name");

@@ -270,7 +270,7 @@ mod tests {
         run_sample(&f, 12)?;
         assert_eq!(current(&f, root)?, before + 1);
         assert!(matches!(search(held.clone(),needle,false)?,
-            GuiEvent::PickerResults { results,indexed_count:0,fresh_until:None,indexing:true,.. }
+            GuiEvent::PickerResults { results,indexed_count:0,indexing:true,.. }
                 if results.is_empty()));
         assert!(
             held.check_selection(&hit.root, "資料-000000.txt", EntryKind::File, false, needle)

@@ -604,6 +604,8 @@ pub enum EditorEvent {
     YankPath {
         line: usize,
     },
+    /// Text yanked from the listing's unnamed register, for copying to the OS clipboard.
+    YankText(String),
     /// ユーザーが指定行のディレクトリを新しい表示ルートにするよう要求した。
     /// `line`は0始まり。行の解釈とパス解決はapp層が行う。
     NavigateInto {
