@@ -126,7 +126,7 @@ mod tests {
         let new = ListingViewport::for_height(pane_height - geometry::BREADCRUMB_HEIGHT);
         assert_eq!(old.visible_rows(), 23);
         assert_eq!(new.visible_rows(), 24);
-        assert_eq!(new.row_height(23), TEXT_HEIGHT);
+        assert_eq!(new.row_height(23), 24.);
         assert_eq!(new.row_at(pane_height - geometry::BREADCRUMB_HEIGHT), None);
     }
 

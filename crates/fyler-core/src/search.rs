@@ -16,7 +16,7 @@ pub struct SearchCandidate {
     pub hidden: bool,
     /// `/` 区切りのルート相対パス。照合のhaystackでもある。
     pub display: Box<str>,
-    /// 実ファイルシステム候補の実体識別子。合成fixtureでは`None`。
+    /// 実体識別子。Windows の再帰走査では検索結果を返す直前に取得する。
     pub identity: Option<FileIdentity>,
     /// 列挙時に取得した表示用メタデータ。合成fixtureでは`None`。
     pub meta: Option<EntryMeta>,

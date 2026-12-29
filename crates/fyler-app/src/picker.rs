@@ -33,6 +33,14 @@ pub(super) const PICKER_RESULT_LIMIT: usize = 100;
 const PICKER_FIRST_PAGE: usize = 15;
 const PICKER_MORE_ROWS: usize = 30;
 
+pub(crate) fn smart_case(text: &str) -> CaseMatching {
+    if text.chars().any(char::is_uppercase) {
+        CaseMatching::Respect
+    } else {
+        CaseMatching::Ignore
+    }
+}
+
 fn is_publication_boundary(count: usize) -> bool {
     (PICKER_FIRST_PAGE..PICKER_RESULT_LIMIT).contains(&count)
         && (count - PICKER_FIRST_PAGE).is_multiple_of(PICKER_MORE_ROWS)
@@ -660,7 +668,15 @@ impl PickerSearchWorker {
                                 &mut matcher,
                                 &mut ranks,
                                 cancelled,
-                                |candidate| candidate.identity.clone(),
+                                |candidate| match &candidate.identity {
+                                    Some(id) => Some(id.clone()),
+                                    None => parsed.check(
+                                        &request.catalog.root,
+                                        &candidate.display,
+                                        candidate.kind,
+                                        request.include_hidden,
+                                    ),
+                                },
                                 |hits| {
                                     if !progressive || cancelled() {
                                         return;
@@ -1519,9 +1535,37 @@ mod tests {
     }
 
     #[test]
-    fn matching_is_case_insensitive() {
-        let results = matched(vec![file("Foo.txt"), file("bar.txt")], "foo", true);
-        assert_eq!(results, ["Foo.txt"]);
+    fn lowercase_fuzzy_is_insensitive_but_uppercase_fuzzy_is_sensitive() {
+        let files = vec![file("Foo.txt"), file("foo.txt"), file("FOO.txt")];
+        assert_eq!(matched(files.clone(), "foo", true).len(), 3);
+        assert_eq!(matched(files.clone(), "Foo", true), ["Foo.txt"]);
+        assert_eq!(matched(files.clone(), "FOO", true), ["FOO.txt"]);
+        assert!(matched(files, "fOo", true).is_empty());
+    }
+
+    #[test]
+    fn path_fuzzy_smart_case_includes_dot_paths() {
+        let files = vec![
+            file("Src/.Config/file.txt"),
+            file("src/.config/file.txt"),
+            file("src/Config/file.txt"),
+        ];
+        assert_eq!(
+            matched(files.clone(), "path:Src/.Config", true),
+            ["Src/.Config/file.txt"]
+        );
+        assert!(matched(files, "path:SRC/.Config", true).is_empty());
+    }
+
+    #[test]
+    fn explicit_patterns_use_smart_case_without_applying_it_to_attributes() {
+        let files = vec![file("Foo.TXT"), file("foo.txt"), file("FOO.txt")];
+        assert_eq!(matched(files.clone(), "contains:foo", true).len(), 3);
+        assert_eq!(matched(files.clone(), "contains:Foo", true), ["Foo.TXT"]);
+        assert_eq!(matched(files.clone(), "glob:Foo.*", true), ["Foo.TXT"]);
+        assert_eq!(matched(files.clone(), "exact:Foo.TXT", true), ["Foo.TXT"]);
+        assert_eq!(matched(files.clone(), r"re:^Foo\.", true), ["Foo.TXT"]);
+        assert_eq!(matched(files, "ext:TXT foo", true).len(), 3);
     }
 
     #[test]
@@ -2124,6 +2168,47 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].display, "item-49999.txt");
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_resolves_missing_snapshot_identity_only_for_live_candidates() {
+        let (tx, rx) = mpsc::channel();
+        let worker =
+            PickerSearchWorker::new(CountingSender::new(tx, Arc::new(QueueGauge::new()))).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let live_path = root.path().join("live-item.txt");
+        let stale_path = root.path().join("stale-item.txt");
+        std::fs::write(&live_path, b"live").unwrap();
+        std::fs::write(&stale_path, b"stale").unwrap();
+        let source = Arc::new(SearchCatalog::new(root.path()));
+        assert!(source.readable());
+        fyler_fsops::catalog::build_catalog(
+            root.path(),
+            &source.cancel,
+            |batch| source.append_build_batch(batch),
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        source.complete.store(true, Ordering::Release);
+        std::fs::remove_file(&stale_path).unwrap();
+
+        worker.request(PaneId::new(1), 1, "item".into(), false, source.clone());
+        let event = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let GuiEvent::PickerResults { results, .. } = event else {
+            panic!("unexpected event");
+        };
+        assert_eq!(results.len(), 1);
+        let hit = &results[0].target;
+        assert_eq!(results[0].display, "live-item.txt");
+        let check = || source.check_selection(&hit.root, "live-item.txt", hit.kind, false, "item");
+        assert_eq!(check().as_ref(), Some(&hit.identity));
+        let replacement = root.path().join("replacement.txt");
+        std::fs::write(&replacement, b"replacement").unwrap();
+        std::fs::remove_file(&live_path).unwrap();
+        std::fs::rename(&replacement, &live_path).unwrap();
+        assert_ne!(check().unwrap(), hit.identity);
     }
 
     #[test]

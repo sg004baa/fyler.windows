@@ -90,6 +90,7 @@ impl Query {
                     "Place attributes before the matching mode"
                 );
                 ensure!(!raw.is_empty(), "Enter a pattern after {mode}:");
+                let case = smart_case(raw);
                 let expression = match mode {
                     "exact" => format!(r"\A{}\z", regex::escape(raw)),
                     "contains" => regex::escape(raw),
@@ -100,7 +101,7 @@ impl Query {
                     _ => raw.to_owned(),
                 };
                 let pattern = RegexBuilder::new(&expression)
-                    .case_insensitive(true)
+                    .case_insensitive(case == CaseMatching::Ignore)
                     .size_limit(1 << 20)
                     .dfa_size_limit(1 << 20)
                     .nest_limit(32)
@@ -139,7 +140,7 @@ impl Query {
             }
             Mode::Fuzzy(Pattern::parse(
                 &normalized,
-                CaseMatching::Ignore,
+                smart_case(&normalized),
                 Normalization::Smart,
             ))
         });

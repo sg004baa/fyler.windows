@@ -15,7 +15,7 @@ const POLICY_ID: i64 = 0x46594950; // FYIP
 const POLICY: &str = "filename-policy-v1.sqlite3";
 const POLICY_ESTABLISHED: &str = "filename-policy-established-v1";
 const CANDIDATE_ID: i64 = 0x46594943; // FYIC
-const CANDIDATE_SCHEMA_VERSION: i64 = 2;
+const CANDIDATE_SCHEMA_VERSION: i64 = 3;
 const CANDIDATES: [&str; 3] = [
     "filename-candidates-v3.sqlite3",
     "filename-candidates-v3-rebuild-1.sqlite3",
@@ -49,8 +49,7 @@ CREATE TABLE leaf (
     identity BLOB NOT NULL,
     meta BLOB NOT NULL CHECK(length(meta)=45),
     PRIMARY KEY(generation,relative)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX leaf_name ON leaf(generation,name_key,relative);";
+) STRICT, WITHOUT ROWID;";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Space {
@@ -489,10 +488,10 @@ impl Store {
     }
 
     pub(super) fn page(&self, live: &Stamp, after: &str, name: Option<&str>) -> Result<Vec<Leaf>> {
-        self.page_filtered(live, after, name, None)
+        self.page_filtered(live, after, name, None, false)
     }
 
-    /// A conservative ASCII subsequence filter in SQLite. Non-ASCII names
+    /// A conservative ASCII subsequence filter in SQLite. Non-ASCII paths
     /// always reach the Unicode matcher, whose normalization is richer than
     /// SQLite's ASCII LIKE. No schema change or additional index is required.
     pub(super) fn page_filtered(
@@ -501,11 +500,17 @@ impl Store {
         after: &str,
         name: Option<&str>,
         fuzzy: Option<&str>,
+        fuzzy_path: bool,
     ) -> Result<Vec<Leaf>> {
         self.check(live, !live.partial)?;
         let sql = if name.is_some() {
             "SELECT relative,directory,identity,meta FROM leaf
              WHERE generation=?1 AND relative>?2 AND name_key=?4 ORDER BY relative LIMIT ?3"
+        } else if fuzzy.is_some() && fuzzy_path {
+            "SELECT relative,directory,identity,meta FROM leaf
+             WHERE generation=?1 AND relative>?2
+             AND (relative LIKE ?4 OR relative GLOB '*[^ -~]*')
+             ORDER BY relative LIMIT ?3"
         } else if fuzzy.is_some() {
             "SELECT relative,directory,identity,meta FROM leaf
              WHERE generation=?1 AND relative>?2
@@ -886,29 +891,22 @@ fn open_candidates(cache: &Path, path: &Path, exists: bool) -> Result<Connection
             tx.pragma_update(None, "application_id", CANDIDATE_ID)?;
             tx.pragma_update(None, "user_version", CANDIDATE_SCHEMA_VERSION)?;
         }
-        (CANDIDATE_ID, version @ (1 | CANDIDATE_SCHEMA_VERSION)) => {
+        (CANDIDATE_ID, version @ (1 | 2 | CANDIDATE_SCHEMA_VERSION)) => {
             // Candidate rows are disposable and are never trusted across
             // sessions. Version 1 predates persisted metadata.
             let check: String = tx.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
             if check != "ok" {
                 return Err(DamagedCandidates.into());
             }
-            let name_key: bool = tx.query_row(
-                "SELECT count(*)=1 FROM sqlite_schema
-                WHERE name='leaf_name' AND type='index' AND tbl_name='leaf'",
+            let has_columns: bool = tx.query_row(
+                "SELECT count(*)=2 FROM pragma_table_info('leaf') WHERE name IN ('meta','name_key')",
                 [],
                 |row| row.get(0),
             )?;
-            let has_meta: bool = tx.query_row(
-                "SELECT count(*)=1 FROM pragma_table_info('leaf') WHERE name='meta'",
-                [],
-                |row| row.get(0),
-            )?;
-            if version == 1
+            if version != CANDIDATE_SCHEMA_VERSION
                 || !has_table(&tx, "scope")?
                 || !has_table(&tx, "leaf")?
-                || !name_key
-                || !has_meta
+                || !has_columns
             {
                 #[cfg(windows)]
                 {
@@ -1197,9 +1195,17 @@ mod tests {
             }],
         )?;
         let old = db.seal(old)?;
-        db.db.execute_batch("DROP INDEX leaf_name;")?;
+        db.db
+            .execute_batch("CREATE INDEX leaf_name ON leaf(generation,name_key,relative);")?;
+        db.db.pragma_update(None, "user_version", 2)?;
         drop(db);
         let db = Store::open(dir.path())?;
+        let name_index: i64 = db.db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='leaf_name' AND type='index'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(name_index, 0);
         assert_eq!(db.exclusions()?, [rule]);
         assert!(db.page(&old, "", None).is_err());
         let candidates: i64 = db

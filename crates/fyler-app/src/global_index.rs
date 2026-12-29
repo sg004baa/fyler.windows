@@ -137,6 +137,27 @@ pub(super) struct Hit {
     policy: PolicyLease,
     revision: u64,
 }
+pub(super) struct RevealRequest {
+    request: u64,
+    page: u64,
+    query: String,
+    displayed: Hit,
+}
+
+impl RevealRequest {
+    pub(super) fn matches(&self, hit: &Hit) -> bool {
+        hit.root == self.displayed.root
+            && hit.relative == self.displayed.relative
+            && hit.kind == self.displayed.kind
+            && hit.id == self.displayed.id
+    }
+}
+
+pub(super) enum RevealError {
+    Pending,
+    Unavailable,
+}
+
 impl Hit {
     pub(super) fn fresh(&self) -> bool {
         self.revision == index_io::revision() && self.lease.current() && self.policy.fresh()
@@ -344,6 +365,53 @@ impl Handle {
             && snapshot.page == self.shared.page.load(Ordering::Acquire)
             && !matches!(self.shared.mode(), Control::Pause | Control::Disable)
     }
+    pub(super) fn request_reveal(&self, query: &str, displayed: &Hit) -> RevealRequest {
+        RevealRequest {
+            request: self.shared.requests.load(Ordering::Acquire),
+            page: self.shared.page.load(Ordering::Acquire),
+            query: query.to_owned(),
+            displayed: displayed.clone(),
+        }
+    }
+
+    pub(super) fn resolve_reveal(&self, request: &RevealRequest) -> Result<Hit, RevealError> {
+        if matches!(self.shared.mode(), Control::Pause | Control::Disable)
+            || !request.displayed.visible()
+            || self.shared.query.lock().expect("index query").as_str() != request.query
+            || self.shared.requests.load(Ordering::Acquire) != request.request
+            || self.shared.page.load(Ordering::Acquire) != request.page
+        {
+            return Err(RevealError::Unavailable);
+        }
+        let view = self.shared.snapshot.lock().expect("index snapshot");
+        if matches!(
+            view.status,
+            Status::Paused | Status::Disabled | Status::Unavailable
+        ) {
+            return Err(RevealError::Unavailable);
+        }
+        if view.request != request.request
+            || view.page != request.page
+            || view.query != request.query
+        {
+            return Err(RevealError::Pending);
+        }
+        if let Some(hit) = view.results.iter().find(|hit| request.matches(hit)) {
+            return if hit.fresh() {
+                Ok(hit.clone())
+            } else if hit.visible() {
+                Err(RevealError::Pending)
+            } else {
+                Err(RevealError::Unavailable)
+            };
+        }
+        if view.searching {
+            Err(RevealError::Pending)
+        } else {
+            Err(RevealError::Unavailable)
+        }
+    }
+
     pub(super) fn query(&self, query: &str) {
         let mut current = self.shared.query.lock().expect("index query");
         let bounded: String = query.chars().take(300).collect();
@@ -705,10 +773,10 @@ fn apply_changes(
     let paths = coalesce_paths(&live.root, paths)?;
     let current = || permit() && live.revision == index_io::revision() && live.policy.fresh();
     let mut inaccessible = 0;
-    // Only ordinary name queries can safely use the relevance optimization;
-    // scope/attribute/path/regex queries retain conservative invalidation.
+    // Plain fuzzy path/name queries can use the old/new subtree ranking check.
+    // Queries with scope or attributes keep conservative invalidation.
     let parsed = query
-        .filter(|q| plain_name(q))
+        .filter(|q| PrefixCache::eligible(q))
         .and_then(|q| Query::parse(q).ok());
     let mut ranker = Ranker::new();
     let mut relevant = parsed.is_none();
@@ -801,7 +869,6 @@ fn build(
         });
         if batch.len() == CHUNK {
             flush(&mut batch)?;
-            std::thread::sleep(Duration::from_millis(2));
         }
         Ok(())
     })?;
@@ -852,8 +919,14 @@ enum NameQuery {
         path: bool,
         literal: Option<String>,
     },
-    Exact(String),
-    Contains(String),
+    Exact {
+        text: String,
+        case: CaseMatching,
+    },
+    Contains {
+        text: String,
+        case: CaseMatching,
+    },
     Regex(regex::Regex),
 }
 
@@ -861,10 +934,26 @@ fn plain_name(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-fn fuzzy_sql_filter(text: &str) -> Option<String> {
-    // Short needles match too many rows for LIKE to be useful. Operators,
-    // paths and Unicode queries retain the original complete matcher path.
-    (text.len() >= 3 && plain_name(text)).then(|| {
+fn fuzzy_sql_filter<'a>(text: &str, roots: impl Iterator<Item = &'a Path>) -> Option<String> {
+    if !PrefixCache::eligible(text) {
+        return None;
+    }
+    // The matcher also tries absolute paths. Only require the suffix that
+    // cannot be consumed by any root, including its trailing separator.
+    let mut offset = 0;
+    if text.contains('/') {
+        for root in roots {
+            let root = root.to_str().filter(|s| s.is_ascii())?;
+            let mut needle = text.bytes().peekable();
+            for byte in root.bytes().chain(std::iter::once(b'/')) {
+                let byte = if byte == b'\\' { b'/' } else { byte };
+                needle.next_if(|c| c.eq_ignore_ascii_case(&byte));
+            }
+            offset = offset.max(text.len() - needle.len());
+        }
+    }
+    let text = &text[offset..];
+    (text.len() >= 3).then(|| {
         let mut pattern = String::from("%");
         for ch in text.chars() {
             pattern.push(ch.to_ascii_lowercase());
@@ -873,7 +962,6 @@ fn fuzzy_sql_filter(text: &str) -> Option<String> {
         pattern
     })
 }
-
 fn fuzzy_fold(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars()
         .flat_map(char::to_lowercase)
@@ -885,15 +973,22 @@ impl NameQuery {
             !["exact:", "contains:", "re:", "glob:"].contains(&text),
             "Enter a search pattern"
         );
+        let case = crate::picker::smart_case(text);
         let query = if let Some(exact) = text.strip_prefix("exact:") {
-            Self::Exact(exact.to_lowercase())
+            Self::Exact {
+                text: exact.to_owned(),
+                case,
+            }
         } else if let Some(p) = text.strip_prefix("contains:") {
-            Self::Contains(p.to_lowercase())
+            Self::Contains {
+                text: p.to_owned(),
+                case,
+            }
         } else if let Some(p) = text.strip_prefix("re:") {
             Self::Regex(
                 regex::RegexBuilder::new(p)
                     .size_limit(256 * 1024)
-                    .case_insensitive(true)
+                    .case_insensitive(case == CaseMatching::Ignore)
                     .build()?,
             )
         } else if let Some(p) = text.strip_prefix("glob:") {
@@ -909,7 +1004,7 @@ impl NameQuery {
             Self::Regex(
                 regex::RegexBuilder::new(&pattern)
                     .size_limit(256 * 1024)
-                    .case_insensitive(true)
+                    .case_insensitive(case == CaseMatching::Ignore)
                     .build()?,
             )
         } else {
@@ -922,13 +1017,14 @@ impl NameQuery {
                 path |= separator;
                 normalized.push(if separator { '/' } else { ch });
             }
-            let folded = !normalized.contains(['!', '^', '\'', '$']);
+            let folded =
+                case == CaseMatching::Ignore && !normalized.contains(['!', '^', '\'', '$']);
             Self::Fuzzy {
-                pattern: Pattern::parse(&normalized, CaseMatching::Ignore, Normalization::Smart),
+                pattern: Pattern::parse(&normalized, case, Normalization::Smart),
                 folded: folded.then(|| {
                     Pattern::parse(
                         &fuzzy_fold(&normalized).collect::<String>(),
-                        CaseMatching::Ignore,
+                        case,
                         Normalization::Smart,
                     )
                 }),
@@ -957,8 +1053,18 @@ impl NameQuery {
     ) -> Option<u32> {
         match self {
             Self::Regex(re) => re.is_match(candidate).then_some(1),
-            Self::Exact(p) => (candidate.to_lowercase() == *p).then_some(1),
-            Self::Contains(p) => candidate.to_lowercase().contains(p).then_some(1),
+            Self::Exact { text, case } => (if *case == CaseMatching::Respect {
+                candidate == text
+            } else {
+                candidate.to_lowercase() == *text
+            })
+            .then_some(1),
+            Self::Contains { text, case } => (if *case == CaseMatching::Respect {
+                candidate.contains(text)
+            } else {
+                candidate.to_lowercase().contains(text)
+            })
+            .then_some(1),
             Self::Fuzzy {
                 pattern,
                 folded,
@@ -968,8 +1074,6 @@ impl NameQuery {
                 let score = pattern
                     .score(Utf32Str::new(candidate, wide), matcher)
                     .or_else(|| {
-                        // Preserve original Unicode expansion/final-sigma behavior
-                        // without losing ordinary camel-case scoring bonuses.
                         if candidate.is_ascii() {
                             return None;
                         }
@@ -978,8 +1082,6 @@ impl NameQuery {
                         folded_text.extend(fuzzy_fold(candidate));
                         pattern.score(Utf32Str::new(folded_text, wide), matcher)
                     })?;
-                // A contiguous filename match always outranks a scattered
-                // subsequence. Preserve nucleo's score within each tier.
                 let contiguous = literal.as_ref().is_some_and(|literal| {
                     candidate
                         .as_bytes()
@@ -1173,13 +1275,13 @@ fn search_step<'a>(
     progress.advanced = false;
     let parsed = Query::parse(text)?;
     let exact_name = if !parsed.path
-        && let NameQuery::Exact(name) = &parsed.matcher
+        && let NameQuery::Exact { text, .. } = &parsed.matcher
     {
-        Some(name.as_str())
+        Some(text.to_lowercase())
     } else {
         None
     };
-    let fuzzy_filter = fuzzy_sql_filter(text);
+    let path_query = parsed.path || matches!(parsed.matcher, NameQuery::Fuzzy { path: true, .. });
     let deadline = Instant::now() + Duration::from_millis(400);
     let mut pages = 0;
     let mut truncated = false;
@@ -1207,6 +1309,10 @@ fn search_step<'a>(
             Some((live, stamp, lease))
         })
         .collect::<Vec<_>>();
+    let fuzzy_filter = fuzzy_sql_filter(
+        text,
+        cursors.iter().map(|(live, _, _)| live.root.path.as_path()),
+    );
     progress.scope_unavailable = truncated || !matched_scope;
     let same_query = progress.text == text;
     let new_pass = !same_query || progress.generations != generations;
@@ -1358,12 +1464,16 @@ fn search_step<'a>(
                     progress.cache_pages += 1;
                 }
                 cache.page(stamp.generation(), after)
+            } else if let Some(filter) = fuzzy_filter.as_deref() {
+                store.page_filtered(
+                    stamp,
+                    after,
+                    exact_name.as_deref(),
+                    Some(filter),
+                    path_query,
+                )?
             } else {
-                if let Some(filter) = fuzzy_filter.as_deref() {
-                    store.page_filtered(stamp, after, exact_name, Some(filter))?
-                } else {
-                    store.page(stamp, after, exact_name)?
-                }
+                store.page(stamp, after, exact_name.as_deref())?
             };
             if fuzzy_filter.is_none() {
                 let len = page.len();
@@ -2647,6 +2757,69 @@ mod tests {
         assert!(store.leaf(&stamp, "second.txt")?.is_some());
         Ok(())
     }
+    #[test]
+    fn unrelated_watcher_updates_do_not_withhold_path_query_results() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = generated_root(files.path());
+        let query = ".config/nvim";
+        let target = root.path.join(query);
+        std::fs::create_dir_all(&target)?;
+        let mut live = Live::new(root.clone(), Policy::default().lease());
+        live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+        let mut store = Store::open(cache.path())?;
+        build(
+            &mut store,
+            &mut live,
+            &Exclusions::default(),
+            || true,
+            || Ok(()),
+            |_, _, _| {},
+        )?;
+        let handle = Handle::new();
+        let mut feed = QueryFeed::new();
+        handle.query(query);
+        feed.tick(&handle.shared, &store, [&live]);
+        assert!(!handle.snapshot().searching);
+        assert_eq!(handle.snapshot().results[0].relative, query);
+
+        let (_, old_lease) = live.ready.clone().unwrap();
+        std::fs::write(root.path.join("unrelated.txt"), "")?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while old_lease.current() {
+            ensure!(Instant::now() < deadline, "watcher missed unrelated update");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!reconcile_for_query(
+            &mut store,
+            &mut live,
+            || true,
+            Some(query),
+        )?);
+        feed.continue_now = true;
+        feed.tick(&handle.shared, &store, [&live]);
+        assert!(!handle.snapshot().searching);
+        assert_eq!(handle.snapshot().results[0].relative, query);
+
+        let (_, old_lease) = live.ready.clone().unwrap();
+        std::fs::remove_dir(&target)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while old_lease.current() {
+            ensure!(
+                Instant::now() < deadline,
+                "watcher missed relevant deletion"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let relevant = reconcile_for_query(&mut store, &mut live, || true, Some(query))?;
+        assert!(relevant);
+        feed.progress.revisit |= relevant;
+        feed.continue_now = true;
+        feed.tick(&handle.shared, &store, [&live]);
+        assert!(!handle.snapshot().searching);
+        assert!(handle.snapshot().results.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn watched_file_changes_advance_a_persistent_store_without_replaying_uncertain_events()
@@ -3030,6 +3203,7 @@ mod tests {
         let files = tempfile::tempdir()?;
         let cache = tempfile::tempdir()?;
         let root = generated_root(files.path());
+        std::fs::create_dir(root.path.join("src"))?;
         for name in [
             "a-w-e-z-t-e-r-m.txt",
             "wezterm.exe",
@@ -3042,6 +3216,10 @@ mod tests {
             "we.txt",
             "w-e.txt",
             "w.e.txt",
+            "src/Main.rs",
+            "main.rs",
+            "Σigma.txt",
+            "src/ςigma.txt",
         ] {
             std::fs::write(root.path.join(name), "")?;
         }
@@ -3106,6 +3284,45 @@ mod tests {
             let result = settle(&mut feed, query);
             assert!(result.results.iter().any(|hit| hit.relative == expected));
         }
+        for (query, expected) in [
+            ("src/Main.rs", "src/Main.rs"),
+            ("src/main.rs", "src/Main.rs"),
+            (".rs", "src/Main.rs"),
+        ] {
+            handle.query(query);
+            let result = settle(&mut feed, query);
+            assert!(
+                result.results.iter().any(|hit| hit.relative == expected),
+                "{query}"
+            );
+        }
+        handle.query("src/MAIN.rs$");
+        assert!(settle(&mut feed, "src/MAIN.rs$").results.is_empty());
+        for query in ["exact:Main.rs", "contains:Main"] {
+            handle.query(query);
+            let result = settle(&mut feed, query);
+            assert!(
+                result
+                    .results
+                    .iter()
+                    .any(|hit| hit.relative.ends_with("Main.rs"))
+            );
+            assert!(
+                result
+                    .results
+                    .iter()
+                    .all(|hit| !hit.relative.ends_with("main.rs"))
+            );
+        }
+        handle.query("Σigma");
+        let greek = settle(&mut feed, "Σigma");
+        assert!(
+            greek.results.iter().any(|hit| hit.relative == "Σigma.txt")
+                && greek
+                    .results
+                    .iter()
+                    .all(|hit| hit.relative != "src/ςigma.txt")
+        );
         let query = Query::parse("wezterm")?;
         assert!(
             result
@@ -3208,6 +3425,9 @@ mod tests {
         };
         let first = settle(&mut feed, &store, &live);
         assert_eq!(first.results.len(), 1);
+        let shown = first.results[0].clone();
+        let request = handle.request_reveal("wezterm", &shown);
+        assert!(handle.resolve_reveal(&request).is_ok());
         let wait = |live: &Live| {
             for _ in 0..200 {
                 if !live.ready() {
@@ -3227,7 +3447,11 @@ mod tests {
             assert_eq!(pending.results.len(), 1);
             assert!(pending.results[0].visible());
             assert!(!pending.results[0].fresh());
-            assert!(!first.results[0].fresh());
+            assert!(!shown.fresh());
+            assert!(matches!(
+                handle.resolve_reveal(&request),
+                Err(RevealError::Pending)
+            ));
             let relevant = reconcile_for_query(&mut store, &mut live, || true, Some("wezterm"))?;
             assert!(!relevant);
             feed.progress.revisit |= relevant;
@@ -3235,6 +3459,12 @@ mod tests {
             let after = settle(&mut feed, &store, &live);
             assert!(after.results[0].fresh());
             assert_eq!(after.results[0].relative, first.results[0].relative);
+            let Ok(current) = handle.resolve_reveal(&request) else {
+                panic!("the original Enter must resolve after reconciliation");
+            };
+            assert!(current.is_same_mark(&after.results[0]));
+            let renewed = handle.request_reveal("wezterm", &pending.results[0]);
+            assert!(handle.resolve_reveal(&renewed).is_ok());
             assert!(after.query_note.is_empty());
             assert!(
                 !feed.progress.advanced,
@@ -3251,9 +3481,18 @@ mod tests {
         )?);
         feed.progress.revisit = true;
         let new = settle(&mut feed, &store, &live);
-        assert!(new.results.iter().any(|h| h.relative == "wezterm.exe"));
+        let deleted = new
+            .results
+            .iter()
+            .find(|h| h.relative == "wezterm.exe")
+            .unwrap();
+        let deleted_request = handle.request_reveal("wezterm", deleted);
         std::fs::remove_file(root.path.join("wezterm.exe"))?;
         wait(&live);
+        assert!(matches!(
+            handle.resolve_reveal(&deleted_request),
+            Err(RevealError::Pending)
+        ));
         assert!(reconcile_for_query(
             &mut store,
             &mut live,
@@ -3263,6 +3502,16 @@ mod tests {
         feed.progress.revisit = true;
         let after = settle(&mut feed, &store, &live);
         assert!(after.results.iter().all(|h| h.relative != "wezterm.exe"));
+        assert!(matches!(
+            handle.resolve_reveal(&deleted_request),
+            Err(RevealError::Unavailable)
+        ));
+        handle.query("wezt");
+        handle.query("wezterm");
+        assert!(matches!(
+            handle.resolve_reveal(&request),
+            Err(RevealError::Unavailable)
+        ));
         Ok(())
     }
 
@@ -3595,7 +3844,6 @@ mod tests {
         assert_eq!(state.hits[0].verify()?, path.join("zzz-last-match.txt"));
         Ok(())
     }
-
     #[test]
     fn generated_worker_can_search_and_recheck_replaced_identity() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -3657,7 +3905,7 @@ mod tests {
     }
     #[test]
     fn fuzzy_search_folds_greek_sigma_and_unicode_expansions_in_order() {
-        for (query, candidate) in [("ΟΣ", "ΟΣ"), ("οσ", "ος"), ("οΣ", "Ος"), ("i\u{307}", "İ")]
+        for (query, candidate) in [("ΟΣ", "ΟΣ"), ("οσ", "ος"), ("οσ", "ΟΣ"), ("i\u{307}", "İ")]
         {
             assert!(
                 NameQuery::parse(query).unwrap().matches(candidate),
@@ -3667,6 +3915,8 @@ mod tests {
 
         assert!(NameQuery::parse("σxσ").unwrap().matches("Σxς"));
         assert!(!NameQuery::parse("σxσ").unwrap().matches("Σςx"));
+        assert!(NameQuery::parse("οΣ").unwrap().matches("οΣ"));
+        assert!(!NameQuery::parse("οΣ").unwrap().matches("Ος"));
     }
     #[test]
     fn installation_exclusions_are_exact_automatic_paths_not_data_dirs() -> Result<()> {
