@@ -2,10 +2,16 @@
 mod continuity;
 #[cfg(any(test, windows))]
 mod directory_notifications;
+#[cfg(windows)]
+mod load;
+mod local;
 mod notices;
 #[cfg(windows)]
 pub use continuity::PowerNotifications;
 pub use continuity::{note_discontinuity, revision};
+#[cfg(windows)]
+pub use load::BuildLoad;
+pub use local::record_local_changes;
 pub use notices::IndexLease;
 
 use std::fs::{self, ReadDir};
@@ -67,8 +73,8 @@ impl Level {
         }
     }
 }
-/// Bounded-depth walker, one live enumerator per ancestor, no link following,
-/// one record per callback and nothing opening files for their contents.
+/// Bounded-depth walker, one live enumerator per ancestor, and no file-content
+/// reads. Reparse points are emitted as links and never opened for traversal.
 pub fn walk(
     root: &IndexRoot,
     excluded: &Exclusions,
@@ -89,6 +95,101 @@ pub fn walk(
         still_current,
         emit,
     )
+}
+
+/// Walk a user-selected directory. Defaults above `folder` are unlocked for
+/// this operation; hard masks, permanent areas, and nested defaults remain.
+pub fn walk_scoped(
+    root: &IndexRoot,
+    folder: &Path,
+    recursive: bool,
+    excluded: &Exclusions,
+    mut still_current: impl FnMut() -> bool,
+    mut emit: impl FnMut(Entry) -> Result<()>,
+) -> Result<ScanSummary> {
+    ensure!(
+        excluded.allows_scope(root, folder),
+        "Scope is excluded or redirected"
+    );
+    let mut components = folder.components();
+    for _ in root.path.components() {
+        components.next();
+    }
+    let relative = components.as_path();
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    ensure!(
+        relative.is_empty() || safe_relative(&relative),
+        "Invalid scope"
+    );
+    let mut scope_policy = excluded.clone();
+    scope_policy
+        .defaults
+        .retain(|default| !within_path(folder, default));
+    scope_policy.scope = Some(folder.to_owned());
+    let mut summary = ScanSummary::default();
+    if !relative.is_empty()
+        && let Some((identity, meta)) = current_entry(root, &relative, EntryKind::Dir)
+    {
+        emit(Entry {
+            relative: relative.clone(),
+            kind: EntryKind::Dir,
+            identity,
+            meta,
+        })?;
+        summary.observed += 1;
+    }
+    ensure!(still_current() && root.current(), "Index scope retired");
+    if !recursive {
+        return walk_shallow(
+            root,
+            folder,
+            &relative,
+            &scope_policy,
+            still_current,
+            emit,
+            summary,
+        );
+    }
+    let stack = vec![Level::new(
+        relative.clone(),
+        fs::read_dir(crate::long_path::to_fs(folder))?,
+    )];
+    let depth = relative
+        .split('/')
+        .count()
+        .saturating_sub(usize::from(relative.is_empty()));
+    walk_from(
+        root,
+        &scope_policy,
+        stack,
+        depth,
+        summary,
+        still_current,
+        emit,
+    )
+}
+
+fn walk_shallow(
+    root: &IndexRoot,
+    folder: &Path,
+    relative: &str,
+    excluded: &Exclusions,
+    mut still_current: impl FnMut() -> bool,
+    mut emit: impl FnMut(Entry) -> Result<()>,
+    mut summary: ScanSummary,
+) -> Result<ScanSummary> {
+    let mut level = Level::new(
+        relative.to_owned(),
+        fs::read_dir(crate::long_path::to_fs(folder))?,
+    );
+    while let Some(first) = level.children.next() {
+        ensure!(still_current(), "Index walk interrupted");
+        for entry in prepare_sibling_batch(root, &mut level, first, excluded, &mut summary) {
+            emit(entry)?;
+            summary.observed += 1;
+        }
+    }
+    Ok(summary)
 }
 
 fn walk_from(
@@ -113,18 +214,22 @@ fn walk_from(
         };
         if candidate.kind == EntryKind::Dir {
             let absolute = root.path.join(&candidate.relative);
-            if stack.len() + base_depth >= 128
+            if excluded.is_pruned(root, &absolute)
+                || candidate.meta.is_placeholder
+                || stack.len() + base_depth >= 128
                 || crate::catalog::current_root_identity(&absolute).as_ref()
                     != Some(&candidate.identity)
             {
-                summary.inaccessible += 1;
-                continue;
-            }
-            match fs::read_dir(crate::long_path::to_fs(&absolute)) {
-                Ok(children) => stack.push(Level::new(candidate.relative.clone(), children)),
-                Err(_) => {
+                if stack.len() + base_depth >= 128 {
                     summary.inaccessible += 1;
-                    continue;
+                }
+            } else {
+                match fs::read_dir(crate::long_path::to_fs(&absolute)) {
+                    Ok(children) => stack.push(Level::new(candidate.relative.clone(), children)),
+                    Err(_) => {
+                        summary.inaccessible += 1;
+                        continue;
+                    }
                 }
             }
         }
@@ -138,6 +243,44 @@ fn walk_from(
     );
     Ok(summary)
 }
+fn index_kind(name: &std::ffi::OsStr, metadata: &fs::Metadata) -> Option<EntryKind> {
+    let placeholder = crate::scan::meta_from_metadata(name, metadata).is_placeholder;
+    if !placeholder && crate::scan::is_link_or_reparse(metadata) {
+        Some(EntryKind::Symlink)
+    } else if metadata.is_dir() {
+        Some(EntryKind::Dir)
+    } else if metadata.is_file() {
+        Some(EntryKind::File)
+    } else {
+        None
+    }
+}
+#[cfg(windows)]
+fn capture_index_identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        },
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(
+            (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT)
+                .0,
+        )
+        .open(crate::long_path::to_fs(path))
+        .ok()?;
+    crate::identity::capture_handle_identity(HANDLE(file.as_raw_handle())).ok()
+}
+#[cfg(not(windows))]
+fn capture_index_identity(path: &Path) -> Option<FileIdentity> {
+    crate::identity::capture_identity(path).ok()
+}
+
 fn prepare_sibling_batch(
     root: &IndexRoot,
     level: &mut Level,
@@ -167,9 +310,6 @@ fn prepare_sibling_batch(
         } else {
             format!("{}/{name}", level.relative)
         };
-        if level.relative.is_empty() && system_area(name) {
-            continue;
-        }
         if !safe_relative(&relative) {
             summary.inaccessible += 1;
             continue;
@@ -178,27 +318,27 @@ fn prepare_sibling_batch(
             summary.inaccessible += 1;
             continue;
         };
-        if crate::scan::is_link_or_reparse(&metadata) {
+        if level.relative.is_empty() && permanent_system_entry(root, name, &metadata) {
             continue;
         }
-        let kind = if metadata.is_dir() {
-            EntryKind::Dir
-        } else if metadata.is_file() {
-            EntryKind::File
-        } else {
+        let Some(kind) = index_kind(&file_name, &metadata) else {
             continue;
         };
-        if excluded.excludes(&root.path, &absolute, kind == EntryKind::Dir) {
+        if excluded.excludes(&root.path, &absolute) {
             continue;
         }
         #[cfg(windows)]
-        let checked = parent.child(&absolute, kind);
+        let checked = if kind == EntryKind::Symlink
+            || crate::scan::meta_from_metadata(&file_name, &metadata).is_placeholder
+        {
+            current_entry(root, &relative, kind)
+        } else {
+            parent.child(&absolute, kind)
+        };
         #[cfg(not(windows))]
-        let checked = crate::catalog::current_candidate(&root.path, &relative, kind, true);
+        let checked = current_entry(root, &relative, kind);
         match checked {
-            Some((identity, meta))
-                if identity.volume == root.identity.volume && !meta.is_placeholder =>
-            {
+            Some((identity, meta)) if identity.volume == root.identity.volume => {
                 batch.push(Entry {
                     relative,
                     kind,
@@ -303,39 +443,167 @@ pub fn valid_exclusion_target(root: &IndexRoot, path: &Path) -> bool {
 #[derive(Clone, Default)]
 pub struct Exclusions {
     paths: Vec<PathBuf>,
+    defaults: Vec<PathBuf>,
     automatic: bool,
+    scope: Option<PathBuf>,
 }
 
 impl Exclusions {
     pub fn new(paths: Vec<PathBuf>, automatic: bool) -> Self {
-        Self { paths, automatic }
+        Self {
+            paths,
+            defaults: Vec::new(),
+            automatic,
+            scope: None,
+        }
     }
 
-    /// The last component is a directory only when attested by enumeration.
-    /// Notification paths have no typed leaf: skip known directory ancestors
-    /// but reconcile the last component to distinguish a directory from a
-    /// regular file of the same name (e.g. Git worktree .git files).
-    fn excludes(&self, root: &Path, path: &Path, leaf_is_directory: bool) -> bool {
+    /// Add exact default-pruned directories. An explicitly registered root
+    /// inside one may be searched, while nested defaults remain active.
+    pub fn with_defaults(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.defaults = dirs;
+        self
+    }
+
+    pub fn allows_scope(&self, root: &IndexRoot, target: &Path) -> bool {
+        if !root.current()
+            || !within_path(target, &root.path)
+            || self.paths.iter().any(|mask| within_path(target, mask))
+        {
+            return false;
+        }
+        let mut path = root.path.clone();
+        for (depth, component) in target
+            .components()
+            .skip(root.path.components().count())
+            .enumerate()
+        {
+            let std::path::Component::Normal(name) = component else {
+                return false;
+            };
+            path.push(name);
+            let Ok(metadata) = fs::symlink_metadata(crate::long_path::to_fs(&path)) else {
+                return false;
+            };
+            if crate::scan::is_link_or_reparse(&metadata)
+                || (depth == 0 && permanent_system_entry(root, &name.to_string_lossy(), &metadata))
+                || !metadata.is_dir()
+                || self.paths.iter().any(|mask| within_path(&path, mask))
+            {
+                return false;
+            }
+        }
+        root.current()
+    }
+
+    pub fn is_pruned(&self, root: &IndexRoot, target: &Path) -> bool {
+        if self.paths.iter().any(|mask| within_path(target, mask)) {
+            return true;
+        }
+        if !within_path(target, &root.path) || target == root.path {
+            return false;
+        }
+        let exact_default = self.defaults.iter().any(|default| {
+            within_path(target, default)
+                && !within_path(&root.path, default)
+                && !self
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| within_path(scope, default))
+        });
+        let generic_root = self
+            .scope
+            .as_ref()
+            .filter(|scope| within_path(target, scope))
+            .unwrap_or(&root.path);
+        let generic_default = self.automatic
+            && target
+                .ancestors()
+                .take_while(|path| within_path(path, generic_root))
+                .take_while(|path| !within_path(generic_root, path))
+                .any(generic_default_path);
+        exact_default || generic_default
+    }
+
+    /// Notification leaves are ambiguous; only prune known directory ancestors.
+    fn excludes(&self, root: &Path, path: &Path) -> bool {
         if self.paths.iter().any(|p| within_path(path, p)) {
+            return true;
+        }
+        if self.defaults.iter().any(|p| {
+            within_path(path, p)
+                && !within_path(p, path)
+                && !within_path(root, p)
+                && !self
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| within_path(scope, p))
+        }) {
             return true;
         }
         if !self.automatic || !within_path(path, root) {
             return false;
         }
-        let mut relative = path.components().skip(root.components().count()).peekable();
-        while let Some(component) = relative.next() {
-            if (leaf_is_directory || relative.peek().is_some())
-                && component.as_os_str().to_str().is_some_and(|name| {
-                    ["node_modules", "__pycache__", ".git"]
-                        .iter()
-                        .any(|excluded| name.eq_ignore_ascii_case(excluded))
-                })
-            {
-                return true;
-            }
-        }
-        false
+        let effective_root = self
+            .scope
+            .as_deref()
+            .filter(|scope| within_path(path, scope))
+            .unwrap_or(root);
+        path.parent()
+            .into_iter()
+            .flat_map(Path::ancestors)
+            .take_while(|ancestor| within_path(ancestor, effective_root))
+            .take_while(|ancestor| !within_path(effective_root, ancestor))
+            .any(generic_default_path)
     }
+}
+fn generic_default_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if [
+        "node_modules",
+        "__pycache__",
+        ".git",
+        ".svn",
+        ".hg",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".venv",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+        ".gradle",
+        ".cache",
+    ]
+    .iter()
+    .any(|excluded| name.eq_ignore_ascii_case(excluded))
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    if ["$Recycle.Bin", "System Volume Information"]
+        .iter()
+        .any(|excluded| name.eq_ignore_ascii_case(excluded))
+    {
+        return true;
+    }
+    let Some(parent) = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    (parent.eq_ignore_ascii_case(".cargo")
+        && ["registry", "git"]
+            .iter()
+            .any(|part| name.eq_ignore_ascii_case(part)))
+        || (parent.eq_ignore_ascii_case(".m2") && name.eq_ignore_ascii_case("repository"))
+        || (parent.eq_ignore_ascii_case(".nuget") && name.eq_ignore_ascii_case("packages"))
 }
 #[cfg(windows)]
 fn same_component(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
@@ -349,9 +617,30 @@ fn same_component(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
     // Both slices have explicit lengths and remain live through this call.
     unsafe { CompareStringOrdinal(&left, &right, true) == CSTR_EQUAL }
 }
-fn system_area(name: &str) -> bool {
-    name.eq_ignore_ascii_case("$Recycle.Bin")
-        || name.eq_ignore_ascii_case("System Volume Information")
+fn permanent_system_entry(root: &IndexRoot, name: &str, metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SYSTEM;
+        let at_volume_root = root.volume.is_some() && root.path.components().count() == 2;
+        at_volume_root
+            && metadata.file_attributes() & FILE_ATTRIBUTE_SYSTEM.0 != 0
+            && [
+                "$Recycle.Bin",
+                "System Volume Information",
+                "Recovery",
+                "pagefile.sys",
+                "hiberfil.sys",
+                "swapfile.sys",
+            ]
+            .iter()
+            .any(|excluded| name.eq_ignore_ascii_case(excluded))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (root, name, metadata);
+        false
+    }
 }
 
 /// Session-only watcher. One worker atomically drains coalesced paths.
@@ -365,6 +654,7 @@ pub struct IndexWatch {
 impl IndexWatch {
     pub fn start(root: &IndexRoot, excluded: Exclusions) -> Result<Self> {
         let journal = Arc::new(notices::Notices::waking_current_thread());
+        local::subscribe(root, &excluded, &journal);
         #[cfg(windows)]
         let watcher =
             directory_notifications::NativeWatcher::start(root, excluded, journal.clone())?;
@@ -458,19 +748,14 @@ fn record_notification_paths(
             journal.record(Err("notification path outside scope or ambiguous"));
             return;
         }
-        if excluded.excludes(root, &path, false) {
+        if excluded.excludes(root, &path) {
             continue;
         }
-        let relative = match notification_leaf_from_root(root, &path) {
-            Ok(relative) if path.as_os_str().len() <= 4_096 => relative,
-            _ => {
-                journal.record(Err("notification path is outside or exceeds scope"));
-                return;
-            }
-        };
-        if !relative.split('/').next().is_some_and(system_area) {
-            admitted.push(path);
+        if path.as_os_str().len() > 4_096 || notification_leaf_from_root(root, &path).is_err() {
+            journal.record(Err("notification path is outside or exceeds scope"));
+            return;
         }
+        admitted.push(path);
     }
     if !admitted.is_empty() {
         journal.record(Ok(admitted));
@@ -523,9 +808,7 @@ pub fn walk_change(
     while let Some((depth, component)) = components.next() {
         ensure!(still_current(), "Index scope retired");
         path.push(component);
-        if (depth == 0 && system_area(component))
-            || excluded.excludes(&root.path, &path, components.peek().is_some())
-        {
+        if excluded.excludes(&root.path, &path) {
             return Ok(ScanSummary::default());
         }
         let metadata = match fs::symlink_metadata(crate::long_path::to_fs(&path)) {
@@ -533,46 +816,46 @@ pub fn walk_change(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ScanSummary::default()),
             Err(_) => return Ok(unavailable()),
         };
-        if crate::scan::is_link_or_reparse(&metadata) {
+        if depth == 0 && permanent_system_entry(root, component, &metadata) {
             return Ok(ScanSummary::default());
         }
-        kind = if metadata.is_dir() {
-            EntryKind::Dir
-        } else if metadata.is_file() {
-            EntryKind::File
-        } else {
-            return Ok(ScanSummary::default());
+        kind = match index_kind(std::ffi::OsStr::new(component), &metadata) {
+            Some(kind) => kind,
+            None => return Ok(ScanSummary::default()),
         };
-        if kind == EntryKind::Dir && excluded.excludes(&root.path, &path, true) {
-            return Ok(ScanSummary::default());
-        }
-        if components.peek().is_some() && kind != EntryKind::Dir {
+        if components.peek().is_some()
+            && (kind != EntryKind::Dir
+                || crate::scan::meta_from_metadata(std::ffi::OsStr::new(component), &metadata)
+                    .is_placeholder)
+        {
             return Ok(ScanSummary::default());
         }
         if kind == EntryKind::Dir && depth >= 127 {
             return Ok(unavailable());
         }
     }
-    let (identity, attrs) =
-        match crate::catalog::current_candidate(&root.path, relative, kind, true) {
-            Some(candidate) => candidate,
-            None => return Ok(unavailable()),
-        };
-    if attrs.is_placeholder || identity.volume != root.identity.volume {
+    let pruned_directory = kind == EntryKind::Dir && excluded.is_pruned(root, &path);
+    let (identity, attrs) = match current_entry(root, relative, kind) {
+        Some(candidate) => candidate,
+        None => return Ok(unavailable()),
+    };
+    if identity.volume != root.identity.volume {
         return Ok(ScanSummary::default());
     }
     if kind == EntryKind::Dir
+        && !pruned_directory
+        && !attrs.is_placeholder
         && crate::catalog::current_root_identity(&path).as_ref() != Some(&identity)
     {
         return Ok(unavailable());
     }
     #[cfg(windows)]
-    match authoritative_spelling(&path, &identity, kind == EntryKind::Dir) {
+    match authoritative_spelling(&path, &identity, kind) {
         Ok(true) => (),
         Ok(false) => return Ok(ScanSummary::default()),
         Err(_) => return Ok(unavailable()),
     }
-    let children = if kind == EntryKind::Dir {
+    let children = if kind == EntryKind::Dir && !pruned_directory && !attrs.is_placeholder {
         match fs::read_dir(crate::long_path::to_fs(&path)) {
             Ok(children) => Some(children),
             Err(_) => return Ok(unavailable()),
@@ -612,9 +895,39 @@ pub fn walk_change(
         })
     }
 }
+/// Read current index metadata without opening file contents or hydrating a
+/// cloud placeholder. Unlike catalog candidates this admits reparse entries.
+pub fn current_entry(
+    root: &IndexRoot,
+    relative: &str,
+    expected: EntryKind,
+) -> Option<(FileIdentity, EntryMeta)> {
+    if !safe_relative(relative) || !root.current() {
+        return None;
+    }
+    let parts = relative.split('/').collect::<Vec<_>>();
+    let mut path = root.path.clone();
+    for name in &parts[..parts.len().saturating_sub(1)] {
+        path.push(name);
+        let parent = fs::symlink_metadata(crate::long_path::to_fs(&path)).ok()?;
+        if !parent.is_dir() || crate::scan::is_link_or_reparse(&parent) {
+            return None;
+        }
+    }
+    let name = parts.last()?;
+    path.push(name);
+    let metadata = fs::symlink_metadata(crate::long_path::to_fs(&path)).ok()?;
+    let kind = index_kind(std::ffi::OsStr::new(name), &metadata)?;
+    (kind == expected).then(|| {
+        Some((
+            capture_index_identity(&path)?,
+            crate::scan::meta_from_metadata(std::ffi::OsStr::new(name), &metadata),
+        ))
+    })?
+}
 
 #[cfg(windows)]
-fn authoritative_spelling(path: &Path, id: &FileIdentity, directory: bool) -> Result<bool> {
+fn authoritative_spelling(path: &Path, id: &FileIdentity, kind: EntryKind) -> Result<bool> {
     use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
     use windows::Win32::{
         Foundation::HANDLE,
@@ -624,10 +937,8 @@ fn authoritative_spelling(path: &Path, id: &FileIdentity, directory: bool) -> Re
             GetFinalPathNameByHandleW,
         },
     };
-    let mut flags = FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT;
-    if directory {
-        flags |= FILE_FLAG_BACKUP_SEMANTICS;
-    }
+    let flags =
+        FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
     let file = fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES.0)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
@@ -635,8 +946,10 @@ fn authoritative_spelling(path: &Path, id: &FileIdentity, directory: bool) -> Re
         .open(crate::long_path::to_fs(path))?;
     let metadata = file.metadata()?;
     ensure!(
-        (directory && metadata.is_dir() || !directory && metadata.is_file())
-            && !crate::scan::is_link_or_reparse(&metadata),
+        index_kind(
+            path.file_name().context("Missing notified name")?,
+            &metadata
+        ) == Some(kind),
         "Notified spelling changed to an unexpected object"
     );
     let handle = HANDLE(file.as_raw_handle());
@@ -651,24 +964,6 @@ fn authoritative_spelling(path: &Path, id: &FileIdentity, directory: bool) -> Re
     let actual = PathBuf::from(std::ffi::OsString::from_wide(&name[..len]));
     Ok(actual.file_name() == path.file_name())
 }
-
-/// Pin an exact ordinary local file and its parent across Shell dispatch.
-/// This does not bind later accesses made by another application or allow
-/// moving or deleting the file through this ticket.
-#[cfg(windows)]
-pub fn with_pinned_local_file<T>(
-    path: &Path,
-    parent: &FileIdentity,
-    item: &FileIdentity,
-    action: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    let (observed, attrs) =
-        crate::identity::observe_move_file(path)?.context("Indexed file is unavailable")?;
-    ensure!(&observed == item, "Indexed file was replaced");
-    let _pinned = crate::apply::fixture_rename::PinnedRead::open(path, parent, (item, &attrs))?;
-    action()
-}
-
 /// Parse only literal absolute Windows drive paths or UNC share paths.
 /// Lexical admission never contacts a drive, resolves a share, or reads a directory.
 pub fn explicit_path(input: &str) -> Option<PathBuf> {
@@ -820,21 +1115,19 @@ mod windows_io {
             input.pop();
             input.extend([u16::from(b'\\'), 0]);
         }
-        // This is entered by the user, never discovered from a mapped share
-        // or inferred from names under a fixed drive.
+        // A mapped network path is accepted only because this exact path was
+        // typed by the user. Discovered drives never pass through this branch.
         let drive_type = unsafe { GetDriveTypeW(PCWSTR(input.as_ptr())) };
         let volume = if typed.starts_with(r"\\") {
             ensure!(drive_type == 4, "The UNC share is not available");
+            None
+        } else if drive_type == 4 {
             None
         } else {
             ensure!(
                 matches!(drive_type, 2 | 3),
                 "Choose a directly mounted drive or use the UNC share name"
             );
-            // mounted_paths() resolves the captured location, including its
-            // relative components. Capture the drive root for the mount
-            // comparison, and independently prove the folder is on that
-            // same volume (not a nested mount, redirected path or alias).
             let drive_location = crate::drives::VolumeLocation::capture(drive)?;
             let location = crate::drives::VolumeLocation::capture(&path)?;
             let volume = location.volume_device();
@@ -848,6 +1141,18 @@ mod windows_io {
             );
             Some(volume)
         };
+        if let Some(volume_path) = &volume {
+            let volume_root = IndexRoot {
+                path: drive.to_path_buf(),
+                identity: crate::catalog::current_root_identity(drive)
+                    .context("Index volume root cannot be listed")?,
+                volume: Some(volume_path.clone()),
+            };
+            ensure!(
+                !has_permanent_system_ancestor(&volume_root, &path)?,
+                "Permanent system areas cannot be indexed"
+            );
+        }
         let identity = crate::catalog::current_root_identity(&path)
             .context("Index source cannot be listed")?;
         Ok(IndexRoot {
@@ -855,6 +1160,31 @@ mod windows_io {
             identity,
             volume,
         })
+    }
+    fn has_permanent_system_ancestor(root: &IndexRoot, path: &Path) -> Result<bool> {
+        if !within_path(path, &root.path) {
+            return Ok(false);
+        }
+        let mut current = root.path.clone();
+        for (depth, component) in path
+            .components()
+            .skip(root.path.components().count())
+            .enumerate()
+        {
+            let std::path::Component::Normal(name) = component else {
+                return Ok(true);
+            };
+            current.push(name);
+            let metadata = fs::symlink_metadata(crate::long_path::to_fs(&current))?;
+            if depth == 0 && super::permanent_system_entry(root, &name.to_string_lossy(), &metadata)
+            {
+                return Ok(true);
+            }
+            if crate::scan::is_link_or_reparse(&metadata) && current != path {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn frugal_ancestry(path: &Path) -> Result<()> {
@@ -1028,15 +1358,10 @@ mod tests {
     }
 
     #[test]
-    fn index_walker_is_bounded_and_does_not_read_contents_or_excluded_data() -> Result<()> {
+    fn index_walker_keeps_reparse_entries_but_never_descends_them() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        for folder in ["private-cache", "$Recycle.Bin", "visible"] {
-            fs::create_dir(temp.path().join(folder))?;
-            fs::write(
-                temp.path().join(folder).join("test.txt"),
-                "body not indexed",
-            )?;
-        }
+        fs::create_dir(temp.path().join("visible"))?;
+        fs::write(temp.path().join("visible/test.txt"), "body not indexed")?;
         #[cfg(unix)]
         std::os::unix::fs::symlink("visible", temp.path().join("alias"))?;
         let root = IndexRoot {
@@ -1047,17 +1372,78 @@ mod tests {
         let mut seen = Vec::new();
         let summary = walk(
             &root,
-            &Exclusions::new(vec![temp.path().join("private-cache")], false),
+            &Exclusions::default(),
             || true,
-            |e| {
-                seen.push(e.relative);
+            |entry| {
+                seen.push((entry.relative, entry.kind));
+                Ok(())
+            },
+        )?;
+        seen.sort_by(|left, right| left.0.cmp(&right.0));
+        #[cfg(unix)]
+        assert_eq!(
+            seen,
+            [
+                ("alias".to_owned(), EntryKind::Symlink),
+                ("visible".to_owned(), EntryKind::Dir),
+                ("visible/test.txt".to_owned(), EntryKind::File),
+            ]
+        );
+        #[cfg(not(unix))]
+        assert_eq!(
+            seen,
+            [
+                ("visible".to_owned(), EntryKind::Dir),
+                ("visible/test.txt".to_owned(), EntryKind::File),
+            ]
+        );
+        assert_eq!(summary.observed, seen.len() as u64);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_scoped_walk_unlocks_its_default_but_keeps_nested_defaults_and_hard_masks()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let selected = temp.path().join("private-cache");
+        fs::create_dir_all(selected.join("nested-cache"))?;
+        fs::write(selected.join("ordinary.txt"), "metadata only")?;
+        fs::write(selected.join("nested-cache/hidden.txt"), "metadata only")?;
+        let root = IndexRoot {
+            path: temp.path().to_owned(),
+            identity: crate::catalog::current_root_identity(temp.path()).unwrap(),
+            volume: None,
+        };
+        let nested = selected.join("nested-cache");
+        let policy =
+            Exclusions::new(Vec::new(), true).with_defaults(vec![selected.clone(), nested.clone()]);
+        assert!(policy.is_pruned(&root, &selected));
+        assert!(policy.allows_scope(&root, &selected));
+        let mut seen = Vec::new();
+        walk_scoped(
+            &root,
+            &selected,
+            true,
+            &policy,
+            || true,
+            |entry| {
+                seen.push(entry.relative);
                 Ok(())
             },
         )?;
         seen.sort();
-        assert_eq!(seen, ["visible", "visible/test.txt"]);
-        assert_eq!(summary.observed, 2);
-        assert!(walk(&root, &Exclusions::default(), || false, |_| unreachable!()).is_err());
+        assert_eq!(
+            seen,
+            [
+                "private-cache",
+                "private-cache/nested-cache",
+                "private-cache/ordinary.txt"
+            ]
+        );
+        let masked =
+            Exclusions::new(vec![selected.clone()], true).with_defaults(vec![selected.clone()]);
+        assert!(!masked.allows_scope(&root, &selected));
+        assert!(masked.is_pruned(&root, &selected));
         Ok(())
     }
 

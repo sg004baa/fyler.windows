@@ -181,38 +181,14 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
   preview exceptions; never replace the main window with a solid scrim. No ornamental
   operation badges or redundant close hints. Preserve review targets, warnings,
   apply/cancel, disabled state and ownership/focus gates.
-- **Search:** Give the two file search dialogs and Help only the shared,
-  concise headings “Find file”, “Filename index” and “Help”. Do not add
-  subtitles, decorative icons or persistent key hints. Find File, Index, Help
-  and other searches display `> ` using the
-  shared search prompt. Real Neovim search/command mode, IME and invocation
-  keys are unchanged. Give all search prompts the same monospace styling.
-  In Find file and Filename index, show a blinking insertion bar. Left and
-  Right move it through the query. Ctrl+V inserts text at the bar.
-  Use a 28px minimum selectable row, a 5px rounded selection with a 2px
-  vertical inset and a focus rail; name first, secondary location in its own
-  column, and a fixed mark slot where marking exists. Both searches rank
-  catalog snapshots. Verify access and identity when acting on a result.
-  Catalog changes update visible results without polling or
-  time-based filtering. Genuine unavailable, partial and no-match states remain
-  explicit, but do not show a historical skipped-entry warning once the index
-  has finished. Find File and Index start with an empty result list for an empty
-  query. Fuzzy matches are ranked, with stable tie-breaking and selection
-  identity; typing an extended query narrows the visible still-matching
-  shortlist while the worker ranks the larger corpus. Never authorize a
-  retained visual row until the current query has a valid proof. A plain fuzzy
-  pattern containing `/` searches the path (e.g. `src/main`), while explicit
-  scope, attribute and matching modes retain their meanings. Cache only
-  immutable ranking work, never permission/identity proofs. Publish local
-  results starting with the visible 15 rows, then extend the ranked shortlist
-  without restarting it. Keep source invalidation, cancellation and final
-  ranking checks independent of repaint timing. Optimize the fuzzy matcher in
-  development builds as well as release builds.
-  Keep `?` help and explicit scope
-  registration/editing paths. Keep paging available via PgDn in Index without
-  a persistent paging hint. Help groups resolved commands and native shortcuts
-  by function, combines aliases for the same action, and hides empty groups
-  while searching; custom mappings remain visible.
+- **Search:** Keep the shared concise headings “Find file”, “Filename index” and “Help”. Search prompts use the shared `> ` prompt and monospace styling. Real Neovim search and command modes, IME, and invocation keys are unchanged. Find File and Filename index show a blinking insertion bar. Left and Right move it through the query. Ctrl+V inserts text at the bar.
+  Use a 28px minimum selectable row, a 5px rounded selection with a 2px vertical inset and a focus rail. Show the name first and the secondary location in its own column. Keep a fixed mark slot only where marking exists.
+  Find File and Filename index have different result lifecycles. Find File ranks catalog snapshots and rechecks access and identity when you act on a result. Its visible results can update with catalog changes. Filename index searches full paths across indexed locations with fuzzy matching. Treat each displayed result page as a fixed search session. Filesystem changes do not add, remove, invalidate, rerank or move rows, and do not change the cursor or scroll position. A query change or explicit F5 refresh starts a new search session.
+  Show incomplete index coverage while the initial build is in progress. Do not imply that zero matches means the whole scope was searched when coverage is incomplete. An explicitly requested unbuilt scope can be searched directly. Keep unavailable and actual search error states explicit.
+  Filename index is a navigation feature. Enter opens the selected item's parent directory and selects the item in the ordinary file listing. If the item no longer exists, open its parent when possible. Do not expose file open, edit, delete, move, preview, or other direct file actions from Filename index. Ordinary file management owns those actions after navigation.
+  `g/` remains the local file picker. It searches the active pane's catalog, and its `in:` and `under:` scopes are relative to that catalog's root. For example, `g/ in:src main` searches under `src` in the active root; `g/ under:src main` searches recursively. Filename index searches across indexed locations and does not change `g/` or `:Filter`.
+  `Ctrl+L` explicitly registers a location. Registration removes default pruning at that root, while nested default exclusions still apply. It does not override hard user exclusions. `Ctrl+U` unregisters the location. Keep `g/` independent of the PC Filename index. Help describes the current keys and navigation behavior.
+  Keep visible matching details available to users without adding persistent key hints. Use UTF-8 byte ranges for highlighted portions of the full displayed path. Normalize slash direction for matching and highlighting. Treat dots as ordinary characters.
 - **Preview:** Space opens read-only popup, j/k traverses files and directories
   and Esc returns to the viewed entry; keep text syntax colors and image sizing.
   Directory/ZIP listings contain only direct names (folders indicated by a

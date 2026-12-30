@@ -1002,7 +1002,6 @@ fn validation_error_label(error: &ValidateError) -> String {
         | ValidateError::MoveCycle { .. }
         | ValidateError::TargetOccupiedByDirectory { .. }
         | ValidateError::IncompleteDirectory { .. }
-        | ValidateError::IndexedSourceChanged { .. }
         | ValidateError::OutsideEditableProjection { .. }
         | ValidateError::HiddenDescendants { .. } => None,
     };

@@ -179,6 +179,7 @@ pub(crate) struct Report {
 pub(crate) struct JobResult {
     pub(crate) lines: Vec<String>,
     pub(crate) all_succeeded: bool,
+    pub(crate) changed_paths: Vec<std::path::PathBuf>,
 }
 
 impl Report {
@@ -196,6 +197,18 @@ impl Report {
         JobResult {
             lines: self.lines(plan),
             all_succeeded,
+            changed_paths: plan
+                .entries
+                .iter()
+                .zip(&self.outcomes)
+                .filter(|(_, outcome)| {
+                    matches!(
+                        outcome,
+                        Outcome::Restored | Outcome::RestoredWithEvidence(_)
+                    )
+                })
+                .map(|(entry, _)| entry.original_parent.join(&entry.name))
+                .collect(),
         }
     }
 
@@ -484,6 +497,7 @@ mod tests {
         ] {
             let result = report(vec![outcome]).job_result(&plan);
             assert!(!result.all_succeeded);
+            assert!(result.changed_paths.is_empty());
             assert!(result.lines.iter().any(|line| line.contains("同名.txt")));
         }
         assert!(!report(vec![]).job_result(&plan).all_succeeded);

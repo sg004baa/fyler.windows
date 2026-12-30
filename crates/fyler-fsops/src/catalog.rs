@@ -233,9 +233,8 @@ impl IndexParent {
         {
             return None;
         }
-
         let mut directory = root.to_path_buf();
-        let mut ancestors = Vec::new();
+        let mut ancestors = Vec::with_capacity(relative_directory.split('/').count() + 1);
         let root_directory = open_candidate_directory(&directory)?;
         ancestors.push(root_directory._handle);
         for component in relative_directory

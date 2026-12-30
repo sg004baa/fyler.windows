@@ -122,8 +122,6 @@ enum AppEvent {
     #[cfg(windows)]
     WinE(std::sync::Arc<std::sync::atomic::AtomicBool>),
     #[cfg(windows)]
-    IndexedPanePrepared(Box<pane_runtime::PreparedIndexedPlacement>),
-    #[cfg(windows)]
     ExternalLaunch {
         request: Result<launch::Request, String>,
         foreground_monitor: Option<u64>,

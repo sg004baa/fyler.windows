@@ -80,8 +80,6 @@ impl WorkspaceWindow {
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.workspace.close_context();
-                this.cancel_global_preview(window);
-                this.workspace.ime.interrupt();
                 if let Some(state) = this.dialogs.recycle_view() {
                     state.close_preview(window);
                 }
@@ -312,6 +310,11 @@ impl WorkspaceWindow {
                         this.shared_operation_busy
                             .store(false, std::sync::atomic::Ordering::Relaxed);
                         this.recycle_job = None;
+                        if let Ok(result) = &result {
+                            fyler_fsops::index_io::record_local_changes(
+                                result.changed_paths.iter().cloned(),
+                            );
+                        }
                         match result {
                             Ok(result) if result.all_succeeded => {}
                             Ok(result) => this
@@ -852,7 +855,7 @@ impl Render for WorkspaceWindow {
             self.hidden_caption_canvas = Some(canvas);
         }
         self.record_geometry(window);
-        let global = self.render_global(cx);
+        let global = self.render_global(window, cx);
         let popup = self.draw_preview(window, cx);
         self.update_insert_caret(window, cx);
         let width = window.viewport_size().width.as_f32();

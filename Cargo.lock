@@ -1774,6 +1774,7 @@ dependencies = [
  "tokio",
  "toml",
  "ttf-parser",
+ "unicode-segmentation",
  "ureq",
  "winresource",
  "zip",

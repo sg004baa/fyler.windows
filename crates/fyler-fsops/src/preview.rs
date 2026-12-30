@@ -2,7 +2,7 @@
 //! extension. Decoders consume bounded bytes, never paths, URIs or markup.
 use crate::identity::capture_identity;
 use anyhow::{Context, Result, ensure};
-use fyler_core::{tree::EntryKind, undo::FileIdentity};
+use fyler_core::undo::FileIdentity;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -344,50 +344,6 @@ pub fn read_in_root_update(
         stamp: stamp.context("Missing preview stamp")?,
         document,
     })
-}
-
-/// An index hit is a read-only ticket, not an arbitrary path to decode.
-#[derive(Serialize, Deserialize)]
-pub struct IndexedSource {
-    pub scope: std::path::PathBuf,
-    pub scope_id: FileIdentity,
-    pub relative: String,
-    pub file_id: FileIdentity,
-    pub kind: EntryKind,
-}
-impl IndexedSource {
-    fn verified(&self) -> Result<std::path::PathBuf> {
-        ensure!(
-            crate::index_io::safe_relative(&self.relative),
-            "Invalid indexed preview path"
-        );
-        ensure!(
-            crate::catalog::current_root_identity(&self.scope).as_ref() == Some(&self.scope_id),
-            "Indexed preview scope changed"
-        );
-        let (id, attrs) =
-            crate::catalog::current_candidate(&self.scope, &self.relative, self.kind, true)
-                .context("Indexed preview path unavailable")?;
-        ensure!(
-            id == self.file_id && !attrs.is_placeholder,
-            "Indexed preview object changed or is offline"
-        );
-        Ok(self
-            .relative
-            .split('/')
-            .fold(self.scope.clone(), |base, c| base.join(c)))
-    }
-}
-/// Run in the same isolated Preview Host as ordinary rich previews. Check
-/// list permissions and both identities before and after any decoder work.
-pub fn read_indexed(source: &IndexedSource, page: u32, rotation: u8) -> Result<Document> {
-    let path = source.verified()?;
-    let doc = read_matching(&path, page, rotation, Some(&source.file_id))?;
-    ensure!(
-        source.verified()? == path,
-        "Indexed preview proof changed during decode"
-    );
-    Ok(doc)
 }
 
 // A caller with the captured identity of one selected object (e.g. a
@@ -899,53 +855,6 @@ fn render_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(windows)]
-    #[test]
-    fn indexed_native_pdf_selected_page_uses_generated_file_only() -> Result<()> {
-        use std::io::Write as _;
-        let fixture = tempfile::tempdir()?;
-        let file = fixture.path().join("generated.pdf");
-        let mut data = b"%PDF-1.4\n".to_vec();
-        let mut offsets = Vec::new();
-        let objects = [
-            "<< /Type /Catalog /Pages 2 0 R >>",
-            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 48 48] /Resources << >> >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 48 48] /Resources << >> >>",
-        ];
-        for (index, object) in objects.iter().enumerate() {
-            offsets.push(data.len());
-            writeln!(data, "{} 0 obj\n{object}\nendobj", index + 1)?;
-        }
-        let offset = data.len();
-        writeln!(data, "xref\n0 5\n0000000000 65535 f ")?;
-        for entry in offsets {
-            writeln!(data, "{entry:010} 00000 n ")?;
-        }
-        writeln!(
-            data,
-            "trailer\n<< /Root 1 0 R /Size 5 >>\nstartxref\n{offset}\n%%EOF"
-        )?;
-        fs::write(&file, data)?;
-        let proof = IndexedSource {
-            scope: fixture.path().to_owned(),
-            scope_id: crate::catalog::current_root_identity(fixture.path()).unwrap(),
-            relative: "generated.pdf".into(),
-            file_id: capture_identity(&file)?,
-            kind: EntryKind::File,
-        };
-        assert!(read_indexed(&proof, 2, 0).is_err());
-        let result = read_indexed(&proof, 1, 0)?;
-        assert!(matches!(
-            result.header,
-            Header::Pdf {
-                page: 1,
-                pages: 2,
-                ..
-            }
-        ));
-        result.validate()
-    }
 
     #[cfg(windows)]
     #[test]
@@ -959,33 +868,6 @@ mod tests {
         fs::write(&stream, "[ZoneTransfer]\r\nZoneId=3\r\n")?;
         assert!(open_for_shell_icon(&path).is_err());
         assert!(open_checked(&path, ReadPurpose::PreviewBytes).is_ok());
-        Ok(())
-    }
-
-    #[test]
-    fn indexed_raster_is_bounded_and_never_decodes_replaced_files() -> Result<()> {
-        let fixture = tempfile::tempdir()?;
-        let path = fixture.path().join("generated.png");
-        image::RgbaImage::from_pixel(4, 3, image::Rgba([32, 120, 200, 255])).save(&path)?;
-        let source = IndexedSource {
-            scope: fixture.path().to_owned(),
-            scope_id: crate::catalog::current_root_identity(fixture.path()).unwrap(),
-            relative: "generated.png".into(),
-            file_id: capture_identity(&path)?,
-            kind: EntryKind::File,
-        };
-        let doc = read_indexed(&source, 1, 0)?;
-        assert!(matches!(
-            doc.header,
-            Header::Bitmap {
-                width: 4,
-                height: 3
-            }
-        ));
-        doc.validate()?;
-        fs::rename(&path, fixture.path().join("original.png"))?;
-        image::RgbaImage::from_pixel(1, 2, image::Rgba([0, 0, 0, 255])).save(&path)?;
-        assert!(read_indexed(&source, 1, 0).is_err());
         Ok(())
     }
 
@@ -1067,24 +949,12 @@ mod tests {
         let again = read_in_root_update(root.path(), &root_id, &folder, 0, 0, Some(first.stamp))?;
         assert!(again.document.is_none());
 
-        let identity = capture_identity(&folder)?;
         fs::write(folder.join("new.txt"), b"")?;
         let changed = read_in_root_update(root.path(), &root_id, &folder, 0, 0, Some(again.stamp))?;
-        assert!(changed.document.is_some());
-        let source = IndexedSource {
-            scope: root.path().to_owned(),
-            scope_id: root_id,
-            relative: "folder".into(),
-            file_id: identity.clone(),
-            kind: EntryKind::Dir,
-        };
-        assert!(read_indexed(&source, 0, 0)?.data.ends_with(b"new.txt\n"));
-
-        fs::rename(&folder, root.path().join("old"))?;
-        fs::create_dir(&folder)?;
-        assert!(read_matching(&folder, 0, 0, Some(&identity)).is_err());
-        assert!(read_indexed(&source, 0, 0).is_err());
-        assert_eq!(read(&folder, 0, 0)?.data, b"Empty directory");
+        assert_eq!(
+            changed.document.unwrap().data,
+            b"nested/\nhello.txt\nnew.txt\n"
+        );
         Ok(())
     }
 

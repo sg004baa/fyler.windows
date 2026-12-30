@@ -298,20 +298,6 @@ pub(super) fn preview(
 }
 
 #[cfg(all(windows, target_env = "msvc"))]
-pub(super) fn preview_indexed(
-    source: &fyler_fsops::preview::IndexedSource,
-    page: u32,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> anyhow::Result<fyler_fsops::preview::Document> {
-    let payload = serde_json::to_string(source)?;
-    ensure!(
-        payload.encode_utf16().count() <= 8192,
-        "Indexed preview ticket too long"
-    );
-    decode_preview("preview-indexed", payload.into(), page, 0, cancel, [])
-}
-
-#[cfg(all(windows, target_env = "msvc"))]
 pub(super) fn preview_recycle(
     target: &fyler_fsops::recycle::purge::PurgeTarget,
     cancel: &std::sync::atomic::AtomicBool,
@@ -653,20 +639,6 @@ pub(crate) fn run() -> anyhow::Result<()> {
                 &root, &identity, &path, page, rotation, previous,
             )?;
             return write_preview_update(update);
-        }
-        #[cfg(windows)]
-        Some("preview-indexed") => {
-            let page = required_text(args.next())?.parse()?;
-            let rotation = required_text(args.next())?.parse()?;
-            let payload = required_text(args.next())?;
-            ensure!(
-                payload.encode_utf16().count() <= 8192 && args.next().is_none(),
-                "Unexpected indexed preview arguments"
-            );
-            let checked = serde_json::from_str(&payload)?;
-            return write_preview(&fyler_fsops::preview::read_indexed(
-                &checked, page, rotation,
-            )?);
         }
         #[cfg(windows)]
         Some("preview-recycle") => {
