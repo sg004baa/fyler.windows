@@ -10,6 +10,12 @@ pub struct BuildLoad {
     cpu_times: Option<(u64, u64, u64)>,
 }
 
+impl Default for BuildLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BuildLoad {
     pub fn new() -> Self {
         Self {
