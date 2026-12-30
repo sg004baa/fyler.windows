@@ -23,7 +23,7 @@ use fyler_core::tree::EntryKind;
 use fyler_core::undo::FileIdentity;
 use fyler_gui::app::{GuiEvent, PickerHit, PickerTarget};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Config, Matcher, Utf32String};
+use nucleo_matcher::{Config, Matcher, Utf32Str, Utf32String};
 
 use super::AppEvent;
 use crate::queue_stats::CountingSender;
@@ -46,7 +46,7 @@ fn is_publication_boundary(count: usize) -> bool {
         && (count - PICKER_FIRST_PAGE).is_multiple_of(PICKER_MORE_ROWS)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct CatalogOverlay {
     entries: HashMap<Box<str>, Option<SearchCandidate>>,
     order: Vec<Box<str>>,
@@ -88,7 +88,7 @@ pub(super) struct SearchCatalog {
     chunks: Mutex<Vec<Arc<SealedChunk>>>,
     // directoryは全entryの一部なので、display重複保持と引き換えにwatch処理をO(1)化する。
     dir_index: Mutex<HashSet<Box<str>>>,
-    overlay: Mutex<CatalogOverlay>,
+    overlay: Mutex<Arc<CatalogOverlay>>,
     source: OnceLock<FileIdentity>,
     #[cfg(feature = "sqlite-index-prototype")]
     prototype: Option<sqlite_prototype::Coverage>,
@@ -103,7 +103,7 @@ impl SearchCatalog {
             root: Arc::from(root),
             chunks: Mutex::new(Vec::new()),
             dir_index: Mutex::new(HashSet::new()),
-            overlay: Mutex::new(CatalogOverlay::default()),
+            overlay: Mutex::new(Arc::new(CatalogOverlay::default())),
             source: OnceLock::new(),
             #[cfg(feature = "sqlite-index-prototype")]
             prototype: None,
@@ -244,6 +244,7 @@ impl SearchCatalog {
             let Ok(mut overlay) = self.overlay.lock() else {
                 continue;
             };
+            let overlay = Arc::make_mut(&mut overlay);
             if !overlay.entries.contains_key(display.as_str()) {
                 overlay.order.push(display.clone().into_boxed_str());
             }
@@ -942,35 +943,10 @@ fn run_search_cached_progressive(
         return Some(Vec::new());
     }
     let chunks = request.catalog.chunks();
-    let mut overlay_entries = HashMap::new();
-    let mut overlay_order = Vec::new();
-    let mut removed_directories = HashSet::new();
-    if let Ok(overlay) = request.catalog.overlay.lock() {
-        if is_cancelled() {
-            return None;
-        }
-        overlay_entries.reserve(overlay.entries.len());
-        for (path, candidate) in &overlay.entries {
-            if is_cancelled() {
-                return None;
-            }
-            overlay_entries.insert(path.clone(), candidate.clone());
-        }
-        overlay_order.reserve(overlay.order.len());
-        for path in &overlay.order {
-            if is_cancelled() {
-                return None;
-            }
-            overlay_order.push(path.clone());
-        }
-        removed_directories.reserve(overlay.removed_directories.len());
-        for directory in &overlay.removed_directories {
-            if is_cancelled() {
-                return None;
-            }
-            removed_directories.insert(directory.clone());
-        }
-    }
+    let overlay = Arc::clone(&request.catalog.overlay.lock().expect("picker overlay"));
+    let overlay_entries = &overlay.entries;
+    let overlay_order = overlay.order.as_slice();
+    let removed_directories = &overlay.removed_directories;
 
     // 未sealed batchのdirがdir_indexへ入る前にdelete通知が先行した場合は、一時的な
     // ghostを許容する。選択時のbaseline再解決でstale Warnとなり、次のwatch更新または
@@ -1027,7 +1003,7 @@ fn run_search_cached_progressive(
                 }
             }
         }
-        for path in &overlay_order {
+        for path in overlay_order {
             if is_cancelled() {
                 return None;
             }
@@ -1130,7 +1106,8 @@ fn run_search_cached_progressive(
     } else {
         *cache = RankCache::default();
     }
-    for path in &overlay_order {
+    let mut scratch = Vec::new();
+    for path in overlay_order {
         if is_cancelled() {
             return None;
         }
@@ -1143,8 +1120,8 @@ fn run_search_cached_progressive(
             } else {
                 path.rsplit_once('/').map_or(path, |(_, name)| name)
             };
-            let haystack = Utf32String::from(text);
-            if let Some(score) = parsed.score(candidate, haystack.slice(..), matcher) {
+            let haystack = Utf32Str::new(text, &mut scratch);
+            if let Some(score) = parsed.score(candidate, haystack, matcher) {
                 matches.push((candidate, score));
             }
         }
@@ -1288,7 +1265,7 @@ mod tests {
             complete: AtomicBool::new(true),
             chunks: Mutex::new(vec![SealedChunk::new(candidates)]),
             dir_index: Mutex::new(dir_index),
-            overlay: Mutex::new(CatalogOverlay::default()),
+            overlay: Mutex::new(Arc::new(CatalogOverlay::default())),
             cancel: AtomicBool::new(false),
         })
     }
@@ -1429,6 +1406,7 @@ mod tests {
         ]);
         {
             let mut overlay = c.overlay.lock().unwrap();
+            let overlay = Arc::make_mut(&mut overlay);
             overlay
                 .removed_directories
                 .extend((0..512).map(|index| format!("unused-{index}").into_boxed_str()));
@@ -1467,12 +1445,12 @@ mod tests {
             file("src-copy/a.txt"),
         ]);
         let added = "src/new.txt";
-        c.overlay
-            .lock()
-            .unwrap()
-            .entries
-            .insert(added.into(), Some(file(added)));
-        c.overlay.lock().unwrap().order.push(added.into());
+        {
+            let mut overlay = c.overlay.lock().unwrap();
+            let overlay = Arc::make_mut(&mut overlay);
+            overlay.entries.insert(added.into(), Some(file(added)));
+            overlay.order.push(added.into());
+        }
         let hits = |query: &str| {
             let mut names = searched(&c, query, false)
                 .into_iter()
@@ -1501,12 +1479,14 @@ mod tests {
             file("src/資料.md"),
             file("no.bin"),
         ]);
-        c.overlay
-            .lock()
-            .unwrap()
-            .entries
-            .insert("報告 doc.txt".into(), Some(file("報告 doc.txt")));
-        c.overlay.lock().unwrap().order.push("報告 doc.txt".into());
+        {
+            let mut overlay = c.overlay.lock().unwrap();
+            let overlay = Arc::make_mut(&mut overlay);
+            overlay
+                .entries
+                .insert("報告 doc.txt".into(), Some(file("報告 doc.txt")));
+            overlay.order.push("報告 doc.txt".into());
+        }
         let hits = |query: &str| {
             searched(&c, query, false)
                 .into_iter()
@@ -1739,6 +1719,7 @@ mod tests {
         catalog.append_build_batch(vec![file("item-c.txt")]);
         {
             let mut overlay = catalog.overlay.lock().unwrap();
+            let overlay = Arc::make_mut(&mut overlay);
             overlay.entries.insert("item-a.txt".into(), None);
             overlay.order.push("item-a.txt".into());
         }
@@ -1747,7 +1728,9 @@ mod tests {
         assert_eq!(changed, searched(&catalog, "item", false));
         assert!(changed.iter().all(|hit| hit.display != "item-a.txt"));
         assert!(changed.iter().any(|hit| hit.display == "item-c.txt"));
-        catalog.overlay.lock().unwrap().entries.clear();
+        Arc::make_mut(&mut catalog.overlay.lock().unwrap())
+            .entries
+            .clear();
         let restored = search(&mut cache);
         assert_eq!(cache.score_calls, 0);
         assert_eq!(restored, searched(&catalog, "item", false));
@@ -2079,6 +2062,7 @@ mod tests {
                     let catalog = catalog(Vec::new());
                     {
                         let mut overlay = catalog.overlay.lock().unwrap();
+                        let overlay = Arc::make_mut(&mut overlay);
                         for candidate in candidates {
                             overlay.order.push(candidate.display.clone());
                             overlay
@@ -2100,20 +2084,15 @@ mod tests {
                 };
                 let generation = AtomicU64::new(request.generation);
                 let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
-                let mut snapshot_started = false;
                 let mut scan_checks = 0;
                 let result = run_search(
                     &request,
                     &Query::parse(&request.query).unwrap(),
                     &mut matcher,
                     || {
-                        if catalog.overlay.try_lock().is_err() {
-                            snapshot_started = true;
-                        } else if snapshot_started {
-                            scan_checks += 1;
-                            if scan_checks == 32 {
-                                generation.fetch_add(1, Ordering::AcqRel);
-                            }
+                        scan_checks += 1;
+                        if scan_checks == 32 {
+                            generation.fetch_add(1, Ordering::AcqRel);
                         }
                         generation.load(Ordering::Acquire) != request.generation
                     },

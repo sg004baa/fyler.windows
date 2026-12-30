@@ -55,7 +55,7 @@ impl DirectoryScope {
 pub(super) struct Query {
     scope: Option<DirectoryScope>,
     pub path: bool,
-    attrs: Attributes,
+    attrs: Option<Attributes>,
     mode: Mode,
     parsed_at: SystemTime,
 }
@@ -122,7 +122,9 @@ impl Query {
             }
             rest = next.trim_start();
         }
-        let attrs = Attributes::parse(&fields.join(" "))?;
+        let attrs = (!fields.is_empty())
+            .then(|| Attributes::parse(&fields.join(" ")))
+            .transpose()?;
         let mode = explicit.unwrap_or_else(|| {
             let words = words.join(" ");
             // A slash in the fuzzy pattern opts into the relative path.
@@ -161,13 +163,16 @@ impl Query {
         self.scope
             .as_ref()
             .is_none_or(|scope| scope.includes(&candidate.display))
-            && self
-                .attrs
-                .matches_name(basename(&candidate.display), candidate.kind)
-            && self
-                .attrs
-                .matches_metadata(candidate.kind, candidate.meta.as_ref(), self.parsed_at)
+            && self.attrs.as_ref().is_none_or(|attrs| {
+                attrs.matches_name(basename(&candidate.display), candidate.kind)
+                    && attrs.matches_metadata(
+                        candidate.kind,
+                        candidate.meta.as_ref(),
+                        self.parsed_at,
+                    )
+            })
     }
+
     pub fn score(
         &self,
         candidate: &SearchCandidate,
@@ -203,11 +208,13 @@ impl Query {
         }
         let (identity, metadata) =
             fyler_fsops::catalog::current_candidate(root, relative, kind, hidden)?;
-        (self.attrs.matches_name(basename(relative), kind)
-            && self
-                .attrs
-                .matches_metadata(kind, Some(&metadata), SystemTime::now()))
-        .then_some(identity)
+        self.attrs
+            .as_ref()
+            .is_none_or(|attrs| {
+                attrs.matches_name(basename(relative), kind)
+                    && attrs.matches_metadata(kind, Some(&metadata), SystemTime::now())
+            })
+            .then_some(identity)
     }
 }
 fn basename(relative: &str) -> &str {
