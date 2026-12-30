@@ -1,5 +1,7 @@
 //! Disposable index storage. An on-disk generation never proves freshness:
 //! only the live caller can promote a completed build to a session token.
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -74,8 +76,86 @@ pub(super) struct Leaf {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Candidate {
-    pub(super) relative: String,
+    pub(super) relative: Arc<str>,
     pub(super) kind: EntryKind,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Candidates {
+    chunks: Vec<Arc<Vec<Candidate>>>,
+    len: usize,
+}
+
+impl Candidates {
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn get(&self, index: usize) -> &Candidate {
+        &self.chunks[index / CHUNK][index % CHUNK]
+    }
+
+    fn slot(&mut self, index: usize) -> &mut Candidate {
+        &mut Arc::make_mut(&mut self.chunks[index / CHUNK])[index % CHUNK]
+    }
+}
+
+#[derive(Default)]
+struct Resident {
+    rows: Arc<Candidates>,
+    positions: BTreeMap<Arc<str>, usize>,
+}
+
+impl Resident {
+    fn insert(&mut self, relative: &str, kind: EntryKind) {
+        let rows = Arc::make_mut(&mut self.rows);
+        if let Some(&index) = self.positions.get(relative) {
+            rows.slot(index).kind = kind;
+            return;
+        }
+        let relative = Arc::<str>::from(relative);
+        self.positions.insert(relative.clone(), rows.len);
+        if rows.len.is_multiple_of(CHUNK) {
+            rows.chunks.push(Arc::new(Vec::with_capacity(CHUNK)));
+        }
+        Arc::make_mut(rows.chunks.last_mut().unwrap()).push(Candidate { relative, kind });
+        rows.len += 1;
+    }
+
+    fn remove(&mut self, relative: &str) {
+        let Some(index) = self.positions.remove(relative) else {
+            return;
+        };
+        let rows = Arc::make_mut(&mut self.rows);
+        let chunk = Arc::make_mut(rows.chunks.last_mut().unwrap());
+        let last = chunk.pop().unwrap();
+        if chunk.is_empty() {
+            rows.chunks.pop();
+        }
+        rows.len -= 1;
+        if index != rows.len {
+            *self.positions.get_mut(&last.relative).unwrap() = index;
+            *rows.slot(index) = last;
+        }
+    }
+
+    fn remove_tree(&mut self, relative: &str) {
+        self.remove(relative);
+        let prefix = format!("{relative}/");
+        while let Some((key, _)) = self
+            .positions
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix.as_str()),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+        {
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            self.remove(&key.clone());
+        }
+    }
 }
 #[derive(Clone)]
 pub(super) struct Stamp {
@@ -99,6 +179,8 @@ pub(super) struct Store {
     db: Connection,
     policy: Connection,
     session: Arc<()>,
+    candidates: RefCell<BTreeMap<i64, Resident>>,
+    retired: RefCell<BTreeSet<i64>>,
 }
 
 impl Store {
@@ -124,6 +206,8 @@ impl Store {
                         db,
                         policy,
                         session: Arc::new(()),
+                        candidates: RefCell::new(BTreeMap::new()),
+                        retired: RefCell::new(BTreeSet::new()),
                     });
                 }
                 Err(error) if *exists && candidate_corruption(&error) => (),
@@ -251,6 +335,7 @@ impl Store {
         self.policy.flush_prepared_statement_cache();
         self.db.execute_batch("PRAGMA shrink_memory;")?;
         self.policy.execute_batch("PRAGMA shrink_memory;")?;
+        self.candidates.borrow_mut().clear();
         Ok(())
     }
 
@@ -286,6 +371,12 @@ impl Store {
             tx.execute("DELETE FROM scope WHERE generation=?", [id])?;
         }
         tx.commit()?;
+        self.candidates.borrow_mut().remove(&id);
+        if n == 0 {
+            self.retired.borrow_mut().remove(&id);
+        } else {
+            self.retired.borrow_mut().insert(id);
+        }
         Ok(true)
     }
 
@@ -325,9 +416,13 @@ impl Store {
             "INSERT INTO scope(root,identity,done) VALUES(?,?,0)",
             params![root, id_bytes(&scope.id)],
         )?;
+        let generation = self.db.last_insert_rowid();
+        self.candidates
+            .borrow_mut()
+            .insert(generation, Resident::default());
         Ok(Build(Stamp {
             owner: self.session.clone(),
-            generation: self.db.last_insert_rowid(),
+            generation,
             partial: false,
             scope,
         }))
@@ -372,6 +467,11 @@ impl Store {
             }
         }
         tx.commit()?;
+        if let Some(resident) = self.candidates.get_mut().get_mut(&build.0.generation) {
+            for leaf in batch {
+                resident.insert(&leaf.relative, leaf.kind);
+            }
+        }
         Ok(())
     }
 
@@ -409,11 +509,16 @@ impl Store {
             Update::Published(stamp) => (stamp, true),
         };
         self.check(stamp, sealed)?;
+        let resident = self.candidates.get_mut().get_mut(&stamp.generation);
+        let mut changes = Vec::new();
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for relative in paths {
             ensure!(safe_relative(relative), "Invalid subtree path");
+            if resident.is_some() {
+                changes.push((relative, Vec::new()));
+            }
             let child_prefix = format!("{relative}/");
             // In BINARY order '0' immediately follows '/', so this is a prefix range.
             let upper = format!("{relative}0");
@@ -442,11 +547,22 @@ impl Store {
                     id_bytes(&leaf.id),
                     encode_meta(leaf.meta)
                 ])?;
+                if let Some((_, entries)) = changes.last_mut() {
+                    entries.push((leaf.relative, leaf.kind));
+                }
                 Ok(())
             };
             populate(relative, &mut emit)?;
         }
         tx.commit()?;
+        if let Some(resident) = resident {
+            for (path, entries) in changes {
+                resident.remove_tree(path);
+                for (relative, kind) in entries {
+                    resident.insert(&relative, kind);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -487,6 +603,8 @@ impl Store {
                 db,
                 policy,
                 session,
+                candidates: RefCell::new(BTreeMap::new()),
+                retired: RefCell::new(BTreeSet::new()),
             },
             stamp,
             count.try_into()?,
@@ -524,47 +642,36 @@ impl Store {
         Ok(records)
     }
 
-    /// A conservative ASCII subsequence filter in SQLite. Non-ASCII paths
-    /// always reach the Unicode matcher, whose normalization is richer than
-    /// SQLite's ASCII LIKE. No schema change or additional index is required.
-    pub(super) fn page_filtered(
-        &self,
-        live: &Stamp,
-        after: &str,
-        name: Option<&str>,
-        fuzzy: Option<&str>,
-    ) -> Result<Vec<Candidate>> {
-        let sealed = self.generation_sealed(live)?;
-        ensure!(live.partial || sealed, "Incomplete index generation");
-        let sql = if name.is_some() {
-            "SELECT relative,kind FROM leaf
-             WHERE generation=?1 AND relative>?2 AND name_key=?4 ORDER BY relative LIMIT ?3"
-        } else if fuzzy.is_some() {
-            "SELECT relative,kind FROM leaf
-             WHERE generation=?1 AND relative>?2
-             AND (relative LIKE ?4 OR relative GLOB '*[^ -~]*')
-             ORDER BY relative LIMIT ?3"
-        } else {
-            "SELECT relative,kind FROM leaf
-             WHERE generation=?1 AND relative>?2 ORDER BY relative LIMIT ?3"
-        };
-        let mut q = self.db.prepare_cached(sql)?;
-        let limit = i64::try_from(CHUNK)?;
-        let mut rows = if let Some(filter) = name.or(fuzzy) {
-            q.query(params![live.generation, after, limit, filter])?
-        } else {
-            q.query(params![live.generation, after, limit])?
-        };
-        let mut records = Vec::new();
-        while let Some(row) = rows.next()? {
-            let relative: String = row.get(0)?;
-            ensure!(safe_relative(&relative), "Invalid path in index");
-            records.push(Candidate {
-                relative,
-                kind: decode_kind(row.get(1)?)?,
-            });
+    /// Candidate snapshots are immutable; callers can keep older snapshots.
+    pub(super) fn candidates(&self, stamp: &Stamp) -> Result<Arc<Candidates>> {
+        ensure!(
+            Arc::ptr_eq(&self.session, &stamp.owner),
+            "Index belongs to a previous session"
+        );
+        ensure!(
+            !self.retired.borrow().contains(&stamp.generation),
+            "Stale index generation"
+        );
+        if let Some(snapshot) = self.candidates.borrow().get(&stamp.generation) {
+            return Ok(snapshot.rows.clone());
         }
-        Ok(records)
+        let sealed = self.generation_sealed(stamp)?;
+        ensure!(stamp.partial || sealed, "Incomplete index generation");
+        let mut q = self
+            .db
+            .prepare("SELECT relative,kind FROM leaf WHERE generation=? ORDER BY relative")?;
+        let mut rows = q.query([stamp.generation])?;
+        let mut resident = Resident::default();
+        while let Some(row) = rows.next()? {
+            let relative = row.get_ref(0)?.as_str()?;
+            ensure!(safe_relative(relative), "Invalid path in index");
+            resident.insert(relative, decode_kind(row.get(1)?)?);
+        }
+        let snapshot = resident.rows.clone();
+        self.candidates
+            .borrow_mut()
+            .insert(stamp.generation, resident);
+        Ok(snapshot)
     }
 
     fn check(&self, stamp: &Stamp, completed: bool) -> Result<()> {
@@ -1038,6 +1145,67 @@ mod tests {
             fyler_fsops::catalog::current_root_identity(&path).context("Missing generated root")?;
         Ok((root, Scope { path, id }))
     }
+    #[test]
+    fn candidate_snapshots_are_stable_and_reload_after_idle() -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let (_fixture, root) = scope()?;
+        let mut store = Store::open(cache.path())?;
+        let build = store.start(root.clone())?;
+        let first = Leaf {
+            relative: "a.txt".into(),
+            kind: EntryKind::File,
+            id: root.id.clone(),
+            meta: EntryMeta::default(),
+        };
+        store.append(&build, std::slice::from_ref(&first))?;
+        let partial = store.building_stamp(&build);
+        let before = store.candidates(&partial)?;
+        assert_eq!(before.len(), 1);
+        let second = Leaf {
+            relative: "b.txt".into(),
+            kind: EntryKind::Dir,
+            ..first.clone()
+        };
+        store.append(&build, std::slice::from_ref(&second))?;
+        let after = store.candidates(&partial)?;
+        assert_eq!(before.len(), 1);
+        assert_eq!(before.get(0).relative.as_ref(), "a.txt");
+        assert_eq!(after.len(), 2);
+        assert_eq!(after.get(1).relative.as_ref(), "b.txt");
+        assert!(!Arc::ptr_eq(&before, &after));
+        store.seal(build)?;
+        store.release_memory()?;
+        let restored = store.candidates(&partial)?;
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored.get(1).kind, EntryKind::Dir);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_append_does_not_change_candidate_snapshot() -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let (_fixture, root) = scope()?;
+        let mut store = Store::open(cache.path())?;
+        let build = store.start(root.clone())?;
+        let valid = Leaf {
+            relative: "valid.txt".into(),
+            kind: EntryKind::File,
+            id: root.id.clone(),
+            meta: EntryMeta::default(),
+        };
+        store.append(&build, std::slice::from_ref(&valid))?;
+        let stamp = store.building_stamp(&build);
+        let before = store.candidates(&stamp)?;
+        let invalid = Leaf {
+            relative: "../outside".into(),
+            ..valid
+        };
+        assert!(store.append(&build, &[invalid]).is_err());
+        let after = store.candidates(&stamp)?;
+        assert!(Arc::ptr_eq(&before, &after));
+        assert_eq!(after.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn metadata_round_trips_through_append_page_and_subtree_replacement() -> Result<()> {
@@ -1091,7 +1259,8 @@ mod tests {
         store.append(&build, std::slice::from_ref(&link))?;
         let stamp = store.seal(build)?;
         assert_eq!(store.leaf(&stamp, "cloud/link")?.as_ref(), Some(&link));
-        assert_eq!(store.page(&stamp, "", None)?, [link.clone()]);
+        assert_eq!(store.page(&stamp, "", None)?, std::slice::from_ref(&link));
+        assert_eq!(store.candidates(&stamp)?.get(0).kind, EntryKind::Symlink);
 
         store.replace_subtrees(Update::Published(&stamp), ["cloud"], |_, emit| {
             emit(link.clone())
@@ -1418,6 +1587,7 @@ mod tests {
             ],
         )?;
         let stamp = storage.seal(build)?;
+        let before = storage.candidates(&stamp)?;
         assert!(
             storage
                 .replace_subtrees(
@@ -1435,6 +1605,7 @@ mod tests {
         );
         assert!(storage.leaf(&stamp, "src/old.txt")?.is_some());
         assert!(storage.leaf(&stamp, "src/new.txt")?.is_none());
+        assert!(Arc::ptr_eq(&before, &storage.candidates(&stamp)?));
 
         storage.replace_subtrees(Update::Published(&stamp), ["src"], |_, emit| {
             emit(file("src"))?;
@@ -1446,6 +1617,35 @@ mod tests {
         assert!(storage.leaf(&stamp, "src-old/keep.txt")?.is_some());
         assert!(storage.leaf(&stamp, "src0/keep.txt")?.is_some());
         assert!(storage.leaf(&stamp, "other.txt")?.is_some());
+        let names = |rows: &Candidates| {
+            let mut names = (0..rows.len())
+                .map(|i| rows.get(i).relative.clone())
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            names
+        };
+        let updated = storage.candidates(&stamp)?;
+        assert_eq!(
+            names(&updated)
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<&str>>(),
+            [
+                "other.txt",
+                "src",
+                "src-old/keep.txt",
+                "src/new.txt",
+                "src0/keep.txt"
+            ]
+        );
+        assert!(
+            names(&before)
+                .iter()
+                .any(|p| p.as_ref() == "src/deep/old.txt")
+        );
+        storage.release_memory()?;
+        let restored = storage.candidates(&stamp)?;
+        assert_eq!(names(&updated), names(&restored));
         Ok(())
     }
 

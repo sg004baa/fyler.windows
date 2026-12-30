@@ -92,7 +92,7 @@ impl WorkspaceWindow {
             enrollment: None,
             subscription: None,
         });
-        global.handle.query("");
+        global.handle.prepare_search();
         let mut updates = global.handle.subscribe();
         self.workspace.ime.interrupt();
         if let Some(focus) = self.workspace.input_focus() {

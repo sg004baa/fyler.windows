@@ -1,6 +1,58 @@
+use super::*;
 use std::cell::Cell;
 
-use super::*;
+impl QueryFeed {
+    fn run_pending<'a>(
+        &mut self,
+        shared: &Arc<Shared>,
+        store: &Store,
+        lives: impl Iterator<Item = &'a Live> + Clone,
+        release_at: &mut Option<Instant>,
+    ) -> Result<()> {
+        let previous = self.serial;
+        if shared.warm_requested.swap(false, Ordering::AcqRel) {
+            *release_at = Some(Instant::now() + Duration::from_secs(30));
+            for live in lives.clone() {
+                if shared.requests.load(Ordering::Acquire) != previous
+                    || matches!(shared.mode(), Control::Pause | Control::Disable)
+                {
+                    break;
+                }
+                if let Some((stamp, lease)) = &live.ready
+                    && lease.healthy()
+                    && live.identity_current()
+                {
+                    store.candidates(stamp)?;
+                }
+            }
+        }
+        loop {
+            self.tick(shared, store, lives.clone());
+            if !self.continue_now
+                || shared.requests.load(Ordering::Acquire) != self.serial
+                || Arc::strong_count(shared) == 1
+                || shared.page.load(Ordering::Acquire) != self.page
+                || matches!(shared.mode(), Control::Pause | Control::Disable)
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        if self.serial != previous {
+            *release_at = self
+                .progress
+                .text
+                .trim()
+                .is_empty()
+                .then(|| Instant::now() + Duration::from_secs(30));
+        }
+        if release_at.is_some_and(|deadline| Instant::now() >= deadline) {
+            store.release_memory()?;
+            *release_at = None;
+        }
+        Ok(())
+    }
+}
 
 #[cfg(all(windows, target_env = "msvc"))]
 pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
@@ -77,9 +129,7 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
     if let Some(shared) = weak.upgrade() {
         shared.update(|view| view.exclusions = rules.iter().map(|r| r.path.clone()).collect());
     }
-    let mut last_memory_request = u64::MAX;
-    let mut idle_since = Some(Instant::now());
-    let mut idle_released = false;
+    let mut release_at = None;
     while let Some(shared) = weak.upgrade() {
         let resume = shared.resume_requests.load(Ordering::Acquire);
         if let Some(previous_free) = blocked_free
@@ -377,25 +427,7 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             }
             before != (view.status, view.action_note)
         });
-        feed.tick(&shared, &store, &scopes);
-        let request = shared.requests.load(Ordering::Acquire);
-        if request != last_memory_request {
-            last_memory_request = request;
-            idle_since = shared
-                .query
-                .lock()
-                .expect("index query")
-                .trim()
-                .is_empty()
-                .then(Instant::now);
-            idle_released = false;
-        }
-        if !idle_released
-            && idle_since.is_some_and(|since| since.elapsed() >= Duration::from_secs(30))
-        {
-            store.release_memory()?;
-            idle_released = true;
-        }
+        feed.run_pending(&shared, &store, scopes.iter(), &mut release_at)?;
         // Retire stale generations even when no new build is due. Otherwise a
         // completed replacement keeps the previous full-volume copy until
         // the next scan. One bounded deletion per turn keeps input responsive.
@@ -525,6 +557,9 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             };
             let mut build_load = index_io::BuildLoad::new();
             let mut pace_error = None;
+            if release_at.is_none() && feed.progress.text.trim().is_empty() {
+                release_at = Some(Instant::now() + Duration::from_secs(30));
+            }
             let outcome = build(
                 &mut store,
                 &mut replacement,
@@ -560,14 +595,19 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                             }
                         }
                     }
-                    feed.tick(
+                    if let Err(error) = feed.run_pending(
                         &shared,
                         db,
                         before
                             .iter()
                             .chain(std::iter::once(if live.ready() { &*live } else { current }))
                             .chain(after.iter()),
-                    );
+                        &mut release_at,
+                    ) {
+                        pace_failed.store(true, Ordering::Release);
+                        pace_error = Some(error);
+                        return;
+                    }
                     if let Err(error) =
                         build_load.after_batch(pending_query || feed.continue_now, last_free.get())
                     {

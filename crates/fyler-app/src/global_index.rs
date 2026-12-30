@@ -13,11 +13,12 @@ pub(crate) use ranking::highlight_ranges;
 use ranking::*;
 #[cfg(all(windows, target_env = "msvc"))]
 mod worker;
+use rayon::prelude::*;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU8, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 #[cfg(all(windows, target_env = "msvc"))]
@@ -173,6 +174,7 @@ struct Shared {
     desired: AtomicU8,
     query: Mutex<String>,
     requests: AtomicU64,
+    warm_requested: AtomicBool,
     page: AtomicU64,
     enrollment: Mutex<Option<Enrollment>>,
     exclusion: Mutex<Option<Enrollment>>,
@@ -190,6 +192,7 @@ impl Handle {
                 snapshot: Mutex::new(Snapshot::default()),
                 changed: tokio::sync::watch::channel(()).0,
                 desired: AtomicU8::new(Control::Auto as u8),
+                warm_requested: AtomicBool::new(false),
                 query: Mutex::new(String::new()),
                 requests: AtomicU64::new(0),
                 page: AtomicU64::new(0),
@@ -234,6 +237,12 @@ impl Handle {
             });
             self.wake_worker();
         }
+    }
+    #[cfg(all(windows, target_env = "msvc"))]
+    pub(super) fn prepare_search(&self) {
+        self.query("");
+        self.shared.warm_requested.store(true, Ordering::Release);
+        self.wake_worker();
     }
     /// Resubmit the current text against current index state, including when
     /// the query string itself has not changed.
@@ -725,31 +734,35 @@ struct SearchProgress {
     scope_unavailable: bool,
     text: String,
     roots: Vec<IndexRoot>,
+    candidates: Vec<Option<Arc<store::Candidates>>>,
+    direct: Vec<String>,
     ranked: Vec<RankedHit>,
+    prior: Vec<RankedHit>,
     cursor: Vec<SearchCursor>,
     matched_scope: bool,
     incomplete: bool,
     parsed: Option<Query>,
-    filter: Option<String>,
     next_root: usize,
     ranker: Option<Ranker>,
+    prior_at: usize,
+    refining: bool,
 }
-
+#[derive(Clone, Copy)]
 struct RankedHit {
     score: u32,
     root: usize,
-    relative: String,
+    index: usize,
 }
-
 struct SearchCursor {
     root: usize,
     stamp: Stamp,
-    after: String,
+    candidates: Arc<store::Candidates>,
+    index: usize,
     done: bool,
 }
-
-const SEARCH_CHUNKS_PER_TICK: usize = 2;
 const SEARCH_BUDGET: Duration = Duration::from_millis(8);
+const SEARCH_BATCH: usize = 2048;
+const PARALLEL_THRESHOLD: usize = 32 * 1024;
 
 fn search_step<'a>(
     store: &Store,
@@ -762,22 +775,41 @@ fn search_step<'a>(
         return Ok(progress.scope_unavailable);
     }
     if progress.text != text || progress.parsed.is_none() {
-        *progress = SearchProgress {
+        let old = std::mem::take(progress);
+        let parsed = Query::parse(text)?;
+        let can_refine = old.finished
+            && plain_name(text)
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && plain_name(&old.text)
+            && text.len() > old.text.len()
+            && text.starts_with(&old.text)
+            && old.parsed.as_ref().is_some_and(|q| {
+                !q.has_attributes
+                    && q.folder().is_none()
+                    && matches!(q.matcher, NameQuery::Fuzzy { .. })
+            })
+            && !parsed.has_attributes
+            && parsed.folder().is_none()
+            && matches!(parsed.matcher, NameQuery::Fuzzy { .. });
+        let mut next = SearchProgress {
             text: text.to_owned(),
+            parsed: Some(parsed),
             ..SearchProgress::default()
         };
-        let parsed = Query::parse(text)?;
-        let mut ranker = Ranker::new();
         let mut roots = Vec::new();
         let mut cursors = Vec::new();
+        let mut ranker = Ranker::new();
         for live in lives {
             if !current() {
-                break;
+                return Ok(true);
             }
+            let parsed = next.parsed.as_ref().expect("parsed query");
             if !parsed.includes_root(&live.root.path, live.registered) {
                 continue;
             }
-            progress.matched_scope = true;
+            next.matched_scope = true;
             if let Some((folder, recursive)) = parsed.folder()
                 && index_io::within_path(folder, &live.root.path)
                 && (live.excluded.is_pruned(&live.root, folder)
@@ -786,6 +818,7 @@ fn search_step<'a>(
             {
                 let root_index = roots.len();
                 roots.push(live.root.clone());
+                next.candidates.push(None);
                 let report = index_io::walk_scoped(
                     &live.root,
                     folder,
@@ -793,15 +826,11 @@ fn search_step<'a>(
                     &live.excluded,
                     &current,
                     |entry| {
-                        if !current() {
-                            return Ok(());
-                        }
-                        let path = live.root.path.join(&entry.relative);
-                        if !parsed.includes(&path) {
+                        if !current() || !parsed.includes(&live.root.path.join(&entry.relative)) {
                             return Ok(());
                         }
                         if let Some(score) =
-                            ranker.score(&parsed, &roots[root_index], &entry.relative)
+                            ranker.score(parsed, &roots[root_index], &entry.relative)
                             && (!parsed.has_attributes
                                 || (parsed.attributes.matches_name(
                                     entry.relative.rsplit('/').next().unwrap_or(&entry.relative),
@@ -812,103 +841,188 @@ fn search_step<'a>(
                                     std::time::SystemTime::now(),
                                 )))
                         {
-                            progress.ranked.push(RankedHit {
+                            let index = next.direct.len();
+                            next.direct.push(entry.relative);
+                            next.ranked.push(RankedHit {
                                 score,
                                 root: root_index,
-                                relative: entry.relative,
+                                index,
                             });
                         }
                         Ok(())
                     },
                 )?;
-                progress.incomplete |= report.inaccessible > 0;
+                next.incomplete |= report.inaccessible > 0;
                 continue;
             }
             let Some((stamp, lease)) = live.ready.as_ref() else {
-                progress.incomplete = true;
+                next.incomplete = true;
                 continue;
             };
             if !lease.healthy() || !live.identity_current() {
-                progress.incomplete = true;
+                next.incomplete = true;
                 continue;
             }
             let root_index = roots.len();
-            roots.push(live.root.clone());
+            let candidates = store.candidates(stamp)?;
             cursors.push(SearchCursor {
                 root: root_index,
                 stamp: stamp.clone(),
-                after: String::new(),
-                done: false,
+                index: 0,
+                done: candidates.len() == 0,
+                candidates: candidates.clone(),
             });
-            progress.incomplete |= !live.complete;
+            roots.push(live.root.clone());
+            next.candidates.push(Some(candidates));
+            next.incomplete |= !live.complete;
         }
-        progress.roots = roots;
-        progress.cursor = cursors;
-        if matches!(parsed.matcher, NameQuery::Fuzzy { .. })
-            && (!text.contains(':') || text.as_bytes().get(1) == Some(&b':'))
+        next.roots = roots;
+        next.cursor = cursors;
+        if can_refine
+            && old.roots.len() == next.roots.len()
+            && old
+                .roots
+                .iter()
+                .zip(&next.roots)
+                .all(|(a, b)| a.path == b.path)
+            && old.candidates.len() == next.candidates.len()
+            && old.candidates.iter().zip(&next.candidates).all(|(a, b)| {
+                a.as_ref()
+                    .zip(b.as_ref())
+                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            })
         {
-            progress.filter =
-                fuzzy_sql_filter(text, progress.roots.iter().map(|root| root.path.as_path()));
+            next.prior = old.ranked;
+            next.refining = true;
+            next.cursor.clear();
         }
-        progress.parsed = Some(parsed);
-        progress.ranker = Some(ranker);
+        next.ranker = Some(ranker);
+        *progress = next;
     }
 
-    let ranker = progress.ranker.as_mut().expect("active search");
     let parsed = progress.parsed.as_ref().expect("active query");
-    let exact_name = match &parsed.matcher {
-        NameQuery::Exact { folded, .. } if !parsed.path => Some(folded.as_str()),
-        _ => None,
-    };
     let started = Instant::now();
-    let mut chunks = 0;
-    while chunks < SEARCH_CHUNKS_PER_TICK && started.elapsed() < SEARCH_BUDGET && current() {
+    let parallel = matches!(parsed.matcher, NameQuery::Fuzzy { .. })
+        && !parsed.has_attributes
+        && parsed.folder().is_none()
+        && (progress.prior.len() >= PARALLEL_THRESHOLD
+            || progress
+                .cursor
+                .iter()
+                .map(|c| c.candidates.len())
+                .sum::<usize>()
+                >= PARALLEL_THRESHOLD);
+    let batch = if parallel {
+        8192
+    } else if parsed.has_attributes {
+        32
+    } else {
+        SEARCH_BATCH
+    };
+    while started.elapsed() < SEARCH_BUDGET && current() {
+        if progress.refining {
+            if progress.prior_at == progress.prior.len() {
+                progress.refining = false;
+                break;
+            }
+            let end = (progress.prior_at + batch).min(progress.prior.len());
+            if parallel && end - progress.prior_at >= SEARCH_BATCH {
+                let prior = &progress.prior;
+                let roots = &progress.roots;
+                let candidates = &progress.candidates;
+                score_parallel(&mut progress.ranked, progress.prior_at..end, |ranker, i| {
+                    let hit = prior[i];
+                    let candidate = candidates[hit.root].as_ref()?.get(hit.index);
+                    ranker
+                        .score(parsed, &roots[hit.root], &candidate.relative)
+                        .map(|score| RankedHit { score, ..hit })
+                });
+                progress.prior_at = end;
+                continue;
+            }
+            for n in progress.prior_at..end {
+                if !current() {
+                    return Ok(true);
+                }
+                let hit = progress.prior[n];
+                progress.prior_at = n + 1;
+                let candidate = progress.candidates[hit.root]
+                    .as_ref()
+                    .expect("snapshot")
+                    .get(hit.index);
+                if let Some(score) = progress.ranker.as_mut().expect("ranker").score(
+                    parsed,
+                    &progress.roots[hit.root],
+                    candidate.relative.as_ref(),
+                ) {
+                    progress.ranked.push(RankedHit { score, ..hit });
+                }
+            }
+            continue;
+        }
         let count = progress.cursor.len();
-        let Some(index) = (0..count)
+        let Some(i) = (0..count)
             .map(|n| (progress.next_root + n) % count)
-            .find(|&index| !progress.cursor[index].done)
+            .find(|&i| !progress.cursor[i].done)
         else {
             break;
         };
-        progress.next_root = (index + 1) % count;
-        let cursor = &mut progress.cursor[index];
-        let root = &progress.roots[cursor.root];
-        let page = store.page_filtered(
-            &cursor.stamp,
-            &cursor.after,
-            exact_name,
-            progress.filter.as_deref(),
-        )?;
-        chunks += 1;
-        if page.is_empty() {
-            cursor.done = true;
+        progress.next_root = (i + 1) % count;
+        let cursor = &mut progress.cursor[i];
+        let root_index = cursor.root;
+        let start = cursor.index;
+        let end = (start + batch).min(cursor.candidates.len());
+        let root = &progress.roots[root_index];
+        debug_assert_eq!(cursor.stamp.scope.path.as_path(), root.path.as_path());
+        if parallel && end - start >= SEARCH_BATCH {
+            let candidates = &cursor.candidates;
+            score_parallel(&mut progress.ranked, start..end, |ranker, index| {
+                let candidate = candidates.get(index);
+                ranker
+                    .score(parsed, root, &candidate.relative)
+                    .map(|score| RankedHit {
+                        score,
+                        root: root_index,
+                        index,
+                    })
+            });
+            cursor.index = end;
+            cursor.done = end == candidates.len();
             continue;
         }
-        let len = page.len();
-        for leaf in page {
+        let ranker = progress.ranker.as_mut().expect("ranker");
+        for n in start..end {
             if !current() {
                 return Ok(true);
             }
-            cursor.after.clone_from(&leaf.relative);
-            if parsed.folder().is_some() && !parsed.includes(&root.path.join(&leaf.relative)) {
+            cursor.index = n + 1;
+            let candidate = cursor.candidates.get(n);
+            if parsed.folder().is_some()
+                && !parsed.includes(&root.path.join(candidate.relative.as_ref()))
+            {
                 continue;
             }
-            let Some(score) = ranker.score(parsed, root, &leaf.relative) else {
+            let Some(score) = ranker.score(parsed, root, &candidate.relative) else {
                 continue;
             };
             if parsed.has_attributes {
                 if !parsed.attributes.matches_name(
-                    leaf.relative.rsplit('/').next().unwrap_or(&leaf.relative),
-                    leaf.kind,
+                    candidate
+                        .relative
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(candidate.relative.as_ref()),
+                    candidate.kind,
                 ) {
                     continue;
                 }
-                let Some((_, meta)) = index_io::current_entry(root, &leaf.relative, leaf.kind)
+                let Some((_, meta)) =
+                    index_io::current_entry(root, candidate.relative.as_ref(), candidate.kind)
                 else {
                     continue;
                 };
                 if !parsed.attributes.matches_metadata(
-                    leaf.kind,
+                    candidate.kind,
                     Some(&meta),
                     std::time::SystemTime::now(),
                 ) {
@@ -917,26 +1031,14 @@ fn search_step<'a>(
             }
             progress.ranked.push(RankedHit {
                 score,
-                root: cursor.root,
-                relative: leaf.relative,
+                root: root_index,
+                index: n,
             });
         }
-        if len < CHUNK {
-            cursor.done = true;
-        }
+        cursor.done = end == cursor.candidates.len();
     }
-    let done = progress.cursor.iter().all(|cursor| cursor.done);
+    let done = !progress.refining && progress.cursor.iter().all(|cursor| cursor.done);
     if done && current() {
-        progress.ranked.sort_unstable_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| {
-                    progress.roots[a.root]
-                        .path
-                        .cmp(&progress.roots[b.root].path)
-                })
-                .then_with(|| a.relative.cmp(&b.relative))
-        });
         if progress.roots.iter().enumerate().any(|(i, root)| {
             progress.roots.iter().skip(i + 1).any(|other| {
                 index_io::within_path(&root.path, &other.path)
@@ -944,30 +1046,100 @@ fn search_step<'a>(
             })
         }) {
             let mut seen = std::collections::HashSet::new();
-            progress
-                .ranked
-                .retain(|hit| seen.insert(progress.roots[hit.root].path.join(&hit.relative)));
+            progress.ranked.retain(|hit| {
+                seen.insert(progress.roots[hit.root].path.join(hit_relative(
+                    hit,
+                    &progress.candidates,
+                    &progress.direct,
+                )))
+            });
         }
         #[cfg(test)]
         {
             progress.hits = progress.page(0);
         }
-        progress.cursor = Vec::new();
+        progress.cursor.clear();
+        progress.prior = Vec::new();
         progress.ranker = None;
         progress.scope_unavailable = progress.incomplete || !progress.matched_scope;
         progress.finished = true;
     }
     Ok(!progress.finished || progress.scope_unavailable)
 }
+
+fn score_parallel(
+    ranked: &mut Vec<RankedHit>,
+    range: std::ops::Range<usize>,
+    score: impl Fn(&mut Ranker, usize) -> Option<RankedHit> + Sync + Send,
+) {
+    search_pool().install(|| {
+        ranked.par_extend(
+            range
+                .into_par_iter()
+                .with_min_len(1024)
+                .map_init(Ranker::new, score)
+                .flatten(),
+        );
+    });
+}
+
+fn hit_relative<'a>(
+    hit: &RankedHit,
+    candidates: &'a [Option<Arc<store::Candidates>>],
+    direct: &'a [String],
+) -> &'a str {
+    match &candidates[hit.root] {
+        Some(rows) => &rows.get(hit.index).relative,
+        None => &direct[hit.index],
+    }
+}
+fn compare_hits(
+    a: &RankedHit,
+    b: &RankedHit,
+    roots: &[IndexRoot],
+    candidates: &[Option<Arc<store::Candidates>>],
+    direct: &[String],
+) -> std::cmp::Ordering {
+    b.score
+        .cmp(&a.score)
+        .then_with(|| {
+            if a.root == b.root {
+                std::cmp::Ordering::Equal
+            } else {
+                roots[a.root].path.cmp(&roots[b.root].path)
+            }
+        })
+        .then_with(|| hit_relative(a, candidates, direct).cmp(hit_relative(b, candidates, direct)))
+}
+fn search_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::LazyLock<rayon::ThreadPool> = std::sync::LazyLock::new(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .thread_name(|i| format!("fyler-search-{i}"))
+            .build()
+            .expect("search pool")
+    });
+    &POOL
+}
 impl SearchProgress {
-    fn page(&self, start: usize) -> Vec<Hit> {
-        self.ranked
+    fn page(&mut self, start: usize) -> Vec<Hit> {
+        if start >= self.ranked.len() {
+            return Vec::new();
+        }
+        let end = (start + MAX_RESULTS).min(self.ranked.len());
+        if end < self.ranked.len() {
+            self.ranked[start..].select_nth_unstable_by(end - start, |a, b| {
+                compare_hits(a, b, &self.roots, &self.candidates, &self.direct)
+            });
+        }
+        self.ranked[start..end].sort_unstable_by(|a, b| {
+            compare_hits(a, b, &self.roots, &self.candidates, &self.direct)
+        });
+        self.ranked[start..end]
             .iter()
-            .skip(start)
-            .take(MAX_RESULTS)
             .map(|hit| Hit {
                 root: self.roots[hit.root].clone(),
-                relative: hit.relative.clone(),
+                relative: hit_relative(hit, &self.candidates, &self.direct).to_owned(),
             })
             .collect()
     }
@@ -1002,7 +1174,7 @@ impl QueryFeed {
         }
         let query = shared.query.lock().expect("index query").clone();
         let changed_query = request != self.serial;
-        if changed_query {
+        if changed_query && self.progress.text == query {
             self.progress = SearchProgress::default();
         }
         self.serial = request;
@@ -1024,6 +1196,12 @@ impl QueryFeed {
             search_step(store, lives, &query, &mut self.progress, current)
         };
         self.continue_now = current() && result.is_ok() && !self.progress.finished;
+        let start = (page as usize).saturating_mul(MAX_RESULTS);
+        let results = if result.is_ok() && self.progress.finished && current() {
+            self.progress.page(start)
+        } else {
+            Vec::new()
+        };
         shared.update_if(|view| {
             if !current() {
                 return false;
@@ -1042,8 +1220,7 @@ impl QueryFeed {
             view.more = false;
             match result {
                 Ok(_) => {
-                    let start = (page as usize).saturating_mul(MAX_RESULTS);
-                    view.results = self.progress.page(start);
+                    view.results = results;
                     view.more = self.progress.ranked.len() > start + view.results.len();
                     view.query_note = if self.progress.scope_unavailable {
                         "Search results may be incomplete"

@@ -489,6 +489,9 @@ fn verified_next_page_and_metadata_criteria_never_mix_or_repeat_hits() -> Result
     let query = "scope:registered ext:pdf size:>1B contains:報告";
     handle.query(query);
     feed.tick(&handle.shared, &store, [&live]);
+    while feed.continue_now {
+        feed.tick(&handle.shared, &store, [&live]);
+    }
     let first = handle.snapshot();
     assert!(first.more);
     assert_eq!(first.results.len(), MAX_RESULTS);
@@ -682,7 +685,7 @@ fn latest_query_is_atomic_and_contiguous_names_win() -> Result<()> {
     assert!(result.results[0].relative.starts_with("wezterm"));
     assert!(
         result.results.iter().any(|h| h.relative == "wézterm.txt"),
-        "SQL prefilter must not lose Unicode normalization"
+        "fuzzy matching must preserve Unicode normalization"
     );
     handle.query("fyle");
     let fyle = settle(&mut feed, "fyle");
@@ -775,6 +778,10 @@ fn latest_query_is_atomic_and_contiguous_names_win() -> Result<()> {
             .collect::<Vec<_>>()
     };
     assert_eq!(names(&result), unfiltered("wezterm")?);
+    for text in ["w", "we", "wez", "wezt", "wezterm", "we", "We", "wéz"] {
+        handle.query(text);
+        assert_eq!(names(&settle(&mut feed, text)), unfiltered(text)?, "{text}");
+    }
     assert!(
         result
             .results
@@ -985,7 +992,6 @@ fn productive_global_scan_continues_without_waiting_for_idle_tick() -> Result<()
         }
     };
     store.append(&build, &[real("a-m-a-i-n.txt")])?;
-    // Exercise the full SQLite cursor without creating nonmatching files.
     let count = 8 * CHUNK;
     for batch in (0..count).collect::<Vec<_>>().chunks(CHUNK) {
         let leaves = batch
@@ -1017,15 +1023,10 @@ fn productive_global_scan_continues_without_waiting_for_idle_tick() -> Result<()
     let mut feed = QueryFeed::new();
     handle.query("contains:m");
     feed.tick(&handle.shared, &store, [&live]);
-    assert!(!feed.progress.finished);
-    assert!(
-        feed.continue_now,
-        "a productive partial slice must not wait"
-    );
-    assert!(
-        handle.snapshot().results.is_empty(),
-        "do not publish an unfinished new query"
-    );
+    if !feed.progress.finished {
+        assert!(feed.continue_now);
+        assert!(handle.snapshot().results.is_empty());
+    }
     for _ in 0..128 {
         if feed.progress.finished {
             break;
@@ -1651,6 +1652,41 @@ fn closed_search_releases_rows_and_new_search_observes_local_rename_and_current_
     handle.query("exact:before.txt");
     feed.tick(&handle.shared, &store, [&live]);
     assert!(handle.snapshot().results.is_empty());
+    Ok(())
+}
+
+#[test]
+fn refining_after_rename_searches_the_new_snapshot() -> Result<()> {
+    let files = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    let root = generated_root(files.path());
+    let old = root.path.join("zqx-old.txt");
+    let new = root.path.join("zqxnew.txt");
+    std::fs::write(&old, "")?;
+    let mut store = Store::open(cache.path())?;
+    let mut live = Live::new(root.clone(), Policy::default().lease());
+    live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+    build(
+        &mut store,
+        &mut live,
+        &Exclusions::default(),
+        || true,
+        || Ok(()),
+        |_, _, _| {},
+    )?;
+    let handle = Handle::new();
+    let mut feed = QueryFeed::new();
+    handle.query("zqx");
+    feed.tick(&handle.shared, &store, [&live]);
+    assert_eq!(handle.snapshot().results[0].path(), old);
+    std::fs::rename(&old, &new)?;
+    index_io::record_local_changes([old.clone(), new.clone()]);
+    reconcile(&mut store, &mut live, || true)?;
+    feed.tick(&handle.shared, &store, [&live]);
+    assert_eq!(handle.snapshot().results[0].path(), old);
+    handle.query("zqxnew");
+    feed.tick(&handle.shared, &store, [&live]);
+    assert_eq!(handle.snapshot().results[0].path(), new);
     Ok(())
 }
 

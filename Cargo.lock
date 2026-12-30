@@ -1765,6 +1765,7 @@ dependencies = [
  "gpui_windows",
  "image",
  "nucleo-matcher",
+ "rayon",
  "raw-window-handle",
  "regex",
  "rusqlite",

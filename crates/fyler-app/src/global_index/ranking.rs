@@ -30,54 +30,6 @@ pub(super) fn plain_name(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-/// Build a conservative ASCII LIKE prefilter for fuzzy path matching.
-/// Characters that may be consumed by an absolute root are never required.
-pub(super) fn fuzzy_sql_filter<'a>(
-    text: &str,
-    roots: impl Iterator<Item = &'a Path>,
-) -> Option<String> {
-    if text.len() < 3
-        || !text.is_ascii()
-        || text.bytes().any(|b| {
-            b.is_ascii_whitespace()
-                || matches!(
-                    b,
-                    b'%' | b'_' | b'!' | b'^' | b'\'' | b'$' | b'|' | b'*' | b'?'
-                )
-        })
-    {
-        return None;
-    }
-    let mut normalized = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' && matches!(chars.peek(), Some(' ' | '!' | '^' | '\'' | '$')) {
-            return None;
-        }
-        normalized.push(if ch == '\\' { '/' } else { ch });
-    }
-    let mut offset = 0;
-    for root in roots {
-        let root = root.to_str().filter(|root| root.is_ascii())?;
-        let mut needle = normalized.bytes().peekable();
-        for byte in root.bytes().chain(std::iter::once(b'/')) {
-            let byte = if byte == b'\\' { b'/' } else { byte };
-            needle.next_if(|candidate| candidate.eq_ignore_ascii_case(&byte));
-        }
-        offset = offset.max(normalized.len() - needle.len());
-    }
-    let text = &normalized[offset..];
-    (text.len() >= 3).then(|| {
-        let mut pattern = String::with_capacity(text.len() * 2 + 1);
-        pattern.push('%');
-        for byte in text.bytes() {
-            pattern.push((byte as char).to_ascii_lowercase());
-            pattern.push('%');
-        }
-        pattern
-    })
-}
-
 fn fuzzy_fold_char(ch: char) -> impl Iterator<Item = char> {
     std::iter::once(ch)
         .flat_map(char::to_lowercase)
@@ -240,7 +192,7 @@ pub(super) struct Ranker {
     folded: String,
     full: String,
     root: PathBuf,
-    normalized_root: String,
+    prefix_len: usize,
 }
 
 impl Ranker {
@@ -251,7 +203,7 @@ impl Ranker {
             folded: String::new(),
             full: String::new(),
             root: PathBuf::new(),
-            normalized_root: String::new(),
+            prefix_len: 0,
         }
     }
 
@@ -284,14 +236,14 @@ impl Ranker {
     }
 
     fn full_path(&mut self, root: &IndexRoot, relative: &str) {
-        if self.root != root.path {
+        if self.root.as_os_str() != root.path.as_os_str() || self.prefix_len == 0 {
             self.root.clone_from(&root.path);
-            self.normalized_root = root.path.to_string_lossy().replace('\\', "/");
+            self.full = root.path.to_string_lossy().replace('\\', "/");
+            self.full.truncate(self.full.trim_end_matches('/').len());
+            self.full.push('/');
+            self.prefix_len = self.full.len();
         }
-        self.full.clear();
-        self.full
-            .push_str(self.normalized_root.trim_end_matches('/'));
-        self.full.push('/');
+        self.full.truncate(self.prefix_len);
         self.full.push_str(relative);
     }
 
@@ -498,21 +450,6 @@ mod tests {
         assert!(!NameQuery::parse("foo$bar").unwrap().matches("foobar"));
         assert!(NameQuery::parse("a.b").unwrap().matches("a.b"));
         assert!(!NameQuery::parse("a.b").unwrap().matches("axb"));
-    }
-
-    #[test]
-    fn fuzzy_sql_filter_deducts_any_absolute_root_and_rejects_unsafe_text() {
-        let roots = [Path::new("C:/work"), Path::new("D:/other")];
-        assert_eq!(
-            fuzzy_sql_filter("c:/work/foo", roots.iter().copied()),
-            Some("%f%o%o%".to_owned())
-        );
-        assert_eq!(
-            fuzzy_sql_filter("abc", [Path::new("C:/work")].iter().copied()),
-            Some("%a%b%c%".to_owned())
-        );
-        assert_eq!(fuzzy_sql_filter("éclair", roots.iter().copied()), None);
-        assert_eq!(fuzzy_sql_filter("^foo", roots.iter().copied()), None);
     }
 
     #[test]
