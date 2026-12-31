@@ -7,13 +7,14 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use fyler_fsops::index_io::{explicit_path, within_path};
 
-use super::NameQuery;
+use super::ranking::NameQuery;
 use crate::save_flow::filter::Query as Attributes;
 
 pub(super) struct Query {
     pub(super) path: bool,
     pub(super) matcher: NameQuery,
     pub(super) attributes: Attributes,
+    pub(super) has_attributes: bool,
     scope: Scope,
 }
 
@@ -73,8 +74,9 @@ impl Query {
                             )))
                         }
                         _ => {
-                            let path =
-                                explicit_path(value).context("Use a literal absolute folder")?;
+                            let normalized = value.replace('/', "\\");
+                            let path = explicit_path(&normalized)
+                                .context("Use a literal absolute folder")?;
                             if kind == "in" {
                                 Scope::Children(path)
                             } else {
@@ -103,12 +105,14 @@ impl Query {
                 _ => bail!("Unknown index query field"),
             }
         }
+        let has_attributes = !fields.is_empty();
         let attributes = Attributes::parse(&fields.join(" "))?;
         let matcher = NameQuery::parse(text)?;
         Ok(Self {
             path,
             matcher,
             attributes,
+            has_attributes,
             scope: scope.unwrap_or(Scope::Pc),
         })
     }
@@ -131,6 +135,14 @@ impl Query {
             Scope::Children(prefix) => path
                 .parent()
                 .is_some_and(|parent| within_path(parent, prefix) && within_path(prefix, parent)),
+        }
+    }
+    /// Return the path scope and whether it includes all descendants.
+    pub(super) fn folder(&self) -> Option<(&Path, bool)> {
+        match &self.scope {
+            Scope::Descendants(path) => Some((path, true)),
+            Scope::Children(path) => Some((path, false)),
+            Scope::Pc | Scope::Registered => None,
         }
     }
 }
@@ -212,6 +224,29 @@ mod tests {
         ] {
             assert!(Query::parse(query).is_ok(), "{query}");
         }
+    }
+    #[test]
+    fn folder_scope_exposes_recursive_and_direct_folder_modes() {
+        assert_eq!(
+            Query::parse("under:C:\\work name").unwrap().folder(),
+            Some((Path::new("C:\\work"), true))
+        );
+        assert_eq!(
+            Query::parse("in:C:\\work name").unwrap().folder(),
+            Some((Path::new("C:\\work"), false))
+        );
+        assert_eq!(
+            Query::parse("drive:D name").unwrap().folder(),
+            Some((Path::new("D:\\"), true))
+        );
+        assert_eq!(Query::parse("scope:pc name").unwrap().folder(), None);
+        let slash_scope = Query::parse("under:\"C:/with spaces\" name").unwrap();
+        assert_eq!(
+            slash_scope.folder(),
+            Some((Path::new("C:\\with spaces"), true))
+        );
+        assert!(!Query::parse("name").unwrap().has_attributes);
+        assert!(Query::parse("ext:txt name").unwrap().has_attributes);
     }
     #[test]
     fn mru_restores_draft_but_retains_no_invalid_query() {

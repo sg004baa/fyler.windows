@@ -963,12 +963,8 @@ impl FylerApp {
                     EditorEvent::HistoryForward => {}
                     EditorEvent::RefreshRequested => {}
                     EditorEvent::DirSizeRequested { .. } => {}
-                    EditorEvent::ChangeDirectory { .. }
-                    | EditorEvent::RevealIndexed(_)
-                    | EditorEvent::ActOnIndexed { .. }
-                    | EditorEvent::EditIndexed { .. }
-                    | EditorEvent::PlaceIndexed { .. }
-                    | EditorEvent::StageIndexedCut(_) => {}
+                    EditorEvent::ChangeDirectory { .. } => {}
+                    EditorEvent::RevealIndexed(_) => {}
                     EditorEvent::ChangeSort { .. } => {}
                     EditorEvent::ToggleHidden | EditorEvent::Filter(_) => {}
                     EditorEvent::ToggleDockFocus | EditorEvent::ToggleAnchor => {

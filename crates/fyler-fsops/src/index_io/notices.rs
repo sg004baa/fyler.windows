@@ -95,9 +95,7 @@ impl Notices {
             }
             Ok(_) => {}
         }
-        // Release the journal before waking its sole consumer. The worker
-        // can reconcile and renew a displayed page immediately, rather than
-        // wait out an idle polling interval with its permits invalidated.
+        // Wake the worker after releasing the journal so it can drain immediately.
         drop(state);
         self.wake_worker();
     }

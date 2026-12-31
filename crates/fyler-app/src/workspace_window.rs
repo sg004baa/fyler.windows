@@ -80,8 +80,6 @@ impl WorkspaceWindow {
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.workspace.close_context();
-                this.cancel_global_preview(window);
-                this.workspace.ime.interrupt();
                 if let Some(state) = this.dialogs.recycle_view() {
                     state.close_preview(window);
                 }
@@ -312,6 +310,11 @@ impl WorkspaceWindow {
                         this.shared_operation_busy
                             .store(false, std::sync::atomic::Ordering::Relaxed);
                         this.recycle_job = None;
+                        if let Ok(result) = &result {
+                            fyler_fsops::index_io::record_local_changes(
+                                result.changed_paths.iter().cloned(),
+                            );
+                        }
                         match result {
                             Ok(result) if result.all_succeeded => {}
                             Ok(result) => this
@@ -572,7 +575,7 @@ impl WorkspaceWindow {
                 cx.notify();
             }
             GuiEvent::FilenameIndexReady => {
-                if let Some(global) = self.global.as_mut() {
+                if let Some(global) = &self.global {
                     global.catalog_ready();
                 }
             }
@@ -852,7 +855,7 @@ impl Render for WorkspaceWindow {
             self.hidden_caption_canvas = Some(canvas);
         }
         self.record_geometry(window);
-        let global = self.render_global(cx);
+        let global = self.render_global(window, cx);
         let popup = self.draw_preview(window, cx);
         self.update_insert_caret(window, cx);
         let width = window.viewport_size().width.as_f32();
@@ -1221,10 +1224,6 @@ pub(super) fn run(
                     None
                 }
             };
-            let ready = action_tx.clone();
-            window.on_next_frame(move |_, _| {
-                let _ = ready.send(GuiAction::DesktopReady);
-            });
             let view = cx.new(|cx: &mut Context<WorkspaceWindow>| {
                 WorkspaceWindow::observe_focus(window, cx);
                 WorkspaceWindow {
@@ -1249,6 +1248,15 @@ pub(super) fn run(
                     pending_approval: false,
                     global: Some(global::Global::new()),
                 }
+            });
+            let first_frame_view = view.downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = first_frame_view.update(cx, |this, _| {
+                    let _ = this.action_tx.send(GuiAction::DesktopReady);
+                    if let Some(global) = this.global.as_mut() {
+                        global.start_after_display();
+                    }
+                });
             });
             let close = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {

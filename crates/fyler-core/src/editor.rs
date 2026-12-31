@@ -119,13 +119,6 @@ pub enum EditorCommand {
     DeleteLine {
         line: usize,
     },
-    /// Nested under an ordinary pane publication. Refuse a changed row or a
-    /// buffer edited since publication; only :w may create a filesystem plan.
-    EditCheckedRow {
-        line: usize,
-        expected: String,
-        edit: IndexedEdit,
-    },
     /// Replace the configured buffer-local key bindings.
     ConfigureBindings(Vec<crate::keymap::KeyBinding>),
 }
@@ -461,63 +454,6 @@ pub enum TabDecision {
     Cancel,
 }
 
-/// Volatile in-process liveness proof. Cannot be serialized, synthesized from
-/// a path or replayed after a producer drops its underlying observation.
-#[derive(Clone)]
-pub struct IndexedPermit(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
-impl IndexedPermit {
-    pub fn new(current: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        Self(std::sync::Arc::new(current))
-    }
-    pub fn current(&self) -> bool {
-        (self.0)()
-    }
-}
-impl std::fmt::Debug for IndexedPermit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IndexedPermit").finish_non_exhaustive()
-    }
-}
-impl PartialEq for IndexedPermit {
-    fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-impl Eq for IndexedPermit {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IndexedFileAction {
-    Open,
-    Properties,
-    ShellMenu(crate::shell_menu::ShellMenuEntry),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndexedEdit {
-    Rename,
-    MarkDeletion,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndexedPlacement {
-    Tab,
-    Split,
-    Window,
-}
-
-/// Live identity ticket checked independently by the index and pane loader.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexedLocation {
-    pub scope: std::path::PathBuf,
-    pub scope_id: crate::undo::FileIdentity,
-    pub relative: String,
-    pub kind: crate::tree::EntryKind,
-    pub item_id: crate::undo::FileIdentity,
-    pub destination_id: crate::undo::FileIdentity,
-    pub select_in_parent: bool,
-    pub permit: IndexedPermit,
-}
-
 /// Stable destinations in the Anchor sidebar; not listing rows or raw shell commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AnchorLocation {
@@ -654,21 +590,8 @@ pub enum EditorEvent {
         from: std::path::PathBuf,
         target: TrailTarget,
     },
-    RevealIndexed(Box<IndexedLocation>),
-    ActOnIndexed {
-        target: Box<IndexedLocation>,
-        action: IndexedFileAction,
-    },
-    EditIndexed {
-        target: Box<IndexedLocation>,
-        edit: IndexedEdit,
-    },
-    StageIndexedCut(Vec<IndexedLocation>),
-    PlaceIndexed {
-        target: Box<IndexedLocation>,
-        placement: IndexedPlacement,
-    },
-
+    /// Navigate to the parent of the current path and select its leaf name.
+    RevealIndexed(std::path::PathBuf),
     /// ユーザーがソート条件の変更、または現在条件の表示を要求した。
     /// `query`は`date` / `date!` / `name`などの生引数文字列。
     /// `None`は現在のソート条件表示要求。

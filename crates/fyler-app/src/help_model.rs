@@ -78,7 +78,13 @@ pub(crate) fn native_entries(mut entries: Vec<HelpEntry>) -> Vec<HelpEntry> {
         ),
         (S::Find, "Ctrl+P / Ctrl+N", "Previous / next search"),
         (S::Index, "Ctrl+Shift+F", "Open filename index"),
-        (S::Index, "? / F1", "Index shortcuts (within Index)"),
+        (
+            S::Index,
+            "Enter / double-click",
+            "Navigate to selected path",
+        ),
+        (S::Index, "F5", "Refresh filename-index search"),
+        (S::Index, "Ctrl+H", "Clear filename-index history"),
         (
             S::Application,
             "Feedback: Tab / Ctrl+Enter",
@@ -275,6 +281,24 @@ mod tests {
                 .1
                 .iter()
                 .any(|entry| entry.command == "Ctrl+Shift+F")
+        );
+        assert!(
+            index[0]
+                .1
+                .iter()
+                .any(|entry| entry.command == "F5" && entry.description.contains("Refresh"))
+        );
+        assert!(
+            index[0]
+                .1
+                .iter()
+                .any(|entry| entry.command == "Enter / double-click")
+        );
+        assert!(
+            index[0]
+                .1
+                .iter()
+                .any(|entry| entry.command == "Ctrl+H" && entry.description.contains("history"))
         );
         assert!(matching_sections(&entries, "no such shortcut").is_empty());
 
