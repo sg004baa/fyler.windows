@@ -610,8 +610,19 @@ fn apply_changes(
 ) -> Result<IndexLease> {
     let watcher = live.watcher.as_ref().context("Index watcher lost")?;
     let (lease, paths) = watcher.drain().map_err(anyhow::Error::msg)?;
+    apply_paths(store, live, build, paths, permit)?;
+    Ok(lease)
+}
+
+fn apply_paths(
+    store: &mut Store,
+    live: &mut Live,
+    build: Option<&store::Build>,
+    paths: BTreeSet<PathBuf>,
+    permit: impl Fn() -> bool,
+) -> Result<()> {
     if paths.is_empty() {
-        return Ok(lease);
+        return Ok(());
     }
     let target = match build {
         Some(build) => store::Update::Building(build),
@@ -648,7 +659,7 @@ fn apply_changes(
         },
     )?;
     live.inaccessible += inaccessible;
-    Ok(lease)
+    Ok(())
 }
 
 fn build(

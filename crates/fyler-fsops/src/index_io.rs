@@ -3,6 +3,8 @@ mod continuity;
 #[cfg(any(test, windows))]
 mod directory_notifications;
 #[cfg(windows)]
+pub mod journal;
+#[cfg(windows)]
 mod load;
 mod local;
 mod notices;
@@ -458,6 +460,35 @@ impl Exclusions {
         }
     }
 
+    /// Stable key for the effective pruning policy used by persisted indexes.
+    pub fn cache_key(&self) -> Vec<u8> {
+        let mut entries = self
+            .paths
+            .iter()
+            .map(|path| policy_path(path))
+            .collect::<Vec<_>>();
+        entries.sort();
+        entries.dedup();
+        let mut defaults = self
+            .defaults
+            .iter()
+            .map(|path| policy_path(path))
+            .collect::<Vec<_>>();
+        defaults.sort();
+        defaults.dedup();
+        let mut key = vec![u8::from(self.automatic)];
+        append_policy_paths(&mut key, &entries);
+        append_policy_paths(&mut key, &defaults);
+        match &self.scope {
+            Some(scope) => {
+                key.push(1);
+                append_policy_paths(&mut key, &[policy_path(scope)]);
+            }
+            None => key.push(0),
+        }
+        key
+    }
+
     /// Add exact default-pruned directories. An explicitly registered root
     /// inside one may be searched, while nested defaults remain active.
     pub fn with_defaults(mut self, dirs: Vec<PathBuf>) -> Self {
@@ -557,6 +588,30 @@ impl Exclusions {
             .any(generic_default_path)
     }
 }
+
+fn policy_path(path: &Path) -> Vec<u8> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().as_bytes().to_vec()
+    }
+}
+
+fn append_policy_paths(key: &mut Vec<u8>, paths: &[Vec<u8>]) {
+    key.extend_from_slice(&(paths.len() as u64).to_le_bytes());
+    for path in paths {
+        key.extend_from_slice(&(path.len() as u64).to_le_bytes());
+        key.extend_from_slice(path);
+    }
+}
+
 fn generic_default_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;

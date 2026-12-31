@@ -1,4 +1,5 @@
 use super::*;
+mod restart;
 use std::cell::Cell;
 
 impl QueryFeed {
@@ -339,6 +340,7 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 seen.contains(&scope.root)
                     && scope.automatic == automatic_roots.contains(&scope.root)
             });
+            let first_new = scopes.len();
             for root in seen {
                 if !scopes.iter().any(|s| s.root == root) {
                     let mut scope = Live::new(root, shared.policy.lease());
@@ -358,6 +360,21 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 scope.excluded = Exclusions::new(hard_paths, true).with_defaults(
                     default_automatic_exclusions(&scope.root, true, &default_dirs),
                 );
+            }
+            if !manual_retry && blocked_free.is_none() {
+                for scope in &mut scopes[first_new..] {
+                    match restart::resume(&mut store, scope, || {
+                        weak.strong_count() > 1
+                            && !matches!(shared.mode(), Control::Pause | Control::Disable)
+                            && shared.exclusion.lock().expect("index exclusion").is_none()
+                    }) {
+                        Ok(true) => diagnostics.record(format_args!("sealed generation resumed")),
+                        Ok(false) => (),
+                        Err(error) => diagnostics.record(format_args!(
+                            "sealed generation resume failed; rebuilding: {error:#}"
+                        )),
+                    }
+                }
             }
             next_source_poll = Instant::now() + RETRY;
         }
@@ -544,6 +561,17 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                     None
                 }
             };
+            let checkpoint = match &replacement.watcher {
+                Some(_) => match index_io::journal::checkpoint(&replacement.root) {
+                    Ok(cursor) => Some(cursor),
+                    Err(error) => {
+                        diagnostics
+                            .record(format_args!("journal checkpoint unavailable: {error:#}"));
+                        None
+                    }
+                },
+                None => None,
+            };
             let pace_failed = std::sync::atomic::AtomicBool::new(false);
             let allowed = || {
                 weak.strong_count() > 1
@@ -630,6 +658,12 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                     "build failed: scope={i} elapsed_ms={} scanned={scanned} error={error:#}",
                     started.elapsed().as_millis()
                 )),
+            }
+            if outcome.is_ok()
+                && let Some(cursor) = checkpoint
+                && let Err(error) = restart::save_build_checkpoint(&mut store, &replacement, cursor)
+            {
+                diagnostics.record(format_args!("journal checkpoint save failed: {error:#}"));
             }
             if outcome.is_ok() {
                 *live = replacement;

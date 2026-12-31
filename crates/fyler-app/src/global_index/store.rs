@@ -19,7 +19,7 @@ const POLICY_ID: i64 = 0x46594950; // FYIP
 const POLICY: &str = "filename-policy-v1.sqlite3";
 const POLICY_ESTABLISHED: &str = "filename-policy-established-v1";
 const CANDIDATE_ID: i64 = 0x46594943; // FYIC
-const CANDIDATE_SCHEMA_VERSION: i64 = 4;
+const CANDIDATE_SCHEMA_VERSION: i64 = 5;
 const CANDIDATES: [&str; 3] = [
     "filename-candidates-v3.sqlite3",
     "filename-candidates-v3-rebuild-1.sqlite3",
@@ -43,7 +43,13 @@ CREATE TABLE scope (
     generation INTEGER PRIMARY KEY AUTOINCREMENT,
     root TEXT NOT NULL,
     identity BLOB NOT NULL,
-    done INTEGER NOT NULL CHECK(done IN(0,1))
+    done INTEGER NOT NULL CHECK(done IN(0,1)),
+    policy BLOB,
+    journal BLOB CHECK(journal IS NULL OR length(journal)=8),
+    next INTEGER,
+    inaccessible BLOB CHECK(inaccessible IS NULL OR length(inaccessible)=8),
+    CHECK((policy IS NULL AND journal IS NULL AND next IS NULL AND inaccessible IS NULL)
+       OR (policy IS NOT NULL AND journal IS NOT NULL AND next IS NOT NULL AND inaccessible IS NOT NULL))
 ) STRICT;
 CREATE TABLE leaf (
     generation INTEGER NOT NULL,
@@ -53,7 +59,8 @@ CREATE TABLE leaf (
     identity BLOB NOT NULL,
     meta BLOB NOT NULL CHECK(length(meta)=45),
     PRIMARY KEY(generation,relative)
-) STRICT, WITHOUT ROWID;";
+) STRICT, WITHOUT ROWID;
+CREATE INDEX leaf_directory_identity ON leaf(generation,identity) WHERE kind=1;";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Space {
@@ -162,6 +169,7 @@ pub(super) struct Stamp {
     owner: Arc<()>,
     generation: i64,
     partial: bool,
+    checkpointed: bool,
     pub(super) scope: Scope,
 }
 impl Stamp {
@@ -362,6 +370,12 @@ impl Store {
             dead
         };
         let Some(id) = dead else { return Ok(false) };
+        // A partially trimmed generation can no longer prove its checkpoint.
+        tx.execute(
+            "UPDATE scope SET policy=NULL,journal=NULL,next=NULL,inaccessible=NULL
+             WHERE generation=?",
+            [id],
+        )?;
         let n = tx.execute(
             "DELETE FROM leaf WHERE generation=?1 AND relative IN
              (SELECT relative FROM leaf WHERE generation=?1 ORDER BY relative LIMIT 8192)",
@@ -420,12 +434,148 @@ impl Store {
         self.candidates
             .borrow_mut()
             .insert(generation, Resident::default());
+
         Ok(Build(Stamp {
             owner: self.session.clone(),
             generation,
             partial: false,
+            checkpointed: false,
             scope,
         }))
+    }
+    #[cfg(any(test, all(windows, target_env = "msvc")))]
+    pub(super) fn checkpoint(
+        &mut self,
+        stamp: &Stamp,
+        policy: &[u8],
+        journal: u64,
+        next: i64,
+        inaccessible: u64,
+    ) -> Result<()> {
+        ensure!(!stamp.partial, "Cannot checkpoint a partial index");
+        self.check(stamp, true)?;
+        let changed = self.db.execute(
+            "UPDATE scope SET policy=?,journal=?,next=?,inaccessible=?
+             WHERE generation=? AND done=1",
+            params![
+                policy,
+                journal.to_be_bytes().as_slice(),
+                next,
+                inaccessible.to_be_bytes().as_slice(),
+                stamp.generation
+            ],
+        )?;
+        ensure!(changed == 1, "Index checkpoint is not current");
+        Ok(())
+    }
+
+    #[cfg(any(test, all(windows, target_env = "msvc")))]
+    pub(super) fn resume(
+        &self,
+        scope: &Scope,
+        policy: &[u8],
+    ) -> Result<Option<(Stamp, u64, i64, u64)>> {
+        let root = scope
+            .path
+            .to_str()
+            .context("Index scope path is not Unicode")?;
+        let row = self
+            .db
+            .query_row(
+                "SELECT generation,journal,next,inaccessible FROM scope
+             WHERE root=? AND identity=? AND done=1 AND policy=?
+               AND journal IS NOT NULL AND next IS NOT NULL AND inaccessible IS NOT NULL
+             ORDER BY generation DESC LIMIT 1",
+                params![root, id_bytes(&scope.id), policy],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((generation, journal, next, inaccessible)) = row else {
+            return Ok(None);
+        };
+        Ok(Some((
+            Stamp {
+                owner: self.session.clone(),
+                generation,
+                partial: false,
+                checkpointed: true,
+                scope: scope.clone(),
+            },
+            u64::from_be_bytes(journal),
+            next,
+            u64::from_be_bytes(inaccessible),
+        )))
+    }
+
+    #[cfg(any(test, all(windows, target_env = "msvc")))]
+    pub(super) fn children(&self, stamp: &Stamp, parent: &str) -> Result<Vec<(String, u128)>> {
+        self.check(stamp, true)?;
+        ensure!(
+            parent.is_empty() || safe_relative(parent),
+            "Invalid parent path"
+        );
+        let prefix = if parent.is_empty() {
+            String::new()
+        } else {
+            format!("{parent}/")
+        };
+        let upper = (!parent.is_empty()).then(|| format!("{parent}0"));
+        let mut after = prefix.clone();
+        let mut children = Vec::new();
+        loop {
+            let sql = if upper.is_some() {
+                "SELECT relative,identity FROM leaf
+                 WHERE generation=? AND relative>=? AND relative<?
+                 ORDER BY relative"
+            } else {
+                "SELECT relative,identity FROM leaf
+                 WHERE generation=? AND relative>=?
+                 ORDER BY relative"
+            };
+            let mut query = self.db.prepare_cached(sql)?;
+            let mut rows = if let Some(ref upper) = upper {
+                query.query(params![stamp.generation, after, upper])?
+            } else {
+                query.query(params![stamp.generation, after])?
+            };
+            let mut next = None;
+            while let Some(row) = rows.next()? {
+                let relative: String = row.get(0)?;
+                ensure!(safe_relative(&relative), "Invalid path in index");
+                let remainder = relative
+                    .strip_prefix(&prefix)
+                    .context("Indexed path escaped parent range")?;
+                if let Some((name, _)) = remainder.split_once('/') {
+                    next = Some(format!("{prefix}{name}0"));
+                    break;
+                }
+                children.push((relative, parse_id(row.get_ref(1)?.as_blob()?)?.file));
+            }
+            drop(rows);
+            if let Some(next) = next {
+                after = next;
+            } else {
+                break;
+            }
+        }
+        Ok(children)
+    }
+
+    #[cfg(any(test, all(windows, target_env = "msvc")))]
+    pub(super) fn directory(&self, stamp: &Stamp, frn: u64) -> Result<Option<String>> {
+        self.check(stamp, true)?;
+        let identity = FileIdentity {
+            volume: stamp.scope.id.volume,
+            file: frn.into(),
+        };
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT relative FROM leaf
+             WHERE generation=? AND kind=1 AND identity=? LIMIT 1",
+            )?
+            .query_row(params![stamp.generation, id_bytes(&identity)], |r| r.get(0))
+            .optional()?)
     }
 
     pub(super) fn building_stamp(&self, build: &Build) -> Stamp {
@@ -593,6 +743,7 @@ impl Store {
             owner: session.clone(),
             generation,
             partial: false,
+            checkpointed: false,
             scope: Scope {
                 path: root.into(),
                 id: parse_id(&identity)?,
@@ -652,11 +803,11 @@ impl Store {
             !self.retired.borrow().contains(&stamp.generation),
             "Stale index generation"
         );
+        let sealed = self.generation_sealed(stamp)?;
+        ensure!(stamp.partial || sealed, "Incomplete index generation");
         if let Some(snapshot) = self.candidates.borrow().get(&stamp.generation) {
             return Ok(snapshot.rows.clone());
         }
-        let sealed = self.generation_sealed(stamp)?;
-        ensure!(stamp.partial || sealed, "Incomplete index generation");
         let mut q = self
             .db
             .prepare("SELECT relative,kind FROM leaf WHERE generation=? ORDER BY relative")?;
@@ -691,18 +842,25 @@ impl Store {
             Arc::ptr_eq(&self.session, &stamp.owner),
             "Index belongs to a previous session"
         );
-        let row: Option<(String, Vec<u8>, bool)> = self
-            .db
-            .query_row(
-                "SELECT root,identity,done FROM scope WHERE generation=?",
-                [stamp.generation],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let (root, id, done) = row.context("Stale index generation")?;
+        ensure!(
+            !self.retired.borrow().contains(&stamp.generation),
+            "Stale index generation"
+        );
+        let row: Option<(String, Vec<u8>, bool, bool)> = self.db.query_row(
+            "SELECT root,identity,done,
+                    policy IS NOT NULL AND journal IS NOT NULL AND next IS NOT NULL AND inaccessible IS NOT NULL
+             FROM scope WHERE generation=?",
+            [stamp.generation],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).optional()?;
+        let (root, id, done, checkpointed) = row.context("Stale index generation")?;
         ensure!(
             stamp.scope.path.to_str() == Some(&root) && id == id_bytes(&stamp.scope.id),
             "Index scope changed"
+        );
+        ensure!(
+            !stamp.checkpointed || checkpointed,
+            "Resumed index checkpoint was invalidated"
         );
         Ok(done)
     }
@@ -1016,7 +1174,7 @@ fn open_candidates(cache: &Path, path: &Path, exists: bool) -> Result<Connection
             tx.pragma_update(None, "application_id", CANDIDATE_ID)?;
             tx.pragma_update(None, "user_version", CANDIDATE_SCHEMA_VERSION)?;
         }
-        (CANDIDATE_ID, version @ (1 | 2 | 3 | CANDIDATE_SCHEMA_VERSION)) => {
+        (CANDIDATE_ID, version @ (1 | 2 | 3 | 4 | CANDIDATE_SCHEMA_VERSION)) => {
             // Candidate rows are disposable and are never trusted across
             // sessions. Older layouts are rebuilt without touching policy.
             let check: String = tx.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
@@ -1033,11 +1191,25 @@ fn open_candidates(cache: &Path, path: &Path, exists: bool) -> Result<Connection
                 [],
                 |row| row.get(0),
             )?;
+            let has_checkpoint: bool = tx.query_row(
+                "SELECT count(*)=4 FROM pragma_table_info('scope')
+                 WHERE name IN ('policy','journal','next','inaccessible')",
+                [],
+                |row| row.get(0),
+            )?;
+            let has_directory_index: bool = tx.query_row(
+                "SELECT count(*)=1 FROM sqlite_schema
+                 WHERE type='index' AND name='leaf_directory_identity'",
+                [],
+                |row| row.get(0),
+            )?;
             if version != CANDIDATE_SCHEMA_VERSION
                 || !has_table(&tx, "scope")?
                 || !has_table(&tx, "leaf")?
                 || !has_columns
                 || !has_kind
+                || !has_checkpoint
+                || !has_directory_index
             {
                 #[cfg(windows)]
                 {
@@ -1145,6 +1317,84 @@ mod tests {
             fyler_fsops::catalog::current_root_identity(&path).context("Missing generated root")?;
         Ok((root, Scope { path, id }))
     }
+    #[test]
+    fn children_returns_only_direct_children_with_prefix_and_punctuation_siblings() -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let (_fixture, root) = scope()?;
+        let mut store = Store::open(cache.path())?;
+        let build = store.start(root.clone())?;
+        let paths = [
+            "a",
+            "a!mark",
+            "a.txt",
+            "a/deep/leaf",
+            "a/inside",
+            "a0",
+            "folder",
+            "folder!mark",
+            "folder.txt",
+            "folder/child",
+            "folder/child/deep",
+            "folder/child!mark",
+            "folder/child.txt",
+            "folder/z",
+            "folder0",
+            "z",
+        ];
+        let leaves = paths
+            .iter()
+            .enumerate()
+            .map(|(index, relative)| Leaf {
+                relative: (*relative).into(),
+                kind: EntryKind::File,
+                id: FileIdentity {
+                    volume: root.id.volume,
+                    file: index as u128 + 1,
+                },
+                meta: EntryMeta::default(),
+            })
+            .collect::<Vec<_>>();
+        store.append(&build, &leaves)?;
+        let stamp = store.seal(build)?;
+
+        assert_eq!(
+            store.children(&stamp, "")?,
+            [
+                "a",
+                "a!mark",
+                "a.txt",
+                "a0",
+                "folder",
+                "folder!mark",
+                "folder.txt",
+                "folder0",
+                "z",
+            ]
+            .into_iter()
+            .map(|relative| {
+                let index = paths.iter().position(|path| *path == relative).unwrap();
+                (relative.to_owned(), index as u128 + 1)
+            })
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            store.children(&stamp, "folder")?,
+            [
+                "folder/child",
+                "folder/child!mark",
+                "folder/child.txt",
+                "folder/z",
+            ]
+            .into_iter()
+            .map(|relative| {
+                let index = paths.iter().position(|path| *path == relative).unwrap();
+                (relative.to_owned(), index as u128 + 1)
+            })
+            .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
     #[test]
     fn candidate_snapshots_are_stable_and_reload_after_idle() -> Result<()> {
         let cache = tempfile::tempdir()?;
@@ -1431,7 +1681,7 @@ mod tests {
         let old = db.seal(old)?;
         db.db
             .execute_batch("CREATE INDEX leaf_name ON leaf(generation,name_key,relative);")?;
-        db.db.pragma_update(None, "user_version", 2)?;
+        db.db.pragma_update(None, "user_version", 4)?;
         drop(db);
         let db = Store::open(dir.path())?;
         let name_index: i64 = db.db.query_row(
@@ -1730,6 +1980,68 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(existing, 1);
+        Ok(())
+    }
+    #[test]
+    fn checkpoint_reopens_only_for_exact_scope_and_policy_and_trim_invalidates_it() -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let (_fixture, root) = scope()?;
+        let mut store = Store::open(cache.path())?;
+        let build = store.start(root.clone())?;
+        let directory_id = FileIdentity {
+            volume: root.id.volume,
+            file: 77,
+        };
+        store.append(
+            &build,
+            &[
+                Leaf {
+                    relative: "folder".into(),
+                    kind: EntryKind::Dir,
+                    id: directory_id,
+                    meta: EntryMeta::default(),
+                },
+                Leaf {
+                    relative: "folder/file.txt".into(),
+                    kind: EntryKind::File,
+                    id: root.id.clone(),
+                    meta: EntryMeta::default(),
+                },
+            ],
+        )?;
+        let stamp = store.seal(build)?;
+        let policy = b"effective policy";
+        store.checkpoint(&stamp, policy, u64::MAX, 123, u64::MAX)?;
+        drop(store);
+
+        let mut reopened = Store::open(cache.path())?;
+        assert!(reopened.resume(&root, b"different policy")?.is_none());
+        let mut changed = root.clone();
+        changed.id.file ^= 1;
+        assert!(reopened.resume(&changed, policy)?.is_none());
+        let (resumed, journal, next, inaccessible) = reopened
+            .resume(&root, policy)?
+            .context("Expected checkpoint")?;
+        assert_eq!((journal, next, inaccessible), (u64::MAX, 123, u64::MAX));
+        assert_eq!(reopened.directory(&resumed, 77)?, Some("folder".into()));
+
+        // Subtree updates on a resumed generation must work before populating
+        // the in-memory candidate cache.
+        reopened.replace_subtrees(Update::Published(&resumed), ["folder"], |_, emit| {
+            emit(Leaf {
+                relative: "folder/new.txt".into(),
+                kind: EntryKind::File,
+                id: root.id.clone(),
+                meta: EntryMeta::default(),
+            })
+        })?;
+        assert_eq!(
+            reopened.candidates(&resumed)?.get(0).relative.as_ref(),
+            "folder/new.txt"
+        );
+        assert!(reopened.trim_one(&[])?);
+        assert!(reopened.candidates(&resumed).is_err());
+        assert!(reopened.resume(&root, policy)?.is_none());
         Ok(())
     }
 }
