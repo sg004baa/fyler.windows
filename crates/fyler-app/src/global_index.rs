@@ -102,6 +102,7 @@ pub(super) struct Snapshot {
     pub(super) scanned: u64,
     pub(super) query: String,
     pub(super) results: Vec<Hit>,
+    pub(super) preview: Vec<Hit>,
     pub(super) more: bool,
     pub(super) page: u64,
     request: u64,
@@ -120,6 +121,7 @@ impl Default for Snapshot {
             scanned: 0,
             query: String::new(),
             results: vec![],
+            preview: vec![],
             more: false,
             page: 0,
             request: u64::MAX,
@@ -230,6 +232,7 @@ impl Handle {
                 if current.trim().is_empty() {
                     view.results.clear();
                 }
+                view.preview.clear();
                 view.searching = !current.trim().is_empty();
                 view.query_note = "";
                 view.more = false;
@@ -257,6 +260,7 @@ impl Handle {
         self.shared.page.store(0, Ordering::Release);
         self.shared.requests.fetch_add(1, Ordering::AcqRel);
         self.shared.update(|view| {
+            view.preview.clear();
             view.searching = searching;
             view.query_note = "";
             view.more = false;
@@ -289,6 +293,7 @@ impl Handle {
         self.shared.page.store(next, Ordering::Release);
         view.more = false;
         view.results.clear();
+        view.preview.clear();
         drop(view);
         self.shared.notify();
         self.wake_worker();
@@ -314,6 +319,7 @@ impl Handle {
         });
         self.shared.update(|view| {
             view.results.clear();
+            view.preview.clear();
             view.action_note = "Checking explicit index scope…";
         });
         true
@@ -338,6 +344,7 @@ impl Handle {
         });
         self.shared.update(|view| {
             view.results.clear();
+            view.preview.clear();
             view.query_note = "";
             view.status = Status::Building;
             view.action_note = "Checking filename-index exclusion…";
@@ -365,6 +372,7 @@ impl Handle {
         }
         if control != Control::Resume {
             view.results.clear();
+            view.preview.clear();
             view.more = false;
             view.query.clear();
             view.query_note = "";
@@ -746,6 +754,7 @@ struct SearchProgress {
     ranker: Option<Ranker>,
     prior_at: usize,
     refining: bool,
+    preview_published: bool,
 }
 #[derive(Clone, Copy)]
 struct RankedHit {
@@ -778,11 +787,8 @@ fn search_step<'a>(
         let old = std::mem::take(progress);
         let parsed = Query::parse(text)?;
         let can_refine = old.finished
-            && plain_name(text)
-            && text
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            && plain_name(&old.text)
+            && refine_name(text)
+            && !old.text.is_empty()
             && text.len() > old.text.len()
             && text.starts_with(&old.text)
             && old.parsed.as_ref().is_some_and(|q| {
@@ -1196,6 +1202,19 @@ impl QueryFeed {
             search_step(store, lives, &query, &mut self.progress, current)
         };
         self.continue_now = current() && result.is_ok() && !self.progress.finished;
+        let preview = if self.continue_now
+            && !self.progress.preview_published
+            && self.progress.ranked.len() >= MAX_RESULTS
+            && self.progress.parsed.as_ref().is_some_and(|q| {
+                !q.has_attributes
+                    && q.folder().is_none()
+                    && matches!(q.matcher, NameQuery::Fuzzy { .. })
+            }) {
+            self.progress.preview_published = true;
+            self.progress.page(0)
+        } else {
+            Vec::new()
+        };
         let start = (page as usize).saturating_mul(MAX_RESULTS);
         let results = if result.is_ok() && self.progress.finished && current() {
             self.progress.page(start)
@@ -1211,18 +1230,25 @@ impl QueryFeed {
                 view.request = request;
                 view.page = page;
                 view.searching = true;
+                if !preview.is_empty() {
+                    view.preview = preview;
+                    return true;
+                }
                 return false;
             }
             view.query = query.clone();
             view.request = request;
             view.page = page;
             view.searching = false;
+            view.preview.clear();
             view.more = false;
             match result {
                 Ok(_) => {
                     view.results = results;
                     view.more = self.progress.ranked.len() > start + view.results.len();
-                    view.query_note = if self.progress.scope_unavailable {
+                    view.query_note = if self.progress.scope_unavailable
+                        && matches!(view.status, Status::Available | Status::CompleteWithSkips)
+                    {
                         "Search results may be incomplete"
                     } else {
                         ""
@@ -1238,6 +1264,12 @@ impl QueryFeed {
     }
 }
 
+fn refine_name(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b".-_".contains(&byte)
+        })
+}
 #[cfg(all(windows, target_env = "msvc"))]
 #[derive(Debug)]
 struct IndexStartup(&'static str);

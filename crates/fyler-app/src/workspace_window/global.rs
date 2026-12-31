@@ -32,6 +32,7 @@ struct View {
     /// A completed page belongs to this query session and is never rewritten by
     /// catalog notifications. Query changes, paging, and F5 start a new page.
     results: Option<Vec<Hit>>,
+    previous_rows: Vec<Hit>,
     note: &'static str,
     enrollment: Option<(PathEdit, String)>,
     subscription: Option<gpui::Task<()>>,
@@ -88,6 +89,7 @@ impl WorkspaceWindow {
             cursor: 0,
             selected: Cell::new(0),
             results: Some(Vec::new()),
+            previous_rows: Vec::new(),
             note: "",
             enrollment: None,
             subscription: None,
@@ -119,12 +121,15 @@ impl WorkspaceWindow {
                         else {
                             return false;
                         };
-                        if view.results.is_none()
-                            && current
-                            && snapshot.query == view.query
-                            && !snapshot.searching
-                        {
-                            view.results = Some(snapshot.results);
+                        if view.results.is_none() && current && snapshot.query == view.query {
+                            if snapshot.searching && view.previous_rows.is_empty() {
+                                view.previous_rows = snapshot.preview;
+                                view.selected.set(0);
+                            } else if !snapshot.searching {
+                                view.previous_rows.clear();
+                                view.selected.set(0);
+                                view.results = Some(snapshot.results);
+                            }
                         }
                         cx.notify();
                         true
@@ -156,9 +161,8 @@ impl WorkspaceWindow {
         }
         if super::search_input::insert(&mut view.query, &mut view.cursor, text, 300) {
             global.history.reset();
-            let query = view.query.clone();
-            reset_query_page(view, &query);
-            global.handle.query(&query);
+            reset_query_page(view);
+            global.handle.query(&view.query);
         }
     }
 
@@ -211,14 +215,7 @@ impl WorkspaceWindow {
             return true;
         }
         if key.modifiers.number_of_modifiers() == 0 && code == "f5" && view.enrollment.is_none() {
-            view.generation = view.generation.wrapping_add(1);
-            view.selected.set(0);
-            view.results = if view.query.is_empty() {
-                Some(Vec::new())
-            } else {
-                None
-            };
-            view.note = "";
+            reset_query_page(view);
             global.handle.refresh();
             cx.notify();
             return true;
@@ -229,9 +226,8 @@ impl WorkspaceWindow {
                     if let Some(query) = global.history.recall(&view.query, code == "up") {
                         view.query = query;
                         view.cursor = view.query.len();
-                        let current = view.query.clone();
-                        reset_query_page(view, &current);
-                        global.handle.query(&current);
+                        reset_query_page(view);
+                        global.handle.query(&view.query);
                     }
                 }
                 "enter" if view.enrollment.is_none() => global.history.remember(&view.query),
@@ -246,6 +242,7 @@ impl WorkspaceWindow {
                     view.generation = view.generation.wrapping_add(1);
                     view.selected.set(0);
                     view.results = None;
+                    view.previous_rows.clear();
                     view.note = "";
                 }
                 "l" | "u" => {
@@ -284,6 +281,7 @@ impl WorkspaceWindow {
                         };
                         if entered {
                             view.results = None;
+                            view.previous_rows.clear();
                             view.selected.set(0);
                         }
                         view.note = if entered {
@@ -309,15 +307,17 @@ impl WorkspaceWindow {
                         }
                     }
                 }
-                "up" => view.selected.set(view.selected.get().saturating_sub(1)),
-                "pagedown" if view.enrollment.is_none() => {
+                "up" if view.results.is_some() => {
+                    view.selected.set(view.selected.get().saturating_sub(1));
+                }
+                "pagedown" if view.enrollment.is_none() && view.results.is_some() => {
                     if global.handle.next_page() {
                         view.results = None;
                         view.selected.set(0);
                         view.generation = view.generation.wrapping_add(1);
                     }
                 }
-                "down" => {
+                "down" if view.results.is_some() => {
                     let available = view.results.as_ref().map_or(0, Vec::len);
                     view.selected
                         .set((view.selected.get() + 1).min(available.saturating_sub(1)));
@@ -331,9 +331,8 @@ impl WorkspaceWindow {
                 "delete" if view.enrollment.is_none() => {
                     if super::search_input::delete(&mut view.query, view.cursor) {
                         global.history.reset();
-                        let query = view.query.clone();
-                        reset_query_page(view, &query);
-                        global.handle.query(&query);
+                        reset_query_page(view);
+                        global.handle.query(&view.query);
                     }
                 }
                 "backspace" => {
@@ -344,9 +343,8 @@ impl WorkspaceWindow {
                     }
                     if super::search_input::backspace(&mut view.query, &mut view.cursor) {
                         global.history.reset();
-                        let query = view.query.clone();
-                        reset_query_page(view, &query);
-                        global.handle.query(&query);
+                        reset_query_page(view);
+                        global.handle.query(&view.query);
                     }
                 }
                 _ if !key.modifiers.alt && !key.modifiers.platform => {
@@ -378,7 +376,8 @@ impl WorkspaceWindow {
         let snapshot = global.handle.snapshot();
         let query_current =
             global.handle.current_snapshot(&snapshot) && snapshot.query == view.query;
-        let rows = view.results.as_deref().unwrap_or(&[]);
+        let pending = view.results.is_none();
+        let rows = view.results.as_deref().unwrap_or(&view.previous_rows);
         let ready = view.enrollment.is_none()
             && query_current
             && !view.query.is_empty()
@@ -550,6 +549,7 @@ impl WorkspaceWindow {
                                             view.session == view_session
                                                 && view.generation == generation
                                                 && view.results.is_some()
+                                                && !pending
                                                 && view.enrollment.is_none()
                                                 && !view.help_open
                                         })
@@ -635,13 +635,14 @@ fn index_notices(
     notices
 }
 
-fn reset_query_page(view: &mut View, query: &str) {
+fn reset_query_page(view: &mut View) {
     view.generation = view.generation.wrapping_add(1);
-    view.selected.set(0);
-    view.results = if query.is_empty() {
-        Some(Vec::new())
-    } else {
-        None
-    };
+    if view.query.trim().is_empty() {
+        view.selected.set(0);
+        view.previous_rows.clear();
+        view.results = Some(Vec::new());
+    } else if let Some(rows) = view.results.take() {
+        view.previous_rows = rows;
+    }
     view.note = "";
 }
