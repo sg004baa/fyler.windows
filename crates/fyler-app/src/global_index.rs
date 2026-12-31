@@ -61,7 +61,7 @@ pub(super) enum Status {
 impl Status {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Waiting => "Waiting for the main window",
+            Self::Waiting => "Preparing filename index…",
             Self::Building => "Indexing local fixed drives; results are incomplete",
             Self::Available => "Indexed scopes available",
             Self::CompleteWithSkips => "Index complete; some entries were skipped",
@@ -167,8 +167,6 @@ pub(super) struct Handle {
     shared: Arc<Shared>,
     #[cfg(all(windows, target_env = "msvc"))]
     worker: Option<std::thread::JoinHandle<()>>,
-    #[cfg(all(windows, target_env = "msvc"))]
-    catalog_ready: bool,
 }
 struct Shared {
     snapshot: Mutex<Snapshot>,
@@ -182,26 +180,26 @@ struct Shared {
     exclusion: Mutex<Option<Enrollment>>,
     policy: Policy,
     resume_requests: AtomicU64,
+    build_allowed: AtomicBool,
 }
 impl Handle {
     pub(super) fn new() -> Self {
         Self {
             #[cfg(all(windows, target_env = "msvc"))]
             worker: None,
-            #[cfg(all(windows, target_env = "msvc"))]
-            catalog_ready: false,
             shared: Arc::new(Shared {
                 snapshot: Mutex::new(Snapshot::default()),
                 changed: tokio::sync::watch::channel(()).0,
                 desired: AtomicU8::new(Control::Auto as u8),
-                warm_requested: AtomicBool::new(false),
                 query: Mutex::new(String::new()),
                 requests: AtomicU64::new(0),
+                warm_requested: AtomicBool::new(false),
                 page: AtomicU64::new(0),
                 enrollment: Mutex::new(None),
                 exclusion: Mutex::new(None),
                 policy: Policy::default(),
                 resume_requests: AtomicU64::new(0),
+                build_allowed: AtomicBool::new(false),
             }),
         }
     }
@@ -386,7 +384,7 @@ impl Handle {
         self.shared.notify();
         self.wake_worker();
         #[cfg(all(windows, target_env = "msvc"))]
-        if control == Control::Resume && self.catalog_ready {
+        if control == Control::Resume {
             self.start_worker();
         }
     }
@@ -402,11 +400,12 @@ impl Handle {
 
     #[cfg(all(windows, target_env = "msvc"))]
     pub(super) fn start_after_display(&mut self) {
-        if self.catalog_ready {
-            return;
-        }
-        self.catalog_ready = true;
         self.start_worker();
+    }
+    #[cfg(all(windows, target_env = "msvc"))]
+    pub(super) fn catalog_ready(&self) {
+        self.shared.build_allowed.store(true, Ordering::Release);
+        self.wake_worker();
     }
     #[cfg(all(windows, target_env = "msvc"))]
     fn start_worker(&mut self) {

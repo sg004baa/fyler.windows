@@ -65,7 +65,10 @@ impl Global {
             history: History::default(),
         }
     }
-    pub(super) fn catalog_ready(&mut self) {
+    pub(super) fn catalog_ready(&self) {
+        self.handle.catalog_ready();
+    }
+    pub(super) fn start_after_display(&mut self) {
         self.handle.start_after_display();
     }
     pub(super) fn session(&self) -> Option<u64> {

@@ -575,7 +575,7 @@ impl WorkspaceWindow {
                 cx.notify();
             }
             GuiEvent::FilenameIndexReady => {
-                if let Some(global) = self.global.as_mut() {
+                if let Some(global) = &self.global {
                     global.catalog_ready();
                 }
             }
@@ -1224,10 +1224,6 @@ pub(super) fn run(
                     None
                 }
             };
-            let ready = action_tx.clone();
-            window.on_next_frame(move |_, _| {
-                let _ = ready.send(GuiAction::DesktopReady);
-            });
             let view = cx.new(|cx: &mut Context<WorkspaceWindow>| {
                 WorkspaceWindow::observe_focus(window, cx);
                 WorkspaceWindow {
@@ -1252,6 +1248,15 @@ pub(super) fn run(
                     pending_approval: false,
                     global: Some(global::Global::new()),
                 }
+            });
+            let first_frame_view = view.downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = first_frame_view.update(cx, |this, _| {
+                    let _ = this.action_tx.send(GuiAction::DesktopReady);
+                    if let Some(global) = this.global.as_mut() {
+                        global.start_after_display();
+                    }
+                });
             });
             let close = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {

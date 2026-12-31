@@ -427,24 +427,41 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             .count();
         let now = Instant::now();
         let next = scopes.iter().position(|s| s.needs_build(now));
+        let build_allowed = shared.build_allowed.load(Ordering::Acquire);
         shared.update_if(|view| {
             let before = (view.status, view.action_note);
             view.roots_ready = ready;
             view.roots_total = scopes.len() + missing_registered;
-            view.status = index_status(
-                ready,
-                scopes.len(),
-                missing_registered,
-                scopes.iter().any(|s| s.inaccessible != 0),
-                next.is_some(),
-                blocked_free.is_some(),
-            );
+            view.status = if !build_allowed && next.is_some() && blocked_free.is_none() {
+                Status::Waiting
+            } else {
+                index_status(
+                    ready,
+                    scopes.len(),
+                    missing_registered,
+                    scopes.iter().any(|s| s.inaccessible != 0),
+                    next.is_some(),
+                    blocked_free.is_some(),
+                )
+            };
             if blocked_free.is_some() {
                 view.action_note = "Index paused until free disk space recovers or Ctrl+R retries";
             }
             before != (view.status, view.action_note)
         });
-        feed.run_pending(&shared, &store, scopes.iter(), &mut release_at)?;
+        // Don't freeze an empty first page before the first build batch.
+        let awaiting_batch = ready == 0 && next.is_some() && blocked_free.is_none();
+        if !awaiting_batch || {
+            let text = shared.query.lock().expect("index query");
+            text.trim().is_empty() || Query::parse(&text).is_ok_and(|q| q.folder().is_some())
+        } {
+            feed.run_pending(&shared, &store, scopes.iter(), &mut release_at)?;
+        }
+        if !build_allowed {
+            drop(shared);
+            std::thread::park_timeout(Duration::from_millis(100));
+            continue;
+        }
         // Retire stale generations even when no new build is due. Otherwise a
         // completed replacement keeps the previous full-volume copy until
         // the next scan. One bounded deletion per turn keeps input responsive.
