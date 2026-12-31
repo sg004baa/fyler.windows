@@ -167,6 +167,8 @@ pub(super) struct Handle {
     shared: Arc<Shared>,
     #[cfg(all(windows, target_env = "msvc"))]
     worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(all(windows, target_env = "msvc"))]
+    displayed: bool,
 }
 struct Shared {
     snapshot: Mutex<Snapshot>,
@@ -187,6 +189,8 @@ impl Handle {
         Self {
             #[cfg(all(windows, target_env = "msvc"))]
             worker: None,
+            #[cfg(all(windows, target_env = "msvc"))]
+            displayed: false,
             shared: Arc::new(Shared {
                 snapshot: Mutex::new(Snapshot::default()),
                 changed: tokio::sync::watch::channel(()).0,
@@ -384,7 +388,7 @@ impl Handle {
         self.shared.notify();
         self.wake_worker();
         #[cfg(all(windows, target_env = "msvc"))]
-        if control == Control::Resume {
+        if control == Control::Resume && self.displayed {
             self.start_worker();
         }
     }
@@ -400,6 +404,7 @@ impl Handle {
 
     #[cfg(all(windows, target_env = "msvc"))]
     pub(super) fn start_after_display(&mut self) {
+        self.displayed = true;
         self.start_worker();
     }
     #[cfg(all(windows, target_env = "msvc"))]

@@ -1637,6 +1637,11 @@ fn closed_search_releases_rows_and_new_search_observes_local_rename_and_current_
     let shown = handle.snapshot();
     assert_eq!(shown.results[0].path(), old);
     handle.control(Control::Resume);
+    #[cfg(all(windows, target_env = "msvc"))]
+    assert!(
+        handle.worker.is_none(),
+        "resume before display must not start a desktop scan"
+    );
     assert!(handle.current_snapshot(&shown));
     handle.query("");
     feed.tick(&handle.shared, &store, [&live]);
