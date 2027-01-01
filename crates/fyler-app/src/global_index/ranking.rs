@@ -4,7 +4,6 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 #[cfg(test)]
 use std::cmp::Reverse;
-use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) enum NameQuery {
     Fuzzy {
@@ -278,11 +277,6 @@ pub(crate) struct QueryContext {
     parsed: Query,
     ranker: Ranker,
     previewable: bool,
-    indices: Vec<u32>,
-    folded_text: String,
-    index_map: Vec<std::ops::Range<usize>>,
-    offsets: Vec<std::ops::Range<usize>>,
-    ranges: Vec<std::ops::Range<usize>>,
 }
 
 impl QueryContext {
@@ -293,11 +287,6 @@ impl QueryContext {
             parsed,
             ranker: Ranker::new(),
             previewable,
-            indices: Vec::new(),
-            folded_text: String::new(),
-            index_map: Vec::new(),
-            offsets: Vec::new(),
-            ranges: Vec::new(),
         })
     }
 
@@ -364,153 +353,6 @@ impl QueryContext {
                 .collect::<Vec<_>>(),
         )
     }
-
-    pub(crate) fn highlight_ranges(&mut self, path: &Path) -> &[std::ops::Range<usize>] {
-        self.indices.clear();
-        self.index_map.clear();
-        self.offsets.clear();
-        self.ranges.clear();
-        let candidate = path.to_string_lossy().replace('\\', "/");
-        let NameQuery::Fuzzy {
-            pattern, folded, ..
-        } = &self.parsed.matcher
-        else {
-            literal_highlight_ranges(&self.parsed.matcher, &candidate, &mut self.ranges);
-            return &self.ranges;
-        };
-        if pattern
-            .indices(
-                match_text(&candidate, &mut self.ranker.wide),
-                &mut self.ranker.matcher,
-                &mut self.indices,
-            )
-            .is_none()
-        {
-            self.indices.clear();
-            let Some(folded) = folded else {
-                return &self.ranges;
-            };
-            self.folded_text.clear();
-            for (byte, grapheme) in candidate.grapheme_indices(true) {
-                let end = byte + grapheme.len();
-                let first = grapheme.chars().next().expect("graphemes are non-empty");
-                let lower = fuzzy_fold_char(first).collect::<String>();
-                self.folded_text.push_str(&lower);
-                self.index_map.extend(graphemes(&lower).map(|_| byte..end));
-            }
-            if folded
-                .indices(
-                    match_text(&self.folded_text, &mut self.ranker.wide),
-                    &mut self.ranker.matcher,
-                    &mut self.indices,
-                )
-                .is_none()
-            {
-                self.index_map.clear();
-                return &self.ranges;
-            }
-            for index in self.indices.iter().map(|index| *index as usize) {
-                if let Some(range) = self.index_map.get(index) {
-                    self.ranges.push(range.clone());
-                }
-            }
-        } else {
-            self.offsets.extend(
-                candidate
-                    .grapheme_indices(true)
-                    .map(|(byte, grapheme)| byte..byte + grapheme.len()),
-            );
-            for index in self.indices.iter().map(|index| *index as usize) {
-                if let Some(range) = self.offsets.get(index) {
-                    self.ranges.push(range.clone());
-                }
-            }
-        }
-        self.ranges.sort_unstable_by_key(|range| range.start);
-        &self.ranges
-    }
-}
-
-fn case_insensitive_ranges(haystack: &str, needle: &str, all: bool) -> Vec<std::ops::Range<usize>> {
-    let folded_needle = needle.to_lowercase();
-    if folded_needle.is_empty() {
-        return Vec::new();
-    }
-    let mut folded = String::with_capacity(haystack.len());
-    let mut source = Vec::with_capacity(haystack.len());
-    for (start, ch) in haystack.char_indices() {
-        let end = start + ch.len_utf8();
-        for lower in ch.to_lowercase() {
-            let mut buf = [0; 4];
-            let lower = lower.encode_utf8(&mut buf);
-            folded.push_str(lower);
-            source.extend(std::iter::repeat_n(start..end, lower.len()));
-        }
-    }
-    let mut ranges = Vec::new();
-    let mut from = 0;
-    while let Some(relative) = folded[from..].find(&folded_needle) {
-        let start = from + relative;
-        let end = start + folded_needle.len();
-        if let (Some(first), Some(last)) = (source.get(start), source.get(end - 1)) {
-            ranges.push(first.start..last.end);
-        }
-        if !all {
-            break;
-        }
-        from = end;
-    }
-    ranges
-}
-
-fn literal_highlight_ranges(
-    query: &NameQuery,
-    candidate: &str,
-    ranges: &mut Vec<std::ops::Range<usize>>,
-) {
-    match query {
-        NameQuery::Exact { text, case, .. } => {
-            let offset = candidate.rfind('/').map_or(0, |index| index + 1);
-            let filename = &candidate[offset..];
-            if *case == CaseMatching::Respect {
-                if let Some(start) = filename.find(text) {
-                    ranges.push(offset + start..offset + start + text.len());
-                }
-            } else {
-                ranges.extend(
-                    case_insensitive_ranges(filename, text, false)
-                        .into_iter()
-                        .map(|range| offset + range.start..offset + range.end),
-                );
-            }
-        }
-        NameQuery::Contains { text, case, .. } => {
-            let offset = candidate.rfind('/').map_or(0, |index| index + 1);
-            let filename = &candidate[offset..];
-            if *case == CaseMatching::Respect {
-                ranges.extend(
-                    filename
-                        .match_indices(text)
-                        .map(|(start, matched)| offset + start..offset + start + matched.len()),
-                );
-            } else {
-                ranges.extend(
-                    case_insensitive_ranges(filename, text, true)
-                        .into_iter()
-                        .map(|range| offset + range.start..offset + range.end),
-                );
-            }
-        }
-        NameQuery::Regex(regex) | NameQuery::Glob(regex) => {
-            let offset = candidate.rfind('/').map_or(0, |index| index + 1);
-            ranges.extend(
-                regex
-                    .find_iter(&candidate[offset..])
-                    .map(|matched| offset + matched.start()..offset + matched.end()),
-            );
-        }
-        NameQuery::Fuzzy { .. } => {}
-    }
 }
 
 #[cfg(test)]
@@ -569,34 +411,6 @@ mod tests {
         assert!(!NameQuery::parse("foo$bar").unwrap().matches("foobar"));
         assert!(NameQuery::parse("a.b").unwrap().matches("a.b"));
         assert!(!NameQuery::parse("a.b").unwrap().matches("axb"));
-    }
-
-    #[test]
-    fn literal_highlights_stay_on_filename_and_keep_utf8_offsets() {
-        let path = Path::new("/foo/other.txt");
-        let normalized = "/foo/other.txt";
-        for query in ["exact:other", "contains:other", "glob:other*"] {
-            let mut context = QueryContext::new(query).unwrap();
-            let ranges = context.highlight_ranges(path);
-            assert!(!ranges.is_empty());
-            assert!(ranges.iter().all(|range| range.start >= "/foo/".len()));
-            assert!(ranges.iter().all(|range| range.end <= normalized.len()));
-        }
-        let path = Path::new("C:\\work\\Σigma\\file.rs");
-        let normalized = "C:/work/Σigma/file.rs";
-        let mut context = QueryContext::new("σig file").unwrap();
-        let ranges = context.highlight_ranges(path);
-        assert!(ranges.iter().any(|range| &normalized[range.clone()] == "Σ"));
-        assert!(ranges.iter().any(|range| &normalized[range.clone()] == "f"));
-        let mut context = QueryContext::new("C:/work").unwrap();
-        assert!(
-            context
-                .highlight_ranges(path)
-                .iter()
-                .any(|range| &normalized[range.clone()] == "C")
-        );
-        let mut context = QueryContext::new("b").unwrap();
-        assert_eq!(context.highlight_ranges(Path::new("a\u{301}b")), &[3..4]);
     }
 
     #[test]

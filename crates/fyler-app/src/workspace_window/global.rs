@@ -1,9 +1,6 @@
 //! Filename-index search and path navigation.
 use crate::design_tokens::{color, geometry, space, typography};
-use gpui::{
-    AnyElement, Context, HighlightStyle, Keystroke, StyledText, Window, div, prelude::*, px,
-    relative, rgb,
-};
+use gpui::{AnyElement, Context, Keystroke, Window, div, prelude::*, px, relative, rgb};
 use std::{cell::Cell, sync::Arc};
 
 use super::{
@@ -496,7 +493,6 @@ impl WorkspaceWindow {
             .max(1.) as usize;
         let view_session = view.session;
         let generation = view.generation;
-        let query_context = &mut view.query_context;
         body = body.children(
             rows.iter()
                 .enumerate()
@@ -510,15 +506,13 @@ impl WorkspaceWindow {
                 .map(|(index, hit)| {
                     let active = index == selected;
                     let path = hit.path();
-                    let display = path.to_string_lossy().into_owned();
-                    let ranges = query_context
-                        .as_mut()
-                        .map_or(&[][..], |context| context.highlight_ranges(&path));
+                    let mut display = path.to_string_lossy().into_owned();
                     let name = path.file_name().map(|name| name.to_string_lossy());
                     let name_start = name
                         .as_deref()
                         .filter(|name| display.ends_with(name))
                         .map_or(0, |name| display.len() - name.len());
+                    let name = display.split_off(name_start);
                     let location = if name_start == 0 {
                         div().into_any_element()
                     } else {
@@ -529,19 +523,14 @@ impl WorkspaceWindow {
                             .text_ellipsis_start()
                             .text_size(px(typography::COMPACT_BODY))
                             .text_color(rgb(color::MUTED))
-                            .child(highlight_piece(&display, 0, name_start, ranges))
+                            .child(display)
                             .into_any_element()
                     };
                     selectable_row(active)
                         .id(("global-filename-hit", index))
                         .cursor_pointer()
                         .hover(super::components::row_hover)
-                        .child(div().min_w_0().flex_1().truncate().child(highlight_piece(
-                            &display,
-                            name_start,
-                            display.len(),
-                            ranges,
-                        )))
+                        .child(div().min_w_0().flex_1().truncate().child(name))
                         .child(location)
                         .on_click(cx.listener(
                             move |this, event: &gpui::ClickEvent, _window, cx| {
@@ -599,33 +588,6 @@ impl WorkspaceWindow {
             .child(body);
         Some(modal_scrim(false).child(panel).into_any_element())
     }
-}
-
-fn highlight_piece(
-    text: &str,
-    start: usize,
-    end: usize,
-    ranges: &[std::ops::Range<usize>],
-) -> AnyElement {
-    let start = start.min(text.len());
-    let end = end.min(text.len()).max(start);
-    let text = &text[start..end];
-    let highlights = ranges.iter().filter_map(|range| {
-        let left = range.start.max(start).min(end);
-        let right = range.end.min(end);
-        (left < right).then(|| {
-            (
-                left - start..right - start,
-                HighlightStyle {
-                    color: Some(rgb(color::FOCUS).into()),
-                    ..Default::default()
-                },
-            )
-        })
-    });
-    div()
-        .child(StyledText::new(text.to_owned()).with_highlights(highlights))
-        .into_any_element()
 }
 
 fn index_notices(
