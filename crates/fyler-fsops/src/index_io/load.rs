@@ -7,6 +7,7 @@ pub struct BuildLoad {
     last_batch: Instant,
     idle_since: Option<Instant>,
     delay: Duration,
+    parked: Duration,
     cpu_times: Option<(u64, u64, u64)>,
 }
 
@@ -22,8 +23,14 @@ impl BuildLoad {
             last_batch: Instant::now(),
             idle_since: None,
             delay: Duration::ZERO,
+            parked: Duration::ZERO,
             cpu_times: None,
         }
+    }
+
+    /// Time actually spent waiting for adaptive build pacing.
+    pub fn parked_duration(&self) -> Duration {
+        self.parked
     }
 
     /// Pace after a completed batch, never while a query is waiting.
@@ -46,7 +53,9 @@ impl BuildLoad {
         );
 
         if !pending_query && !self.delay.is_zero() {
+            let parked = Instant::now();
             std::thread::park_timeout(self.delay);
+            self.parked += parked.elapsed();
         }
         // Exclude the worker's own pacing sleep from the next batch sample.
         self.last_batch = Instant::now();
@@ -68,7 +77,12 @@ fn adjust_delay(
         let idle = idle_since.get_or_insert(now);
         if now.duration_since(*idle) >= Duration::from_secs(2) {
             *idle_since = Some(now);
-            delay.saturating_sub(Duration::from_millis(5))
+            let relaxed = delay / 2;
+            if relaxed <= Duration::from_millis(5) {
+                Duration::ZERO
+            } else {
+                relaxed
+            }
         } else {
             delay
         }
@@ -142,11 +156,49 @@ mod tests {
     }
 
     #[test]
-    fn idle_resource_window_relaxes_pressure_delay() {
+    fn idle_resource_window_halves_pressure_delay() {
         let now = Instant::now();
         let mut idle_since = Some(now - Duration::from_secs(3));
         let delay = adjust_delay(Duration::from_millis(50), &mut idle_since, 0.1, false, now);
-        assert_eq!(delay, Duration::from_millis(45));
+        assert_eq!(delay, Duration::from_millis(25));
+    }
+
+    #[test]
+    fn sustained_idle_windows_halve_delay_and_clear_small_remainder() {
+        let now = Instant::now();
+        let mut idle_since = Some(now - Duration::from_secs(2));
+        let delay = adjust_delay(Duration::from_millis(80), &mut idle_since, 0.1, false, now);
+        assert_eq!(delay, Duration::from_millis(40));
+        let next_window = now + Duration::from_secs(2);
+        let delay = adjust_delay(delay, &mut idle_since, 0.1, false, next_window);
+        assert_eq!(delay, Duration::from_millis(20));
+        let next_window = next_window + Duration::from_secs(2);
+        let delay = adjust_delay(delay, &mut idle_since, 0.1, false, next_window);
+        assert_eq!(delay, Duration::from_millis(10));
+        let next_window = next_window + Duration::from_secs(2);
+        let delay = adjust_delay(delay, &mut idle_since, 0.1, false, next_window);
+        assert_eq!(delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn pressure_interrupts_idle_recovery_window() {
+        let now = Instant::now();
+        let mut idle_since = Some(now - Duration::from_secs(1));
+        let delay = adjust_delay(Duration::from_millis(80), &mut idle_since, 0.6, false, now);
+        assert_eq!(delay, Duration::from_millis(80));
+        assert!(idle_since.is_none());
+        let resumed_idle = now + Duration::from_secs(1);
+        let delay = adjust_delay(
+            delay,
+            &mut idle_since,
+            0.1,
+            false,
+            resumed_idle + Duration::from_secs(1),
+        );
+        assert_eq!(delay, Duration::from_millis(80));
+        let next_window = resumed_idle + Duration::from_secs(3);
+        let delay = adjust_delay(delay, &mut idle_since, 0.1, false, next_window);
+        assert_eq!(delay, Duration::from_millis(40));
     }
 
     #[test]

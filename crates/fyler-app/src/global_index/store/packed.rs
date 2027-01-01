@@ -41,15 +41,15 @@ impl Packed {
         leaves: impl Iterator<Item = Result<Leaf>>,
     ) -> Result<Self> {
         ensure!(generation >= 0, "Invalid packed generation");
+        let capacity = leaves.size_hint().0;
         let mut offsets = HashMap::<String, u32>::new();
         let mut strings = Vec::new();
-        let mut hot = Vec::new();
-        let mut cold = Vec::new();
+        let mut hot = Vec::with_capacity(capacity.saturating_mul(HOT_RECORD));
+        let mut cold = Vec::with_capacity(capacity.saturating_mul(COLD_RECORD));
         let mut previous = String::new();
 
         for leaf in leaves {
             let leaf = leaf?;
-            ensure!(safe_relative(&leaf.relative), "Invalid indexed path");
             ensure!(
                 previous.is_empty() || previous.as_bytes() < leaf.relative.as_bytes(),
                 "Packed paths must be sorted and unique"

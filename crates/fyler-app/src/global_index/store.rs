@@ -556,7 +556,7 @@ impl Store {
         }
         Ok(None)
     }
-    pub(super) fn append(&mut self, build: &Build, batch: &[Leaf]) -> Result<()> {
+    pub(super) fn append_owned(&mut self, build: &Build, batch: &mut Vec<Leaf>) -> Result<()> {
         self.check(&build.0, false)?;
         ensure!(batch.len() <= CHUNK, "Index chunk exceeds its bound");
         ensure!(
@@ -567,18 +567,23 @@ impl Store {
         let rows = builds
             .get_mut(&build.0.generation)
             .context("Index build not current")?;
-        for leaf in batch {
+        for leaf in batch.drain(..) {
             rows.insert(
-                leaf.relative.clone(),
+                leaf.relative,
                 LeafData {
                     kind: leaf.kind,
-                    id: leaf.id.clone(),
+                    id: leaf.id,
                     meta: leaf.meta,
                 },
             );
         }
         self.snapshots.borrow_mut().remove(&build.0.generation);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn append(&mut self, build: &Build, batch: &[Leaf]) -> Result<()> {
+        self.append_owned(build, &mut batch.to_vec())
     }
     pub(super) fn building_stamp(&self, build: &Build) -> Stamp {
         let mut stamp = build.0.clone();

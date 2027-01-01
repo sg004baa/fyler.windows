@@ -123,12 +123,11 @@ fn compare_storage() -> Result<()> {
             },
         });
         if batch.len() == CHUNK {
-            synthetic_store.append(&build, &batch)?;
-            batch.clear();
+            synthetic_store.append_owned(&build, &mut batch)?;
         }
     }
     if !batch.is_empty() {
-        synthetic_store.append(&build, &batch)?;
+        synthetic_store.append_owned(&build, &mut batch)?;
     }
     let synthetic_stamp = synthetic_store.seal(build)?;
     let append_seal_us = append_started.elapsed().as_micros();

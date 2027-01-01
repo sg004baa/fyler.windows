@@ -17,6 +17,8 @@ pub mod compress;
 #[cfg(windows)]
 pub mod copy_to_new_file;
 pub mod dialog;
+#[cfg(windows)]
+mod directory_page;
 pub mod dirsize;
 #[cfg(windows)]
 pub mod display;

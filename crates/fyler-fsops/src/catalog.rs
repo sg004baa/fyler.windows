@@ -220,7 +220,7 @@ pub fn current_root_identity(path: &Path) -> Option<FileIdentity> {
 #[cfg(windows)]
 pub(crate) struct IndexParent {
     directory: PathBuf,
-    _ancestors: Vec<std::fs::File>,
+    ancestors: Vec<std::fs::File>,
 }
 
 #[cfg(windows)]
@@ -247,8 +247,20 @@ impl IndexParent {
         }
         Some(Self {
             directory: crate::long_path::to_fs(&directory),
-            _ancestors: ancestors,
+            ancestors,
         })
+    }
+
+    pub(crate) fn matches_directory(&self, volume: u64, file: u128) -> bool {
+        use std::os::windows::io::AsRawHandle;
+
+        let Some(directory) = self.ancestors.last() else {
+            return false;
+        };
+        crate::identity::capture_handle_identity(windows::Win32::Foundation::HANDLE(
+            directory.as_raw_handle(),
+        ))
+        .is_ok_and(|identity| identity.volume == volume && identity.file == file)
     }
 
     pub(crate) fn child(

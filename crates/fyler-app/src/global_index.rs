@@ -697,11 +697,11 @@ fn build(
             permit(),
             "Index construction permission or generation retired"
         );
-        store.append(&build, batch)?;
+        let count = batch.len();
+        store.append_owned(&build, batch)?;
         let lease = apply_changes(store, live, Some(&build), permit)?;
         live.ready = Some((store.building_stamp(&build), lease));
-        progress(store, batch.len(), live);
-        batch.clear();
+        progress(store, count, live);
         Ok(())
     };
     let report = index_io::walk(&root, excluded, permit, |e| {

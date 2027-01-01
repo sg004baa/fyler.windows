@@ -1,4 +1,8 @@
 //! Read-only filesystem boundary for the separately scheduled filename index.
+#[cfg(windows)]
+mod bulk;
+#[cfg(all(windows, test))]
+mod bulk_tests;
 mod continuity;
 #[cfg(any(test, windows))]
 mod directory_notifications;
@@ -75,8 +79,7 @@ impl Level {
         }
     }
 }
-/// Bounded-depth walker, one live enumerator per ancestor, and no file-content
-/// reads. Reparse points are emitted as links and never opened for traversal.
+/// Enumerate metadata without reading file contents or following reparse points.
 pub fn walk(
     root: &IndexRoot,
     excluded: &Exclusions,
@@ -84,6 +87,10 @@ pub fn walk(
     emit: impl FnMut(Entry) -> Result<()>,
 ) -> Result<ScanSummary> {
     ensure!(root.current(), "Index volume unavailable");
+    #[cfg(windows)]
+    if bulk::supported(root)? {
+        return bulk::walk(root, excluded, still_current, emit);
+    }
     let stack = vec![Level::new(
         String::new(),
         fs::read_dir(crate::long_path::to_fs(&root.path))?,
@@ -245,9 +252,8 @@ fn walk_from(
     );
     Ok(summary)
 }
-fn index_kind(name: &std::ffi::OsStr, metadata: &fs::Metadata) -> Option<EntryKind> {
-    let placeholder = crate::scan::meta_from_metadata(name, metadata).is_placeholder;
-    if !placeholder && crate::scan::is_link_or_reparse(metadata) {
+fn index_kind(metadata: &fs::Metadata) -> Option<EntryKind> {
+    if crate::scan::is_link_or_reparse(metadata) && !crate::scan::is_placeholder(metadata) {
         Some(EntryKind::Symlink)
     } else if metadata.is_dir() {
         Some(EntryKind::Dir)
@@ -295,8 +301,10 @@ fn prepare_sibling_batch(
         summary.inaccessible += 1;
         return Vec::new();
     };
-    let mut batch = Vec::with_capacity(32);
-    for child in std::iter::once(first).chain(level.children.by_ref().take(31)) {
+    const SIBLING_BATCH_SIZE: usize = 128;
+    let mut batch = Vec::with_capacity(SIBLING_BATCH_SIZE);
+    for child in std::iter::once(first).chain(level.children.by_ref().take(SIBLING_BATCH_SIZE - 1))
+    {
         let Ok(entry) = child else {
             summary.inaccessible += 1;
             continue;
@@ -323,16 +331,14 @@ fn prepare_sibling_batch(
         if level.relative.is_empty() && permanent_system_entry(root, name, &metadata) {
             continue;
         }
-        let Some(kind) = index_kind(&file_name, &metadata) else {
+        let Some(kind) = index_kind(&metadata) else {
             continue;
         };
         if excluded.excludes(&root.path, &absolute) {
             continue;
         }
         #[cfg(windows)]
-        let checked = if kind == EntryKind::Symlink
-            || crate::scan::meta_from_metadata(&file_name, &metadata).is_placeholder
-        {
+        let checked = if kind == EntryKind::Symlink || crate::scan::is_placeholder(&metadata) {
             current_entry(root, &relative, kind)
         } else {
             parent.child(&absolute, kind)
@@ -676,26 +682,31 @@ fn permanent_system_entry(root: &IndexRoot, name: &str, metadata: &fs::Metadata)
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SYSTEM;
-        let at_volume_root = root.volume.is_some() && root.path.components().count() == 2;
-        at_volume_root
-            && metadata.file_attributes() & FILE_ATTRIBUTE_SYSTEM.0 != 0
-            && [
-                "$Recycle.Bin",
-                "System Volume Information",
-                "Recovery",
-                "pagefile.sys",
-                "hiberfil.sys",
-                "swapfile.sys",
-            ]
-            .iter()
-            .any(|excluded| name.eq_ignore_ascii_case(excluded))
+        permanent_system_attributes(root, name, metadata.file_attributes())
     }
     #[cfg(not(windows))]
     {
         let _ = (root, name, metadata);
         false
     }
+}
+
+#[cfg(windows)]
+fn permanent_system_attributes(root: &IndexRoot, name: &str, attributes: u32) -> bool {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SYSTEM;
+    root.volume.is_some()
+        && root.path.components().count() == 2
+        && attributes & FILE_ATTRIBUTE_SYSTEM.0 != 0
+        && [
+            "$Recycle.Bin",
+            "System Volume Information",
+            "Recovery",
+            "pagefile.sys",
+            "hiberfil.sys",
+            "swapfile.sys",
+        ]
+        .iter()
+        .any(|excluded| name.eq_ignore_ascii_case(excluded))
 }
 
 /// Session-only watcher. One worker atomically drains coalesced paths.
@@ -874,14 +885,12 @@ pub fn walk_change(
         if depth == 0 && permanent_system_entry(root, component, &metadata) {
             return Ok(ScanSummary::default());
         }
-        kind = match index_kind(std::ffi::OsStr::new(component), &metadata) {
+        kind = match index_kind(&metadata) {
             Some(kind) => kind,
             None => return Ok(ScanSummary::default()),
         };
         if components.peek().is_some()
-            && (kind != EntryKind::Dir
-                || crate::scan::meta_from_metadata(std::ffi::OsStr::new(component), &metadata)
-                    .is_placeholder)
+            && (kind != EntryKind::Dir || crate::scan::is_placeholder(&metadata))
         {
             return Ok(ScanSummary::default());
         }
@@ -972,7 +981,7 @@ pub fn current_entry(
     let name = parts.last()?;
     path.push(name);
     let metadata = fs::symlink_metadata(crate::long_path::to_fs(&path)).ok()?;
-    let kind = index_kind(std::ffi::OsStr::new(name), &metadata)?;
+    let kind = index_kind(&metadata)?;
     (kind == expected).then(|| {
         Some((
             capture_index_identity(&path)?,
@@ -1000,11 +1009,9 @@ fn authoritative_spelling(path: &Path, id: &FileIdentity, kind: EntryKind) -> Re
         .custom_flags(flags.0)
         .open(crate::long_path::to_fs(path))?;
     let metadata = file.metadata()?;
+    path.file_name().context("Missing notified name")?;
     ensure!(
-        index_kind(
-            path.file_name().context("Missing notified name")?,
-            &metadata
-        ) == Some(kind),
+        index_kind(&metadata) == Some(kind),
         "Notified spelling changed to an unexpected object"
     );
     let handle = HANDLE(file.as_raw_handle());
