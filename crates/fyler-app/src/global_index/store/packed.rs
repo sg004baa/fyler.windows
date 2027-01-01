@@ -50,6 +50,7 @@ impl Packed {
 
         for leaf in leaves {
             let leaf = leaf?;
+            ensure!(safe_relative(&leaf.relative), "Invalid packed path");
             ensure!(
                 previous.is_empty() || previous.as_bytes() < leaf.relative.as_bytes(),
                 "Packed paths must be sorted and unique"
@@ -115,8 +116,8 @@ impl Packed {
             writer.flush()?;
             writer.get_ref().sync_all()?;
             drop(writer);
-            drop((offsets, strings, hot, cold));
-            Self::open(path, generation)
+            drop(offsets);
+            Self::open_inner(path, generation, Some([&header, &hot, &cold, &strings]))
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(path);
@@ -125,6 +126,10 @@ impl Packed {
     }
 
     pub(super) fn open(path: &Path, generation: i64) -> Result<Self> {
+        Self::open_inner(path, generation, None)
+    }
+
+    fn open_inner(path: &Path, generation: i64, expected: Option<[&[u8]; 4]>) -> Result<Self> {
         ensure!(generation >= 0, "Invalid packed generation");
         #[cfg(windows)]
         let file = {
@@ -138,6 +143,19 @@ impl Packed {
         let file = File::open(path)?;
         // The cache owns immutable generation files. On Windows this handle denies new writers but allows deletion.
         let map = unsafe { MmapOptions::new().map(&file) }.context("Map packed index")?;
+        let expected_matches = expected.is_some_and(|parts| {
+            let mut offset = 0;
+            parts.into_iter().all(|part| {
+                let end = offset + part.len();
+                let matches = map.get(offset..end) == Some(part);
+                offset = end;
+                matches
+            }) && offset == map.len()
+        });
+        ensure!(
+            expected.is_none() || expected_matches,
+            "Packed index changed after write"
+        );
         ensure!(
             map.len() >= HEADER && &map[..8] == MAGIC,
             "Invalid packed index header"
@@ -168,49 +186,67 @@ impl Packed {
             strings_start.checked_add(string_len) == Some(map.len()),
             "Invalid packed index length"
         );
-        let mut checksum = crc32fast::Hasher::new();
-        checksum.update(&map[..36]);
-        checksum.update(&map[HEADER..]);
-        ensure!(
-            checksum.finalize() == u32::from_le_bytes(map[36..40].try_into()?),
-            "Packed index checksum mismatch"
-        );
+        if !expected_matches {
+            let mut checksum = crc32fast::Hasher::new();
+            checksum.update(&map[..36]);
+            checksum.update(&map[HEADER..]);
+            ensure!(
+                checksum.finalize() == u32::from_le_bytes(map[36..40].try_into()?),
+                "Packed index checksum mismatch"
+            );
+        }
         let strings = strings_start..map.len();
-        // The pool is validated once here. Its mapped bytes remain immutable for this view.
-        let string_pool = std::str::from_utf8(&map[strings.clone()])
-            .context("Invalid packed UTF-8 string table")?;
-        let mut previous = String::new();
-        let mut current = String::new();
-        for index in 0..count {
-            let record = hot_record_at(&map, index);
-            let prefix = string_at(string_pool, u32_at(record, 0), u32_at(record, 4))?;
-            let name = string_at(string_pool, u32_at(record, 8), u32_at(record, 12))?;
-            ensure!(
-                prefix.is_empty() || prefix.ends_with('/'),
-                "Invalid packed directory prefix"
-            );
-            ensure!(
-                !name.is_empty() && !name.contains('/'),
-                "Invalid packed basename"
-            );
-            ensure!(
-                prefix
-                    .len()
-                    .checked_add(name.len())
-                    .is_some_and(|len| len <= 32_768),
-                "Packed path is too long"
-            );
-            current.clear();
-            current.push_str(prefix);
-            current.push_str(name);
-            ensure!(safe_relative(&current), "Invalid packed path");
-            ensure!(
-                previous.is_empty() || previous.as_bytes() < current.as_bytes(),
-                "Packed paths are not sorted and unique"
-            );
-            std::mem::swap(&mut previous, &mut current);
-            current.clear();
-            decode_kind(i64::from(record[16]))?;
+        if !expected_matches {
+            // The string pool is validated once here. Its mapped bytes remain immutable for this view.
+            let string_pool = std::str::from_utf8(&map[strings.clone()])
+                .context("Invalid packed UTF-8 string table")?;
+            let mut previous_prefix = "";
+            let mut previous_name = "";
+            for index in 0..count {
+                let record = hot_record_at(&map, index);
+                let prefix = string_at(string_pool, u32_at(record, 0), u32_at(record, 4))?;
+                let name = string_at(string_pool, u32_at(record, 8), u32_at(record, 12))?;
+                ensure!(
+                    prefix == previous_prefix
+                        || prefix.is_empty()
+                        || (prefix.ends_with('/') && safe_relative(&prefix[..prefix.len() - 1])),
+                    "Invalid packed directory prefix"
+                );
+                ensure!(
+                    !name.is_empty() && !name.contains('/'),
+                    "Invalid packed basename"
+                );
+                ensure!(
+                    prefix
+                        .len()
+                        .checked_add(name.len())
+                        .is_some_and(|len| len <= 32_768),
+                    "Packed path is too long"
+                );
+                ensure!(safe_relative(name), "Invalid packed basename");
+                let ordered = if prefix == previous_prefix {
+                    name > previous_name
+                } else {
+                    prefix
+                        .as_bytes()
+                        .iter()
+                        .chain(name.as_bytes())
+                        .cmp(
+                            previous_prefix
+                                .as_bytes()
+                                .iter()
+                                .chain(previous_name.as_bytes()),
+                        )
+                        .is_gt()
+                };
+                ensure!(
+                    index == 0 || ordered,
+                    "Packed paths are not sorted and unique"
+                );
+                previous_prefix = prefix;
+                previous_name = name;
+                decode_kind(i64::from(record[16]))?;
+            }
         }
         Ok(Self {
             map,
@@ -382,11 +418,62 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            Packed::write(
+                &dir.path().join("absolute.pack"),
+                1,
+                vec![sample("/rooted", 2, EntryKind::File)].into_iter()
+            )
+            .is_err()
+        );
         Packed::write(&path, 1, vec![leaf].into_iter())?;
         let mut bytes = std::fs::read(&path)?;
         bytes[HEADER + 16] = 0xff;
         std::fs::write(&path, bytes)?;
         assert!(Packed::open(&path, 1).is_err());
+        Ok(())
+    }
+    #[test]
+    fn rejects_root_directory_prefix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("generation.pack");
+        Packed::write(
+            &path,
+            1,
+            vec![sample("a/x", 1, EntryKind::File)].into_iter(),
+        )?;
+        let mut bytes = std::fs::read(&path)?;
+        bytes[HEADER + 4..HEADER + 8].copy_from_slice(&1u32.to_le_bytes());
+        let strings_start = HEADER + HOT_RECORD + COLD_RECORD;
+        bytes[strings_start] = b'/';
+        let mut checksum = crc32fast::Hasher::new();
+        checksum.update(&bytes[..36]);
+        checksum.update(&bytes[HEADER..]);
+        bytes[36..40].copy_from_slice(&checksum.finalize().to_le_bytes());
+        std::fs::write(&path, bytes)?;
+        assert!(Packed::open(&path, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_prefixes_keep_path_validation_and_ordering() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("generation.pack");
+        let leaves = vec![
+            sample("shared/a", 1, EntryKind::File),
+            sample("shared/b", 2, EntryKind::File),
+            sample("shared/deeper/c", 3, EntryKind::File),
+        ];
+        let packed = Packed::write(&path, 1, leaves.into_iter())?;
+        assert_eq!(packed.len(), 3);
+        assert!(
+            Packed::write(
+                &dir.path().join("invalid.pack"),
+                1,
+                vec![sample("shared/a.", 4, EntryKind::File)].into_iter()
+            )
+            .is_err()
+        );
         Ok(())
     }
 

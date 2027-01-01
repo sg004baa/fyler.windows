@@ -1,3 +1,45 @@
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+/// Whether `root` is on a directly mounted fixed NTFS volume.
+pub(crate) fn fixed_ntfs(root: &Path) -> Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
+    use windows::core::PCWSTR;
+
+    let root = crate::long_path::from_fs(root);
+    let drive = root
+        .ancestors()
+        .last()
+        .context("Index root has no drive root")?;
+    let wide = drive
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect::<Vec<_>>();
+    if unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) } != 3 {
+        return Ok(false);
+    }
+    let mut filesystem = [0u16; 32];
+    unsafe {
+        GetVolumeInformationW(
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            None,
+            None,
+            Some(&mut filesystem),
+        )
+    }
+    .context("Unable to query index volume filesystem")?;
+    Ok(filesystem
+        .iter()
+        .copied()
+        .take_while(|&unit| unit != 0)
+        .eq("NTFS".encode_utf16()))
+}
+
 use std::mem::{align_of, offset_of, size_of};
 use std::os::windows::io::AsRawHandle;
 

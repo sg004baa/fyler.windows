@@ -71,11 +71,7 @@ pub(crate) fn native_entries(mut entries: Vec<HelpEntry>) -> Vec<HelpEntry> {
         (S::Preview, "j / k", "Next / previous file"),
         (S::Preview, "Arrows / +/- / r", "Pan / zoom / rotate"),
         (S::Preview, "n / p / # Enter", "PDF next / previous / jump"),
-        (
-            S::Find,
-            "Enter / Ctrl+Enter",
-            "Reveal / directly open match",
-        ),
+        (S::Find, "Enter", "Navigate to selected match"),
         (S::Find, "Ctrl+P / Ctrl+N", "Previous / next search"),
         (S::Index, "Ctrl+Shift+F", "Open filename index"),
         (

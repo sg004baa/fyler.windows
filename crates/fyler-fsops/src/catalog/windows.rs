@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +12,134 @@ const BUFFER_WORDS: usize = crate::directory_page::BUFFER_WORDS;
 // Opening one metadata handle is cheaper than scanning a directory for one or two names.
 const SMALL_GROUP_LIMIT: usize = 2;
 
+pub(super) fn walk(
+    root: &Path,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(SearchCandidate) -> std::io::Result<()>,
+) -> std::io::Result<usize> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    let root_handle =
+        super::open_picker_metadata(root, true).ok_or_else(std::io::Error::last_os_error)?;
+    let root_metadata = root_handle.metadata()?;
+    if !root_metadata.is_dir() || crate::scan::is_link_or_reparse(&root_metadata) {
+        return Err(std::io::Error::other(
+            "catalog root is not a real directory",
+        ));
+    }
+    let root_identity =
+        crate::identity::capture_handle_identity(HANDLE(root_handle.as_raw_handle()))
+            .map_err(std::io::Error::other)?;
+    let mut pending = VecDeque::from([(
+        root.to_path_buf(),
+        String::new(),
+        false,
+        root_identity.file,
+        Some(root_handle),
+    )]);
+    let mut buffer = vec![0u64; BUFFER_WORDS];
+    let mut skipped_directories = 0;
+
+    while let Some((path, relative, parent_hidden, expected_id, existing_handle)) =
+        pending.pop_front()
+    {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        }
+        let handle = match existing_handle {
+            Some(handle) => handle,
+            None => match super::open_picker_metadata(&path, true) {
+                Some(handle) => handle,
+                None => {
+                    skipped_directories += 1;
+                    continue;
+                }
+            },
+        };
+        if !relative.is_empty() {
+            let metadata = handle.metadata()?;
+            let identity = crate::identity::capture_handle_identity(HANDLE(handle.as_raw_handle()))
+                .map_err(std::io::Error::other)?;
+            if !metadata.is_dir()
+                || crate::scan::is_link_or_reparse(&metadata)
+                || identity.volume != root_identity.volume
+                || identity.file != expected_id
+            {
+                skipped_directories += 1;
+                continue;
+            }
+        }
+
+        let mut restart = true;
+        loop {
+            let page =
+                crate::directory_page::read_page(&handle, restart, &mut buffer, |name, record| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    let Ok(name) = String::from_utf16(name) else {
+                        return Ok(true);
+                    };
+                    let child_relative = if relative.is_empty() {
+                        name
+                    } else {
+                        format!("{relative}/{name}")
+                    };
+                    let metadata = crate::directory_page::file_meta(record);
+                    let directory = record.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+                    let reparse = record.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+                    let kind = if reparse {
+                        EntryKind::Symlink
+                    } else if directory {
+                        EntryKind::Dir
+                    } else {
+                        EntryKind::File
+                    };
+                    let hidden = parent_hidden || metadata.hidden;
+                    let file = u128::from_le_bytes(record.FileId.Identifier);
+                    if directory && !reparse && !metadata.is_placeholder {
+                        pending.push_back((
+                            crate::long_path::to_fs(&root.join(&child_relative)),
+                            child_relative.clone(),
+                            hidden,
+                            file,
+                            None,
+                        ));
+                    }
+                    let mut candidate = SearchCandidate::new(child_relative, kind, hidden);
+                    candidate.identity = Some(FileIdentity {
+                        volume: root_identity.volume,
+                        file,
+                    });
+                    let mut meta = metadata;
+                    if kind == EntryKind::Dir {
+                        meta.size = None;
+                    }
+                    candidate.meta = Some(meta);
+                    emit(candidate)?;
+                    Ok(true)
+                });
+            let more = match page {
+                Ok(more) => more,
+                Err(_) if !relative.is_empty() => {
+                    skipped_directories += 1;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            if !more {
+                break;
+            }
+            restart = false;
+        }
+    }
+    Ok(skipped_directories)
+}
 pub(super) fn populate_identities(
     root: &Path,
     candidates: &mut [SearchCandidate],

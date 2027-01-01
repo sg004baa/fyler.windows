@@ -4,7 +4,8 @@ use std::io;
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use crate::index_io::{Entry, Exclusions, IndexRoot, ScanSummary};
+use anyhow::{Result, ensure};
 use fyler_core::tree::EntryKind;
 
 use windows::Win32::{
@@ -12,71 +13,43 @@ use windows::Win32::{
     Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
-        GetVolumeInformationW,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     },
 };
-use windows::core::PCWSTR;
-
-use crate::index_io::{Entry, Exclusions, IndexRoot, ScanSummary};
-
-const PAGE_WORDS: usize = crate::directory_page::BUFFER_WORDS;
-const MAX_DEPTH: usize = 128;
-
-struct Directory {
-    relative: String,
-    path: PathBuf,
-    id: u128,
-}
-
-struct Checked {
-    entry: Entry,
-    directory: Option<Directory>,
-    depth_limited: bool,
-}
-
-/// Bulk enumeration is only appropriate for a directly mounted fixed NTFS volume.
-pub(super) fn supported(root: &IndexRoot) -> Result<bool> {
-    let drive = root
-        .path
-        .ancestors()
-        .last()
-        .context("Index root has no drive root")?;
-    let drive_wide = wide_z(drive);
-    if unsafe { GetDriveTypeW(PCWSTR(drive_wide.as_ptr())) } != 3 {
-        return Ok(false);
-    }
-    let mut fs_name = [0u16; 32];
-    unsafe {
-        GetVolumeInformationW(
-            PCWSTR(drive_wide.as_ptr()),
-            None,
-            None,
-            None,
-            None,
-            Some(&mut fs_name),
-        )
-    }
-    .context("Unable to query index volume filesystem")?;
-    Ok(fs_name
-        .iter()
-        .copied()
-        .take_while(|&c| c != 0)
-        .eq("NTFS".encode_utf16()))
-}
 
 pub(super) fn walk(
     root: &IndexRoot,
     excluded: &Exclusions,
+    still_current: impl FnMut() -> bool,
+    emit: impl FnMut(Entry) -> Result<()>,
+) -> Result<ScanSummary> {
+    walk_from(
+        root,
+        excluded,
+        String::new(),
+        root.identity.file,
+        true,
+        still_current,
+        emit,
+    )
+}
+
+pub(super) fn walk_from(
+    root: &IndexRoot,
+    excluded: &Exclusions,
+    relative: String,
+    id: u128,
+    recursive: bool,
     mut still_current: impl FnMut() -> bool,
     mut emit: impl FnMut(Entry) -> Result<()>,
 ) -> Result<ScanSummary> {
     let mut summary = ScanSummary::default();
-    let mut queue = VecDeque::from([Directory {
-        relative: String::new(),
-        path: crate::long_path::to_fs(&root.path),
-        id: root.identity.file,
-    }]);
+    let path = if relative.is_empty() {
+        crate::long_path::to_fs(&root.path)
+    } else {
+        crate::long_path::to_fs(&root.path.join(&relative))
+    };
+    let mut queue = VecDeque::from([Directory { relative, path, id }]);
     let mut buffer = vec![0u64; PAGE_WORDS];
 
     while let Some(directory) = queue.pop_front() {
@@ -93,30 +66,32 @@ pub(super) fn walk(
         };
         validate_directory(root, &directory, &handle)?;
         let mut restart = true;
-        let mut checked = Vec::new();
         loop {
             if !still_current() {
                 anyhow::bail!("Index walk interrupted");
             }
-            let Some(parent) = crate::catalog::IndexParent::open(&root.path, &directory.relative)
-            else {
-                ensure!(
-                    !directory.relative.is_empty(),
-                    "Unable to validate index root"
-                );
-                summary.inaccessible += 1;
-                break;
-            };
-            ensure!(
-                parent.matches_directory(root.identity.volume, directory.id),
-                "Index traversal parent changed during enumeration"
-            );
-
+            let mut parent = None;
+            let mut checked = Vec::new();
             let more = crate::directory_page::read_page(
                 &handle,
                 restart,
                 &mut buffer,
                 |component, record| {
+                    if parent.is_none() {
+                        parent = crate::catalog::IndexParent::open(&root.path, &directory.relative);
+                        let Some(guard) = parent.as_ref() else {
+                            if directory.relative.is_empty() {
+                                return Err(io::Error::other("Unable to validate index root"));
+                            }
+                            summary.inaccessible += 1;
+                            return Ok(false);
+                        };
+                        if !guard.matches_directory(root.identity.volume, directory.id) {
+                            return Err(io::Error::other(
+                                "Index traversal parent changed during enumeration",
+                            ));
+                        }
+                    }
                     let Ok(name) = String::from_utf16(component) else {
                         summary.inaccessible += 1;
                         return Ok(true);
@@ -137,10 +112,11 @@ pub(super) fn walk(
                         summary.inaccessible += 1;
                         return Ok(true);
                     }
-                    if excluded.excludes(&root.path, &path) {
+                    if excluded.excludes_child(&path) {
                         return Ok(true);
                     }
-                    if let Some(item) = verify_item(root, &parent, path, relative, record)? {
+                    if let Some(item) = verify_item(root, path, relative, record, parent.as_ref())?
+                    {
                         checked.push(item);
                     } else {
                         summary.inaccessible += 1;
@@ -148,10 +124,11 @@ pub(super) fn walk(
                     Ok(true)
                 },
             )?;
-            restart = false;
             drop(parent);
-            for verified in checked.drain(..) {
-                if let Some(directory) = verified.directory
+            restart = false;
+            for verified in checked {
+                if recursive
+                    && let Some(directory) = verified.directory
                     && !excluded.is_pruned(root, &directory.path)
                 {
                     queue.push_back(directory);
@@ -177,12 +154,27 @@ pub(super) fn walk(
     Ok(summary)
 }
 
+const PAGE_WORDS: usize = crate::directory_page::BUFFER_WORDS;
+const MAX_DEPTH: usize = 128;
+
+struct Directory {
+    relative: String,
+    path: PathBuf,
+    id: u128,
+}
+
+struct Checked {
+    entry: Entry,
+    directory: Option<Directory>,
+    depth_limited: bool,
+}
+
 fn verify_item(
     root: &IndexRoot,
-    parent: &crate::catalog::IndexParent,
     path: PathBuf,
     relative: String,
     record: &windows_sys::Win32::Storage::FileSystem::FILE_ID_EXTD_DIR_INFO,
+    parent: Option<&crate::catalog::IndexParent>,
 ) -> io::Result<Option<Checked>> {
     let attributes = record.FileAttributes;
     let id = u128::from_le_bytes(record.FileId.Identifier);
@@ -205,10 +197,10 @@ fn verify_item(
         };
         entry
     } else if kind == EntryKind::Dir {
-        let Some(entry) = parent.child(&path, kind) else {
+        let Some((identity, meta)) = parent.and_then(|parent| parent.child(&path, kind)) else {
             return Ok(None);
         };
-        entry
+        (identity, meta)
     } else {
         (
             fyler_core::undo::FileIdentity {
@@ -274,9 +266,4 @@ fn open_directory(path: &Path) -> io::Result<File> {
                 .0,
         )
         .open(crate::long_path::to_fs(path))
-}
-
-fn wide_z(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str().encode_wide().chain([0]).collect()
 }

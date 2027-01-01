@@ -118,6 +118,7 @@ pub(super) enum Update<'a> {
 struct Resident {
     base: Arc<packed::Packed>,
     changes: BTreeMap<String, Option<LeafData>>,
+    removed: BTreeSet<usize>,
 }
 pub(super) struct Store {
     db: Connection,
@@ -612,64 +613,106 @@ impl Store {
         let mut filtered = Vec::with_capacity(roots.len());
         for root in roots {
             ensure!(safe_relative(root), "Invalid subtree path");
-            if filtered
-                .last()
-                .is_some_and(|parent: &&str| root.starts_with(&format!("{parent}/")))
+            if root
+                .match_indices('/')
+                .any(|(slash, _)| filtered.binary_search(&&root[..slash]).is_ok())
             {
                 continue;
             }
             filtered.push(root);
         }
 
+        let mut replacements = Vec::with_capacity(filtered.len());
+        for root in &filtered {
+            let prefix = format!("{root}/");
+            let mut added = BTreeMap::new();
+            populate(root, &mut |leaf| {
+                ensure!(
+                    leaf.relative == *root || leaf.relative.starts_with(&prefix),
+                    "Replacement leaf escaped subtree"
+                );
+                ensure!(safe_relative(&leaf.relative), "Invalid replacement path");
+                added.insert(
+                    leaf.relative,
+                    LeafData {
+                        kind: leaf.kind,
+                        id: leaf.id,
+                        meta: leaf.meta,
+                    },
+                );
+                Ok(())
+            })?;
+            replacements.push(((*root).to_owned(), added));
+        }
+
         if building {
-            let mut replacements = Vec::with_capacity(filtered.len());
-            for root in filtered {
-                let prefix = format!("{root}/");
-                let mut added = BTreeMap::new();
-                populate(root, &mut |leaf| {
-                    ensure!(
-                        leaf.relative == root || leaf.relative.starts_with(&prefix),
-                        "Replacement leaf escaped subtree"
-                    );
-                    ensure!(safe_relative(&leaf.relative), "Invalid replacement path");
-                    added.insert(
-                        leaf.relative,
-                        LeafData {
-                            kind: leaf.kind,
-                            id: leaf.id,
-                            meta: leaf.meta,
-                        },
-                    );
-                    Ok(())
-                })?;
-                replacements.push((root.to_owned(), added));
-            }
             let mut builds = self.builds.borrow_mut();
             let rows = builds
                 .get_mut(&stamp.generation)
                 .context("Index build not current")?;
             for (root, added) in replacements {
-                rows.remove(&root);
                 let prefix = format!("{root}/");
-                rows.extract_if(prefix..format!("{root}0"), |_, _| true)
-                    .for_each(drop);
+                let upper = format!("{root}0");
+                rows.remove(&root);
+                rows.extract_if(prefix..upper, |_, _| true).for_each(drop);
                 rows.extend(added);
             }
-        } else {
-            let blob = self
-                .blob_for(stamp.generation)?
-                .context("Index blob missing")?;
-            self.load_resident(stamp.generation, &blob)?;
-            let base = self
-                .candidates
-                .borrow()
+            drop(builds);
+            self.snapshots.borrow_mut().remove(&stamp.generation);
+            return Ok(());
+        }
+
+        let blob = self
+            .blob_for(stamp.generation)?
+            .context("Index blob missing")?;
+        self.load_resident(stamp.generation, &blob)?;
+        let mut pending = BTreeMap::<String, Option<LeafData>>::new();
+        let mut deleted_changes = BTreeSet::new();
+        {
+            let all = self.candidates.borrow();
+            let resident = all
                 .get(&stamp.generation)
-                .context("Sealed index not loaded")?
-                .base
-                .clone();
-            let tx = self
-                .db
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                .context("Sealed index not loaded")?;
+            for (root, added) in replacements {
+                let prefix = format!("{root}/");
+                if find_base(&resident.base, &root).is_some() {
+                    pending.insert(root.clone(), None);
+                }
+                let start = base_lower_bound(&resident.base, &prefix);
+                let end = base_lower_bound(&resident.base, &format!("{root}0"));
+                for index in start..end {
+                    let (directory, basename, _) = resident.base.parts(index);
+                    let mut path = String::with_capacity(directory.len() + basename.len());
+                    path.push_str(directory);
+                    path.push_str(basename);
+                    pending.insert(path, None);
+                }
+                if resident.changes.contains_key(&root) && !pending.contains_key(&root) {
+                    deleted_changes.insert(root.clone());
+                }
+                for (path, _) in resident.changes.range(prefix.clone()..format!("{root}0")) {
+                    if !pending.contains_key(path) {
+                        deleted_changes.insert(path.clone());
+                    }
+                }
+                for (path, value) in added {
+                    deleted_changes.remove(&path);
+                    pending.insert(path, Some(value));
+                }
+            }
+        }
+
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut delete =
+                tx.prepare_cached("DELETE FROM change WHERE generation=? AND relative=?")?;
+            for path in &deleted_changes {
+                delete.execute(params![stamp.generation, path])?;
+            }
+        }
+        {
             let mut tombstone = tx.prepare_cached(
                 "INSERT INTO change(generation,relative) VALUES(?,?)
                  ON CONFLICT(generation,relative) DO UPDATE SET kind=NULL,identity=NULL,meta=NULL",
@@ -679,52 +722,46 @@ impl Store {
                  ON CONFLICT(generation,relative) DO UPDATE SET
                  kind=excluded.kind,identity=excluded.identity,meta=excluded.meta",
             )?;
-            for root in filtered {
-                let prefix = format!("{root}/");
-                let upper = format!("{root}0");
-                tx.execute(
-                    "DELETE FROM change WHERE generation=? AND
-                     (relative=? OR (relative>=? AND relative<?))",
-                    params![stamp.generation, root, prefix, upper],
-                )?;
-                if let Some(index) = find_base(&base, root) {
-                    tombstone.execute(params![stamp.generation, base.leaf(index)?.relative])?;
-                }
-                let start = base_lower_bound(&base, &prefix);
-                let end = base_lower_bound(&base, &upper);
-                for index in start..end {
-                    let (directory, basename, _) = base.parts(index);
-                    let mut relative = String::with_capacity(directory.len() + basename.len());
-                    relative.push_str(directory);
-                    relative.push_str(basename);
-                    tombstone.execute(params![stamp.generation, relative])?;
-                }
-                populate(root, &mut |leaf| {
-                    ensure!(
-                        leaf.relative == root || leaf.relative.starts_with(&prefix),
-                        "Replacement leaf escaped subtree"
-                    );
-                    ensure!(safe_relative(&leaf.relative), "Invalid replacement path");
+            for (path, value) in &pending {
+                if let Some(value) = value {
                     insert.execute(params![
                         stamp.generation,
-                        leaf.relative,
-                        encode_kind(leaf.kind),
-                        id_bytes(&leaf.id),
-                        encode_meta(leaf.meta).as_slice(),
+                        path,
+                        encode_kind(value.kind),
+                        id_bytes(&value.id),
+                        encode_meta(value.meta).as_slice(),
                     ])?;
-                    Ok(())
-                })?;
+                } else {
+                    tombstone.execute(params![stamp.generation, path])?;
+                }
             }
-            drop(insert);
-            drop(tombstone);
-            tx.commit()?;
-            self.candidates
-                .borrow_mut()
-                .get_mut(&stamp.generation)
-                .context("Sealed index not loaded")?
-                .changes = self.read_changes(stamp.generation)?;
         }
-        self.snapshots.borrow_mut().remove(&stamp.generation);
+        tx.commit()?;
+
+        let mut layout_changed = false;
+        let mut all = self.candidates.borrow_mut();
+        let resident = all
+            .get_mut(&stamp.generation)
+            .context("Sealed index not loaded")?;
+        for path in deleted_changes {
+            layout_changed |= resident.changes.remove(&path).flatten().is_some();
+        }
+        for (path, value) in pending {
+            let base_index = find_base(&resident.base, &path);
+            let old_kind = match resident.changes.get(&path) {
+                Some(previous) => previous.as_ref().map(|leaf| leaf.kind),
+                None => base_index.map(|index| resident.base.parts(index).2),
+            };
+            layout_changed |= old_kind != value.as_ref().map(|leaf| leaf.kind);
+            if let Some(index) = base_index {
+                resident.removed.insert(index);
+            }
+            resident.changes.insert(path, value);
+        }
+        drop(all);
+        if layout_changed {
+            self.snapshots.borrow_mut().remove(&stamp.generation);
+        }
         Ok(())
     }
 
@@ -774,10 +811,11 @@ impl Store {
             Resident {
                 base: packed,
                 changes: BTreeMap::new(),
+                removed: BTreeSet::new(),
             },
         );
-        self.snapshots.borrow_mut().remove(&generation);
         self.directory_ids.borrow_mut().remove(&generation);
+        self.snapshots.borrow_mut().remove(&generation);
         Ok(build.0)
     }
 
@@ -891,17 +929,13 @@ impl Store {
             let resident = all
                 .get(&stamp.generation)
                 .context("Index generation unavailable")?;
-            let mut removed = BTreeSet::new();
-            let mut added = Vec::new();
-            for (path, value) in &resident.changes {
-                if let Some(index) = find_base(&resident.base, path) {
-                    removed.insert(index);
-                }
-                if let Some(value) = value {
-                    added.push(value.leaf(path.clone()));
-                }
-            }
-            rows::mapped(resident.base.clone(), &removed, added.into_iter())
+            rows::mapped(
+                resident.base.clone(),
+                &resident.removed,
+                resident.changes.iter().filter_map(|(path, value)| {
+                    value.as_ref().map(|value| value.leaf(path.clone()))
+                }),
+            )
         };
         let rows = Arc::new(rows);
         self.snapshots
@@ -998,9 +1032,18 @@ impl Store {
         }
         let base = Arc::new(packed::Packed::open(&self.blob_path(name)?, generation)?);
         let changes = self.read_changes(generation)?;
-        self.candidates
-            .borrow_mut()
-            .insert(generation, Resident { base, changes });
+        let removed = changes
+            .keys()
+            .filter_map(|path| find_base(&base, path))
+            .collect();
+        self.candidates.borrow_mut().insert(
+            generation,
+            Resident {
+                base,
+                changes,
+                removed,
+            },
+        );
         Ok(())
     }
     #[cfg(test)]

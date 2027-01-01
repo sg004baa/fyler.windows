@@ -1,28 +1,14 @@
-//! fuzzy finder専用SearchCatalogの読み取り専用walker。
+//! Fuzzy-finder search catalog over a directory tree.
 //!
-//! `ignore::WalkBuilder`の並列walkで`root`部分木を列挙する。並列walkは到達順が
-//! 非決定的なので、候補の順序に意味は無い(同点scoreの安定順はmatching側で
-//! path昇順として決める。`fyler-app`のpicker参照)。
-//!
-//! フィルタは全て無効化する(`.standard_filters(false)`+個別無効化)。file
-//! managerはgitignore対象・hidden・`.git`配下も含めて全て索引する必要があるため、
-//! 候補カバレッジは従来の単一スレッドwalkerと完全に一致する。symlink/junction/
-//! reparse pointには潜らない(`.follow_links(false)`)。
-//!
-//! `\\?\`変換は`long_path::to_fs`の呼び出し1か所に閉じ込める(絶対ルール3)。
-//! WalkBuilderへ渡すrootだけを拡張形式へ変換し、各entryの論理パスは
-//! `entry.path()`から拡張形式rootをstrip_prefixした相対成分で組み立てる
-//! (`\\?\`文字列自体はこのモジュールに現れない)。
-//!
-//! 効果hiddenの伝播: entryは、自身の名前が`.`始まり/Windows hidden属性/root配下の
-//! いずれかの祖先がhiddenなら hidden とする。並列walkでは、`ignore`が親ディレクトリ
-//! entryを子より先にvisitorへ渡す保証を使い、visit時にdir→累積hiddenを共有mapへ
-//! 記録して子から参照する。
+//! Windows uses the fixed-volume directory-page walker when the root is on
+//! NTFS. Other roots use the parallel `ignore` walker. Neither follows
+//! symlinks or reparse points.
 
 use std::collections::HashMap;
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -345,12 +331,10 @@ fn open_picker_metadata(path: &Path, directory: bool) -> Option<std::fs::File> {
         .ok()
 }
 
-/// `root`以下を並列列挙し、候補をbatch単位で返す。
+/// Enumerate `root` and deliver candidates in batches.
 ///
-/// walkは専用スレッド上で行い、呼び出し側スレッドはchannelから受けたbatchを
-/// `on_batch`/`on_progress`へ単一consumerとして流す(callbackはworkerスレッドへ
-/// 移動しない)。`cancel`はvisitorが確認し、立っていれば`WalkState::Quit`で巻き取る。
-/// キャンセルが確定していれば`Ok(None)`を返す。
+/// Cancellation returns `Ok(None)`. On Windows NTFS, the directory-page walk
+/// runs on the calling thread and publishes each full batch immediately.
 pub fn build_catalog(
     root: &Path,
     cancel: &AtomicBool,
@@ -361,6 +345,45 @@ pub fn build_catalog(
     // rootの列挙失敗はfatal(従来契約)。子dirの失敗はskipped扱いで継続する。
     std::fs::read_dir(&fs_root)
         .with_context(|| format!("failed to enumerate catalog root: {}", root.display()))?;
+
+    #[cfg(windows)]
+    if crate::directory_page::fixed_ntfs(root)? {
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        let mut indexed_count = 0usize;
+        let skipped_directories = match windows_ids::walk(&fs_root, cancel, |candidate| {
+            batch.push(candidate);
+            if batch.len() == BATCH_SIZE {
+                indexed_count += batch.len();
+                on_batch(std::mem::replace(
+                    &mut batch,
+                    Vec::with_capacity(BATCH_SIZE),
+                ));
+                on_progress(CatalogProgress { indexed_count });
+            }
+            Ok(())
+        }) {
+            Ok(skipped) => skipped,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::Interrupted
+                    && cancel.load(Ordering::Relaxed) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if !batch.is_empty() {
+            indexed_count += batch.len();
+            on_batch(batch);
+            on_progress(CatalogProgress { indexed_count });
+        }
+        return Ok(Some(CatalogSummary {
+            indexed_count,
+            skipped_directories,
+        }));
+    }
 
     let hidden_by_dir: Mutex<HashMap<String, bool>> = Mutex::new(HashMap::new());
     let skipped_directories = AtomicUsize::new(0);
@@ -392,6 +415,7 @@ pub fn build_catalog(
                 .build_parallel();
             walker.run(|| {
                 let mut collector = BatchCollector::new(batch_tx.clone(), fs_root, cancel);
+
                 Box::new(move |result| {
                     if cancel.load(Ordering::Relaxed) {
                         return WalkState::Quit;
@@ -579,6 +603,15 @@ mod tests {
             .iter()
             .map(|candidate| (&*candidate.display, candidate.hidden))
             .collect::<HashMap<_, _>>();
+        #[cfg(windows)]
+        {
+            let directory = candidates
+                .iter()
+                .find(|candidate| candidate.display.as_ref() == "visible")
+                .unwrap();
+            assert_eq!(directory.meta.as_ref().unwrap().size, None);
+            assert!(directory.identity.is_some());
+        }
         assert_eq!(by_path.len(), 4);
         assert!(!by_path["visible"]);
         assert!(!by_path["visible/file.txt"]);

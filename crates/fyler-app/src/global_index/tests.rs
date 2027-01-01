@@ -1931,3 +1931,111 @@ fn explicit_scope_walks_before_build_and_inside_pruned_directories() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn name_only_attributes_match_indexed_names_after_files_disappear() -> Result<()> {
+    let files = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    let root = generated_root(files.path());
+    let rust = root.path.join("synthetic.rs");
+    let folder = root.path.join("synthetic-dir");
+    std::fs::write(&rust, "")?;
+    std::fs::create_dir(&folder)?;
+    let mut live = Live::new(root.clone(), Policy::default().lease());
+    // Isolate the published snapshot from asynchronous deletion notifications.
+    let watch_dir = tempfile::tempdir()?;
+    live.watcher = Some(IndexWatch::start(
+        &generated_root(watch_dir.path()),
+        Exclusions::default(),
+    )?);
+    let mut store = Store::open(cache.path())?;
+    build(
+        &mut store,
+        &mut live,
+        &Exclusions::default(),
+        || true,
+        || Ok(()),
+        |_, _, _| {},
+    )?;
+    std::fs::remove_file(&rust)?;
+    std::fs::remove_dir(&folder)?;
+
+    for query in [
+        "ext:rs synthetic",
+        "kind:file synthetic",
+        "type:dir synthetic",
+    ] {
+        let mut progress = SearchProgress::default();
+        search_step(&store, [&live], query, &mut progress, || true)?;
+        assert_eq!(progress.hits.len(), 1, "{query}");
+        let expected = if query.starts_with("type:") {
+            "synthetic-dir"
+        } else {
+            "synthetic.rs"
+        };
+        assert_eq!(progress.hits[0].relative, expected, "{query}");
+    }
+    Ok(())
+}
+
+#[test]
+fn extension_filter_refinement_from_r_to_rs_finds_indexed_candidates() -> Result<()> {
+    let files = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    let root = generated_root(files.path());
+    std::fs::write(root.path.join("module.rs"), "")?;
+    let mut live = Live::new(root.clone(), Policy::default().lease());
+    live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+    let mut store = Store::open(cache.path())?;
+    build(
+        &mut store,
+        &mut live,
+        &Exclusions::default(),
+        || true,
+        || Ok(()),
+        |_, _, _| {},
+    )?;
+
+    let mut progress = SearchProgress::default();
+    search_step(&store, [&live], "ext:r", &mut progress, || true)?;
+    assert!(progress.hits.is_empty());
+    search_step(&store, [&live], "ext:rs", &mut progress, || true)?;
+    assert_eq!(progress.hits.len(), 1);
+    assert_eq!(progress.hits[0].relative, "module.rs");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn scoped_search_refresh_reuses_feed_after_local_changes() -> Result<()> {
+    let files = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    let root = generated_root(files.path());
+    let folder = root.path.join("scope");
+    std::fs::create_dir(&folder)?;
+    std::fs::write(folder.join("fixture-old.txt"), "")?;
+    let mut live = Live::new(root.clone(), Policy::default().lease());
+    live.watcher = Some(IndexWatch::start(&root, Exclusions::default())?);
+    let store = Store::open(cache.path())?;
+    let handle = Handle::new();
+    let mut feed = QueryFeed::new();
+    let query = format!("under:\"{}\" fixture", folder.display());
+    handle.query(&query);
+    feed.tick(&handle.shared, &store, [&live]);
+    assert_eq!(handle.snapshot().results.len(), 1);
+    assert_eq!(
+        handle.snapshot().results[0].relative,
+        "scope/fixture-old.txt"
+    );
+
+    let old = folder.join("fixture-old.txt");
+    let new = folder.join("fixture-new.txt");
+    std::fs::rename(&old, &new)?;
+    index_io::record_local_changes([old, new]);
+    handle.refresh();
+    feed.tick(&handle.shared, &store, [&live]);
+    let refreshed = handle.snapshot();
+    assert_eq!(refreshed.results.len(), 1);
+    assert_eq!(refreshed.results[0].relative, "scope/fixture-new.txt");
+    Ok(())
+}

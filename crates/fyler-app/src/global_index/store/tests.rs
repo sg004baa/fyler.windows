@@ -399,6 +399,93 @@ fn reopens_disposable_cache_without_publishing_a_prior_session() -> Result<()> {
 }
 
 #[test]
+fn deleted_base_paths_stay_tombstoned_through_lookup_children_directory_and_reopen() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    let (_fixture, root) = scope()?;
+    let mut store = Store::open(cache.path())?;
+    let build = store.start(root.clone())?;
+    let dir = Leaf {
+        relative: "folder".into(),
+        kind: EntryKind::Dir,
+        id: FileIdentity {
+            volume: root.id.volume,
+            file: 77,
+        },
+        meta: EntryMeta::default(),
+    };
+    let leaf = |relative: &str, id: u128| Leaf {
+        relative: relative.into(),
+        kind: EntryKind::File,
+        id: FileIdentity {
+            volume: root.id.volume,
+            file: id,
+        },
+        meta: EntryMeta::default(),
+    };
+    store.append(
+        &build,
+        &[
+            dir,
+            leaf("folder/child", 78),
+            leaf("folder!sibling", 79),
+            leaf("folder0/sibling", 80),
+        ],
+    )?;
+    let stamp = store.seal(build)?;
+    store.replace_subtrees(Update::Published(&stamp), ["folder"], |_, _| Ok(()))?;
+    assert!(store.leaf(&stamp, "folder")?.is_none());
+    assert!(store.leaf(&stamp, "folder/child")?.is_none());
+    assert_eq!(store.children(&stamp, "")?, [("folder!sibling".into(), 79)]);
+    assert_eq!(
+        store.children(&stamp, "folder0")?,
+        [("folder0/sibling".into(), 80)]
+    );
+    assert!(store.children(&stamp, "folder")?.is_empty());
+    assert_eq!(store.directory(&stamp, 77)?, None);
+
+    store.checkpoint(&stamp, b"policy", 1, 42, 0)?;
+    drop(store);
+    let store = Store::open(cache.path())?;
+    let (restored_stamp, ..) = store
+        .resume(&root, b"policy")?
+        .context("Missing checkpoint")?;
+    assert!(store.leaf(&restored_stamp, "folder")?.is_none());
+    assert!(store.leaf(&restored_stamp, "folder/child")?.is_none());
+    assert!(store.children(&restored_stamp, "folder")?.is_empty());
+    assert_eq!(store.directory(&restored_stamp, 77)?, None);
+    Ok(())
+}
+
+#[test]
+fn building_subtree_replacement_invalidates_snapshot_and_seal_invalidates_building_snapshot()
+-> Result<()> {
+    let cache = tempfile::tempdir()?;
+    let (_fixture, root) = scope()?;
+    let mut store = Store::open(cache.path())?;
+    let build = store.start(root.clone())?;
+    let file = |relative: &str| Leaf {
+        relative: relative.into(),
+        kind: EntryKind::File,
+        id: root.id.clone(),
+        meta: EntryMeta::default(),
+    };
+    store.append(&build, &[file("folder/old")])?;
+    let partial = store.building_stamp(&build);
+    let before = store.candidates(&partial)?;
+    store.replace_subtrees(Update::Building(&build), ["folder"], |_, emit| {
+        emit(file("folder/new"))
+    })?;
+    let after = store.candidates(&partial)?;
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert_eq!(after.len(), 1);
+    assert_eq!(after.relative(0), "folder/new");
+    let sealed = store.seal(build)?;
+    assert!(store.candidates(&partial).is_err());
+    assert_eq!(store.candidates(&sealed)?.relative(0), "folder/new");
+    Ok(())
+}
+
+#[test]
 fn subtree_replacement_is_scoped_and_rolls_back_on_invalid_population() -> Result<()> {
     let cache = tempfile::tempdir()?;
     let (_fixture, root) = scope()?;
@@ -416,6 +503,7 @@ fn subtree_replacement_is_scoped_and_rolls_back_on_invalid_population() -> Resul
             file("src"),
             file("src/old.txt"),
             file("src/deep/old.txt"),
+            file("src!mark/keep.txt"),
             file("src-old/keep.txt"),
             file("src0/keep.txt"),
             file("other.txt"),
@@ -442,15 +530,20 @@ fn subtree_replacement_is_scoped_and_rolls_back_on_invalid_population() -> Resul
     assert!(storage.leaf(&stamp, "src/new.txt")?.is_none());
     assert!(Arc::ptr_eq(&before, &storage.candidates(&stamp)?));
 
-    storage.replace_subtrees(Update::Published(&stamp), ["src"], |_, emit| {
-        emit(file("src"))?;
-        emit(file("src/new.txt"))
-    })?;
+    storage.replace_subtrees(
+        Update::Published(&stamp),
+        ["src", "src/deep", "src"],
+        |_, emit| {
+            emit(file("src"))?;
+            emit(file("src/new.txt"))
+        },
+    )?;
     assert!(storage.leaf(&stamp, "src/old.txt")?.is_none());
     assert!(storage.leaf(&stamp, "src/deep/old.txt")?.is_none());
     assert!(storage.leaf(&stamp, "src/new.txt")?.is_some());
     assert!(storage.leaf(&stamp, "src-old/keep.txt")?.is_some());
     assert!(storage.leaf(&stamp, "src0/keep.txt")?.is_some());
+    assert!(storage.leaf(&stamp, "src!mark/keep.txt")?.is_some());
     assert!(storage.leaf(&stamp, "other.txt")?.is_some());
     let names = |rows: &Candidates| {
         let mut names = (0..rows.len())
@@ -468,12 +561,30 @@ fn subtree_replacement_is_scoped_and_rolls_back_on_invalid_population() -> Resul
         [
             "other.txt",
             "src",
+            "src!mark/keep.txt",
             "src-old/keep.txt",
             "src/new.txt",
             "src0/keep.txt"
         ]
     );
     assert!(names(&before).iter().any(|p| p == "src/deep/old.txt"));
+    storage.replace_subtrees(Update::Published(&stamp), ["src"], |_, emit| {
+        emit(Leaf {
+            meta: EntryMeta {
+                modified: Some(std::time::UNIX_EPOCH),
+                ..EntryMeta::default()
+            },
+            ..file("src")
+        })?;
+        emit(Leaf {
+            meta: EntryMeta {
+                modified: Some(std::time::UNIX_EPOCH),
+                ..EntryMeta::default()
+            },
+            ..file("src/new.txt")
+        })
+    })?;
+    assert!(Arc::ptr_eq(&updated, &storage.candidates(&stamp)?));
     storage.release_memory()?;
     let restored = storage.candidates(&stamp)?;
     assert_eq!(names(&updated), names(&restored));

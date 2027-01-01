@@ -110,7 +110,7 @@ use fyler_core::undo::{FileIdentity, UndoStep, UndoTransaction};
 use fyler_fsops::dirsize::DirSizeOutcome;
 use fyler_fsops::extract::ExtractOp;
 use fyler_fsops::watch::ExternalChange;
-use fyler_gui::app::{GuiEvent, PickerAction, PickerTarget, TreeContextItem, TreeRowClickKind};
+use fyler_gui::app::{GuiEvent, PickerTarget, TreeContextItem, TreeRowClickKind};
 use fyler_gui::confirm::ConfirmChoice;
 
 use crate::queue_stats::CountingSender;
@@ -132,14 +132,12 @@ enum AppEvent {
     PickerSelect {
         pane_id: PaneId,
         target: PickerTarget,
-        action: PickerAction,
     },
     PickerSelectionChecked {
         owner: PaneId,
         include_hidden: bool,
         pane_id: PaneId,
         target: PickerTarget,
-        action: PickerAction,
         result: Result<Option<FileIdentity>, String>,
     },
     PickerQuery {
@@ -1428,31 +1426,14 @@ fn snapshot_line_matches_entry(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_picker_select_with(
     pane_id: PaneId,
     path: TreePath,
-    action: PickerAction,
     save_controller: &mut SaveController,
     engine: &dyn EditorEngine,
-    root: &Path,
     gui_event_tx: &CountingSender<GuiEvent>,
     computed_dir_sizes: &HashMap<EntryId, u64>,
-    open_path: &mut dyn FnMut(&Path) -> anyhow::Result<()>,
 ) -> Result<(), mpsc::SendError<GuiEvent>> {
-    if action == PickerAction::Open {
-        let path = path.to_fs_path(root);
-        if let Err(error) = open_path(&path) {
-            send_gui_message(
-                gui_event_tx,
-                pane_id,
-                MessageKind::Error,
-                format!("Failed to open target: {error:#}"),
-            )?;
-        }
-        return Ok(());
-    }
-
     let Some(entry) = save_controller.baseline().get_by_path(&path).cloned() else {
         return send_gui_message(
             gui_event_tx,
@@ -1546,30 +1527,6 @@ fn next_picker_reveal_directory(
     (1..=parent_depth)
         .map(|depth| TreePath::from_components(target.components()[..depth].iter().cloned()))
         .find(|path| baseline.is_unloaded(path))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_picker_select(
-    pane_id: PaneId,
-    path: TreePath,
-    action: PickerAction,
-    save_controller: &mut SaveController,
-    engine: &dyn EditorEngine,
-    root: &Path,
-    gui_event_tx: &CountingSender<GuiEvent>,
-    computed_dir_sizes: &HashMap<EntryId, u64>,
-) -> Result<(), mpsc::SendError<GuiEvent>> {
-    handle_picker_select_with(
-        pane_id,
-        path,
-        action,
-        save_controller,
-        engine,
-        root,
-        gui_event_tx,
-        computed_dir_sizes,
-        &mut fyler_fsops::open::open_with_default_app,
-    )
 }
 
 fn request_elevation_if_needed(
@@ -2182,25 +2139,17 @@ mod tests {
     fn stale_picker_path_warns_without_reveal_or_cursor_move() {
         let (mut controller, engine) = picker_controller(true, false);
         let (gui_tx, gui_rx) = counting_channel();
-        let mut opened = Vec::new();
 
         handle_picker_select_with(
             PaneId::new(1),
             TreePath::parse("missing.txt"),
-            PickerAction::Jump,
             &mut controller,
             engine.as_ref(),
-            Path::new("root"),
             &gui_tx,
             &HashMap::new(),
-            &mut |path| {
-                opened.push(path.to_path_buf());
-                Ok(())
-            },
         )
         .unwrap();
 
-        assert!(opened.is_empty());
         assert!(engine.commands().is_empty());
         assert!(controller.collapsed_dirs().contains(&EntryId(1)));
         assert!(received_message(&gui_rx).text.contains("externally"));
@@ -2256,13 +2205,10 @@ mod tests {
         handle_picker_select_with(
             PaneId::new(1),
             target,
-            PickerAction::Jump,
             &mut controller,
             engine.as_ref(),
-            root.path(),
             &gui_tx,
             &HashMap::new(),
-            &mut |_| Ok(()),
         )
         .unwrap();
 
@@ -2318,13 +2264,10 @@ mod tests {
         handle_picker_select_with(
             PaneId::new(1),
             target,
-            PickerAction::Jump,
             &mut controller,
             engine.as_ref(),
-            root.path(),
             &gui_tx,
             &HashMap::new(),
-            &mut |_| Ok(()),
         )
         .unwrap();
 
@@ -2340,13 +2283,10 @@ mod tests {
         handle_picker_select_with(
             PaneId::new(1),
             TreePath::parse("dir/file.txt"),
-            PickerAction::Jump,
             &mut controller,
             engine.as_ref(),
-            Path::new("root"),
             &gui_tx,
             &HashMap::new(),
-            &mut |_| Ok(()),
         )
         .unwrap();
 
@@ -2361,13 +2301,10 @@ mod tests {
         handle_picker_select_with(
             PaneId::new(1),
             TreePath::parse("dir/file.txt"),
-            PickerAction::Jump,
             &mut controller,
             engine.as_ref(),
-            Path::new("root"),
             &gui_tx,
             &HashMap::new(),
-            &mut |_| Ok(()),
         )
         .unwrap();
 
@@ -2394,13 +2331,10 @@ mod tests {
         handle_picker_select_with(
             PaneId::new(1),
             TreePath::parse("dir/file.txt"),
-            PickerAction::Jump,
             &mut controller,
             engine.as_ref(),
-            Path::new("root"),
             &gui_tx,
             &HashMap::new(),
-            &mut |_| Ok(()),
         )
         .unwrap();
 
@@ -2420,78 +2354,15 @@ mod tests {
         handle_picker_select_with(
             PaneId::new(1),
             TreePath::parse("dir/file.txt"),
-            PickerAction::Jump,
             &mut controller,
             engine.as_ref(),
-            Path::new("root"),
             &gui_tx,
             &HashMap::new(),
-            &mut |_| Ok(()),
         )
         .unwrap();
 
         assert!(engine.commands().is_empty());
         assert!(received_message(&gui_rx).text.contains("does not match"));
-    }
-
-    #[test]
-    fn picker_open_uses_default_open_path_for_every_entry_kind() {
-        let (mut controller, engine) = picker_controller(true, true);
-        let (gui_tx, _gui_rx) = counting_channel();
-        let mut opened = Vec::new();
-
-        for path in ["dir/file.txt", "link", "dir"] {
-            handle_picker_select_with(
-                PaneId::new(1),
-                TreePath::parse(path),
-                PickerAction::Open,
-                &mut controller,
-                engine.as_ref(),
-                Path::new("root"),
-                &gui_tx,
-                &HashMap::new(),
-                &mut |path| {
-                    opened.push(path.to_path_buf());
-                    Ok(())
-                },
-            )
-            .unwrap();
-        }
-
-        assert_eq!(
-            opened,
-            vec![
-                PathBuf::from("root/dir/file.txt"),
-                PathBuf::from("root/link"),
-                PathBuf::from("root/dir"),
-            ]
-        );
-    }
-
-    #[test]
-    fn picker_open_uses_catalog_path_without_loading_baseline() {
-        let (mut controller, engine) = picker_controller(true, true);
-        let (gui_tx, _gui_rx) = counting_channel();
-        let mut opened = Vec::new();
-
-        handle_picker_select_with(
-            PaneId::new(1),
-            TreePath::parse("unloaded/deep.txt"),
-            PickerAction::Open,
-            &mut controller,
-            engine.as_ref(),
-            Path::new("root"),
-            &gui_tx,
-            &HashMap::new(),
-            &mut |path| {
-                opened.push(path.to_path_buf());
-                Ok(())
-            },
-        )
-        .unwrap();
-
-        assert_eq!(opened, [PathBuf::from("root/unloaded/deep.txt")]);
-        assert!(engine.commands().is_empty());
     }
 
     #[test]

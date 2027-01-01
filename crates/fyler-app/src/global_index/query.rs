@@ -15,6 +15,8 @@ pub(super) struct Query {
     pub(super) matcher: NameQuery,
     pub(super) attributes: Attributes,
     pub(super) has_attributes: bool,
+    pub(super) attribute_source: String,
+    pub(super) name_source: String,
     scope: Scope,
 }
 
@@ -106,13 +108,17 @@ impl Query {
             }
         }
         let has_attributes = !fields.is_empty();
-        let attributes = Attributes::parse(&fields.join(" "))?;
-        let matcher = NameQuery::parse(text)?;
+        let attribute_source = fields.join(" ");
+        let attributes = Attributes::parse(&attribute_source)?;
+        let name_source = text.trim().to_owned();
+        let matcher = NameQuery::parse(&name_source)?;
         Ok(Self {
             path,
             matcher,
             attributes,
             has_attributes,
+            attribute_source,
+            name_source,
             scope: scope.unwrap_or(Scope::Pc),
         })
     }

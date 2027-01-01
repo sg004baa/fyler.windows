@@ -685,8 +685,9 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                     replacement.inaccessible
                 )),
                 Err(error) => diagnostics.record(format_args!(
-                    "build failed: scope={i} elapsed_ms={} scanned={scanned} error={error:#}",
-                    started.elapsed().as_millis()
+                    "build failed: scope={i} elapsed_ms={} parked_ms={} scanned={scanned} error={error:#}",
+                    started.elapsed().as_millis(),
+                    build_load.parked_duration().as_millis()
                 )),
             }
             if outcome.is_ok()

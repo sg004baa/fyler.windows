@@ -86,9 +86,11 @@ pub fn walk(
     still_current: impl FnMut() -> bool,
     emit: impl FnMut(Entry) -> Result<()>,
 ) -> Result<ScanSummary> {
-    ensure!(root.current(), "Index volume unavailable");
+    if excluded.is_pruned(root, &root.path) {
+        return Ok(ScanSummary::default());
+    }
     #[cfg(windows)]
-    if bulk::supported(root)? {
+    if crate::directory_page::fixed_ntfs(&root.path)? {
         return bulk::walk(root, excluded, still_current, emit);
     }
     let stack = vec![Level::new(
@@ -136,9 +138,15 @@ pub fn walk_scoped(
         .retain(|default| !within_path(folder, default));
     scope_policy.scope = Some(folder.to_owned());
     let mut summary = ScanSummary::default();
+    #[cfg(windows)]
+    let mut scope_id = relative.is_empty().then_some(root.identity.file);
     if !relative.is_empty()
         && let Some((identity, meta)) = current_entry(root, &relative, EntryKind::Dir)
     {
+        #[cfg(windows)]
+        {
+            scope_id = Some(identity.file);
+        }
         emit(Entry {
             relative: relative.clone(),
             kind: EntryKind::Dir,
@@ -148,6 +156,26 @@ pub fn walk_scoped(
         summary.observed += 1;
     }
     ensure!(still_current() && root.current(), "Index scope retired");
+    #[cfg(windows)]
+    if crate::directory_page::fixed_ntfs(&root.path)? {
+        let Some(scope_id) = scope_id else {
+            summary.inaccessible += 1;
+            return Ok(summary);
+        };
+        return bulk::walk_from(
+            root,
+            &scope_policy,
+            relative,
+            scope_id,
+            recursive,
+            still_current,
+            emit,
+        )
+        .map(|walked| ScanSummary {
+            observed: summary.observed + walked.observed,
+            inaccessible: summary.inaccessible + walked.inaccessible,
+        });
+    }
     if !recursive {
         return walk_shallow(
             root,
@@ -593,6 +621,18 @@ impl Exclusions {
             .take_while(|ancestor| !within_path(effective_root, ancestor))
             .any(generic_default_path)
     }
+    /// Check a listed child when its containing directory has already passed
+    /// the exclusion policy. Only an exact hard mask can newly exclude it.
+    #[cfg(windows)]
+    fn excludes_child(&self, path: &Path) -> bool {
+        if self.paths.is_empty() {
+            return false;
+        }
+        let path = crate::long_path::from_fs(path);
+        self.paths
+            .iter()
+            .any(|mask| same_path(&path, &crate::long_path::from_fs(mask)))
+    }
 }
 
 fn policy_path(path: &Path) -> Vec<u8> {
@@ -677,6 +717,18 @@ fn same_component(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
     let right: Vec<_> = right.encode_wide().collect();
     // Both slices have explicit lengths and remain live through this call.
     unsafe { CompareStringOrdinal(&left, &right, true) == CSTR_EQUAL }
+}
+#[cfg(windows)]
+fn same_path(left: &Path, right: &Path) -> bool {
+    let mut left = left.components();
+    let mut right = right.components();
+    loop {
+        match (left.next(), right.next()) {
+            (Some(left), Some(right)) if same_component(left.as_os_str(), right.as_os_str()) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }
 fn permanent_system_entry(root: &IndexRoot, name: &str, metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -919,7 +971,20 @@ pub fn walk_change(
         Ok(false) => return Ok(ScanSummary::default()),
         Err(_) => return Ok(unavailable()),
     }
-    let children = if kind == EntryKind::Dir && !pruned_directory && !attrs.is_placeholder {
+    #[cfg(windows)]
+    let id = identity.file;
+    #[cfg(windows)]
+    let bulk_directory = kind == EntryKind::Dir
+        && !pruned_directory
+        && !attrs.is_placeholder
+        && crate::directory_page::fixed_ntfs(&root.path)?;
+    #[cfg(not(windows))]
+    let bulk_directory = false;
+    let children = if kind == EntryKind::Dir
+        && !pruned_directory
+        && !attrs.is_placeholder
+        && !bulk_directory
+    {
         match fs::read_dir(crate::long_path::to_fs(&path)) {
             Ok(children) => Some(children),
             Err(_) => return Ok(unavailable()),
@@ -934,6 +999,22 @@ pub fn walk_change(
         identity,
         meta: attrs,
     })?;
+    #[cfg(windows)]
+    if bulk_directory {
+        return bulk::walk_from(
+            root,
+            excluded,
+            relative.to_owned(),
+            id,
+            true,
+            &mut still_current,
+            &mut emit,
+        )
+        .map(|walked| ScanSummary {
+            observed: 1 + walked.observed,
+            inaccessible: walked.inaccessible,
+        });
+    }
     if let Some(children) = children {
         let stack = vec![Level::new(relative.to_owned(), children)];
         walk_from(

@@ -69,13 +69,12 @@ impl Candidates {
 }
 
 pub(super) fn building(leaves: impl Iterator<Item = Leaf>) -> Candidates {
-    let mut rows = leaves
+    let rows = leaves
         .map(|leaf| BuildingRow {
             relative: leaf.relative,
             kind: leaf.kind,
         })
         .collect::<Vec<_>>();
-    rows.sort_unstable_by(|a, b| a.relative.as_bytes().cmp(b.relative.as_bytes()));
     let len = rows.len();
     Candidates {
         rows: Rows::Building(rows),
@@ -89,13 +88,12 @@ pub(super) fn mapped(
     added: impl Iterator<Item = Leaf>,
 ) -> Candidates {
     let base_len = base.len().saturating_sub(removed.len());
-    let mut added = added
+    let added = added
         .map(|leaf| BuildingRow {
             relative: leaf.relative,
             kind: leaf.kind,
         })
         .collect::<Vec<_>>();
-    added.sort_unstable_by(|a, b| a.relative.as_bytes().cmp(b.relative.as_bytes()));
     let len = base_len + added.len();
     Candidates {
         rows: Rows::Mapped {
@@ -155,7 +153,7 @@ mod tests {
             .unwrap(),
         );
         let removed = [0, 1, 3, 6, 7].into_iter().collect();
-        let candidates = mapped(base, &removed, [leaf("z"), leaf("i")].into_iter());
+        let candidates = mapped(base, &removed, [leaf("i"), leaf("z")].into_iter());
         let paths = (0..candidates.len())
             .map(|index| candidates.relative(index))
             .collect::<Vec<_>>();
@@ -167,7 +165,7 @@ mod tests {
 
     #[test]
     fn building_rows_are_sorted_base_rows() {
-        let candidates = building([leaf("z"), leaf("a")].into_iter());
+        let candidates = building([leaf("a"), leaf("z")].into_iter());
         assert_eq!(candidates.relative(0), "a");
         assert!(candidates.is_sorted_base(0));
         assert!(candidates.is_sorted_base(1));

@@ -24,7 +24,6 @@ use worker::run_windows;
 
 use anyhow::{Context, Result, ensure};
 use exclusion::{Policy, PolicyLease, Rule};
-#[cfg(test)]
 use fyler_core::tree::EntryKind;
 use fyler_fsops::index_io::{self, Exclusions, IndexLease, IndexRoot, IndexWatch};
 use store::{CHUNK, Leaf, Scope, Stamp, Store};
@@ -769,6 +768,24 @@ struct SearchProgress {
     prior_at: usize,
     refining: bool,
     preview_published: bool,
+    direct_cache: Option<DirectCache>,
+}
+struct DirectEntry {
+    relative: String,
+    kind: EntryKind,
+    meta: fyler_core::fileinfo::EntryMeta,
+}
+struct DirectCache {
+    root: IndexRoot,
+    folder_root: IndexRoot,
+    recursive: bool,
+    revision: u64,
+    policy: PolicyLease,
+    exclusions: Vec<u8>,
+    lease: IndexLease,
+    _watcher: IndexWatch,
+    entries: Vec<DirectEntry>,
+    inaccessible: bool,
 }
 #[derive(Clone, Copy)]
 struct RankedHit {
@@ -799,18 +816,22 @@ fn search_step<'a>(
         return Ok(progress.scope_unavailable);
     }
     if progress.text != text || progress.parsed.is_none() {
-        let old = std::mem::take(progress);
+        let mut old = std::mem::take(progress);
         let parsed = Query::parse(text)?;
-        let can_refine = refine_name(text)
-            && !old.text.is_empty()
-            && text.len() > old.text.len()
-            && text.starts_with(&old.text)
-            && old.parsed.as_ref().is_some_and(|q| {
-                !q.has_attributes
-                    && q.folder().is_none()
-                    && matches!(q.matcher, NameQuery::Fuzzy { .. })
+        let can_refine = !old.text.is_empty()
+            && old.parsed.as_ref().is_some_and(|previous| {
+                !previous.name_source.is_empty()
+                    && previous.path == parsed.path
+                    && previous.attribute_source == parsed.attribute_source
+                    && previous.name_source.len() < parsed.name_source.len()
+                    && parsed.name_source.starts_with(&previous.name_source)
+                    && refine_name(&previous.name_source)
+                    && refine_name(&parsed.name_source)
+                    && (!previous.has_attributes || !previous.attributes.has_metadata_filters())
+                    && matches!(previous.matcher, NameQuery::Fuzzy { .. })
+                    && previous.folder().is_none()
             })
-            && !parsed.has_attributes
+            && (!parsed.has_attributes || !parsed.attributes.has_metadata_filters())
             && parsed.folder().is_none()
             && matches!(parsed.matcher, NameQuery::Fuzzy { .. });
         let mut next = SearchProgress {
@@ -836,45 +857,124 @@ fn search_step<'a>(
                     || live.ready.is_none()
                     || !live.complete)
             {
+                let allowed_scope = live.excluded.allows_scope(&live.root, folder);
+                let live_fresh = live.identity_current();
+                if !allowed_scope || !live_fresh {
+                    next.incomplete = true;
+                    continue;
+                }
+                let Some(folder_identity) = fyler_fsops::catalog::current_root_identity(folder)
+                else {
+                    next.incomplete = true;
+                    continue;
+                };
+                let folder_root = IndexRoot {
+                    path: folder.to_owned(),
+                    identity: folder_identity,
+                    volume: None,
+                };
+                let exclusions = live.excluded.cache_key();
+                let reusable = old.direct_cache.take().filter(|cache| {
+                    cache.root == live.root
+                        && cache.recursive == recursive
+                        && !cache.inaccessible
+                        && cache.exclusions == exclusions
+                        && cache.revision == live.revision
+                        && cache.policy.fresh()
+                        && cache.lease.current()
+                        && cache.folder_root == folder_root
+                });
+                let cache = if let Some(cache) = reusable {
+                    cache
+                } else {
+                    let watcher = IndexWatch::start(&folder_root, Exclusions::default())?;
+                    let lease = watcher.lease();
+                    let mut entries = Vec::new();
+                    let scan_current = || current() && lease.current();
+                    let report = index_io::walk_scoped(
+                        &live.root,
+                        folder,
+                        recursive,
+                        &live.excluded,
+                        scan_current,
+                        |entry| {
+                            entries.push(DirectEntry {
+                                relative: entry.relative,
+                                kind: entry.kind,
+                                meta: entry.meta,
+                            });
+                            Ok(())
+                        },
+                    )?;
+                    if !live.identity_current()
+                        || !folder_root.current()
+                        || !live.excluded.allows_scope(&live.root, folder)
+                        || !lease.current()
+                    {
+                        next.incomplete = true;
+                        continue;
+                    }
+                    DirectCache {
+                        root: live.root.clone(),
+                        folder_root,
+                        recursive,
+                        revision: live.revision,
+                        policy: live.policy.clone(),
+                        exclusions,
+                        lease,
+                        _watcher: watcher,
+                        entries,
+                        inaccessible: report.inaccessible > 0,
+                    }
+                };
                 let root_index = roots.len();
                 roots.push(live.root.clone());
                 next.candidates.push(None);
-                let report = index_io::walk_scoped(
-                    &live.root,
-                    folder,
-                    recursive,
-                    &live.excluded,
-                    &current,
-                    |entry| {
-                        if !current() || !parsed.includes(&live.root.path.join(&entry.relative)) {
-                            return Ok(());
-                        }
-                        if let Some(score) =
-                            ranker.score(parsed, &roots[root_index], &entry.relative)
-                            && (!parsed.has_attributes
-                                || (parsed.attributes.matches_name(
-                                    entry.relative.rsplit('/').next().unwrap_or(&entry.relative),
-                                    entry.kind,
-                                ) && parsed.attributes.matches_metadata(
-                                    entry.kind,
-                                    Some(&entry.meta),
-                                    std::time::SystemTime::now(),
-                                )))
-                        {
-                            let index = next.direct.len();
-                            let relative_len = entry.relative.len() as u32;
-                            next.direct.push(entry.relative);
-                            next.ranked.push(RankedHit {
-                                score,
-                                root: root_index,
-                                index,
-                                relative_len,
-                            });
-                        }
-                        Ok(())
-                    },
-                )?;
-                next.incomplete |= report.inaccessible > 0;
+                next.incomplete |= cache.inaccessible;
+                let now = std::time::SystemTime::now();
+                let metadata_needed = parsed.attributes.has_metadata_filters();
+                let folder_relative = folder
+                    .components()
+                    .skip(live.root.path.components().count())
+                    .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                for entry in &cache.entries {
+                    if !current() {
+                        return Ok(true);
+                    }
+                    if entry.relative == folder_relative {
+                        continue;
+                    }
+                    if parsed.has_attributes
+                        && !parsed.attributes.matches_name(
+                            entry.relative.rsplit('/').next().unwrap_or(&entry.relative),
+                            entry.kind,
+                        )
+                    {
+                        continue;
+                    }
+                    if metadata_needed
+                        && !parsed
+                            .attributes
+                            .matches_metadata(entry.kind, Some(&entry.meta), now)
+                    {
+                        continue;
+                    }
+                    if let Some(score) = ranker.score(parsed, &live.root, &entry.relative) {
+                        let index = next.direct.len();
+                        next.direct.push(entry.relative.clone());
+                        next.ranked.push(RankedHit {
+                            score,
+                            root: root_index,
+                            index,
+                            relative_len: entry.relative.len() as u32,
+                        });
+                    }
+                }
+                if !cache.inaccessible {
+                    next.direct_cache = Some(cache);
+                }
                 continue;
             }
             let Some((stamp, lease)) = live.ready.as_ref() else {
@@ -932,7 +1032,7 @@ fn search_step<'a>(
     let parsed = progress.parsed.as_ref().expect("active query");
     let started = Instant::now();
     let parallel = matches!(parsed.matcher, NameQuery::Fuzzy { .. })
-        && !parsed.has_attributes
+        && !parsed.attributes.has_metadata_filters()
         && parsed.folder().is_none()
         && (progress.prior.len() >= PARALLEL_THRESHOLD
             || progress
@@ -943,7 +1043,7 @@ fn search_step<'a>(
                 >= PARALLEL_THRESHOLD);
     let batch = if parallel {
         8192
-    } else if parsed.has_attributes {
+    } else if parsed.attributes.has_metadata_filters() {
         32
     } else {
         SEARCH_BATCH
@@ -966,7 +1066,10 @@ fn search_step<'a>(
                 score_parallel(&mut progress.ranked, progress.prior_at..end, |ranker, i| {
                     let hit = prior[i];
                     let rows = candidates[hit.root].as_ref()?;
-                    let (directory, basename, _) = rows.parts(hit.index);
+                    let (directory, basename, kind) = rows.parts(hit.index);
+                    if parsed.has_attributes && !parsed.attributes.matches_name(basename, kind) {
+                        return None;
+                    }
                     ranker
                         .score_parts(parsed, &roots[hit.root], directory, basename)
                         .map(|score| RankedHit { score, ..hit })
@@ -1010,7 +1113,10 @@ fn search_step<'a>(
         if parallel && end - start >= SEARCH_BATCH {
             let candidates = &cursor.candidates;
             score_parallel(&mut progress.ranked, start..end, |ranker, index| {
-                let (directory, basename, _) = candidates.parts(index);
+                let (directory, basename, kind) = candidates.parts(index);
+                if parsed.has_attributes && !parsed.attributes.matches_name(basename, kind) {
+                    return None;
+                }
                 ranker
                     .score_parts(parsed, root, directory, basename)
                     .map(|score| RankedHit {
@@ -1025,7 +1131,8 @@ fn search_step<'a>(
             continue;
         }
         let ranker = progress.ranker.as_mut().expect("ranker");
-        let needs_relative = parsed.folder().is_some() || parsed.has_attributes;
+        let metadata_needed = parsed.attributes.has_metadata_filters();
+        let needs_relative = parsed.folder().is_some() || metadata_needed;
         let mut relative = String::new();
         for n in start..end {
             if !current() {
@@ -1041,13 +1148,13 @@ fn search_step<'a>(
                     continue;
                 }
             }
+            if parsed.has_attributes && !parsed.attributes.matches_name(basename, kind) {
+                continue;
+            }
             let Some(score) = ranker.score_parts(parsed, root, directory, basename) else {
                 continue;
             };
-            if parsed.has_attributes {
-                if !parsed.attributes.matches_name(basename, kind) {
-                    continue;
-                }
+            if metadata_needed {
                 let Some((_, meta)) = index_io::current_entry(root, &relative, kind) else {
                     continue;
                 };
@@ -1067,6 +1174,19 @@ fn search_step<'a>(
             });
         }
         cursor.done = end == cursor.candidates.len();
+    }
+    if progress.direct_cache.as_ref().is_some_and(|cache| {
+        !cache.lease.current()
+            || !cache.policy.fresh()
+            || !cache.root.current()
+            || !cache.folder_root.current()
+            || cache.revision != index_io::revision()
+    }) {
+        progress
+            .ranked
+            .retain(|hit| progress.candidates[hit.root].is_some());
+        progress.direct_cache = None;
+        progress.incomplete = true;
     }
     let done = !progress.refining && progress.cursor.iter().all(|cursor| cursor.done);
     if done && current() {

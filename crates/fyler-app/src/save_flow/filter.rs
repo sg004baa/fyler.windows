@@ -24,6 +24,7 @@ pub(crate) struct Comparison {
     op: &'static str,
     amount: u64,
 }
+
 impl Comparison {
     pub(crate) fn parse(value: &str, age: bool) -> Result<Self> {
         let (op, value) = [">=", "<=", "<", ">", "="]
@@ -106,6 +107,18 @@ impl Query {
             }
         }
         Ok(q)
+    }
+
+    #[cfg(any(test, all(windows, target_env = "msvc")))]
+    pub(crate) fn has_metadata_filters(&self) -> bool {
+        !self.sizes.is_empty()
+            || !self.modified.is_empty()
+            || !self.created.is_empty()
+            || !self.accessed.is_empty()
+            || !self.hidden.is_empty()
+            || !self.readonly.is_empty()
+            || !self.system.is_empty()
+            || !self.cloud.is_empty()
     }
 
     pub(crate) fn matches_name(&self, name: &str, kind: EntryKind) -> bool {
@@ -439,5 +452,20 @@ mod tests {
             EntryKind::File
         ));
         assert!(matches("ext:ä", "report.Ä", EntryKind::File));
+    }
+
+    #[test]
+    fn name_only_filters_do_not_require_metadata() {
+        assert!(
+            !Query::parse("ext:txt kind:file")
+                .unwrap()
+                .has_metadata_filters()
+        );
+        assert!(
+            Query::parse("ext:txt size:>1kb")
+                .unwrap()
+                .has_metadata_filters()
+        );
+        assert!(Query::parse("hidden:false").unwrap().has_metadata_filters());
     }
 }

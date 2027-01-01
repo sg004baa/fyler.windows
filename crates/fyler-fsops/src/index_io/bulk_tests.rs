@@ -28,7 +28,7 @@ fn create_file(path: &Path, contents: &[u8]) {
 fn bulk_walk_indexes_multiple_pages_and_matches_current_entries() {
     let temp = tempfile::tempdir().unwrap();
     let root = ntfs_root(&temp);
-    assert!(bulk::supported(&root).unwrap());
+    assert!(crate::directory_page::fixed_ntfs(&root.path).unwrap());
 
     let nested = root.path.join("nested");
     let excluded = root.path.join("excluded");
@@ -122,10 +122,43 @@ fn bulk_walk_indexes_multiple_pages_and_matches_current_entries() {
 }
 
 #[test]
+fn bulk_walk_preserves_file_masks_and_scoped_page_semantics() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = ntfs_root(&temp);
+    assert!(crate::directory_page::fixed_ntfs(&root.path).unwrap());
+    let scope = root.path.join("scope");
+    fs::create_dir(&scope).unwrap();
+    create_file(&scope.join("visible.txt"), b"visible");
+    create_file(&scope.join("masked.txt"), b"masked");
+    create_file(&root.path.join("outside.txt"), b"outside");
+
+    let excluded = Exclusions::new(vec![scope.join("masked.txt")], false);
+    let mut entries = Vec::new();
+    let summary = walk_scoped(
+        &root,
+        &scope,
+        true,
+        &excluded,
+        || true,
+        |entry| {
+            entries.push(entry.relative);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(summary.observed, 2);
+    assert!(entries.contains(&"scope".to_owned()));
+    assert!(entries.contains(&"scope/visible.txt".to_owned()));
+    assert!(!entries.contains(&"scope/masked.txt".to_owned()));
+    assert!(!entries.contains(&"outside.txt".to_owned()));
+}
+
+#[test]
 fn bulk_walk_rejects_directory_replaced_between_pages() {
     let temp = tempfile::tempdir().unwrap();
     let root = ntfs_root(&temp);
-    assert!(bulk::supported(&root).unwrap());
+    assert!(crate::directory_page::fixed_ntfs(&root.path).unwrap());
 
     let nested = root.path.join("nested");
     let moved = root.path.join("moved");
@@ -174,7 +207,7 @@ fn bulk_walk_stops_on_cancellation_and_counts_an_acl_denial() {
 
     let temp = tempfile::tempdir().unwrap();
     let root = ntfs_root(&temp);
-    assert!(bulk::supported(&root).unwrap());
+    assert!(crate::directory_page::fixed_ntfs(&root.path).unwrap());
     let blocked = root.path.join("blocked");
     fs::create_dir(&blocked).unwrap();
     create_file(&blocked.join("inside.txt"), b"not traversed");
@@ -237,7 +270,7 @@ fn bulk_walk_indexes_listed_files_when_reading_contents_is_denied() {
 
     let temp = tempfile::tempdir().unwrap();
     let root = ntfs_root(&temp);
-    assert!(bulk::supported(&root).unwrap());
+    assert!(crate::directory_page::fixed_ntfs(&root.path).unwrap());
     let file = root.path.join("content-denied.txt");
     create_file(&file, b"metadata remains available");
 
@@ -297,7 +330,7 @@ fn bulk_walk_emits_junction_without_visiting_its_target() {
     let temp = tempfile::tempdir().unwrap();
     let target = tempfile::tempdir().unwrap();
     let root = ntfs_root(&temp);
-    assert!(bulk::supported(&root).unwrap());
+    assert!(crate::directory_page::fixed_ntfs(&root.path).unwrap());
     create_file(&target.path().join("outside.txt"), b"outside root");
     let junction = root.path.join("junction");
     let create = Command::new("cmd")
