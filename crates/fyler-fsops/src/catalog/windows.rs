@@ -158,7 +158,7 @@ fn enumerate_identities(
             let name_length = entry.FileNameLength as usize;
             let name_offset = offset + offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
             if name_length == 0
-                || name_length % size_of::<u16>() != 0
+                || !name_length.is_multiple_of(size_of::<u16>())
                 || name_offset + name_length > bytes
             {
                 return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
@@ -181,7 +181,7 @@ fn enumerate_identities(
                 break;
             }
             if next < size_of::<FILE_ID_EXTD_DIR_INFO>()
-                || next % align_of::<FILE_ID_EXTD_DIR_INFO>() != 0
+                || !next.is_multiple_of(align_of::<FILE_ID_EXTD_DIR_INFO>())
                 || offset + next > bytes
             {
                 return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
