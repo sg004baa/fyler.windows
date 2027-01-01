@@ -50,6 +50,139 @@ struct PaintedPane {
     row_count: usize,
     viewport: ListingViewport,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ListingPaintKey {
+    active: bool,
+    focused: bool,
+    command: bool,
+    offline: bool,
+    row_count: usize,
+}
+
+#[derive(Clone)]
+struct CachedGridRow {
+    indent: GridIndent,
+    leading: Vec<ui::GridTextRun>,
+    runs: Vec<ui::GridTextRun>,
+}
+
+#[derive(Clone)]
+struct ListingPaint {
+    key: ListingPaintKey,
+    grid: Arc<fyler_core::grid::Grid>,
+    snapshot: Arc<EditorSnapshot>,
+    rows: Arc<[CachedGridRow]>,
+}
+
+impl ListingPaint {
+    fn build(
+        grid: Arc<fyler_core::grid::Grid>,
+        snapshot: Arc<EditorSnapshot>,
+        key: ListingPaintKey,
+        painted: Option<(u64, usize, usize)>,
+        palette: Palette,
+        listing_marks: &ListingMarks,
+    ) -> Self {
+        let ListingPaintKey {
+            active,
+            focused,
+            command,
+            offline,
+            row_count,
+        } = key;
+        let insert = snapshot.mode == Mode::Insert;
+        let rows: Arc<[CachedGridRow]> = grid
+            .rows
+            .iter()
+            .take(row_count)
+            .enumerate()
+            .map(|(y, row)| {
+                let raw_line = painted
+                    .filter(|&(_, _, count)| y < count)
+                    .map(|(_, first, _)| first + y)
+                    .and_then(|line| snapshot.lines.get(line).map(|raw| (line, raw)));
+                let indent = raw_line.map_or_else(GridIndent::default, |(line, raw)| {
+                    if insert && grid.cursor.0 == y && snapshot.cursor.line == line {
+                        GridIndent::for_insert_row(
+                            row,
+                            &raw.text,
+                            snapshot.cursor.col,
+                            grid.cursor.1,
+                        )
+                    } else {
+                        GridIndent::for_row(row, &raw.text)
+                    }
+                });
+                let signal = RowSignal::new(
+                    focused
+                        && !command
+                        && !offline
+                        && snapshot.mode == Mode::Normal
+                        && grid.cursor.0 == y,
+                    listing_marks.contains(y),
+                );
+                let default_paint = palette.cell(GridColors::default(), signal, focused, false);
+                let default_caret = if !insert && active && grid.cursor.0 == y {
+                    Some(palette.cell(GridColors::default(), signal, focused, true))
+                } else {
+                    None
+                };
+                let mut leading: Vec<(u32, u32, String, usize)> = Vec::new();
+                let mut runs: Vec<(u32, u32, String, usize)> = Vec::new();
+                for (x, cell) in row.iter().enumerate() {
+                    let attributes = grid
+                        .colors
+                        .get(&cell.highlight)
+                        .copied()
+                        .unwrap_or_default();
+                    let caret = !insert && active && grid.cursor == (y, x);
+                    let (fg, bg) = if attributes == GridColors::default() {
+                        if caret {
+                            default_caret.unwrap_or(default_paint)
+                        } else {
+                            default_paint
+                        }
+                    } else {
+                        palette.cell(attributes, signal, focused, caret)
+                    };
+                    let target = if x < indent.editor_cells {
+                        &mut leading
+                    } else {
+                        &mut runs
+                    };
+                    if let Some((_, _, text, cells)) =
+                        target.last_mut().filter(|(last_fg, last_bg, _, _)| {
+                            cell.text.is_empty() || (*last_fg == fg && *last_bg == bg)
+                        })
+                    {
+                        *cells += 1;
+                        text.push_str(&cell.text);
+                    } else {
+                        target.push((fg, bg, cell.text.to_string(), 1));
+                    }
+                }
+                CachedGridRow {
+                    indent,
+                    leading: leading
+                        .into_iter()
+                        .map(|(fg, bg, text, cells)| (fg, bg, text.into(), cells))
+                        .collect(),
+                    runs: runs
+                        .into_iter()
+                        .map(|(fg, bg, text, cells)| (fg, bg, text.into(), cells))
+                        .collect(),
+                }
+            })
+            .collect();
+        Self {
+            key,
+            grid,
+            snapshot,
+            rows,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Pane {
     tab: fyler_core::pane::TabDetails,
@@ -71,8 +204,9 @@ struct Pane {
     draft_icon_ids: Rc<RefCell<crate::shell_icons::DraftIds>>,
     grid_size: Rc<Cell<Option<(u16, u16)>>>,
     viewport: Rc<Cell<Option<ListingViewport>>>,
-    wheel: WheelRemainder,
     detail_columns: Rc<Cell<DetailColumns>>,
+    wheel: WheelRemainder,
+    listing_paint: RefCell<Option<ListingPaint>>,
 }
 
 pub(super) struct Workspace {
@@ -243,6 +377,7 @@ impl Workspace {
                         viewport: Rc::default(),
                         wheel: WheelRemainder::default(),
                         detail_columns: Rc::default(),
+                        listing_paint: RefCell::default(),
                     },
                 );
                 self.layout.get_or_insert(PaneLayout::Leaf(pane_id));
@@ -933,34 +1068,49 @@ impl Workspace {
                     .min(visible.end.saturating_sub(visible.start)),
             ))
         });
-        let insert = snapshot.mode == fyler_core::editor::Mode::Insert;
-        let row_indents = grid
+        let insert = snapshot.mode == Mode::Insert;
+        let command = pane.command.is_some();
+        let listing_marks = grid
             .as_ref()
-            .map(|grid| {
-                grid.rows
-                    .iter()
-                    .enumerate()
-                    .map(|(y, row)| {
-                        painted
-                            .filter(|&(_, _, count)| y < count)
-                            .map(|(_, first, _)| first + y)
-                            .and_then(|line| Some((line, snapshot.lines.get(line)?)))
-                            .map_or_else(GridIndent::default, |(line, raw)| {
-                                if insert && grid.cursor.0 == y && snapshot.cursor.line == line {
-                                    GridIndent::for_insert_row(
-                                        row,
-                                        &raw.text,
-                                        snapshot.cursor.col,
-                                        grid.cursor.1,
-                                    )
-                                } else {
-                                    GridIndent::for_row(row, &raw.text)
-                                }
-                            })
-                    })
-                    .collect::<Vec<_>>()
-            })
+            .filter(|_| !pane.offline && !command)
+            .map(|grid| ListingMarks::for_grid(grid, &snapshot))
             .unwrap_or_default();
+        let row_count = grid.as_ref().map_or(0, |grid| {
+            viewport.map_or(grid.rows.len(), |list| {
+                grid.rows.len().min(usize::from(list.visible_rows()))
+            })
+        });
+        let cached_rows = grid.as_ref().map_or_else(
+            || Arc::<[CachedGridRow]>::from([]),
+            |grid| {
+                let key = ListingPaintKey {
+                    active,
+                    focused,
+                    command,
+                    offline: pane.offline,
+                    row_count,
+                };
+                let mut cache = pane.listing_paint.borrow_mut();
+                if cache.as_ref().is_none_or(|paint| {
+                    paint.key != key
+                        || !Arc::ptr_eq(&paint.grid, grid)
+                        || !Arc::ptr_eq(&paint.snapshot, &snapshot)
+                }) {
+                    *cache = Some(ListingPaint::build(
+                        Arc::clone(grid),
+                        Arc::clone(&snapshot),
+                        key,
+                        painted,
+                        palette,
+                        &listing_marks,
+                    ));
+                }
+                cache.as_ref().map_or_else(
+                    || Arc::<[CachedGridRow]>::from([]),
+                    |paint| Arc::clone(&paint.rows),
+                )
+            },
+        );
         let hitbox = canvas(
             move |bounds, window, _| {
                 let measured =
@@ -1009,7 +1159,6 @@ impl Workspace {
         .absolute()
         .size_full();
         let focus = pane.focus.clone();
-        let command = pane.command.is_some();
         let cursor_row = grid.as_ref().map_or(0, |grid| grid.cursor.0);
         let caret_visible =
             viewport.is_none_or(|list| cursor_row < usize::from(list.visible_rows()));
@@ -1017,7 +1166,9 @@ impl Workspace {
             let handle = focus.clone();
             let input = cx.entity();
             let (row, col) = grid.as_ref().map(|g| g.cursor).unwrap_or_default();
-            let indent = row_indents.get(row).copied().unwrap_or_default();
+            let indent = cached_rows
+                .get(row)
+                .map_or_else(GridIndent::default, |row| row.indent);
             let row_height = viewport.map_or(ROW_HEIGHT, |list| list.row_height(row));
             div()
                 .absolute()
@@ -1061,11 +1212,6 @@ impl Workspace {
                     .h(px(TEXT_HEIGHT)),
                 )
         });
-        let listing_marks = grid
-            .as_ref()
-            .filter(|_| !pane.offline && !command)
-            .map(|grid| ListingMarks::for_grid(grid, &snapshot))
-            .unwrap_or_default();
         let split_visible =
             self.active
                 .zip(self.layout.as_ref())
@@ -1327,7 +1473,9 @@ impl Workspace {
                         let mut rendered = Vec::with_capacity(row_count);
                         for (y, row) in grid.rows.iter().take(row_count).enumerate() {
                             let row_height = viewport.map_or(ROW_HEIGHT, |list| list.row_height(y));
-                            let indent = row_indents.get(y).copied().unwrap_or_default();
+                            let cached_row = cached_rows.get(y);
+                            let indent =
+                                cached_row.map_or_else(GridIndent::default, |row| row.indent);
                             let line_index = painted
                                 .filter(|&(_, _, count)| y < count)
                                 .map(|(_, first, _)| first + y);
@@ -1368,49 +1516,8 @@ impl Workspace {
                                     && grid.cursor.0 == y,
                                 listing_marks.contains(y),
                             );
-                            let default_paint =
-                                palette.cell(GridColors::default(), signal, focused, false);
-                            let default_caret = if !insert && active && grid.cursor.0 == y {
-                                Some(palette.cell(GridColors::default(), signal, focused, true))
-                            } else {
-                                None
-                            };
-                            let mut leading: Vec<ui::GridTextRun> = Vec::new();
-                            let mut runs: Vec<ui::GridTextRun> = Vec::new();
-                            for (x, cell) in row.iter().enumerate() {
-                                let attributes = grid
-                                    .colors
-                                    .get(&cell.highlight)
-                                    .copied()
-                                    .unwrap_or_default();
-                                let caret = !insert && active && grid.cursor == (y, x);
-                                let (fg, bg) = if attributes == GridColors::default() {
-                                    if caret {
-                                        default_caret.unwrap_or(default_paint)
-                                    } else {
-                                        default_paint
-                                    }
-                                } else {
-                                    palette.cell(attributes, signal, focused, caret)
-                                };
-                                let runs = if x < indent.editor_cells {
-                                    &mut leading
-                                } else {
-                                    &mut runs
-                                };
-                                // An empty grid cell is the continuation of a wide
-                                // glyph. Include it in the same run even at the cursor.
-                                if let Some((_, _, text, cells)) =
-                                    runs.last_mut().filter(|(last_fg, last_bg, _, _)| {
-                                        cell.text.is_empty() || (*last_fg == fg && *last_bg == bg)
-                                    })
-                                {
-                                    *cells += 1;
-                                    text.push_str(&cell.text);
-                                } else {
-                                    runs.push((fg, bg, cell.text.to_string(), 1));
-                                }
-                            }
+                            let leading = cached_row.map_or(&[][..], |row| row.leading.as_slice());
+                            let runs = cached_row.map_or(&[][..], |row| row.runs.as_slice());
                             let badge = index
                                 .and_then(|i| snapshot.lines.get(i))
                                 .and_then(|line| GitBadge::for_line(&line.text, &pane.badges));

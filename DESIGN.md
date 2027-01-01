@@ -257,12 +257,13 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
 
 ### Filename index result stability
 
-The latest input owns the result page. Keep matches from the previous page
-provisional while typing (only contiguous survivors for simple name input);
-do not publish intermediate rank lists or authorize them for the new request.
-Prefer contiguous simple name matches over scattered fuzzy matches, and keep
-the complete fuzzy result set (including Unicode normalization and explicit
-operators). An empty query clears immediately. Apply ordinary changed subtrees
-without reranking unrelated name queries, and invalidate on unavailable or
+The latest input owns the result page. Keep earlier rows provisional while
+typing. When there are no earlier rows, a first preview may fill the empty
+list. Never authorize provisional rows for the new request.
+Rank fuzzy matches by continuity and word boundaries, then prefer shorter
+paths on ties. Keep the complete fuzzy result set, including Unicode
+normalization and explicit operators. An empty query clears immediately.
+Apply ordinary changed subtrees without reranking unrelated name queries,
+and invalidate on unavailable or
 uncertain scopes. Expected rejected individual entries are not an incomplete-
 scope warning. No additional persistent UI hints.

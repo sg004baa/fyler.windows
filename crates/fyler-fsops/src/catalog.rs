@@ -379,7 +379,7 @@ pub fn build_catalog(
                 .threads(threads)
                 .build_parallel();
             walker.run(|| {
-                let mut collector = BatchCollector::new(batch_tx.clone());
+                let mut collector = BatchCollector::new(batch_tx.clone(), fs_root, cancel);
                 Box::new(move |result| {
                     if cancel.load(Ordering::Relaxed) {
                         return WalkState::Quit;
@@ -488,17 +488,28 @@ fn make_candidate(
     Some(candidate)
 }
 
-/// worker毎のbatch蓄積。満杯でchannelへ送り、drop時に残りをflushする。
-struct BatchCollector {
+#[cfg(windows)]
+#[path = "catalog/windows.rs"]
+mod windows_ids;
+struct BatchCollector<'a> {
     batch: Vec<SearchCandidate>,
     tx: mpsc::Sender<Vec<SearchCandidate>>,
+    #[cfg(windows)]
+    root: &'a Path,
+    cancel: &'a AtomicBool,
 }
-
-impl BatchCollector {
-    fn new(tx: mpsc::Sender<Vec<SearchCandidate>>) -> Self {
+impl<'a> BatchCollector<'a> {
+    fn new(
+        tx: mpsc::Sender<Vec<SearchCandidate>>,
+        _root: &'a Path,
+        cancel: &'a AtomicBool,
+    ) -> Self {
         Self {
             batch: Vec::with_capacity(BATCH_SIZE),
             tx,
+            #[cfg(windows)]
+            root: _root,
+            cancel,
         }
     }
 
@@ -510,14 +521,16 @@ impl BatchCollector {
     }
 
     fn flush(&mut self) {
-        if !self.batch.is_empty() {
+        if !self.batch.is_empty() && !self.cancel.load(Ordering::Relaxed) {
+            #[cfg(windows)]
+            windows_ids::populate_identities(self.root, &mut self.batch, self.cancel);
             let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(BATCH_SIZE));
             let _ = self.tx.send(batch);
         }
     }
 }
 
-impl Drop for BatchCollector {
+impl Drop for BatchCollector<'_> {
     fn drop(&mut self) {
         self.flush();
     }
@@ -637,6 +650,74 @@ mod tests {
         let root_parent = IndexParent::open(root.path(), "").unwrap();
         assert!(root_parent.child(&root_file, EntryKind::File).is_some());
         assert!(root_parent.child(&nested, EntryKind::Dir).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn catalog_identity_matches_selection_and_rejects_same_path_replacement() {
+        let root = tempdir().unwrap();
+        let nested = root.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let path = nested.join("item.txt");
+        fs::write(&path, b"first").unwrap();
+
+        let candidates = collect(root.path(), &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.display.as_ref() == "nested/item.txt")
+            .unwrap();
+        let catalog_identity = candidate.identity.clone().unwrap();
+        assert_eq!(
+            current_candidate_identity(root.path(), "nested/item.txt", EntryKind::File, true),
+            Some(catalog_identity.clone())
+        );
+
+        fs::rename(&path, nested.join("moved-aside.txt")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        let replacement_candidates = collect(root.path(), &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        let replacement = replacement_candidates
+            .iter()
+            .find(|candidate| candidate.display.as_ref() == "nested/item.txt")
+            .unwrap()
+            .identity
+            .clone();
+        assert_ne!(replacement, Some(catalog_identity.clone()));
+        assert_ne!(
+            current_candidate_identity(root.path(), "nested/item.txt", EntryKind::File, true),
+            Some(catalog_identity.clone())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn catalog_identities_match_selection_across_directory_id_buffers() {
+        let root = tempdir().unwrap();
+        let suffix = "x".repeat(180);
+        let first = format!("file-0000-{suffix}");
+        let last = format!("file-0599-{suffix}");
+        for index in 0..600 {
+            let name = format!("file-{index:04}-{suffix}");
+            fs::write(root.path().join(name), b"").unwrap();
+        }
+
+        let candidates = collect(root.path(), &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        for name in [&first, &last] {
+            let candidate = candidates
+                .iter()
+                .find(|candidate| candidate.display.as_ref() == name)
+                .unwrap();
+            let identity = candidate.identity.clone().unwrap();
+            assert_eq!(
+                current_candidate_identity(root.path(), name, EntryKind::File, true),
+                Some(identity)
+            );
+        }
     }
 
     #[cfg(unix)]

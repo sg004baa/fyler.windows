@@ -405,7 +405,7 @@ fn sleep_or_media_revision_discards_an_existing_generation() -> Result<()> {
         )?;
         let mut result = SearchProgress::default();
         search_step(&store, [&live], "exact:fixture.txt", &mut result, || true)?;
-        result.hits.remove(0)
+        result.hits[0].clone()
     };
     let former = live.ready.as_ref().unwrap().0.clone();
     live.revision = live.revision.wrapping_sub(1);
@@ -1172,6 +1172,65 @@ fn fuzzy_search_resumes_past_the_first_bounded_slice() -> Result<()> {
     assert_eq!(state.hits[0].path(), path.join("zzz-last-match.txt"));
     Ok(())
 }
+#[test]
+fn interrupted_fuzzy_refinements_resume_the_unscanned_snapshot_tail() -> Result<()> {
+    use std::cell::Cell;
+    let temp = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    let path = temp.path().to_owned();
+    let identity = fyler_fsops::catalog::current_root_identity(&path).unwrap();
+    for n in 0..2400 {
+        std::fs::File::create(path.join(format!("a-{n:04}.txt")))?;
+    }
+    std::fs::File::create(path.join("zzz-abc-last-match.txt"))?;
+    let mut live = Live::new(
+        IndexRoot {
+            path: path.clone(),
+            identity,
+            volume: None,
+        },
+        Policy::default().lease(),
+    );
+    live.watcher = Some(IndexWatch::start(&live.root, Exclusions::default())?);
+    let mut store = Store::open(cache.path())?;
+    build(
+        &mut store,
+        &mut live,
+        &Exclusions::default(),
+        || true,
+        || Ok(()),
+        |_, _, _| {},
+    )?;
+    let mut state = SearchProgress::default();
+    for query in ["a", "ab", "abc"] {
+        let checks = Cell::new(0);
+        assert!(search_step(
+            &store,
+            std::slice::from_ref(&live),
+            query,
+            &mut state,
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() < 45
+            },
+        )?);
+    }
+    for _ in 0..24 {
+        if !search_step(
+            &store,
+            std::slice::from_ref(&live),
+            "abc",
+            &mut state,
+            || true,
+        )? {
+            break;
+        }
+    }
+    assert!(state.finished);
+    assert_eq!(state.hits.len(), 1);
+    assert_eq!(state.hits[0].path(), path.join("zzz-abc-last-match.txt"));
+    Ok(())
+}
 
 #[test]
 fn fuzzy_search_folds_greek_sigma_and_unicode_expansions_in_order() {
@@ -1187,6 +1246,52 @@ fn fuzzy_search_folds_greek_sigma_and_unicode_expansions_in_order() {
     assert!(!NameQuery::parse("σxσ").unwrap().matches("Σςx"));
     assert!(NameQuery::parse("οΣ").unwrap().matches("οΣ"));
     assert!(!NameQuery::parse("οΣ").unwrap().matches("Ος"));
+}
+#[test]
+fn fuzzy_ties_prefer_shorter_display_paths_then_lexical_paths() {
+    let root = IndexRoot {
+        path: std::path::PathBuf::from("/work"),
+        identity: fyler_core::undo::FileIdentity { volume: 0, file: 0 },
+        volume: None,
+    };
+    let mut progress = SearchProgress {
+        parsed: Some(Query::parse("fb").unwrap()),
+        roots: vec![root],
+        candidates: vec![None],
+        direct: vec![
+            "long/fb.txt".to_owned(),
+            "z/fb.txt".to_owned(),
+            "a/fb.txt".to_owned(),
+        ],
+        ranked: vec![
+            RankedHit {
+                score: 7,
+                root: 0,
+                index: 0,
+                relative_len: "long/fb.txt".len() as u32,
+            },
+            RankedHit {
+                score: 7,
+                root: 0,
+                index: 1,
+                relative_len: "z/fb.txt".len() as u32,
+            },
+            RankedHit {
+                score: 7,
+                root: 0,
+                index: 2,
+                relative_len: "a/fb.txt".len() as u32,
+            },
+        ],
+        ..SearchProgress::default()
+    };
+    let page = progress.page(0);
+    assert_eq!(
+        page.iter()
+            .map(|hit| hit.relative.as_str())
+            .collect::<Vec<_>>(),
+        ["a/fb.txt", "z/fb.txt", "long/fb.txt"]
+    );
 }
 #[test]
 fn installation_exclusions_are_exact_automatic_paths_not_data_dirs() -> Result<()> {
@@ -1767,8 +1872,8 @@ fn next_page_session_is_fixed_while_database_changes() -> Result<()> {
     let mut names = handle
         .snapshot()
         .results
-        .into_iter()
-        .map(|hit| hit.relative)
+        .iter()
+        .map(|hit| hit.relative.clone())
         .collect::<Vec<_>>();
     assert!(handle.next_page());
     feed.tick(&handle.shared, &store, [&next_generation]);
@@ -1776,8 +1881,8 @@ fn next_page_session_is_fixed_while_database_changes() -> Result<()> {
         handle
             .snapshot()
             .results
-            .into_iter()
-            .map(|hit| hit.relative),
+            .iter()
+            .map(|hit| hit.relative.clone()),
     );
     assert!(names.iter().any(|name| name == "main-new.txt"));
     assert!(!names.contains(&last));
