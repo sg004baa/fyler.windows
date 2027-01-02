@@ -126,6 +126,7 @@ struct PaneSession {
     engine: Arc<dyn EditorEngine>,
     save_controller: SaveController,
     watcher: Option<FsWatcher>,
+    retained_watcher: Option<FsWatcher>,
     watch_tx: mpsc::Sender<WatchEvent>,
     watch_degraded: bool,
     offline_scan: Option<Arc<()>>,
@@ -590,6 +591,7 @@ fn create_pane(
         save_controller,
         watch_degraded: watcher.is_none(),
         watcher,
+        retained_watcher: None,
         watch_tx,
         unavailable,
         offline_scan: None,
@@ -1404,6 +1406,7 @@ fn run_session(
                         *pane_id,
                         pane.root.clone(),
                         pane.save_controller.bound_root_identity(),
+                        false,
                     );
                 }
             }
@@ -6510,10 +6513,14 @@ fn run_session(
                                 picker.refresh(&catalogs,&picker_search);
                             }
                         }
-                        for (changed_id, changed_paths) in by_pane {
+                        for (changed_id, mut changed_paths) in by_pane {
                             let Some(session) = panes.get_mut(&changed_id) else {
                                 continue;
                             };
+                            changed_paths.retain(|path| path.starts_with(&session.root));
+                            if changed_paths.is_empty() {
+                                continue;
+                            }
                             if session.offline_scan.is_some() || should_defer_external_change(
                                 apply_owner.is_some(),
                                 transfer.is_running() || import.is_running() || extract.is_running() || drag_out.is_busy(),
@@ -6607,6 +6614,7 @@ fn run_session(
                             continue;
                         };
                         let root = session.root.clone();
+                        session.retained_watcher = None;
                         catalogs.invalidate(pane_id);
                         // 背景indexを冷めさせないよう、picker表示の有無に関わらず再起動する。
                         catalogs.ensure_for(pane_id);
@@ -6670,7 +6678,7 @@ fn run_session(
                         }
                         if updated {
                             if session.unavailable.take().is_some() {
-                                catalogs.register_pane(pane_id,session.root.clone(),session.save_controller.bound_root_identity());
+                                catalogs.register_pane(pane_id, session.root.clone(),session.save_controller.bound_root_identity(), false);
                             }
                             session.computed_dir_sizes.clear();
                             if reconnected || moved_root.is_some() || session.watcher.is_none() || session.watch_degraded {
@@ -6686,7 +6694,7 @@ fn run_session(
                                 session.git_branch = None;
                                 session.git_badges.clear();
                                 session.raw_git_statuses.clear();
-                                catalogs.register_pane(pane_id, session.root.clone(),session.save_controller.bound_root_identity());
+                                catalogs.register_pane(pane_id, session.root.clone(),session.save_controller.bound_root_identity(), false);
                                 if after_root_change(
                                     pane_id, &gui_event_tx, &mut session.save_controller,
                                     &mut git, &session.root, &session.computed_dir_sizes,
@@ -7151,6 +7159,7 @@ fn handle_pane_action(
                 new_id,
                 panes[&new_id].root.clone(),
                 panes[&new_id].save_controller.bound_root_identity(),
+                false,
             );
             *layout = new_layout;
             workspaces::pinned_first(layout, panes);
@@ -8896,6 +8905,8 @@ fn finish_session_root_change(
     // change_root_preserving_allocatorでsession.root/save_controllerが
     // 新rootのものへ差し替わるため、必ずこれより前に取ること。
     let from = capture_history_entry(session);
+    let previous_watch_healthy = !session.watch_degraded;
+    let previous_root = session.root.clone();
     if let Err(error) = session
         .save_controller
         .change_root_preserving_allocator(new_root.clone(), new_baseline)
@@ -8948,10 +8959,18 @@ fn finish_session_root_change(
     let new_lines = session.save_controller.visible_lines();
     session.offline_scan = None;
     session.next_offline_retry = None;
+    session.retained_watcher = if previous_watch_healthy
+        && new_root != previous_root
+        && new_root.starts_with(&previous_root)
+    {
+        session.watcher.take()
+    } else {
+        None
+    };
+    session.watcher = Some(new_watcher);
     session.offline_retry_delay = Duration::from_secs(5);
     session.unavailable = None;
     session.root = new_root;
-    session.watcher = Some(new_watcher);
     session.watch_degraded = false;
     session.raw_git_statuses.clear();
     session.git_branch = None;
@@ -8988,6 +9007,7 @@ fn finish_session_root_change(
         pane_id,
         session.root.clone(),
         session.save_controller.bound_root_identity(),
+        session.retained_watcher.is_some() && !session.watch_degraded,
     );
     if let Err(error) = super::config::record_recent_root(&session.root) {
         send_gui_message(
