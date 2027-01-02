@@ -404,14 +404,14 @@ pub(in crate::workspace_window) fn listing_icon(
         })
 }
 
-pub(in crate::workspace_window) type GridTextRun = (u32, u32, String, usize);
+pub(in crate::workspace_window) type GridTextRun = (u32, u32, gpui::SharedString, usize);
 
 pub(in crate::workspace_window) fn grid_text_runs(
-    runs: Vec<GridTextRun>,
+    runs: &[GridTextRun],
     width: f32,
     surface: u32,
-) -> impl Iterator<Item = Div> {
-    runs.into_iter().map(move |(fg, bg, text, cells)| {
+) -> impl Iterator<Item = Div> + '_ {
+    runs.iter().cloned().map(move |(fg, bg, text, cells)| {
         div()
             .flex_none()
             .w(px(cells as f32 * width))

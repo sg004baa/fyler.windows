@@ -1,6 +1,6 @@
 //! GPUI picker state. No path probes run on the render thread.
 use super::*;
-use fyler_gui::app::{GuiAction, PickerAction};
+use fyler_gui::app::GuiAction;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 /// Kept only in the owning window, with neither result rows nor disk I/O.
@@ -29,6 +29,7 @@ pub(crate) struct View {
     pub pending: bool,
     pub query_error: Option<String>,
     pub selected: usize,
+    selection_explicit: bool,
     retained_selection: Option<PickerTarget>,
     hits: Vec<PickerHit>,
     pub indexing: bool,
@@ -49,6 +50,7 @@ impl View {
             pending: true,
             query_error: None,
             selected: 0,
+            selection_explicit: false,
             retained_selection: None,
             hits: vec![],
             indexing: true,
@@ -119,7 +121,11 @@ impl View {
             && !plain.contains(':')
             && self.last_query != self.query;
         if provisional && let Ok(parsed) = Query::parse(plain) {
-            let previous = self.hits.get(self.selected).map(|h| h.target.clone());
+            let previous = self
+                .hits
+                .get(self.selected)
+                .filter(|_| self.selection_explicit)
+                .map(|hit| hit.target.clone());
             let matcher = &mut self.provisional_matcher;
             let mut ranked: Vec<_> = self
                 .hits
@@ -138,25 +144,25 @@ impl View {
                 })
                 .collect();
             if workspace.is_none() {
-                ranked
-                    .sort_by(|(a, ar), (b, br)| br.cmp(ar).then_with(|| a.display.cmp(&b.display)));
+                ranked.sort_unstable_by(|(a, ar), (b, br)| {
+                    br.cmp(ar)
+                        .then_with(|| compare_fuzzy_display(&a.display, &b.display))
+                });
             }
             self.hits = ranked.into_iter().map(|(hit, _)| hit).collect();
-            self.selected = self
-                .hits
-                .iter()
-                .position(|hit| {
-                    previous.as_ref().is_some_and(|old| {
-                        hit.target == *old && Arc::ptr_eq(&hit.target.root, &old.root)
-                    })
-                })
-                .unwrap_or(0);
-            self.retained_selection = None;
+            let position = previous.as_ref().and_then(|old| {
+                self.hits
+                    .iter()
+                    .position(|hit| hit.target == *old && Arc::ptr_eq(&hit.target.root, &old.root))
+            });
+            self.selection_explicit = position.is_some();
+            self.selected = position.unwrap_or(0);
         } else {
             self.selected = 0;
-            self.retained_selection = None;
+            self.selection_explicit = false;
             self.hits.clear();
         }
+        self.retained_selection = None;
         self.last_query.clone_from(&self.query);
         self.request()
     }
@@ -177,7 +183,7 @@ impl View {
         if pane_id != self.pane || request_id != self.current || query != self.query {
             return;
         }
-        let was_pending = self.pending;
+        let follow_best = self.pending && !self.selection_explicit;
         self.pending = false;
         self.retrieving = retrieving;
         self.query_error = query_error.map(String::from);
@@ -185,23 +191,29 @@ impl View {
         if self.query.trim().is_empty() {
             self.query_error = None;
             self.hits.clear();
+            self.selected = 0;
+            self.selection_explicit = false;
+            self.retained_selection = None;
             return;
         }
         if self.query_error.is_some() {
             return;
         }
-        let previous = self
-            .hits
-            .get(self.selected)
-            .map(|hit| hit.target.clone())
-            .or_else(|| self.retained_selection.take());
+        let previous = if follow_best {
+            None
+        } else {
+            self.hits
+                .get(self.selected)
+                .map(|hit| hit.target.clone())
+                .or_else(|| self.retained_selection.take())
+        };
         if let Some(old) = previous {
             self.selected = results
                 .iter()
                 .position(|hit| hit.target == old && Arc::ptr_eq(&hit.target.root, &old.root))
                 .unwrap_or(usize::MAX);
             self.retained_selection = (self.selected == usize::MAX).then_some(old);
-        } else if was_pending && !self.hits.is_empty() {
+        } else {
             self.selected = 0;
             self.retained_selection = None;
         }
@@ -218,6 +230,7 @@ impl View {
             return;
         }
         self.retained_selection = None;
+        self.selection_explicit = true;
         self.selected = if self.selected >= self.hits.len() {
             0
         } else if down {
@@ -226,25 +239,20 @@ impl View {
             self.selected.saturating_sub(1)
         };
     }
-    pub fn choose(&self, index: usize, open: bool) -> Option<GuiAction> {
+    pub fn choose(&self, index: usize) -> Option<GuiAction> {
         if self.pending || self.query.trim().is_empty() || self.query_error.is_some() {
             return None;
         }
         Some(GuiAction::PickerSelect {
             pane_id: self.pane,
             target: self.visible()?.get(index)?.target.clone(),
-            action: if open {
-                PickerAction::Open
-            } else {
-                PickerAction::Jump
-            },
         })
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    fn response(action: &GuiAction, name: &str) -> GuiEvent {
+    pub(crate) fn response(action: &GuiAction, name: &str) -> GuiEvent {
         let GuiAction::PickerQuery {
             pane_id,
             request_id,
@@ -283,6 +291,54 @@ mod tests {
     }
 
     #[test]
+    fn auto_selection_tracks_ranking_and_explicit_selection_survives_refresh() {
+        let (mut view, initial) = View::open(PaneId::new(1), "a");
+        let mut event = response(&initial, "a/alpha-long.txt");
+        let GuiEvent::PickerResults { results, .. } = &mut event else {
+            panic!()
+        };
+        let mut shorter = results[0].clone();
+        shorter.display = "z/alpha.txt".into();
+        shorter.target.path = TreePath::parse("z/alpha.txt");
+        results.push(shorter);
+        view.receive(event);
+
+        view.query = "alpha".into();
+        let edited = view.edited();
+        assert_eq!(
+            view.visible().unwrap()[view.selected].display,
+            "z/alpha.txt"
+        );
+        let mut reranked = response(&edited, "a/alpha-long.txt");
+        if let GuiEvent::PickerResults { results, .. } = &mut reranked {
+            let mut first = results[0].clone();
+            first.display = "z/alpha.txt".into();
+            first.target.path = TreePath::parse("z/alpha.txt");
+            results.insert(0, first);
+        }
+        view.receive(reranked);
+        assert_eq!(
+            view.visible().unwrap()[view.selected].display,
+            "z/alpha.txt"
+        );
+
+        view.step(true);
+        let refresh = view.request();
+        let mut updated = response(&refresh, "z/alpha.txt");
+        if let GuiEvent::PickerResults { results, .. } = &mut updated {
+            let mut other = results[0].clone();
+            other.display = "a/alpha-long.txt".into();
+            other.target.path = TreePath::parse("a/alpha-long.txt");
+            results.push(other);
+        }
+        view.receive(updated);
+        assert_eq!(
+            view.visible().unwrap()[view.selected].display,
+            "a/alpha-long.txt"
+        );
+    }
+
+    #[test]
     fn reopening_picker_on_same_pane_has_distinct_session_and_rejects_old_results() {
         let pane = PaneId::new(1);
         let (first, first_request) = View::open(pane, "main");
@@ -292,7 +348,7 @@ mod tests {
         assert!(reopened.visible().is_none());
         reopened.receive(response(&new_request, "main.rs"));
         assert_eq!(reopened.visible().unwrap()[0].display, "main.rs");
-        assert!(reopened.choose(0, false).is_some());
+        assert!(reopened.choose(0).is_some());
     }
 
     #[test]
@@ -308,26 +364,26 @@ mod tests {
         results.push(other);
         view.receive(event);
         assert_eq!(view.visible().unwrap().len(), 2);
-        assert!(view.choose(0, false).is_some());
+        assert!(view.choose(0).is_some());
 
         view.query = "mai".into();
         let request = view.edited();
         assert_eq!(view.visible().unwrap().len(), 1);
         assert_eq!(view.visible().unwrap()[0].display, "src/main.rs");
         assert_eq!(view.selected, 0);
-        assert!(view.choose(0, false).is_none());
+        assert!(view.choose(0).is_none());
         view.receive(response(&initial, "outdated.rs"));
         assert_eq!(view.visible().unwrap()[0].display, "src/main.rs");
-        assert!(view.choose(0, false).is_none());
+        assert!(view.choose(0).is_none());
 
         view.receive(response(&request, "src/main.rs"));
-        assert!(view.choose(0, false).is_some());
+        assert!(view.choose(0).is_some());
         view.query.clear();
         let clear = view.edited();
         assert!(view.visible().is_none());
         view.receive(empty_response(&clear));
         assert!(view.visible().is_none());
-        assert!(view.choose(0, false).is_none());
+        assert!(view.choose(0).is_none());
     }
 
     #[test]
@@ -349,7 +405,7 @@ mod tests {
             view.visible().unwrap()[view.selected].display,
             "src/main.rs"
         );
-        assert!(view.choose(view.selected, false).is_none());
+        assert!(view.choose(view.selected).is_none());
         let mut event = response(&req, "src/main.rs");
         let GuiEvent::PickerResults { results, .. } = &mut event else {
             panic!()
@@ -360,12 +416,12 @@ mod tests {
         results.push(other);
         view.receive(event);
         assert_eq!(view.selected, 0);
-        assert!(view.choose(view.selected, false).is_some());
+        assert!(view.choose(view.selected).is_some());
 
         view.query = "kind:file main".into();
         let _ = view.edited();
         assert!(view.visible().is_none());
-        assert!(view.choose(0, false).is_none());
+        assert!(view.choose(0).is_none());
     }
 
     #[test]
@@ -388,12 +444,9 @@ mod tests {
         }
         view.receive(first_page);
         assert!(view.retrieving);
+        assert!(view.choose(0).is_some(), "verified partial rows are usable");
         assert!(
-            view.choose(0, false).is_some(),
-            "verified partial rows are usable"
-        );
-        assert!(
-            view.choose(view.selected, false).is_none(),
+            view.choose(view.selected).is_none(),
             "never silently select a different row"
         );
         let mut final_page = response(&refresh, "main.rs");
@@ -406,7 +459,7 @@ mod tests {
         view.receive(final_page);
         assert_eq!(view.selected, 1);
         assert!(!view.retrieving);
-        assert!(view.choose(view.selected, false).is_some());
+        assert!(view.choose(view.selected).is_some());
     }
 
     #[test]
@@ -416,9 +469,9 @@ mod tests {
         view.receive(empty_response(&request));
         view.receive(response(&request, "unrelated"));
 
-        assert!(view.choose(view.selected, true).is_none());
+        assert!(view.choose(view.selected).is_none());
         view.step(true);
-        assert!(view.choose(view.selected, true).is_some());
+        assert!(view.choose(view.selected).is_some());
     }
 
     #[test]
@@ -429,7 +482,7 @@ mod tests {
         view.step(true);
         view.receive(response(&request, "new"));
 
-        assert!(view.choose(view.selected, true).is_none());
+        assert!(view.choose(view.selected).is_none());
     }
 
     #[test]
@@ -438,7 +491,7 @@ mod tests {
         view.receive(empty_response(&request));
         view.receive(response(&request, "first"));
 
-        assert!(view.choose(view.selected, true).is_some());
+        assert!(view.choose(view.selected).is_some());
     }
 
     #[test]
@@ -451,7 +504,7 @@ mod tests {
         let new_request = view.edited();
         view.receive(response(&new_request, "new result"));
 
-        assert!(view.choose(view.selected, true).is_some());
+        assert!(view.choose(view.selected).is_some());
     }
     #[test]
     fn invalid_pattern_hides_hits_and_never_retries_as_a_fuzzy_query() {
@@ -465,7 +518,7 @@ mod tests {
         }
         view.receive(error);
         assert_eq!(view.query_error.as_deref(), Some("Invalid pattern"));
-        assert!(view.choose(0, true).is_none());
+        assert!(view.choose(0).is_none());
         let _ = view.edited();
         assert_eq!(view.query_error, None);
     }
@@ -484,7 +537,7 @@ mod tests {
         assert_eq!(view.visible().unwrap().len(), 1);
         let recalled = view.recall(true).unwrap();
         assert_eq!(view.query, "query 27");
-        assert!(view.choose(0, false).is_none());
+        assert!(view.choose(0).is_none());
         assert_eq!(view.cursor, view.query.len());
         let _ = view.recall(false).unwrap();
         assert_eq!(view.query, "workspace: ");

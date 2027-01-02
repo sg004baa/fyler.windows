@@ -574,11 +574,6 @@ impl WorkspaceWindow {
                 self.send(initial);
                 cx.notify();
             }
-            GuiEvent::FilenameIndexReady => {
-                if let Some(global) = &self.global {
-                    global.catalog_ready();
-                }
-            }
             GuiEvent::ActivateWindow(_) => window.activate_window(),
             GuiEvent::PreviewSource {
                 request, source, ..
@@ -855,12 +850,12 @@ impl Render for WorkspaceWindow {
             self.hidden_caption_canvas = Some(canvas);
         }
         self.record_geometry(window);
-        let global = self.render_global(window, cx);
         let popup = self.draw_preview(window, cx);
         self.update_insert_caret(window, cx);
         let width = window.viewport_size().width.as_f32();
         let anchor_width = width * geometry::ANCHOR_FRACTION;
         let workspace = self.workspace.render(window, anchor_width, cx);
+        let global = self.render_global(window, cx);
         let titlebar = self
             .workspace
             .render_titlebar(width, window.is_maximized(), cx);

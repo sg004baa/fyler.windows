@@ -172,6 +172,9 @@ impl Query {
                     )
             })
     }
+    pub fn is_fuzzy(&self) -> bool {
+        matches!(&self.mode, Mode::Fuzzy(_))
+    }
 
     pub fn score(
         &self,

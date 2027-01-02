@@ -1559,7 +1559,7 @@ pub(crate) fn meta_from_metadata(name: &OsStr, metadata: &Metadata) -> EntryMeta
     }
 }
 
-fn is_placeholder(metadata: &Metadata) -> bool {
+pub(crate) fn is_placeholder(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         let attributes = metadata.file_attributes();

@@ -929,7 +929,8 @@ impl Dialogs {
                 "delete" => {
                     super::search_input::delete(&mut view.query, view.cursor).then(|| view.edited())
                 }
-                "enter" => view.choose(view.selected, stroke.modifiers.control),
+                "enter" if stroke.modifiers.control => None,
+                "enter" => view.choose(view.selected),
                 _ if !stroke.modifiers.control
                     && !stroke.modifiers.alt
                     && !stroke.modifiers.platform
@@ -1211,7 +1212,7 @@ impl Dialogs {
                                     if let Some(Dialog::Picker(current)) = &window.dialogs.dialog
                                         && !window.workspace.ime.composing()
                                         && current.session == session
-                                        && let Some(action @ GuiAction::PickerSelect {..}) = current.choose(index, false)
+                                        && let Some(action @ GuiAction::PickerSelect {..}) = current.choose(index)
                                         && matches!(&action,GuiAction::PickerSelect {target,..} if target == &expected && std::sync::Arc::ptr_eq(&target.root,&expected.root))
                                     { window.dialog_action(action, cx) }
                                 })),
@@ -2029,5 +2030,24 @@ mod tests {
         ));
         dialogs.on_action(&bin);
         assert!(!dialogs.is_open());
+    }
+
+    #[test]
+    fn picker_ctrl_enter_is_ignored_without_closing_the_dialog() {
+        let mut dialogs = Dialogs::new();
+        let pane = PaneId::new(1);
+        let (_, request) = dialogs.open_picker(pane, "query");
+        dialogs.event(crate::picker::view::tests::response(&request, "query.txt"));
+
+        assert!(
+            dialogs
+                .key(&Keystroke::parse("ctrl-enter").unwrap())
+                .is_none()
+        );
+        assert_eq!(dialogs.picker_session().map(|(owner, _)| owner), Some(pane));
+        assert!(matches!(
+            dialogs.key(&Keystroke::parse("enter").unwrap()),
+            Some(GuiAction::PickerSelect { pane_id, .. }) if pane_id == pane
+        ));
     }
 }

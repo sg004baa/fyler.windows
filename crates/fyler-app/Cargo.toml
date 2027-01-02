@@ -37,6 +37,8 @@ serde_json = "1"
 ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
 
 [target.'cfg(all(windows, target_env = "msvc"))'.dependencies]
+crc32fast = "1.5"
+memmap2 = "0.9"
 rusqlite = { version = "=0.44.0", features = ["bundled"] }
 image = { version = "0.25", default-features = false }
 gpui = { version = "=0.2.2", git = "https://github.com/zed-industries/zed.git", rev = "0f03b8cc58d15bcf617489822fa5840832258e06", default-features = false }
@@ -50,6 +52,8 @@ embed-manifest = "1.5"
 winresource = "0.1.31"
 
 [dev-dependencies]
+crc32fast = "1.5"
+memmap2 = "0.9"
 tempfile = "3"
 fyler-fsops = { workspace = true, features = ["test-support"] }
 zip.workspace = true

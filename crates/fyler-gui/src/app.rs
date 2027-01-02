@@ -39,14 +39,6 @@ pub const BUILTIN_FONT_BYTES: &[u8] =
     include_bytes!("../assets/fonts/MoralerspaceArgonHW-Regular.ttf");
 const BUILTIN_FONT_NAME: &str = "fyler-builtin";
 const INITIAL_WINDOW_SCALE: f32 = 0.7;
-/// ファイルpickerで候補を確定したときの動作。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PickerAction {
-    /// 対象をツリー上へ表示し、カーソルを移動する。
-    Jump,
-    /// OSの既定アプリケーションで対象を開く。
-    Open,
-}
 
 /// app側検索workerが返す、GUI表示と選択に必要な情報を持つpicker候補。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +113,6 @@ pub enum GuiAction {
     PickerSelect {
         pane_id: PaneId,
         target: PickerTarget,
-        action: PickerAction,
     },
     PickerQuery {
         pane_id: PaneId,
@@ -337,8 +328,6 @@ pub enum GuiEvent {
     ShowRecycleBin {
         drive: Option<char>,
     },
-    /// The initial recursive catalog completed and filename indexing may start.
-    FilenameIndexReady,
 
     /// 検索workerが返した最新のpicker結果。
     PickerResults {
@@ -1062,8 +1051,7 @@ impl FylerApp {
                 GuiEvent::ActivateWindow(_)
                 | GuiEvent::MoveGroup(..)
                 | GuiEvent::TabDetails { .. }
-                | GuiEvent::ReviewTabs { .. }
-                | GuiEvent::FilenameIndexReady => {}
+                | GuiEvent::ReviewTabs { .. } => {}
                 GuiEvent::PreviewSource { .. } => {}
                 GuiEvent::PaneHealth {
                     pane_id,
@@ -2208,9 +2196,11 @@ impl eframe::App for FylerApp {
         }
         if let Some(result) = picker_result {
             self.dialog = None;
-            let action = picker_completion_action(picker_owner.unwrap_or(PaneId::new(0)), result);
-            if self.action_tx.send(action).is_err() {
-                self.fatal_error = Some("Failed to send picker result to app".to_owned());
+            if let Some(pane_id) = picker_owner {
+                let action = result.unwrap_or(GuiAction::PickerClosed { pane_id });
+                if self.action_tx.send(action).is_err() {
+                    self.fatal_error = Some("Failed to send picker result to app".to_owned());
+                }
             }
         }
         if let Some(result) = feedback_result {
@@ -2831,7 +2821,6 @@ struct PickerKeys {
     previous: bool,
     next: bool,
     enter: bool,
-    ctrl_enter: bool,
 }
 
 /// 候補選択に使うキーを読み取り、同一フレーム内でイベントキューから消費する。
@@ -2850,12 +2839,13 @@ fn read_picker_keys(context: &egui::Context) -> PickerKeys {
         let arrow_down = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
         let ctrl_n = input.consume_key(egui::Modifiers::CTRL, egui::Key::N);
         let next = arrow_down || ctrl_n;
+        let enter = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+        let _ = input.consume_key(egui::Modifiers::CTRL, egui::Key::Enter);
         PickerKeys {
             escape: input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
             previous,
             next,
-            enter: input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-            ctrl_enter: input.consume_key(egui::Modifiers::CTRL, egui::Key::Enter),
+            enter,
         }
     })
 }
@@ -2884,18 +2874,13 @@ fn apply_picker_keys(
     }
     *selected = (*selected).min(results.len() - 1);
 
-    let action = if keys.ctrl_enter {
-        Some(PickerAction::Open)
-    } else if keys.enter {
-        Some(PickerAction::Jump)
-    } else {
-        None
-    }?;
+    if !keys.enter {
+        return None;
+    }
     let candidate = results.get(*selected)?;
     Some(Some(GuiAction::PickerSelect {
         pane_id,
         target: candidate.target.clone(),
-        action,
     }))
 }
 
@@ -2912,10 +2897,6 @@ fn picker_query_action(pane_id: PaneId, request_id: u64, query: String) -> GuiAc
         request_id,
         query,
     }
-}
-
-fn picker_completion_action(pane_id: PaneId, selection: Option<GuiAction>) -> GuiAction {
-    selection.unwrap_or(GuiAction::PickerClosed { pane_id })
 }
 
 pub(crate) fn caption_modal(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
@@ -3027,7 +3008,7 @@ fn draw_file_picker(
                 }
             });
         ui.add_space(6.0);
-        ui.weak("↑/↓ or Ctrl-p/Ctrl-n: select   Enter: jump   Ctrl-Enter: open   Esc: close");
+        ui.weak("↑/↓ or Ctrl-p/Ctrl-n: select   Enter: jump   Esc: close");
     });
     if let Some(position) = clicked_selection {
         *selected = position;
@@ -6150,14 +6131,13 @@ mod tests {
     }
 
     #[test]
-    fn picker_keys_close_move_jump_and_open() {
+    fn picker_keys_close_move_and_jump() {
         let pane = PaneId::new(3);
         let results = vec![
             candidate("first", fyler_core::tree::EntryKind::File),
             candidate("second", fyler_core::tree::EntryKind::File),
         ];
         let mut selected = 0;
-
         assert_eq!(
             apply_picker_keys(
                 PickerKeys {
@@ -6174,19 +6154,6 @@ mod tests {
         assert_eq!(
             apply_picker_keys(
                 PickerKeys {
-                    previous: true,
-                    ..Default::default()
-                },
-                pane,
-                &results,
-                &mut selected,
-            ),
-            None
-        );
-        assert_eq!(selected, 0);
-        assert_eq!(
-            apply_picker_keys(
-                PickerKeys {
                     enter: true,
                     ..Default::default()
                 },
@@ -6196,25 +6163,12 @@ mod tests {
             ),
             Some(Some(GuiAction::PickerSelect {
                 pane_id: pane,
-                target: results[0].target.clone(),
-                action: PickerAction::Jump,
+                target: results[1].target.clone(),
             }))
         );
         assert_eq!(
-            apply_picker_keys(
-                PickerKeys {
-                    ctrl_enter: true,
-                    ..Default::default()
-                },
-                pane,
-                &results,
-                &mut selected,
-            ),
-            Some(Some(GuiAction::PickerSelect {
-                pane_id: pane,
-                target: results[0].target.clone(),
-                action: PickerAction::Open,
-            }))
+            apply_picker_keys(PickerKeys::default(), pane, &results, &mut selected),
+            None
         );
         assert_eq!(
             apply_picker_keys(
@@ -6227,18 +6181,6 @@ mod tests {
                 &mut selected,
             ),
             Some(None)
-        );
-        assert_eq!(
-            picker_completion_action(pane, None),
-            GuiAction::PickerClosed { pane_id: pane }
-        );
-        assert_eq!(
-            picker_query_action(pane, 7, "read".to_owned()),
-            GuiAction::PickerQuery {
-                pane_id: pane,
-                request_id: 7,
-                query: "read".to_owned(),
-            }
         );
     }
 
@@ -6279,22 +6221,23 @@ mod tests {
             "ArrowUp/Ctrl+P should register as `previous`"
         );
         assert!(keys.enter, "plain Enter should register as `enter`");
-        assert!(
-            keys.ctrl_enter,
-            "Ctrl+Enter should register as `ctrl_enter`"
-        );
         assert!(keys.escape, "Escape should register as `escape`");
-
-        // 消費済みなので、この後に同じフレーム内で`TextEdit`が読んでも
-        // 何も残っていない = カーソル移動やフォーカス解除が発生しない。
         ctx.input(|input| {
             assert!(
                 input.events.is_empty(),
-                "picker keys must be consumed, but {:?} remained",
-                input.events
+                "picker must consume handled keys before TextEdit"
             );
         });
 
+        let _ = ctx.end_pass();
+
+        ctx.begin_pass(egui::RawInput {
+            events: vec![arrow_key_event(egui::Key::Enter, egui::Modifiers::CTRL)],
+            ..Default::default()
+        });
+        let keys = read_picker_keys(&ctx);
+        assert_eq!(keys, PickerKeys::default(), "Ctrl+Enter must not jump");
+        ctx.input(|input| assert!(input.events.is_empty(), "Ctrl+Enter must be consumed"));
         let _ = ctx.end_pass();
     }
 

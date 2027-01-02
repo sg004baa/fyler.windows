@@ -167,7 +167,6 @@ fn restart_catches_up_closed_session_changes() -> Result<()> {
         &mut first,
         &excluded,
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     save_build_checkpoint(&mut first_store, &first, cursor)?;

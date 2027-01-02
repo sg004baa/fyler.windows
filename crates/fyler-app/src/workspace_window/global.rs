@@ -1,17 +1,14 @@
 //! Filename-index search and path navigation.
 use crate::design_tokens::{color, geometry, space, typography};
-use gpui::{
-    AnyElement, Context, HighlightStyle, Keystroke, StyledText, Window, div, prelude::*, px,
-    relative, rgb,
-};
-use std::cell::Cell;
+use gpui::{AnyElement, Context, Keystroke, Window, div, prelude::*, px, relative, rgb};
+use std::{cell::Cell, sync::Arc};
 
 use super::{
     WorkspaceWindow,
     components::{Tone, dialog_body, dialog_header, modal_panel, modal_scrim, selectable_row},
 };
 use crate::{
-    global_index::{Control, Handle, History, Hit, Status},
+    global_index::{Control, Handle, History, Hit, Status, ranking::QueryContext},
     ime::Target,
 };
 
@@ -29,10 +26,11 @@ struct View {
     query: String,
     cursor: usize,
     selected: Cell<usize>,
-    /// A completed page belongs to this query session and is never rewritten by
-    /// catalog notifications. Query changes, paging, and F5 start a new page.
-    results: Option<Vec<Hit>>,
-    previous_rows: Vec<Hit>,
+    /// Completed results remain the source for pending local refinements.
+    results: Option<Arc<[Hit]>>,
+    completed_rows: Arc<[Hit]>,
+    pending_rows: Arc<[Hit]>,
+    query_context: Option<QueryContext>,
     note: &'static str,
     enrollment: Option<(PathEdit, String)>,
     subscription: Option<gpui::Task<()>>,
@@ -65,9 +63,6 @@ impl Global {
             history: History::default(),
         }
     }
-    pub(super) fn catalog_ready(&self) {
-        self.handle.catalog_ready();
-    }
     pub(super) fn start_after_display(&mut self) {
         self.handle.start_after_display();
     }
@@ -91,8 +86,10 @@ impl WorkspaceWindow {
             query: String::new(),
             cursor: 0,
             selected: Cell::new(0),
-            results: Some(Vec::new()),
-            previous_rows: Vec::new(),
+            results: Some(Arc::from([])),
+            completed_rows: Arc::from([]),
+            pending_rows: Arc::from([]),
+            query_context: None,
             note: "",
             enrollment: None,
             subscription: None,
@@ -111,31 +108,15 @@ impl WorkspaceWindow {
                 }
                 let active = cx.update(|_, cx| {
                     entity.update(cx, |this, cx| {
-                        let Some(global) = this.global.as_ref() else {
-                            return false;
-                        };
-                        let snapshot = global.handle.snapshot();
-                        let current = global.handle.current_snapshot(&snapshot);
-                        let Some(view) = this
+                        let active = this
                             .global
-                            .as_mut()
-                            .and_then(|global| global.view.as_mut())
-                            .filter(|view| view.session == session)
-                        else {
-                            return false;
-                        };
-                        if view.results.is_none() && current && snapshot.query == view.query {
-                            if snapshot.searching && view.previous_rows.is_empty() {
-                                view.previous_rows = snapshot.preview;
-                                view.selected.set(0);
-                            } else if !snapshot.searching {
-                                view.previous_rows.clear();
-                                view.selected.set(0);
-                                view.results = Some(snapshot.results);
-                            }
+                            .as_ref()
+                            .and_then(|global| global.view.as_ref())
+                            .is_some_and(|view| view.session == session);
+                        if active {
+                            cx.notify();
                         }
-                        cx.notify();
-                        true
+                        active
                     })
                 });
                 if !matches!(active, Ok(Ok(true))) {
@@ -245,7 +226,8 @@ impl WorkspaceWindow {
                     view.generation = view.generation.wrapping_add(1);
                     view.selected.set(0);
                     view.results = None;
-                    view.previous_rows.clear();
+                    view.completed_rows = Arc::from([]);
+                    view.pending_rows = Arc::from([]);
                     view.note = "";
                 }
                 "l" | "u" => {
@@ -284,7 +266,8 @@ impl WorkspaceWindow {
                         };
                         if entered {
                             view.results = None;
-                            view.previous_rows.clear();
+                            view.completed_rows = Arc::from([]);
+                            view.pending_rows = Arc::from([]);
                             view.selected.set(0);
                         }
                         view.note = if entered {
@@ -316,12 +299,13 @@ impl WorkspaceWindow {
                 "pagedown" if view.enrollment.is_none() && view.results.is_some() => {
                     if global.handle.next_page() {
                         view.results = None;
+                        view.pending_rows = Arc::from([]);
                         view.selected.set(0);
                         view.generation = view.generation.wrapping_add(1);
                     }
                 }
                 "down" if view.results.is_some() => {
-                    let available = view.results.as_ref().map_or(0, Vec::len);
+                    let available = view.results.as_ref().map_or(0, |rows| rows.len());
                     view.selected
                         .set((view.selected.get() + 1).min(available.saturating_sub(1)));
                 }
@@ -370,17 +354,29 @@ impl WorkspaceWindow {
     }
 
     pub(super) fn render_global(
-        &self,
+        &mut self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let global = self.global.as_ref()?;
-        let view = global.view.as_ref()?;
+        let global = self.global.as_mut()?;
+        let view = global.view.as_mut()?;
         let snapshot = global.handle.snapshot();
         let query_current =
             global.handle.current_snapshot(&snapshot) && snapshot.query == view.query;
+        if view.results.is_none() && query_current {
+            if snapshot.searching {
+                if view.pending_rows.is_empty() {
+                    view.pending_rows = Arc::clone(&snapshot.preview);
+                }
+            } else {
+                view.selected.set(0);
+                view.completed_rows = Arc::clone(&snapshot.results);
+                view.pending_rows = Arc::from([]);
+                view.results = Some(snapshot.results);
+            }
+        }
         let pending = view.results.is_none();
-        let rows = view.results.as_deref().unwrap_or(&view.previous_rows);
+        let rows = view.results.as_deref().unwrap_or(&view.pending_rows);
         let ready = view.enrollment.is_none()
             && query_current
             && !view.query.is_empty()
@@ -507,13 +503,13 @@ impl WorkspaceWindow {
                 .map(|(index, hit)| {
                     let active = index == selected;
                     let path = hit.path();
-                    let display = path.to_string_lossy().into_owned();
-                    let ranges = crate::global_index::highlight_ranges(&view.query, &path);
+                    let mut display = path.to_string_lossy().into_owned();
                     let name = path.file_name().map(|name| name.to_string_lossy());
                     let name_start = name
                         .as_deref()
                         .filter(|name| display.ends_with(name))
                         .map_or(0, |name| display.len() - name.len());
+                    let name = display.split_off(name_start);
                     let location = if name_start == 0 {
                         div().into_any_element()
                     } else {
@@ -524,19 +520,14 @@ impl WorkspaceWindow {
                             .text_ellipsis_start()
                             .text_size(px(typography::COMPACT_BODY))
                             .text_color(rgb(color::MUTED))
-                            .child(highlight_piece(&display, 0, name_start, &ranges))
+                            .child(display)
                             .into_any_element()
                     };
                     selectable_row(active)
                         .id(("global-filename-hit", index))
                         .cursor_pointer()
                         .hover(super::components::row_hover)
-                        .child(div().min_w_0().flex_1().truncate().child(highlight_piece(
-                            &display,
-                            name_start,
-                            display.len(),
-                            &ranges,
-                        )))
+                        .child(div().min_w_0().flex_1().truncate().child(name))
                         .child(location)
                         .on_click(cx.listener(
                             move |this, event: &gpui::ClickEvent, _window, cx| {
@@ -596,33 +587,6 @@ impl WorkspaceWindow {
     }
 }
 
-fn highlight_piece(
-    text: &str,
-    start: usize,
-    end: usize,
-    ranges: &[std::ops::Range<usize>],
-) -> AnyElement {
-    let start = start.min(text.len());
-    let end = end.min(text.len()).max(start);
-    let text = &text[start..end];
-    let highlights = ranges.iter().filter_map(|range| {
-        let left = range.start.max(start).min(end);
-        let right = range.end.min(end);
-        (left < right).then(|| {
-            (
-                left - start..right - start,
-                HighlightStyle {
-                    color: Some(rgb(color::FOCUS).into()),
-                    ..Default::default()
-                },
-            )
-        })
-    });
-    div()
-        .child(StyledText::new(text.to_owned()).with_highlights(highlights))
-        .into_any_element()
-}
-
 fn index_notices(
     local: &str,
     action: &str,
@@ -642,10 +606,24 @@ fn reset_query_page(view: &mut View) {
     view.generation = view.generation.wrapping_add(1);
     if view.query.trim().is_empty() {
         view.selected.set(0);
-        view.previous_rows.clear();
-        view.results = Some(Vec::new());
-    } else if let Some(rows) = view.results.take() {
-        view.previous_rows = rows;
+        view.completed_rows = Arc::from([]);
+        view.pending_rows = Arc::from([]);
+        view.results = Some(Arc::from([]));
+        view.query_context = None;
+    } else {
+        view.selected.set(0);
+        view.results = None;
+        let query_context = &mut view.query_context;
+        if !query_context
+            .as_mut()
+            .is_some_and(|context| context.update(&view.query))
+        {
+            *query_context = QueryContext::new(&view.query);
+        }
+        view.pending_rows = query_context.as_mut().map_or_else(
+            || Arc::from([]),
+            |context| context.refine(&view.completed_rows),
+        );
     }
     view.note = "";
 }

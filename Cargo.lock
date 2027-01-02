@@ -1755,6 +1755,7 @@ version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-channel",
+ "crc32fast",
  "embed-manifest",
  "fyler-core",
  "fyler-engine-nvim",
@@ -1764,6 +1765,7 @@ dependencies = [
  "gpui",
  "gpui_windows",
  "image",
+ "memmap2",
  "nucleo-matcher",
  "raw-window-handle",
  "rayon",

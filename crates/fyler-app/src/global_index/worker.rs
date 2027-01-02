@@ -1,6 +1,5 @@
 use super::*;
 mod restart;
-use std::cell::Cell;
 
 impl QueryFeed {
     fn run_pending<'a>(
@@ -8,11 +7,9 @@ impl QueryFeed {
         shared: &Arc<Shared>,
         store: &Store,
         lives: impl Iterator<Item = &'a Live> + Clone,
-        release_at: &mut Option<Instant>,
     ) -> Result<()> {
         let previous = self.serial;
         if shared.warm_requested.swap(false, Ordering::AcqRel) {
-            *release_at = Some(Instant::now() + Duration::from_secs(30));
             for live in lives.clone() {
                 if shared.requests.load(Ordering::Acquire) != previous
                     || matches!(shared.mode(), Control::Pause | Control::Disable)
@@ -39,18 +36,6 @@ impl QueryFeed {
             }
             std::thread::yield_now();
         }
-        if self.serial != previous {
-            *release_at = self
-                .progress
-                .text
-                .trim()
-                .is_empty()
-                .then(|| Instant::now() + Duration::from_secs(30));
-        }
-        if release_at.is_some_and(|deadline| Instant::now() >= deadline) {
-            store.release_memory()?;
-            *release_at = None;
-        }
         Ok(())
     }
 }
@@ -72,7 +57,6 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
     let mut diagnostics = diagnostics::IndexDiagnostics::open(&cache);
     diagnostics.record(format_args!("worker started"));
     let disabled = cache.join("disabled");
-    const FREE_RESERVE: u64 = 256 * 1024 * 1024;
     let available = index_io::local_cache_available(&cache).context(IndexStartup(
         "Could not verify free disk space for the filename index (256 MiB minimum).",
     ))?;
@@ -98,7 +82,6 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
         Some(available),
         Ok(space),
     );
-    let last_free = Cell::new(available);
     let capacity = || -> Result<()> {
         let available = index_io::local_cache_available(&cache)?;
         if available < FREE_RESERVE {
@@ -108,7 +91,6 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             )
             .into());
         }
-        last_free.set(available);
         Ok(())
     };
 
@@ -130,7 +112,6 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
     if let Some(shared) = weak.upgrade() {
         shared.update(|view| view.exclusions = rules.iter().map(|r| r.path.clone()).collect());
     }
-    let mut release_at = None;
     while let Some(shared) = weak.upgrade() {
         let resume = shared.resume_requests.load(Ordering::Acquire);
         if let Some(previous_free) = blocked_free
@@ -200,7 +181,7 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             scopes.clear();
             shared.update(|view| {
                 view.exclusions = rules.iter().map(|r| r.path.clone()).collect();
-                view.results.clear();
+                view.results = Arc::from([]);
                 view.action_note = match result {
                     Ok(true) if command.remove => {
                         "Exclusion removed; current scopes will be rebuilt"
@@ -236,7 +217,7 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                     Ok(false) => "No exact registration matched that path",
                     Err(_) => "Scope unavailable or not admitted",
                 };
-                view.results.clear();
+                view.results = Arc::from([]);
             });
             next_source_poll = Instant::now();
             scopes.clear();
@@ -285,7 +266,7 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             }
             if matches!(mode, Control::Pause | Control::Disable) {
                 shared.update(|view| {
-                    view.results.clear();
+                    view.results = Arc::from([]);
                     view.roots_ready = 0;
                     view.roots_total = 0;
                 });
@@ -378,8 +359,16 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             }
             next_source_poll = Instant::now() + RETRY;
         }
+        let query_pending = shared.requests.load(Ordering::Acquire) != feed.serial
+            || shared.page.load(Ordering::Acquire) != feed.page;
+        let pending_query = query_pending
+            .then(|| shared.query.lock().expect("index query").clone())
+            .and_then(|text| Query::parse(&text).ok());
         for live in &mut scopes {
-            if live.complete && blocked_free.is_none() && !live.ready() {
+            let relevant = pending_query
+                .as_ref()
+                .is_none_or(|query| query.includes_root(&live.root.path, live.registered));
+            if relevant && live.complete && blocked_free.is_none() && !live.ready() {
                 match capacity().and_then(|()| {
                     reconcile(&mut store, live, || {
                         weak.strong_count() > 1
@@ -427,23 +416,18 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             .count();
         let now = Instant::now();
         let next = scopes.iter().position(|s| s.needs_build(now));
-        let build_allowed = shared.build_allowed.load(Ordering::Acquire);
         shared.update_if(|view| {
             let before = (view.status, view.action_note);
             view.roots_ready = ready;
             view.roots_total = scopes.len() + missing_registered;
-            view.status = if !build_allowed && next.is_some() && blocked_free.is_none() {
-                Status::Waiting
-            } else {
-                index_status(
-                    ready,
-                    scopes.len(),
-                    missing_registered,
-                    scopes.iter().any(|s| s.inaccessible != 0),
-                    next.is_some(),
-                    blocked_free.is_some(),
-                )
-            };
+            view.status = index_status(
+                ready,
+                scopes.len(),
+                missing_registered,
+                scopes.iter().any(|s| s.inaccessible != 0),
+                next.is_some(),
+                blocked_free.is_some(),
+            );
             if blocked_free.is_some() {
                 view.action_note = "Index paused until free disk space recovers or Ctrl+R retries";
             }
@@ -455,12 +439,7 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             let text = shared.query.lock().expect("index query");
             text.trim().is_empty() || Query::parse(&text).is_ok_and(|q| q.folder().is_some())
         } {
-            feed.run_pending(&shared, &store, scopes.iter(), &mut release_at)?;
-        }
-        if !build_allowed {
-            drop(shared);
-            std::thread::park_timeout(Duration::from_millis(100));
-            continue;
+            feed.run_pending(&shared, &store, scopes.iter())?;
         }
         // Retire stale generations even when no new build is due. Otherwise a
         // completed replacement keeps the previous full-volume copy until
@@ -490,7 +469,31 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                     std::thread::park_timeout(Duration::from_millis(2));
                     continue;
                 }
-                Ok(false) => next_cleanup = Instant::now() + RETRY,
+                Ok(false) => {
+                    next_cleanup = Instant::now() + RETRY;
+                    let idle_query = feed.progress.text.trim().is_empty() && !feed.continue_now;
+                    if next.is_none() && !query_pending && idle_query {
+                        match store.merge_one(&keep) {
+                            Ok(_) => (),
+                            Err(error) if space_failure(&error) => {
+                                let free = index_io::local_cache_available(&cache)?;
+                                log_space(
+                                    &mut diagnostics,
+                                    "merge",
+                                    "disk full",
+                                    Some(free),
+                                    store.space(),
+                                );
+                                diagnostics
+                                    .record(format_args!("generation merge paused: {error:#}"));
+                                blocked_free = Some(free);
+                                next_space_check = Instant::now() + RETRY;
+                            }
+                            Err(error) => diagnostics
+                                .record(format_args!("generation merge failed: {error:#}")),
+                        }
+                    }
+                }
                 Err(error) if space_failure(&error) => {
                     let free = index_io::local_cache_available(&cache)?;
                     log_space(
@@ -602,15 +605,11 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             };
             let mut build_load = index_io::BuildLoad::new();
             let mut pace_error = None;
-            if release_at.is_none() && feed.progress.text.trim().is_empty() {
-                release_at = Some(Instant::now() + Duration::from_secs(30));
-            }
             let outcome = build(
                 &mut store,
                 &mut replacement,
                 &excluded,
                 allowed,
-                capacity,
                 |db, n, current| {
                     scanned += n as u64;
                     shared.snapshot.lock().expect("index snapshot").scanned += n as u64;
@@ -647,14 +646,13 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                             .iter()
                             .chain(std::iter::once(if live.ready() { &*live } else { current }))
                             .chain(after.iter()),
-                        &mut release_at,
                     ) {
                         pace_failed.store(true, Ordering::Release);
                         pace_error = Some(error);
                         return;
                     }
                     if let Err(error) =
-                        build_load.after_batch(pending_query || feed.continue_now, last_free.get())
+                        build_load.after_batch(pending_query || feed.continue_now, free)
                     {
                         diagnostics.record(format_args!("build load sample failed: {error:#}"));
                         pace_failed.store(true, Ordering::Release);
@@ -667,13 +665,15 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             }
             match &outcome {
                 Ok(()) => diagnostics.record(format_args!(
-                    "build completed: scope={i} elapsed_ms={} scanned={scanned} inaccessible={}",
+                    "build completed: scope={i} elapsed_ms={} parked_ms={} scanned={scanned} inaccessible={}",
                     started.elapsed().as_millis(),
+                    build_load.parked_duration().as_millis(),
                     replacement.inaccessible
                 )),
                 Err(error) => diagnostics.record(format_args!(
-                    "build failed: scope={i} elapsed_ms={} scanned={scanned} error={error:#}",
-                    started.elapsed().as_millis()
+                    "build failed: scope={i} elapsed_ms={} parked_ms={} scanned={scanned} error={error:#}",
+                    started.elapsed().as_millis(),
+                    build_load.parked_duration().as_millis()
                 )),
             }
             if outcome.is_ok()

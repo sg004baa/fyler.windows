@@ -188,7 +188,7 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
   Filename index is a navigation feature. Enter opens the selected item's parent directory and selects the item in the ordinary file listing. If the item no longer exists, open its parent when possible. Do not expose file open, edit, delete, move, preview, or other direct file actions from Filename index. Ordinary file management owns those actions after navigation.
   `g/` remains the local file picker. It searches the active pane's catalog, and its `in:` and `under:` scopes are relative to that catalog's root. For example, `g/ in:src main` searches under `src` in the active root; `g/ under:src main` searches recursively. Filename index searches across indexed locations and does not change `g/` or `:Filter`.
   `Ctrl+L` explicitly registers a location. Registration removes default pruning at that root, while nested default exclusions still apply. It does not override hard user exclusions. `Ctrl+U` unregisters the location. Keep `g/` independent of the PC Filename index. Help describes the current keys and navigation behavior.
-  Keep visible matching details available to users without adding persistent key hints. Use UTF-8 byte ranges for highlighted portions of the full displayed path. Normalize slash direction for matching and highlighting. Treat dots as ordinary characters.
+  Both Find File and Filename index show plain result text without styling matched characters. Preserve the name-first columns, muted secondary location, selection surface and focus rail. Do not add persistent key hints. Treat dots as ordinary characters.
 - **Preview:** Space opens read-only popup, j/k traverses files and directories
   and Esc returns to the viewed entry; keep text syntax colors and image sizing.
   Directory/ZIP listings contain only direct names (folders indicated by a
@@ -257,12 +257,13 @@ zoomed content can scroll. Do not add side preview or named Workspace back.
 
 ### Filename index result stability
 
-The latest input owns the result page. Keep matches from the previous page
-provisional while typing (only contiguous survivors for simple name input);
-do not publish intermediate rank lists or authorize them for the new request.
-Prefer contiguous simple name matches over scattered fuzzy matches, and keep
-the complete fuzzy result set (including Unicode normalization and explicit
-operators). An empty query clears immediately. Apply ordinary changed subtrees
-without reranking unrelated name queries, and invalidate on unavailable or
+The latest input owns the result page. Keep earlier rows provisional while
+typing. When there are no earlier rows, a first preview may fill the empty
+list. Never authorize provisional rows for the new request.
+Rank fuzzy matches by continuity and word boundaries, then prefer shorter
+paths on ties. Keep the complete fuzzy result set, including Unicode
+normalization and explicit operators. An empty query clears immediately.
+Apply ordinary changed subtrees without reranking unrelated name queries,
+and invalidate on unavailable or
 uncertain scopes. Expected rejected individual entries are not an incomplete-
 scope warning. No additional persistent UI hints.

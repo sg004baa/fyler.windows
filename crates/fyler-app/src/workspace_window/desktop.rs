@@ -307,9 +307,6 @@ impl Desktop {
             }
             other => other,
         };
-        if matches!(&event, GuiEvent::FilenameIndexReady) {
-            return main.receive(event, window, cx);
-        }
         if let GuiEvent::Editor {
             pane_id,
             event: EditorEvent::MoveTabWindow,

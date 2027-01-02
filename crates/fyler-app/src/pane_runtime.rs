@@ -34,8 +34,7 @@ use fyler_engine_nvim::{NvimConfig, NvimEngine};
 use fyler_fsops::scan::ScanOptions;
 use fyler_fsops::watch::{FsWatcher, WatchEvent};
 use fyler_gui::app::{
-    FeedbackResultKind, GuiAction, GuiEvent, GuiOptions, PickerAction, TreeContextItem,
-    TreeRowClickKind,
+    FeedbackResultKind, GuiAction, GuiEvent, GuiOptions, TreeContextItem, TreeRowClickKind,
 };
 use fyler_gui::confirm::ConfirmChoice;
 
@@ -46,7 +45,7 @@ use super::extract_flow::{
 use super::feedback::{FeedbackOutcome, resolve_endpoint, send_feedback};
 use super::import_flow::{self, ImportController, ImportFlowResult};
 use super::nvim_locate;
-use super::picker::{ActivePicker, CatalogService, FilenameIndexStartupGuard, PickerSearchWorker};
+use super::picker::{ActivePicker, CatalogService, PickerSearchWorker};
 use super::save_flow::{FoldResult, SaveController, SaveFlowResult};
 use super::save_host;
 use super::session::{self, SessionPane, SessionState};
@@ -60,7 +59,7 @@ use super::{
     bookmark_list_message, default_root, dir_size_message, format_drive_paths,
     handle_activate_line, handle_begin_name_edit, handle_clipboard_copy_or_cut,
     handle_create_shortcut, handle_external_change, handle_mark_for_deletion, handle_open_as_admin,
-    handle_open_file_picker, handle_open_terminal, handle_picker_select, handle_yank_path,
+    handle_open_file_picker, handle_open_terminal, handle_picker_select_with, handle_yank_path,
     normalize_root, parse_sort_query, resolve_bookmark_query, resolve_cd_target, send_gui_message,
     send_save_result, send_view_state, sort_state_message, tree_edit_rejection,
 };
@@ -309,7 +308,6 @@ enum LoaderKind {
     },
     PickerReveal {
         target: TreePath,
-        action: fyler_gui::app::PickerAction,
         dir: TreePath,
     },
 }
@@ -1225,15 +1223,9 @@ fn run_session(
                     GuiAction::DiscardAndClose => AppEvent::DiscardAndClose,
                     GuiAction::Editor { pane_id, event } => AppEvent::Editor(pane_id, event),
                     GuiAction::LoaderCancel => AppEvent::LoaderCancel,
-                    GuiAction::PickerSelect {
-                        pane_id,
-                        target,
-                        action,
-                    } => AppEvent::PickerSelect {
-                        pane_id,
-                        target,
-                        action,
-                    },
+                    GuiAction::PickerSelect { pane_id, target } => {
+                        AppEvent::PickerSelect { pane_id, target }
+                    }
                     GuiAction::PickerQuery {
                         pane_id,
                         request_id,
@@ -1406,18 +1398,15 @@ fn run_session(
             let mut deferred_launches=VecDeque::new();
             let mut git = GitRefresher::new(event_tx.clone());
             let mut catalogs = CatalogService::new(event_tx.clone());
-            let startup_guard = Arc::new(FilenameIndexStartupGuard::new(gui_event_tx.clone()));
             for (pane_id, pane) in &panes {
                 if pane.unavailable.is_none() {
-                    catalogs.register_initial_pane(
+                    catalogs.register_pane(
                         *pane_id,
                         pane.root.clone(),
                         pane.save_controller.bound_root_identity(),
-                        Arc::clone(&startup_guard),
                     );
                 }
             }
-            drop(startup_guard);
 
             let mut active_picker: Option<ActivePicker> = None;
             let mut picker_selection_pending = false;
@@ -4600,7 +4589,6 @@ fn run_session(
                     AppEvent::PickerSelect {
                         pane_id,
                         target,
-                        action,
                     } => {
                         if picker_selection_pending {
                             continue;
@@ -4645,7 +4633,6 @@ fn run_session(
                                     include_hidden,
                                     pane_id,
                                     target: completion_target,
-                                    action,
                                     result: Ok(result),
                                 });
                             });
@@ -4656,7 +4643,6 @@ fn run_session(
                                     include_hidden,
                                     pane_id,
                                     target,
-                                    action,
                                     result: Err(format!(
                                         "Failed to start selection check worker: {error}"
                                     )),
@@ -4671,7 +4657,6 @@ fn run_session(
                         include_hidden,
                         pane_id,
                         target,
-                        action,
                         result,
                     } => {
                         if !picker_selection_pending {
@@ -4732,19 +4717,31 @@ fn run_session(
                                 }
                             }
                             Ok(_) => {
-                                if owner!=pane_id && action==PickerAction::Jump {
-                                    active=pane_id;
-                                    last_active=layout.visible(active).sibling_leaf(active).unwrap_or(active);
+                                if owner != pane_id {
+                                    active = pane_id;
+                                    last_active = layout
+                                        .visible(active)
+                                        .sibling_leaf(active)
+                                        .unwrap_or(active);
                                     layout.remember(active);
-                                    if gui_event_tx.send(GuiEvent::LayoutChanged{layout:layout.clone(),active}).is_err()
-                                        || gui_event_tx.send(GuiEvent::ActivateWindow(active)).is_err(){return}
+                                    if gui_event_tx
+                                        .send(GuiEvent::LayoutChanged {
+                                            layout: layout.clone(),
+                                            active,
+                                        })
+                                        .is_err()
+                                        || gui_event_tx
+                                            .send(GuiEvent::ActivateWindow(active))
+                                            .is_err()
+                                    {
+                                        return;
+                                    }
                                 }
-                                if action == PickerAction::Jump
-                                    && session
-                                        .save_controller
-                                        .baseline()
-                                        .get_by_path(&target.path)
-                                        .is_none()
+                                if session
+                                    .save_controller
+                                    .baseline()
+                                    .get_by_path(&target.path)
+                                    .is_none()
                                     && let Some(dir) = super::next_picker_reveal_directory(
                                         session.save_controller.baseline(),
                                         &target.path,
@@ -4780,7 +4777,6 @@ fn run_session(
                                     request_picker_reveal_load(
                                         pane_id,
                                         target.path,
-                                        action,
                                         dir,
                                         session,
                                         &shared_ids,
@@ -4790,14 +4786,11 @@ fn run_session(
                                     continue;
                                 }
                                 let engine = Arc::clone(&session.engine);
-                                let root = session.root.clone();
-                                if handle_picker_select(
+                                if handle_picker_select_with(
                                     pane_id,
                                     target.path,
-                                    action,
                                     &mut session.save_controller,
                                     engine.as_ref(),
-                                    &root,
                                     &gui_event_tx,
                                     &session.computed_dir_sizes,
                                 )
@@ -5679,13 +5672,10 @@ fn run_session(
                                                 &mut catalogs,
                                             )
                                         }
-                                        LoaderKind::PickerReveal {
-                                            target, action, ..
-                                        } => {
+                                        LoaderKind::PickerReveal { target, .. } => {
                                             let next = match finish_picker_reveal_load(
                                                 pane_id,
                                                 &target,
-                                                action,
                                                 baseline,
                                                 session,
                                                 &gui_event_tx,
@@ -5697,7 +5687,6 @@ fn run_session(
                                                 request_picker_reveal_load(
                                                     pane_id,
                                                     target,
-                                                    action,
                                                     dir,
                                                     session,
                                                     &shared_ids,
@@ -8616,7 +8605,6 @@ fn request_directory_load(
 fn request_picker_reveal_load(
     pane_id: PaneId,
     target: TreePath,
-    action: fyler_gui::app::PickerAction,
     dir: TreePath,
     session: &PaneSession,
     shared_ids: &Arc<Mutex<IdAllocator>>,
@@ -8633,7 +8621,6 @@ fn request_picker_reveal_load(
         root: root.clone(),
         kind: LoaderKind::PickerReveal {
             target,
-            action,
             dir: dir.clone(),
         },
         cancel: Arc::clone(&cancel),
@@ -9153,7 +9140,6 @@ fn finish_directory_load(
 fn finish_picker_reveal_load(
     pane_id: PaneId,
     target: &TreePath,
-    action: PickerAction,
     baseline: BaselineTree,
     session: &mut PaneSession,
     gui_event_tx: &CountingSender<GuiEvent>,
@@ -9178,14 +9164,11 @@ fn finish_picker_reveal_load(
         .is_some()
     {
         let engine = Arc::clone(&session.engine);
-        let root = session.root.clone();
-        handle_picker_select(
+        handle_picker_select_with(
             pane_id,
             target.clone(),
-            action,
             &mut session.save_controller,
             engine.as_ref(),
-            &root,
             gui_event_tx,
             &session.computed_dir_sizes,
         )?;
@@ -9628,13 +9611,10 @@ mod tests {
         crate::handle_picker_select_with(
             PaneId::new(1),
             target.clone(),
-            PickerAction::Jump,
             &mut controller,
             engine.as_ref(),
-            &root,
             &gui,
             &HashMap::new(),
-            &mut |_| panic!("Jump must not open an external file"),
         )
         .unwrap();
         timeout(LIMIT, async {

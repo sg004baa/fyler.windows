@@ -1,28 +1,14 @@
-//! fuzzy finder専用SearchCatalogの読み取り専用walker。
+//! Fuzzy-finder search catalog over a directory tree.
 //!
-//! `ignore::WalkBuilder`の並列walkで`root`部分木を列挙する。並列walkは到達順が
-//! 非決定的なので、候補の順序に意味は無い(同点scoreの安定順はmatching側で
-//! path昇順として決める。`fyler-app`のpicker参照)。
-//!
-//! フィルタは全て無効化する(`.standard_filters(false)`+個別無効化)。file
-//! managerはgitignore対象・hidden・`.git`配下も含めて全て索引する必要があるため、
-//! 候補カバレッジは従来の単一スレッドwalkerと完全に一致する。symlink/junction/
-//! reparse pointには潜らない(`.follow_links(false)`)。
-//!
-//! `\\?\`変換は`long_path::to_fs`の呼び出し1か所に閉じ込める(絶対ルール3)。
-//! WalkBuilderへ渡すrootだけを拡張形式へ変換し、各entryの論理パスは
-//! `entry.path()`から拡張形式rootをstrip_prefixした相対成分で組み立てる
-//! (`\\?\`文字列自体はこのモジュールに現れない)。
-//!
-//! 効果hiddenの伝播: entryは、自身の名前が`.`始まり/Windows hidden属性/root配下の
-//! いずれかの祖先がhiddenなら hidden とする。並列walkでは、`ignore`が親ディレクトリ
-//! entryを子より先にvisitorへ渡す保証を使い、visit時にdir→累積hiddenを共有mapへ
-//! 記録して子から参照する。
+//! Windows uses the fixed-volume directory-page walker when the root is on
+//! NTFS. Other roots use the parallel `ignore` walker. Neither follows
+//! symlinks or reparse points.
 
 use std::collections::HashMap;
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -220,7 +206,7 @@ pub fn current_root_identity(path: &Path) -> Option<FileIdentity> {
 #[cfg(windows)]
 pub(crate) struct IndexParent {
     directory: PathBuf,
-    _ancestors: Vec<std::fs::File>,
+    ancestors: Vec<std::fs::File>,
 }
 
 #[cfg(windows)]
@@ -247,8 +233,20 @@ impl IndexParent {
         }
         Some(Self {
             directory: crate::long_path::to_fs(&directory),
-            _ancestors: ancestors,
+            ancestors,
         })
+    }
+
+    pub(crate) fn matches_directory(&self, volume: u64, file: u128) -> bool {
+        use std::os::windows::io::AsRawHandle;
+
+        let Some(directory) = self.ancestors.last() else {
+            return false;
+        };
+        crate::identity::capture_handle_identity(windows::Win32::Foundation::HANDLE(
+            directory.as_raw_handle(),
+        ))
+        .is_ok_and(|identity| identity.volume == volume && identity.file == file)
     }
 
     pub(crate) fn child(
@@ -333,12 +331,10 @@ fn open_picker_metadata(path: &Path, directory: bool) -> Option<std::fs::File> {
         .ok()
 }
 
-/// `root`以下を並列列挙し、候補をbatch単位で返す。
+/// Enumerate `root` and deliver candidates in batches.
 ///
-/// walkは専用スレッド上で行い、呼び出し側スレッドはchannelから受けたbatchを
-/// `on_batch`/`on_progress`へ単一consumerとして流す(callbackはworkerスレッドへ
-/// 移動しない)。`cancel`はvisitorが確認し、立っていれば`WalkState::Quit`で巻き取る。
-/// キャンセルが確定していれば`Ok(None)`を返す。
+/// Cancellation returns `Ok(None)`. On Windows NTFS, the directory-page walk
+/// runs on the calling thread and publishes each full batch immediately.
 pub fn build_catalog(
     root: &Path,
     cancel: &AtomicBool,
@@ -349,6 +345,45 @@ pub fn build_catalog(
     // rootの列挙失敗はfatal(従来契約)。子dirの失敗はskipped扱いで継続する。
     std::fs::read_dir(&fs_root)
         .with_context(|| format!("failed to enumerate catalog root: {}", root.display()))?;
+
+    #[cfg(windows)]
+    if crate::directory_page::fixed_ntfs(root)? {
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        let mut indexed_count = 0usize;
+        let skipped_directories = match windows_ids::walk(&fs_root, cancel, |candidate| {
+            batch.push(candidate);
+            if batch.len() == BATCH_SIZE {
+                indexed_count += batch.len();
+                on_batch(std::mem::replace(
+                    &mut batch,
+                    Vec::with_capacity(BATCH_SIZE),
+                ));
+                on_progress(CatalogProgress { indexed_count });
+            }
+            Ok(())
+        }) {
+            Ok(skipped) => skipped,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::Interrupted
+                    && cancel.load(Ordering::Relaxed) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if !batch.is_empty() {
+            indexed_count += batch.len();
+            on_batch(batch);
+            on_progress(CatalogProgress { indexed_count });
+        }
+        return Ok(Some(CatalogSummary {
+            indexed_count,
+            skipped_directories,
+        }));
+    }
 
     let hidden_by_dir: Mutex<HashMap<String, bool>> = Mutex::new(HashMap::new());
     let skipped_directories = AtomicUsize::new(0);
@@ -379,7 +414,8 @@ pub fn build_catalog(
                 .threads(threads)
                 .build_parallel();
             walker.run(|| {
-                let mut collector = BatchCollector::new(batch_tx.clone());
+                let mut collector = BatchCollector::new(batch_tx.clone(), fs_root, cancel);
+
                 Box::new(move |result| {
                     if cancel.load(Ordering::Relaxed) {
                         return WalkState::Quit;
@@ -488,17 +524,28 @@ fn make_candidate(
     Some(candidate)
 }
 
-/// worker毎のbatch蓄積。満杯でchannelへ送り、drop時に残りをflushする。
-struct BatchCollector {
+#[cfg(windows)]
+#[path = "catalog/windows.rs"]
+mod windows_ids;
+struct BatchCollector<'a> {
     batch: Vec<SearchCandidate>,
     tx: mpsc::Sender<Vec<SearchCandidate>>,
+    #[cfg(windows)]
+    root: &'a Path,
+    cancel: &'a AtomicBool,
 }
-
-impl BatchCollector {
-    fn new(tx: mpsc::Sender<Vec<SearchCandidate>>) -> Self {
+impl<'a> BatchCollector<'a> {
+    fn new(
+        tx: mpsc::Sender<Vec<SearchCandidate>>,
+        _root: &'a Path,
+        cancel: &'a AtomicBool,
+    ) -> Self {
         Self {
             batch: Vec::with_capacity(BATCH_SIZE),
             tx,
+            #[cfg(windows)]
+            root: _root,
+            cancel,
         }
     }
 
@@ -510,14 +557,16 @@ impl BatchCollector {
     }
 
     fn flush(&mut self) {
-        if !self.batch.is_empty() {
+        if !self.batch.is_empty() && !self.cancel.load(Ordering::Relaxed) {
+            #[cfg(windows)]
+            windows_ids::populate_identities(self.root, &mut self.batch, self.cancel);
             let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(BATCH_SIZE));
             let _ = self.tx.send(batch);
         }
     }
 }
 
-impl Drop for BatchCollector {
+impl Drop for BatchCollector<'_> {
     fn drop(&mut self) {
         self.flush();
     }
@@ -554,6 +603,15 @@ mod tests {
             .iter()
             .map(|candidate| (&*candidate.display, candidate.hidden))
             .collect::<HashMap<_, _>>();
+        #[cfg(windows)]
+        {
+            let directory = candidates
+                .iter()
+                .find(|candidate| candidate.display.as_ref() == "visible")
+                .unwrap();
+            assert_eq!(directory.meta.as_ref().unwrap().size, None);
+            assert!(directory.identity.is_some());
+        }
         assert_eq!(by_path.len(), 4);
         assert!(!by_path["visible"]);
         assert!(!by_path["visible/file.txt"]);
@@ -637,6 +695,74 @@ mod tests {
         let root_parent = IndexParent::open(root.path(), "").unwrap();
         assert!(root_parent.child(&root_file, EntryKind::File).is_some());
         assert!(root_parent.child(&nested, EntryKind::Dir).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn catalog_identity_matches_selection_and_rejects_same_path_replacement() {
+        let root = tempdir().unwrap();
+        let nested = root.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let path = nested.join("item.txt");
+        fs::write(&path, b"first").unwrap();
+
+        let candidates = collect(root.path(), &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.display.as_ref() == "nested/item.txt")
+            .unwrap();
+        let catalog_identity = candidate.identity.clone().unwrap();
+        assert_eq!(
+            current_candidate_identity(root.path(), "nested/item.txt", EntryKind::File, true),
+            Some(catalog_identity.clone())
+        );
+
+        fs::rename(&path, nested.join("moved-aside.txt")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        let replacement_candidates = collect(root.path(), &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        let replacement = replacement_candidates
+            .iter()
+            .find(|candidate| candidate.display.as_ref() == "nested/item.txt")
+            .unwrap()
+            .identity
+            .clone();
+        assert_ne!(replacement, Some(catalog_identity.clone()));
+        assert_ne!(
+            current_candidate_identity(root.path(), "nested/item.txt", EntryKind::File, true),
+            Some(catalog_identity.clone())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn catalog_identities_match_selection_across_directory_id_buffers() {
+        let root = tempdir().unwrap();
+        let suffix = "x".repeat(180);
+        let first = format!("file-0000-{suffix}");
+        let last = format!("file-0599-{suffix}");
+        for index in 0..600 {
+            let name = format!("file-{index:04}-{suffix}");
+            fs::write(root.path().join(name), b"").unwrap();
+        }
+
+        let candidates = collect(root.path(), &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        for name in [&first, &last] {
+            let candidate = candidates
+                .iter()
+                .find(|candidate| candidate.display.as_ref() == name)
+                .unwrap();
+            let identity = candidate.identity.clone().unwrap();
+            assert_eq!(
+                current_candidate_identity(root.path(), name, EntryKind::File, true),
+                Some(identity)
+            );
+        }
     }
 
     #[cfg(unix)]
