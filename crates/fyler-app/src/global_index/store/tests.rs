@@ -36,11 +36,7 @@ fn children_returns_only_direct_children_with_prefix_and_punctuation_siblings() 
         .map(|(index, relative)| Leaf {
             relative: (*relative).into(),
             kind: EntryKind::File,
-            id: FileIdentity {
-                volume: root.id.volume,
-                file: index as u128 + 1,
-            },
-            meta: EntryMeta::default(),
+            file: index as u128 + 1,
         })
         .collect::<Vec<_>>();
     store.append(&build, &leaves)?;
@@ -93,8 +89,7 @@ fn candidate_snapshots_are_stable_across_seal_and_reload() -> Result<()> {
     let first = Leaf {
         relative: "a.txt".into(),
         kind: EntryKind::File,
-        id: root.id.clone(),
-        meta: EntryMeta::default(),
+        file: 11,
     };
     store.append(&build, std::slice::from_ref(&first))?;
     let partial = store.building_stamp(&build);
@@ -135,8 +130,7 @@ fn cold_candidate_snapshot_survives_cross_chunk_subtree_replacement() -> Result<
                 format!("other-{index:03}")
             },
             kind: EntryKind::File,
-            id: root.id.clone(),
-            meta: EntryMeta::default(),
+            file: index as u128 + 1,
         })
         .collect::<Vec<_>>();
     for batch in leaves.chunks(CHUNK) {
@@ -152,8 +146,7 @@ fn cold_candidate_snapshot_survives_cross_chunk_subtree_replacement() -> Result<
             emit(Leaf {
                 relative: format!("folder/new-{index:03}"),
                 kind: EntryKind::Dir,
-                id: root.id.clone(),
-                meta: EntryMeta::default(),
+                file: index as u128 + 1000,
             })?;
         }
         Ok(())
@@ -200,8 +193,7 @@ fn invalid_append_does_not_change_candidate_snapshot() -> Result<()> {
     let valid = Leaf {
         relative: "valid.txt".into(),
         kind: EntryKind::File,
-        id: root.id.clone(),
-        meta: EntryMeta::default(),
+        file: 17,
     };
     store.append(&build, std::slice::from_ref(&valid))?;
     let stamp = store.building_stamp(&build);
@@ -218,52 +210,41 @@ fn invalid_append_does_not_change_candidate_snapshot() -> Result<()> {
 }
 
 #[test]
-fn metadata_round_trips_through_append_page_and_subtree_replacement() -> Result<()> {
+fn file_id_updates_survive_append_page_and_subtree_replacement() -> Result<()> {
     let cache = tempfile::tempdir()?;
     let (_fixture, root) = scope()?;
     let mut store = Store::open(cache.path())?;
-    let meta = EntryMeta {
-        created: Some(UNIX_EPOCH - Duration::new(7, 123)),
-        accessed: Some(UNIX_EPOCH + Duration::new(8, 456)),
-        hidden: true,
-        readonly: true,
-        system: Some(false),
-        size: Some(u64::MAX),
-        modified: Some(UNIX_EPOCH - Duration::new(2, 999_999_999)),
-        is_placeholder: true,
-    };
-    let build = store.start(root.clone())?;
+    let build = store.start(root)?;
     let leaf = Leaf {
         relative: "meta.bin".into(),
         kind: EntryKind::File,
-        id: root.id.clone(),
-        meta,
+        file: u128::MAX - 12,
     };
     store.append(&build, std::slice::from_ref(&leaf))?;
     let stamp = store.seal(build)?;
-    assert_eq!(store.leaf(&stamp, "meta.bin")?.unwrap().meta, meta);
-    assert_eq!(store.page(&stamp, "", None)?[0].meta, meta);
+    assert_eq!(store.leaf(&stamp, "meta.bin")?.unwrap().file, leaf.file);
+    assert_eq!(store.page(&stamp, "", None)?[0].file, leaf.file);
+    let updated = Leaf {
+        file: leaf.file - 1,
+        ..leaf
+    };
     store.replace_subtrees(Update::Published(&stamp), ["meta.bin"], |_, emit| {
-        emit(leaf.clone())
+        emit(updated.clone())
     })?;
-    assert_eq!(store.leaf(&stamp, "meta.bin")?.unwrap().meta, meta);
+    assert_eq!(store.leaf(&stamp, "meta.bin")?.unwrap().file, updated.file);
+    assert_eq!(store.page(&stamp, "", None)?[0].file, updated.file);
     Ok(())
 }
 
 #[test]
-fn symlink_kind_and_placeholder_metadata_round_trip_through_store_paths() -> Result<()> {
+fn symlink_kind_and_file_id_round_trip_through_store_paths() -> Result<()> {
     let cache = tempfile::tempdir()?;
     let (_fixture, root) = scope()?;
     let mut store = Store::open(cache.path())?;
     let link = Leaf {
         relative: "cloud/link".into(),
         kind: EntryKind::Symlink,
-        id: root.id.clone(),
-        meta: EntryMeta {
-            is_placeholder: true,
-            size: Some(0),
-            ..EntryMeta::default()
-        },
+        file: u128::MAX,
     };
     let build = store.start(root)?;
     store.append(&build, std::slice::from_ref(&link))?;
@@ -305,8 +286,7 @@ fn trimming_reclaims_blob_space_without_touching_live_generation_or_policy() -> 
             .map(|index| Leaf {
                 relative: format!("stale/{index:05}.txt"),
                 kind: EntryKind::File,
-                id: root.id.clone(),
-                meta: EntryMeta::default(),
+                file: *index as u128 + 1,
             })
             .collect::<Vec<_>>();
         store.append(&old, &leaves)?;
@@ -327,8 +307,7 @@ fn trimming_reclaims_blob_space_without_touching_live_generation_or_policy() -> 
         &[Leaf {
             relative: "live.txt".into(),
             kind: EntryKind::File,
-            id: root.id.clone(),
-            meta: EntryMeta::default(),
+            file: 999,
         }],
     )?;
     let live = store.seal(build)?;
@@ -375,8 +354,7 @@ fn reopens_disposable_cache_without_publishing_a_prior_session() -> Result<()> {
     let item = Leaf {
         relative: "資料.txt".into(),
         kind: EntryKind::File,
-        id: root.id.clone(),
-        meta: EntryMeta::default(),
+        file: 27,
     };
     store.append(&build, &[item])?;
     assert!(store.page(&build.0, "", None).is_err());
@@ -407,20 +385,12 @@ fn deleted_base_paths_stay_tombstoned_through_lookup_children_directory_and_reop
     let dir = Leaf {
         relative: "folder".into(),
         kind: EntryKind::Dir,
-        id: FileIdentity {
-            volume: root.id.volume,
-            file: 77,
-        },
-        meta: EntryMeta::default(),
+        file: 77,
     };
-    let leaf = |relative: &str, id: u128| Leaf {
+    let leaf = |relative: &str, file: u128| Leaf {
         relative: relative.into(),
         kind: EntryKind::File,
-        id: FileIdentity {
-            volume: root.id.volume,
-            file: id,
-        },
-        meta: EntryMeta::default(),
+        file,
     };
     store.append(
         &build,
@@ -466,8 +436,7 @@ fn building_subtree_replacement_invalidates_snapshot_and_seal_invalidates_buildi
     let file = |relative: &str| Leaf {
         relative: relative.into(),
         kind: EntryKind::File,
-        id: root.id.clone(),
-        meta: EntryMeta::default(),
+        file: 35,
     };
     store.append(&build, &[file("folder/old")])?;
     let partial = store.building_stamp(&build);
@@ -494,8 +463,7 @@ fn subtree_replacement_is_scoped_and_rolls_back_on_invalid_population() -> Resul
     let file = |relative: &str| Leaf {
         relative: relative.into(),
         kind: EntryKind::File,
-        id: root.id.clone(),
-        meta: EntryMeta::default(),
+        file: 36,
     };
     storage.append(
         &build,
@@ -567,27 +535,23 @@ fn subtree_replacement_is_scoped_and_rolls_back_on_invalid_population() -> Resul
             "src0/keep.txt"
         ]
     );
-    assert!(names(&before).iter().any(|p| p == "src/deep/old.txt"));
+    let same_layout = storage.candidates(&stamp)?;
     storage.replace_subtrees(Update::Published(&stamp), ["src"], |_, emit| {
         emit(Leaf {
-            meta: EntryMeta {
-                modified: Some(std::time::UNIX_EPOCH),
-                ..EntryMeta::default()
-            },
+            file: 101,
             ..file("src")
         })?;
         emit(Leaf {
-            meta: EntryMeta {
-                modified: Some(std::time::UNIX_EPOCH),
-                ..EntryMeta::default()
-            },
+            file: 102,
             ..file("src/new.txt")
         })
     })?;
-    assert!(Arc::ptr_eq(&updated, &storage.candidates(&stamp)?));
+    assert!(Arc::ptr_eq(&same_layout, &storage.candidates(&stamp)?));
     storage.release_memory()?;
     let restored = storage.candidates(&stamp)?;
     assert_eq!(names(&updated), names(&restored));
+    assert_eq!(storage.leaf(&stamp, "src")?.unwrap().file, 101);
+    assert_eq!(storage.leaf(&stamp, "src/new.txt")?.unwrap().file, 102);
     Ok(())
 }
 
@@ -601,8 +565,7 @@ fn partial_stamp_pages_only_until_its_build_is_sealed() -> Result<()> {
     let file = Leaf {
         relative: "visible.txt".into(),
         kind: EntryKind::File,
-        id: root.id.clone(),
-        meta: EntryMeta::default(),
+        file: 37,
     };
     storage.append(&build, std::slice::from_ref(&file))?;
     assert_eq!(storage.page(&partial, "", None)?[0].relative, "visible.txt");
@@ -651,8 +614,7 @@ fn invalid_leaf_rolls_back_whole_chunk_and_existing_database_is_not_consumed() -
     let file = |name: &str| Leaf {
         relative: name.into(),
         kind: EntryKind::File,
-        id: root.id.clone(),
-        meta: EntryMeta::default(),
+        file: 38,
     };
     assert!(
         storage
@@ -680,24 +642,18 @@ fn checkpoint_reopens_only_for_exact_scope_and_policy_and_trim_invalidates_it() 
     let (_fixture, root) = scope()?;
     let mut store = Store::open(cache.path())?;
     let build = store.start(root.clone())?;
-    let directory_id = FileIdentity {
-        volume: root.id.volume,
-        file: 77,
-    };
     store.append(
         &build,
         &[
             Leaf {
                 relative: "folder".into(),
                 kind: EntryKind::Dir,
-                id: directory_id,
-                meta: EntryMeta::default(),
+                file: 77,
             },
             Leaf {
                 relative: "folder/file.txt".into(),
                 kind: EntryKind::File,
-                id: root.id.clone(),
-                meta: EntryMeta::default(),
+                file: 39,
             },
         ],
     )?;
@@ -717,20 +673,58 @@ fn checkpoint_reopens_only_for_exact_scope_and_policy_and_trim_invalidates_it() 
     assert_eq!((journal, next, inaccessible), (u64::MAX, 123, u64::MAX));
     assert_eq!(reopened.directory(&resumed, 77)?, Some("folder".into()));
 
-    // Subtree updates on a resumed generation must work before populating
-    // the in-memory candidate cache.
     reopened.replace_subtrees(Update::Published(&resumed), ["folder"], |_, emit| {
         emit(Leaf {
             relative: "folder/new.txt".into(),
             kind: EntryKind::File,
-            id: root.id.clone(),
-            meta: EntryMeta::default(),
+            file: 40,
         })
     })?;
     assert_eq!(reopened.candidates(&resumed)?.relative(0), "folder/new.txt");
+    assert_eq!(reopened.leaf(&resumed, "folder/new.txt")?.unwrap().file, 40);
     assert!(reopened.trim_one(&[])?);
     assert!(reopened.candidates(&resumed).is_err());
     assert!(reopened.resume(&root, policy)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn schema_six_candidate_store_rebuilds_preserving_policy_and_reclaiming_blobs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (fixture, root) = scope()?;
+    let mut store = Store::open(dir.path())?;
+    let rule = super::super::exclusion::Rule {
+        path: fixture.path().join("private"),
+        scope: fyler_fsops::index_io::IndexRoot {
+            path: fixture.path().to_owned(),
+            identity: root.id.clone(),
+            volume: None,
+        },
+    };
+    store.exclude(&rule)?;
+    let build = store.start(root.clone())?;
+    store.append(
+        &build,
+        &[Leaf {
+            relative: "old-generation.txt".into(),
+            kind: EntryKind::File,
+            file: 9001,
+        }],
+    )?;
+    let old = store.seal(build)?;
+    store.checkpoint(&old, b"policy", 1, 123, 0)?;
+    store.db.pragma_update(None, "user_version", 6)?;
+    drop(store);
+
+    let mut rebuilt = Store::open(dir.path())?;
+    assert!(rebuilt.resume(&root, b"policy")?.is_none());
+    while rebuilt.trim_one(&[])? {}
+    assert_eq!(rebuilt.exclusions()?, [rule]);
+    let blobs = std::fs::read_dir(dir.path())?
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "bin"))
+        .count();
+    assert_eq!(blobs, 0);
     Ok(())
 }
 
@@ -754,8 +748,7 @@ fn cache_shape_can_be_rebuilt_but_missing_privacy_policy_cannot_be_invented() ->
         &[Leaf {
             relative: "old.txt".into(),
             kind: EntryKind::File,
-            id: scope.id.clone(),
-            meta: EntryMeta::default(),
+            file: 41,
         }],
     )?;
     let old = db.seal(old)?;

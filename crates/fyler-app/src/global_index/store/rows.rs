@@ -122,19 +122,11 @@ fn split_parts(relative: &str, kind: EntryKind) -> (&str, &str, EntryKind) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fyler_core::fileinfo::EntryMeta;
-    use fyler_core::undo::FileIdentity;
-    use std::time::UNIX_EPOCH;
-
     fn leaf(relative: &str) -> Leaf {
         Leaf {
             relative: relative.to_owned(),
             kind: EntryKind::File,
-            id: FileIdentity { volume: 1, file: 1 },
-            meta: EntryMeta {
-                modified: Some(UNIX_EPOCH),
-                ..EntryMeta::default()
-            },
+            file: 1,
         }
     }
 

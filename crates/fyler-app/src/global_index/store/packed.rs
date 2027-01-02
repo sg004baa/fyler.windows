@@ -6,16 +6,14 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use memmap2::{Mmap, MmapOptions};
 
-use super::{Leaf, decode_kind, decode_meta, encode_kind, encode_meta, id_bytes, safe_relative};
-#[cfg(test)]
-use fyler_core::fileinfo::EntryMeta;
+use super::{Leaf, decode_kind, encode_kind, safe_relative};
 use fyler_core::tree::EntryKind;
 
 const MAGIC: &[u8; 8] = b"FYLPACK1";
 const HEADER: usize = 40;
 const HOT_RECORD: usize = 17;
-const COLD_RECORD: usize = 69;
-const VERSION: u32 = 1;
+const COLD_RECORD: usize = 16;
+const VERSION: u32 = 2;
 
 /// Immutable, validated view of one packed filename-index generation.
 pub(super) struct Packed {
@@ -69,10 +67,7 @@ impl Packed {
             record[16] = encode_kind(leaf.kind) as u8;
             hot.extend_from_slice(&record);
 
-            let mut metadata = [0u8; COLD_RECORD];
-            metadata[..24].copy_from_slice(&id_bytes(&leaf.id));
-            metadata[24..69].copy_from_slice(&encode_meta(leaf.meta));
-            cold.extend_from_slice(&metadata);
+            cold.extend_from_slice(&leaf.file.to_le_bytes());
         }
         let count = hot.len() / HOT_RECORD;
         ensure!(count <= u32::MAX as usize, "Packed index too large");
@@ -280,17 +275,12 @@ impl Packed {
         Ok(Leaf {
             relative,
             kind,
-            id: super::parse_id(&cold[..24])?,
-            meta: decode_meta(&cold[24..69])?,
+            file: u128::from_le_bytes(cold.try_into()?),
         })
     }
 
     pub(super) fn file_id(&self, index: usize) -> u128 {
-        u128::from_le_bytes(
-            self.cold_record(index)[8..24]
-                .try_into()
-                .expect("validated"),
-        )
+        u128::from_le_bytes(self.cold_record(index).try_into().expect("validated"))
     }
 
     fn hot_record(&self, index: usize) -> &[u8; HOT_RECORD] {
@@ -364,41 +354,33 @@ fn ensure_space(available: u64, encoded_bytes: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fyler_core::undo::FileIdentity;
-    use std::time::{Duration, UNIX_EPOCH};
-
     fn sample(relative: &str, file: u128, kind: EntryKind) -> Leaf {
         Leaf {
             relative: relative.to_owned(),
             kind,
-            id: FileIdentity {
-                volume: 0x1020,
-                file,
-            },
-            meta: EntryMeta {
-                created: Some(UNIX_EPOCH - Duration::new(2, 3)),
-                modified: Some(UNIX_EPOCH + Duration::new(8, 9)),
-                hidden: true,
-                size: Some(42),
-                ..EntryMeta::default()
-            },
+            file,
         }
     }
 
     #[test]
-    fn round_trip_unicode_parts_identity_and_metadata() -> Result<()> {
+    fn round_trip_uses_16_byte_file_id_records() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("generation.pack");
+        let file_id = 0xfeed_beef_0123_4567_89ab_cdef_fedc_ba98;
         let leaves = vec![
-            sample("雪/α.txt", 17, EntryKind::File),
+            sample("雪/α.txt", file_id, EntryKind::File),
             sample("雪/猫", 18, EntryKind::Dir),
         ];
         let packed = Packed::write(&path, 23, leaves.clone().into_iter())?;
         assert_eq!(packed.len(), 2);
         assert_eq!(packed.parts(0), ("雪/", "α.txt", EntryKind::File));
-        assert_eq!(packed.file_id(0), 17);
+        assert_eq!(packed.file_id(0), file_id);
         assert_eq!(packed.leaf(0)?, leaves[0]);
         assert_eq!(Packed::open(&path, 23)?.leaf(1)?, leaves[1]);
+        assert_eq!(
+            std::fs::metadata(&path)?.len() as usize,
+            HEADER + 2 * 33 + "雪/α.txt猫".len()
+        );
         assert!(Packed::open(&path, 24).is_err());
         assert!(Packed::write(&path, 23, std::iter::empty()).is_err());
         Ok(())
@@ -427,11 +409,25 @@ mod tests {
             .is_err()
         );
         Packed::write(&path, 1, vec![leaf].into_iter())?;
-        let mut bytes = std::fs::read(&path)?;
-        bytes[HEADER + 16] = 0xff;
-        std::fs::write(&path, bytes)?;
+        let original = std::fs::read(&path)?;
+        let mut corrupt_crc = original.clone();
+        corrupt_crc[HEADER + 16] = 0xff;
+        std::fs::write(&path, &corrupt_crc)?;
+        assert!(Packed::open(&path, 1).is_err());
+
+        let mut invalid_kind = original;
+        invalid_kind[HEADER + 16] = 0xff;
+        rewrite_checksum(&mut invalid_kind);
+        std::fs::write(&path, invalid_kind)?;
         assert!(Packed::open(&path, 1).is_err());
         Ok(())
+    }
+
+    fn rewrite_checksum(bytes: &mut [u8]) {
+        let mut checksum = crc32fast::Hasher::new();
+        checksum.update(&bytes[..36]);
+        checksum.update(&bytes[HEADER..]);
+        bytes[36..40].copy_from_slice(&checksum.finalize().to_le_bytes());
     }
     #[test]
     fn rejects_root_directory_prefix() -> Result<()> {
@@ -446,10 +442,7 @@ mod tests {
         bytes[HEADER + 4..HEADER + 8].copy_from_slice(&1u32.to_le_bytes());
         let strings_start = HEADER + HOT_RECORD + COLD_RECORD;
         bytes[strings_start] = b'/';
-        let mut checksum = crc32fast::Hasher::new();
-        checksum.update(&bytes[..36]);
-        checksum.update(&bytes[HEADER..]);
-        bytes[36..40].copy_from_slice(&checksum.finalize().to_le_bytes());
+        rewrite_checksum(&mut bytes);
         std::fs::write(&path, bytes)?;
         assert!(Packed::open(&path, 1).is_err());
         Ok(())

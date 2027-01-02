@@ -552,8 +552,8 @@ impl Live {
         self.revision == index_io::revision() && self.policy.fresh() && self.root.current()
     }
     fn ready(&self) -> bool {
-        self.identity_current()
-            && self.complete
+        self.complete
+            && self.identity_current()
             && self.ready.as_ref().is_some_and(|(_, l)| l.current())
     }
 }
@@ -638,11 +638,14 @@ fn apply_paths(
         |relative, emit| {
             let report =
                 index_io::walk_change(&live.root, relative, &live.excluded, current, |entry| {
+                    ensure!(
+                        entry.identity.volume == live.root.identity.volume,
+                        "Index update crossed the scope volume"
+                    );
                     emit(Leaf {
                         relative: entry.relative,
                         kind: entry.kind,
-                        id: entry.identity,
-                        meta: entry.meta,
+                        file: entry.identity.file,
                     })
                 })?;
             ensure!(
@@ -656,13 +659,11 @@ fn apply_paths(
     live.inaccessible += inaccessible;
     Ok(())
 }
-
 fn build(
     store: &mut Store,
     live: &mut Live,
     excluded: &Exclusions,
     permit: impl Fn() -> bool,
-    mut check_space: impl FnMut() -> Result<()>,
     mut progress: impl FnMut(&mut Store, usize, &Live),
 ) -> Result<()> {
     if live.ready.is_none() {
@@ -684,7 +685,6 @@ fn build(
     })?;
     let mut batch = Vec::with_capacity(CHUNK);
     let mut flush = |batch: &mut Vec<Leaf>| -> Result<()> {
-        check_space()?;
         ensure!(
             permit(),
             "Index construction permission or generation retired"
@@ -696,12 +696,15 @@ fn build(
         progress(store, count, live);
         Ok(())
     };
-    let report = index_io::walk(&root, excluded, permit, |e| {
+    let report = index_io::walk(&root, excluded, permit, |entry| {
+        ensure!(
+            entry.identity.volume == root.identity.volume,
+            "Index construction crossed the scope volume"
+        );
         batch.push(Leaf {
-            relative: e.relative,
-            kind: e.kind,
-            id: e.identity,
-            meta: e.meta,
+            relative: entry.relative,
+            kind: entry.kind,
+            file: entry.identity.file,
         });
         if batch.len() == CHUNK {
             flush(&mut batch)?;

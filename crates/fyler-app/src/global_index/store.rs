@@ -4,10 +4,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
-use fyler_core::{fileinfo::EntryMeta, tree::EntryKind, undo::FileIdentity};
+use fyler_core::{tree::EntryKind, undo::FileIdentity};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 mod packed;
@@ -21,7 +21,7 @@ const POLICY_ID: i64 = 0x46594950; // FYIP
 const POLICY: &str = "filename-policy-v1.sqlite3";
 const POLICY_ESTABLISHED: &str = "filename-policy-established-v1";
 const CANDIDATE_ID: i64 = 0x46594943; // FYIC
-const CANDIDATE_SCHEMA_VERSION: i64 = 6;
+const CANDIDATE_SCHEMA_VERSION: i64 = 7;
 const CANDIDATES: [&str; 3] = [
     "filename-candidates-v3.sqlite3",
     "filename-candidates-v3-rebuild-1.sqlite3",
@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS registered_scope (
     root TEXT PRIMARY KEY, identity BLOB NOT NULL, volume TEXT
 ) STRICT, WITHOUT ROWID;";
 const SCHEMA: &str = "
-CREATE TABLE scope (
+CREATE TABLE IF NOT EXISTS scope (
     generation INTEGER PRIMARY KEY AUTOINCREMENT,
     root TEXT NOT NULL,
     identity BLOB NOT NULL,
@@ -55,11 +55,10 @@ CREATE TABLE change (
     generation INTEGER NOT NULL,
     relative TEXT NOT NULL COLLATE BINARY,
     kind INTEGER CHECK(kind IN(0,1,2)),
-    identity BLOB,
-    meta BLOB,
+    identity BLOB CHECK(identity IS NULL OR length(identity)=16),
     PRIMARY KEY(generation,relative),
-    CHECK((kind IS NULL AND identity IS NULL AND meta IS NULL)
-       OR (kind IS NOT NULL AND identity IS NOT NULL AND meta IS NOT NULL))
+    CHECK((kind IS NULL AND identity IS NULL)
+       OR (kind IS NOT NULL AND identity IS NOT NULL))
 ) STRICT, WITHOUT ROWID;";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,22 +76,19 @@ pub(super) struct Scope {
 pub(super) struct Leaf {
     pub(super) relative: String,
     pub(super) kind: EntryKind,
-    pub(super) id: FileIdentity,
-    pub(super) meta: EntryMeta,
+    pub(super) file: u128,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LeafData {
     kind: EntryKind,
-    id: FileIdentity,
-    meta: EntryMeta,
+    file: u128,
 }
 impl LeafData {
     fn leaf(&self, relative: String) -> Leaf {
         Leaf {
             relative,
             kind: self.kind,
-            id: self.id.clone(),
-            meta: self.meta.clone(),
+            file: self.file,
         }
     }
 }
@@ -499,7 +495,7 @@ impl Store {
                     .is_some_and(|remainder| !remainder.contains('/'))
             };
             if direct {
-                out.push((path.clone(), value.id.file));
+                out.push((path.clone(), value.file));
             }
         }
         out.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -539,19 +535,16 @@ impl Store {
             let end = rows.partition_point(|(id, _)| *id <= wanted);
             for &(_, i) in &rows[start..end] {
                 let leaf = resident.base.leaf(i)?;
-                if leaf.id.volume == stamp.scope.id.volume
-                    && !resident.changes.contains_key(&leaf.relative)
-                {
+                if !resident.changes.contains_key(&leaf.relative) {
                     return Ok(Some(leaf.relative));
                 }
             }
         }
         for (path, value) in &resident.changes {
-            if value.as_ref().is_some_and(|v| {
-                v.kind == EntryKind::Dir
-                    && v.id.volume == stamp.scope.id.volume
-                    && v.id.file == wanted
-            }) {
+            if value
+                .as_ref()
+                .is_some_and(|v| v.kind == EntryKind::Dir && v.file == wanted)
+            {
                 return Ok(Some(path.clone()));
             }
         }
@@ -573,8 +566,7 @@ impl Store {
                 leaf.relative,
                 LeafData {
                     kind: leaf.kind,
-                    id: leaf.id,
-                    meta: leaf.meta,
+                    file: leaf.file,
                 },
             );
         }
@@ -636,8 +628,7 @@ impl Store {
                     leaf.relative,
                     LeafData {
                         kind: leaf.kind,
-                        id: leaf.id,
-                        meta: leaf.meta,
+                        file: leaf.file,
                     },
                 );
                 Ok(())
@@ -715,12 +706,12 @@ impl Store {
         {
             let mut tombstone = tx.prepare_cached(
                 "INSERT INTO change(generation,relative) VALUES(?,?)
-                 ON CONFLICT(generation,relative) DO UPDATE SET kind=NULL,identity=NULL,meta=NULL",
+                 ON CONFLICT(generation,relative) DO UPDATE SET kind=NULL,identity=NULL",
             )?;
             let mut insert = tx.prepare_cached(
-                "INSERT INTO change VALUES(?,?,?,?,?)
+                "INSERT INTO change VALUES(?,?,?,?)
                  ON CONFLICT(generation,relative) DO UPDATE SET
-                 kind=excluded.kind,identity=excluded.identity,meta=excluded.meta",
+                 kind=excluded.kind,identity=excluded.identity",
             )?;
             for (path, value) in &pending {
                 if let Some(value) = value {
@@ -728,8 +719,7 @@ impl Store {
                         stamp.generation,
                         path,
                         encode_kind(value.kind),
-                        id_bytes(&value.id),
-                        encode_meta(value.meta).as_slice(),
+                        value.file.to_le_bytes().as_slice(),
                     ])?;
                 } else {
                     tombstone.execute(params![stamp.generation, path])?;
@@ -766,7 +756,7 @@ impl Store {
     }
 
     pub(super) fn seal(&mut self, build: Build) -> Result<Stamp> {
-        self.check(&build.0, false)?;
+        ensure!(!self.generation_sealed(&build.0)?, "Index already sealed");
         let generation = build.0.generation;
         let rows = self
             .builds
@@ -944,14 +934,26 @@ impl Store {
         Ok(rows)
     }
     fn check(&self, stamp: &Stamp, completed: bool) -> Result<()> {
-        ensure!(
-            !completed || !stamp.partial,
-            "Partial index stamp is not valid for completed reads"
-        );
-        ensure!(
-            self.generation_sealed(stamp)? == completed,
-            "Stale or incomplete index generation"
-        );
+        if completed {
+            ensure!(
+                !stamp.partial,
+                "Partial index stamp is not valid for completed reads"
+            );
+            ensure!(
+                self.generation_sealed(stamp)?,
+                "Stale or incomplete index generation"
+            );
+        } else {
+            ensure!(
+                Arc::ptr_eq(&self.session, &stamp.owner),
+                "Index belongs to a previous session"
+            );
+            ensure!(
+                !self.retired.borrow().contains(&stamp.generation)
+                    && self.builds.borrow().contains_key(&stamp.generation),
+                "Index build not current"
+            );
+        }
         Ok(())
     }
     fn ensure_stamp(&self, stamp: &Stamp) -> Result<()> {
@@ -1006,7 +1008,7 @@ impl Store {
     fn read_changes(&self, generation: i64) -> Result<BTreeMap<String, Option<LeafData>>> {
         let mut changes = BTreeMap::new();
         let mut q = self.db.prepare(
-            "SELECT relative,kind,identity,meta FROM change WHERE generation=? ORDER BY relative",
+            "SELECT relative,kind,identity FROM change WHERE generation=? ORDER BY relative",
         )?;
         let mut rs = q.query([generation])?;
         while let Some(row) = rs.next()? {
@@ -1016,8 +1018,7 @@ impl Store {
             let value = if let Some(kind) = kind {
                 Some(LeafData {
                     kind: decode_kind(kind)?,
-                    id: parse_id(row.get_ref(2)?.as_blob()?)?,
-                    meta: decode_meta(row.get_ref(3)?.as_blob()?)?,
+                    file: parse_file(row.get_ref(2)?.as_blob()?)?,
                 })
             } else {
                 None
@@ -1323,80 +1324,10 @@ pub(super) fn safe_relative(path: &str) -> bool {
         })
 }
 
-fn encode_meta(meta: EntryMeta) -> [u8; 45] {
-    let mut bytes = [0u8; 45];
-    bytes[0] = u8::from(meta.hidden)
-        | (u8::from(meta.readonly) << 1)
-        | (u8::from(meta.is_placeholder) << 2)
-        | (u8::from(meta.system.is_some()) << 3)
-        | (u8::from(meta.system.unwrap_or(false)) << 4)
-        | (u8::from(meta.size.is_some()) << 5);
-    for (index, time) in [meta.created, meta.accessed, meta.modified]
-        .into_iter()
-        .enumerate()
-    {
-        encode_time(time, &mut bytes[1 + index * 12..1 + (index + 1) * 12]);
-    }
-    bytes[37..45].copy_from_slice(&meta.size.unwrap_or_default().to_le_bytes());
-    bytes
+fn parse_file(bytes: &[u8]) -> Result<u128> {
+    ensure!(bytes.len() == 16, "Invalid index file identity");
+    Ok(u128::from_le_bytes(bytes.try_into()?))
 }
-
-fn decode_meta(bytes: &[u8]) -> Result<EntryMeta> {
-    ensure!(bytes.len() == 45, "Invalid indexed metadata");
-    ensure!(bytes[0] & !0x3f == 0, "Invalid indexed metadata flags");
-    ensure!(
-        bytes[0] & 0x10 == 0 || bytes[0] & 0x08 != 0,
-        "Invalid indexed system flag"
-    );
-    let mut times = [None; 3];
-    for (index, time) in times.iter_mut().enumerate() {
-        *time = decode_time(&bytes[1 + index * 12..1 + (index + 1) * 12])?;
-    }
-    let raw_size = u64::from_le_bytes(bytes[37..45].try_into()?);
-    Ok(EntryMeta {
-        created: times[0],
-        accessed: times[1],
-        modified: times[2],
-        hidden: bytes[0] & 1 != 0,
-        readonly: bytes[0] & 2 != 0,
-        is_placeholder: bytes[0] & 4 != 0,
-        system: (bytes[0] & 8 != 0).then_some(bytes[0] & 16 != 0),
-        size: (bytes[0] & 0x20 != 0).then_some(raw_size),
-    })
-}
-
-fn encode_time(time: Option<SystemTime>, bytes: &mut [u8]) {
-    let Some(time) = time else {
-        bytes.fill(0xff);
-        return;
-    };
-    let (duration, before_epoch) = match time.duration_since(UNIX_EPOCH) {
-        Ok(duration) => (duration, false),
-        Err(error) => (error.duration(), true),
-    };
-    let nanos = duration.subsec_nanos() | (u32::from(before_epoch) << 31);
-    bytes[..8].copy_from_slice(&duration.as_secs().to_le_bytes());
-    bytes[8..12].copy_from_slice(&nanos.to_le_bytes());
-}
-
-fn decode_time(bytes: &[u8]) -> Result<Option<SystemTime>> {
-    let seconds = u64::from_le_bytes(bytes[..8].try_into()?);
-    let nanos = u32::from_le_bytes(bytes[8..12].try_into()?);
-    if nanos == u32::MAX {
-        return Ok(None);
-    }
-    let before_epoch = nanos & (1 << 31) != 0;
-    let nanos = nanos & !(1 << 31);
-    ensure!(nanos < 1_000_000_000, "Invalid indexed timestamp");
-    let duration = Duration::new(seconds, nanos);
-    let time = if before_epoch {
-        UNIX_EPOCH.checked_sub(duration)
-    } else {
-        UNIX_EPOCH.checked_add(duration)
-    };
-    Ok(Some(time.context("Indexed timestamp is out of range")?))
-}
-
 fn id_bytes(id: &FileIdentity) -> [u8; 24] {
     let mut bytes = [0u8; 24];
     bytes[..8].copy_from_slice(&id.volume.to_le_bytes());
@@ -1602,7 +1533,7 @@ fn open_candidates(cache: &Path, path: &Path, exists: bool) -> Result<Connection
             tx.pragma_update(None, "application_id", CANDIDATE_ID)?;
             tx.pragma_update(None, "user_version", CANDIDATE_SCHEMA_VERSION)?;
         }
-        (CANDIDATE_ID, version @ (1 | 2 | 3 | 4 | 5 | CANDIDATE_SCHEMA_VERSION)) => {
+        (CANDIDATE_ID, version @ (1 | 2 | 3 | 4 | 5 | 6 | CANDIDATE_SCHEMA_VERSION)) => {
             let check: String = tx.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
             if check != "ok" {
                 return Err(DamagedCandidates.into());
@@ -1620,7 +1551,15 @@ fn open_candidates(cache: &Path, path: &Path, exists: bool) -> Result<Connection
                         "Insufficient space for safe filename-index repair"
                     );
                 }
-                tx.execute_batch("DROP TABLE IF EXISTS leaf; DROP TABLE IF EXISTS change; DROP TABLE IF EXISTS scope;")?;
+                if version == 6 && valid {
+                    // Keep blob references for trim_one without resuming obsolete generations.
+                    tx.execute_batch(
+                        "UPDATE scope SET policy=NULL,journal=NULL,next=NULL,inaccessible=NULL;
+                                      DROP TABLE change;",
+                    )?;
+                } else {
+                    tx.execute_batch("DROP TABLE IF EXISTS leaf; DROP TABLE IF EXISTS change; DROP TABLE IF EXISTS scope;")?;
+                }
                 tx.execute_batch(SCHEMA)?;
                 tx.pragma_update(None, "user_version", CANDIDATE_SCHEMA_VERSION)?;
             }

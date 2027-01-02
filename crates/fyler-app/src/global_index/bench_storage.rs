@@ -63,7 +63,6 @@ fn compare_storage() -> Result<()> {
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let build_us = build_started.elapsed().as_micros();
@@ -113,14 +112,7 @@ fn compare_storage() -> Result<()> {
         batch.push(Leaf {
             relative: format!("nested/group-{group:02}/repeated-name-{:05}.txt", i % 1_000),
             kind: EntryKind::File,
-            id: fyler_core::undo::FileIdentity {
-                volume: synthetic_scope.id.volume,
-                file: u128::try_from(i + 1)?,
-            },
-            meta: fyler_core::fileinfo::EntryMeta {
-                size: Some((i % 97 + 1) as u64),
-                ..fyler_core::fileinfo::EntryMeta::default()
-            },
+            file: u128::try_from(i + 1)?,
         });
         if batch.len() == CHUNK {
             synthetic_store.append_owned(&build, &mut batch)?;

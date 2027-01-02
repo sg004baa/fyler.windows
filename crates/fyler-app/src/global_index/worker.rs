@@ -1,6 +1,5 @@
 use super::*;
 mod restart;
-use std::cell::Cell;
 
 impl QueryFeed {
     fn run_pending<'a>(
@@ -83,7 +82,6 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
         Some(available),
         Ok(space),
     );
-    let last_free = Cell::new(available);
     let capacity = || -> Result<()> {
         let available = index_io::local_cache_available(&cache)?;
         if available < FREE_RESERVE {
@@ -93,7 +91,6 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
             )
             .into());
         }
-        last_free.set(available);
         Ok(())
     };
 
@@ -613,7 +610,6 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                 &mut replacement,
                 &excluded,
                 allowed,
-                capacity,
                 |db, n, current| {
                     scanned += n as u64;
                     shared.snapshot.lock().expect("index snapshot").scanned += n as u64;
@@ -656,7 +652,7 @@ pub(super) fn run_windows(weak: &std::sync::Weak<Shared>) -> Result<()> {
                         return;
                     }
                     if let Err(error) =
-                        build_load.after_batch(pending_query || feed.continue_now, last_free.get())
+                        build_load.after_batch(pending_query || feed.continue_now, free)
                     {
                         diagnostics.record(format_args!("build load sample failed: {error:#}"));
                         pace_failed.store(true, Ordering::Release);

@@ -8,15 +8,11 @@ fn scope() -> Result<(tempfile::TempDir, Scope)> {
     Ok((root, Scope { path, id }))
 }
 
-fn leaf(root: &Scope, relative: impl Into<String>, file: u128) -> Leaf {
+fn leaf(relative: impl Into<String>, file: u128) -> Leaf {
     Leaf {
         relative: relative.into(),
         kind: EntryKind::File,
-        id: FileIdentity {
-            volume: root.id.volume,
-            file,
-        },
-        meta: EntryMeta::default(),
+        file,
     }
 }
 
@@ -41,15 +37,15 @@ fn replacement_keeps_old_snapshot_and_preserves_path_and_identity_order() -> Res
     store.append(
         &build,
         &[
-            leaf(&root, "a-", 10),
+            leaf("a-", 10),
             Leaf {
                 kind: EntryKind::Dir,
-                ..leaf(&root, "a", 11)
+                ..leaf("a", 11)
             },
-            leaf(&root, "a/child", 12),
-            leaf(&root, "same.txt", 13),
-            leaf(&root, "tree/removed", 14),
-            leaf(&root, "unchanged", 15),
+            leaf("a/child", 12),
+            leaf("same.txt", 13),
+            leaf("tree/removed", 14),
+            leaf("unchanged", 15),
         ],
     )?;
     let stamp = store.seal(build)?;
@@ -63,9 +59,9 @@ fn replacement_keeps_old_snapshot_and_preserves_path_and_identity_order() -> Res
         ["same.txt", "tree"],
         |path, emit| {
             if path == "same.txt" {
-                emit(leaf(&root, "same.txt", 99))?;
+                emit(leaf("same.txt", 99))?;
             } else {
-                emit(leaf(&root, "tree/added", 16))?;
+                emit(leaf("tree/added", 16))?;
             }
             Ok(())
         },
@@ -104,7 +100,6 @@ fn replacement_keeps_old_snapshot_and_preserves_path_and_identity_order() -> Res
             .iter()
             .find(|row| row.relative == "same.txt")
             .unwrap()
-            .id
             .file,
         99
     );
@@ -113,7 +108,6 @@ fn replacement_keeps_old_snapshot_and_preserves_path_and_identity_order() -> Res
             .iter()
             .find(|row| row.relative == "unchanged")
             .unwrap()
-            .id
             .file,
         15
     );
@@ -129,9 +123,9 @@ fn checkpointed_delta_merges_and_reopens_with_enough_changed_rows() -> Result<()
     let leaves = (0..600)
         .map(|index| {
             if index < 300 {
-                leaf(&root, format!("tree/old-{index:03}"), index + 1)
+                leaf(format!("tree/old-{index:03}"), index + 1)
             } else {
-                leaf(&root, format!("kept-{index:03}"), index + 1)
+                leaf(format!("kept-{index:03}"), index + 1)
             }
         })
         .collect::<Vec<_>>();
@@ -141,7 +135,7 @@ fn checkpointed_delta_merges_and_reopens_with_enough_changed_rows() -> Result<()
     let stamp = store.seal(build)?;
     store.replace_subtrees(Update::Published(&stamp), ["tree"], |_, emit| {
         for index in 0..260 {
-            emit(leaf(&root, format!("tree/new-{index:03}"), 10_000 + index))?;
+            emit(leaf(format!("tree/new-{index:03}"), 10_000 + index))?;
         }
         Ok(())
     })?;
@@ -172,7 +166,6 @@ fn checkpointed_delta_merges_and_reopens_with_enough_changed_rows() -> Result<()
         page.iter()
             .find(|row| row.relative == "tree/new-259")
             .unwrap()
-            .id
             .file,
         10_259
     );
@@ -223,7 +216,7 @@ fn missing_packed_blob_rejects_resume_without_losing_policy_and_allows_rebuild()
     store.register(&registered)?;
     store.exclude(&rule)?;
     let build = store.start(root.clone())?;
-    store.append(&build, &[leaf(&root, "saved.txt", 41)])?;
+    store.append(&build, &[leaf("saved.txt", 41)])?;
     let stamp = store.seal(build)?;
     store.checkpoint(&stamp, b"policy-v1", 3, 4, 5)?;
     let blob: String = store.db.query_row(
@@ -241,7 +234,7 @@ fn missing_packed_blob_rejects_resume_without_losing_policy_and_allows_rebuild()
     assert_eq!(reopened.exclusions()?, [rule]);
 
     let rebuilt = reopened.start(root.clone())?;
-    reopened.append(&rebuilt, &[leaf(&root, "rebuilt.txt", 42)])?;
+    reopened.append(&rebuilt, &[leaf("rebuilt.txt", 42)])?;
     let rebuilt = reopened.seal(rebuilt)?;
     assert_eq!(
         reopened.page(&rebuilt, "", None)?[0].relative,

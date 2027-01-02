@@ -126,23 +126,22 @@ fn writes_during_build_preserve_the_index_and_reconcile_new_names() -> Result<()
         &mut live,
         &Exclusions::default(),
         || true,
-        || {
+        |_, _, _| {
             if !wrote {
-                std::fs::write(&path, "updated during enumeration")?;
-                std::fs::write(root.path.join("new.txt"), "new")?;
+                std::fs::write(&path, "updated during enumeration").expect("update busy file");
+                std::fs::write(root.path.join("new.txt"), "new").expect("add file");
                 for i in 0..400 {
-                    std::fs::write(root.path.join(format!("churn-{i:03}.txt")), "new")?;
+                    std::fs::write(root.path.join(format!("churn-{i:03}.txt")), "new")
+                        .expect("add churn file");
                 }
                 wrote = true;
                 let deadline = Instant::now() + Duration::from_secs(3);
                 while before.current() {
-                    ensure!(Instant::now() < deadline, "No filesystem notification");
+                    assert!(Instant::now() < deadline, "No filesystem notification");
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
-            Ok(())
         },
-        |_, _, _| {},
     )?;
     assert!(live.ready());
     let stamp = &live.ready.as_ref().unwrap().0;
@@ -178,7 +177,6 @@ fn committed_build_batches_are_searchable_before_sealing() -> Result<()> {
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |db, _, provisional| {
             if found {
                 return;
@@ -218,7 +216,6 @@ fn a_second_change_during_reconciliation_is_not_lost() -> Result<()> {
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let (stamp, lease) = live.ready.clone().unwrap();
@@ -266,7 +263,6 @@ fn unrelated_watcher_updates_do_not_withhold_path_query_results() -> Result<()> 
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let handle = Handle::new();
@@ -327,7 +323,6 @@ fn watched_file_changes_advance_a_persistent_store_without_replaying_uncertain_e
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let stamp = live.ready.as_ref().unwrap().0.clone();
@@ -400,7 +395,6 @@ fn sleep_or_media_revision_discards_an_existing_generation() -> Result<()> {
             &mut live,
             &Exclusions::default(),
             || true,
-            || Ok(()),
             |_, _, _| {},
         )?;
         let mut result = SearchProgress::default();
@@ -420,7 +414,6 @@ fn sleep_or_media_revision_discards_an_existing_generation() -> Result<()> {
             &mut live,
             &Exclusions::default(),
             || true,
-            || Ok(()),
             |_, _, _| {}
         )
         .is_err()
@@ -434,7 +427,6 @@ fn sleep_or_media_revision_discards_an_existing_generation() -> Result<()> {
         &mut rebuilt,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let mut returned = SearchProgress::default();
@@ -481,7 +473,6 @@ fn verified_next_page_and_metadata_criteria_never_mix_or_repeat_hits() -> Result
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let handle = Handle::new();
@@ -541,7 +532,6 @@ fn exclusion_withdraws_held_results_rebuilds_and_is_reversible() -> Result<()> {
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let mut state = SearchProgress::default();
@@ -586,7 +576,6 @@ fn exclusion_withdraws_held_results_rebuilds_and_is_reversible() -> Result<()> {
         &mut modified,
         &Exclusions::new(vec![excluded.clone()], false),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let mut state = SearchProgress::default();
@@ -611,7 +600,6 @@ fn exclusion_withdraws_held_results_rebuilds_and_is_reversible() -> Result<()> {
         &mut restored,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let mut state = SearchProgress::default();
@@ -661,7 +649,6 @@ fn latest_query_is_atomic_and_contiguous_names_win() -> Result<()> {
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     handle.shared.update(|v| v.status = Status::Available);
@@ -836,7 +823,6 @@ fn displayed_search_results_stay_frozen_until_explicit_requery() -> Result<()> {
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     handle.shared.update(|view| view.status = Status::Available);
@@ -905,7 +891,6 @@ fn cold_query_and_refinement_rank_the_complete_verified_page() -> Result<()> {
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let mut progress = SearchProgress::default();
@@ -949,7 +934,6 @@ fn cancelled_scan_does_not_complete_or_consume_all_candidates() -> Result<()> {
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let mut progress = SearchProgress::default();
@@ -981,14 +965,14 @@ fn productive_global_scan_continues_without_waiting_for_idle_tick() -> Result<()
         Leaf {
             relative: relative.into(),
             kind: EntryKind::File,
-            id: fyler_fsops::catalog::current_candidate_identity(
+            file: fyler_fsops::catalog::current_candidate_identity(
                 &root.path,
                 relative,
                 EntryKind::File,
                 true,
             )
-            .unwrap(),
-            meta: Default::default(),
+            .unwrap()
+            .file,
         }
     };
     store.append(&build, &[real("a-m-a-i-n.txt")])?;
@@ -999,8 +983,7 @@ fn productive_global_scan_continues_without_waiting_for_idle_tick() -> Result<()
             .map(|index| Leaf {
                 relative: format!("x/{index:06}.bin"),
                 kind: EntryKind::File,
-                id: root.identity.clone(),
-                meta: Default::default(),
+                file: root.identity.file,
             })
             .collect::<Vec<_>>();
         store.append(&build, &leaves)?;
@@ -1066,7 +1049,6 @@ fn ranked_search_reaches_better_late_match_and_pages_without_duplicates() -> Res
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let handle = Handle::new();
@@ -1144,7 +1126,6 @@ fn fuzzy_search_resumes_past_the_first_bounded_slice() -> Result<()> {
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let mut state = SearchProgress::default();
@@ -1198,7 +1179,6 @@ fn interrupted_fuzzy_refinements_resume_the_unscanned_snapshot_tail() -> Result<
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let mut state = SearchProgress::default();
@@ -1513,14 +1493,7 @@ fn acl_grant_and_revoke_reconcile_without_a_full_rebuild() -> Result<()> {
     let mut live = Live::new(root.clone(), Policy::default().lease());
     live.watcher = Some(IndexWatch::start(&root, rules.clone())?);
     let mut store = Store::open(cache.path())?;
-    build(
-        &mut store,
-        &mut live,
-        &rules,
-        || true,
-        || Ok(()),
-        |_, _, _| {},
-    )?;
+    build(&mut store, &mut live, &rules, || true, |_, _, _| {})?;
     let stamp = live.ready.as_ref().context("Missing generation")?.0.clone();
     assert!(store.leaf(&stamp, "parent/item.txt")?.is_none());
     let wait = |live: &mut Live, store: &mut Store, present: bool| -> Result<()> {
@@ -1631,14 +1604,7 @@ fn direct_search_returns_partial_results_and_honors_hard_exclusions() -> Result<
     let mut live = Live::new(root.clone(), Policy::default().lease());
     live.excluded = rules.clone();
     live.watcher = Some(IndexWatch::start(&root, rules.clone())?);
-    build(
-        &mut store,
-        &mut live,
-        &rules,
-        || true,
-        || Ok(()),
-        |_, _, _| {},
-    )?;
+    build(&mut store, &mut live, &rules, || true, |_, _, _| {})?;
     let mut complete = SearchProgress::default();
     assert!(!search_step(
         &store,
@@ -1667,7 +1633,6 @@ fn displayed_search_results_stay_frozen_across_database_changes_and_generation_s
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
 
@@ -1688,7 +1653,6 @@ fn displayed_search_results_stay_frozen_across_database_changes_and_generation_s
         &mut replacement,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     feed.tick(&handle.shared, &store, [&replacement]);
@@ -1731,7 +1695,6 @@ fn closed_search_releases_rows_and_new_search_observes_local_rename_and_current_
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let mut handle = Handle::new();
@@ -1781,7 +1744,6 @@ fn refining_after_rename_searches_the_new_snapshot() -> Result<()> {
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let handle = Handle::new();
@@ -1816,7 +1778,6 @@ fn next_page_session_is_fixed_while_database_changes() -> Result<()> {
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     let handle = Handle::new();
@@ -1847,7 +1808,6 @@ fn next_page_session_is_fixed_while_database_changes() -> Result<()> {
         &mut next_generation,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     feed.tick(&handle.shared, &store, [&next_generation]);
@@ -1907,14 +1867,7 @@ fn explicit_scope_walks_before_build_and_inside_pruned_directories() -> Result<(
     for built in [false, true] {
         if built {
             live.watcher = Some(IndexWatch::start(&root, rules.clone())?);
-            build(
-                &mut store,
-                &mut live,
-                &rules,
-                || true,
-                || Ok(()),
-                |_, _, _| {},
-            )?;
+            build(&mut store, &mut live, &rules, || true, |_, _, _| {})?;
         }
         let mut query = SearchProgress::default();
         search_step(
@@ -1954,7 +1907,6 @@ fn name_only_attributes_match_indexed_names_after_files_disappear() -> Result<()
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
     std::fs::remove_file(&rust)?;
@@ -1992,7 +1944,6 @@ fn extension_filter_refinement_from_r_to_rs_finds_indexed_candidates() -> Result
         &mut live,
         &Exclusions::default(),
         || true,
-        || Ok(()),
         |_, _, _| {},
     )?;
 

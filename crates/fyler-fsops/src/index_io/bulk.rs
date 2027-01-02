@@ -49,7 +49,12 @@ pub(super) fn walk_from(
     } else {
         crate::long_path::to_fs(&root.path.join(&relative))
     };
-    let mut queue = VecDeque::from([Directory { relative, path, id }]);
+    let mut queue = VecDeque::from([Directory {
+        relative,
+        path,
+        id,
+        emit: false,
+    }]);
     let mut buffer = vec![0u64; PAGE_WORDS];
 
     while let Some(directory) = queue.pop_front() {
@@ -64,7 +69,27 @@ pub(super) fn walk_from(
                 continue;
             }
         };
-        validate_directory(root, &directory, &handle)?;
+        let metadata = validate_directory(root, &directory, &handle)?;
+        if directory.emit {
+            let name = directory
+                .path
+                .file_name()
+                .ok_or_else(|| io::Error::other("Unable to determine indexed directory name"))?;
+            let entry = Entry {
+                relative: directory.relative.clone(),
+                kind: EntryKind::Dir,
+                identity: fyler_core::undo::FileIdentity {
+                    volume: root.identity.volume,
+                    file: directory.id,
+                },
+                meta: crate::scan::meta_from_metadata(name, &metadata),
+            };
+            if !still_current() {
+                anyhow::bail!("Index walk interrupted");
+            }
+            emit(entry)?;
+            summary.observed += 1;
+        }
         let mut restart = true;
         loop {
             if !still_current() {
@@ -115,7 +140,25 @@ pub(super) fn walk_from(
                     if excluded.excludes_child(&path) {
                         return Ok(true);
                     }
-                    if let Some(item) = verify_item(root, path, relative, record, parent.as_ref())?
+                    let defer_directory = recursive
+                        && attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+                        && attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+                        && attributes
+                            & (crate::onedrive::FILE_ATTRIBUTE_OFFLINE
+                                | crate::onedrive::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                                | crate::onedrive::FILE_ATTRIBUTE_RECALL_ON_OPEN)
+                            == 0
+                        && relative.split('/').count() < MAX_DEPTH
+                        && !excluded.is_pruned(root, &path);
+                    if defer_directory {
+                        queue.push_back(Directory {
+                            relative,
+                            path,
+                            id: u128::from_le_bytes(record.FileId.Identifier),
+                            emit: true,
+                        });
+                    } else if let Some(item) =
+                        verify_item(root, path, relative, record, parent.as_ref())?
                     {
                         checked.push(item);
                     } else {
@@ -127,12 +170,6 @@ pub(super) fn walk_from(
             drop(parent);
             restart = false;
             for verified in checked {
-                if recursive
-                    && let Some(directory) = verified.directory
-                    && !excluded.is_pruned(root, &directory.path)
-                {
-                    queue.push_back(directory);
-                }
                 if verified.depth_limited {
                     summary.inaccessible += 1;
                 }
@@ -161,11 +198,11 @@ struct Directory {
     relative: String,
     path: PathBuf,
     id: u128,
+    emit: bool,
 }
 
 struct Checked {
     entry: Entry,
-    directory: Option<Directory>,
     depth_limited: bool,
 }
 
@@ -217,14 +254,7 @@ fn verify_item(
     }
     let depth_limited =
         kind == EntryKind::Dir && !placeholder && relative.split('/').count() >= MAX_DEPTH;
-    let descend = kind == EntryKind::Dir && !placeholder && !meta.is_placeholder && !depth_limited;
-    let directory = descend.then(|| Directory {
-        relative: relative.clone(),
-        path,
-        id: identity.file,
-    });
     Ok(Some(Checked {
-        directory,
         depth_limited,
         entry: Entry {
             relative,
@@ -235,7 +265,11 @@ fn verify_item(
     }))
 }
 
-fn validate_directory(root: &IndexRoot, directory: &Directory, handle: &File) -> Result<()> {
+fn validate_directory(
+    root: &IndexRoot,
+    directory: &Directory,
+    handle: &File,
+) -> Result<std::fs::Metadata> {
     let metadata = handle.metadata()?;
     ensure!(
         metadata.is_dir(),
@@ -254,7 +288,7 @@ fn validate_directory(root: &IndexRoot, directory: &Directory, handle: &File) ->
         identity.file == directory.id,
         "Index directory identity changed"
     );
-    Ok(())
+    Ok(metadata)
 }
 
 fn open_directory(path: &Path) -> io::Result<File> {
