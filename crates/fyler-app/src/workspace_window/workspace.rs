@@ -1111,6 +1111,22 @@ impl Workspace {
                 )
             },
         );
+        // Measure the whole pane, independent of the inset we apply. Measuring
+        // the inset listing instead would feed the previous padding back into
+        // the next layout and make the margins oscillate after resizing.
+        let pane_measure = canvas(
+            move |bounds, window, _| {
+                let list = ListingViewport::for_height(
+                    bounds.size.height.as_f32() - geometry::BREADCRUMB_HEIGHT,
+                );
+                if viewport_state.replace(Some(list)) != Some(list) {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         let hitbox = canvas(
             move |bounds, window, _| {
                 let measured =
@@ -1121,9 +1137,6 @@ impl Workspace {
                     window.request_animation_frame();
                 }
                 let measured_viewport = ListingViewport::for_height(bounds.size.height.as_f32());
-                if viewport_state.replace(Some(measured_viewport)) != Some(measured_viewport) {
-                    window.request_animation_frame();
-                }
                 if let Some((revision, first_line, row_count)) = painted {
                     let drawn_viewport = viewport.unwrap_or(measured_viewport);
                     bounds_map.borrow_mut().insert(
@@ -1261,6 +1274,8 @@ impl Workspace {
                 )
             });
         ui::pane_shell(id.get(), &focus)
+            .relative()
+            .bg(rgb(palette.workspace))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -1453,7 +1468,8 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }))
-            .child(header)
+            .child(pane_measure)
+            .child(header.mt(px(viewport.map_or(0., |list| list.edge_inset))))
             .child(
                 ui::pane_listing(palette, self.font.family.clone())
                     .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, cx| {

@@ -16,6 +16,7 @@ pub(crate) fn selection_inset(row_height: f32) -> f32 {
 pub(crate) struct ListingViewport {
     full_rows: u16,
     bottom_height: f32,
+    pub(crate) edge_inset: f32,
 }
 
 impl ListingViewport {
@@ -37,6 +38,8 @@ impl ListingViewport {
         Self {
             full_rows,
             bottom_height,
+            // Only share unused row space, never the empty rows of a short directory.
+            edge_inset: (remaining - bottom_height) / 2.,
         }
     }
 
@@ -99,6 +102,33 @@ mod tests {
         for height in [TEXT_HEIGHT, TEXT_HEIGHT + 1., 26., ROW_HEIGHT] {
             assert!(height - 2. * selection_inset(height) >= TEXT_HEIGHT);
         }
+    }
+
+    #[test]
+    fn file_rows_and_breadcrumb_share_only_unusable_tail_space() {
+        // Fractional logical heights can occur with DPI scaling and split panes.
+        for quarter in 0..4096 {
+            let height = quarter as f32 / 4.;
+            let list = ListingViewport::for_height(height);
+            let used: f32 = (0..usize::from(list.visible_rows()))
+                .map(|row| list.row_height(row))
+                .sum();
+            assert_eq!(height - list.edge_inset - used, list.edge_inset);
+            assert!(list.edge_inset < TEXT_HEIGHT / 2.);
+            // The input hitbox measures the listing below the shifted header;
+            // it must resize Neovim to the very same grid we draw.
+            let hitbox = ListingViewport::for_height(height - list.edge_inset);
+            assert_eq!(hitbox.grid_rows(), list.grid_rows());
+            assert_eq!(list.row_at(used), None);
+            if list.visible_rows() > 0 {
+                assert_eq!(
+                    list.row_at(used - 0.25),
+                    Some(usize::from(list.visible_rows()) - 1)
+                );
+            }
+        }
+        assert_eq!(ListingViewport::for_height(244.).edge_inset, 10.);
+        assert_eq!(ListingViewport::for_height(250.).edge_inset, 0.);
     }
 
     #[test]
