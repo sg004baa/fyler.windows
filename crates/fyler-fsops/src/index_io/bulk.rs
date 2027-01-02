@@ -49,6 +49,7 @@ pub(super) fn walk_from(
     } else {
         crate::long_path::to_fs(&root.path.join(&relative))
     };
+    let mut scan = crate::directory_page::ScanLease::begin(&path, root.identity.volume);
     let mut queue = VecDeque::from([Directory {
         relative,
         path,
@@ -90,18 +91,37 @@ pub(super) fn walk_from(
             emit(entry)?;
             summary.observed += 1;
         }
-        let mut restart = true;
-        loop {
-            if !still_current() {
-                anyhow::bail!("Index walk interrupted");
-            }
-            let mut parent = None;
-            let mut checked = Vec::new();
-            let more = crate::directory_page::read_page(
-                &handle,
-                restart,
-                &mut buffer,
-                |component, record| {
+        let mut parent = None;
+        let mut checked = Vec::<Checked>::new();
+        let mut emit_error = None;
+        let page_result = scan.read_pages(
+            &directory.path,
+            directory.id,
+            metadata.modified().ok(),
+            &handle,
+            &mut buffer,
+            |event| match event {
+                crate::directory_page::PageEvent::End => {
+                    parent = None;
+                    for verified in checked.drain(..) {
+                        if verified.depth_limited {
+                            summary.inaccessible += 1;
+                        }
+                        if !still_current() {
+                            return Err(io::Error::from(io::ErrorKind::Interrupted));
+                        }
+                        if let Err(error) = emit(verified.entry) {
+                            emit_error = Some(error);
+                            return Err(io::Error::other("Index entry emission failed"));
+                        }
+                        summary.observed += 1;
+                    }
+                    Ok(true)
+                }
+                crate::directory_page::PageEvent::Entry(component, record) => {
+                    if parent.is_none() && !still_current() {
+                        return Err(io::Error::from(io::ErrorKind::Interrupted));
+                    }
                     if parent.is_none() {
                         parent = crate::catalog::IndexParent::open(&root.path, &directory.relative);
                         let Some(guard) = parent.as_ref() else {
@@ -165,24 +185,13 @@ pub(super) fn walk_from(
                         summary.inaccessible += 1;
                     }
                     Ok(true)
-                },
-            )?;
-            drop(parent);
-            restart = false;
-            for verified in checked {
-                if verified.depth_limited {
-                    summary.inaccessible += 1;
                 }
-                if !still_current() {
-                    anyhow::bail!("Index walk interrupted");
-                }
-                emit(verified.entry)?;
-                summary.observed += 1;
-            }
-            if !more {
-                break;
-            }
+            },
+        );
+        if let Some(error) = emit_error {
+            return Err(error);
         }
+        page_result?;
     }
     ensure!(
         still_current() && root.current(),

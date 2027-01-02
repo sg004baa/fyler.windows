@@ -198,6 +198,7 @@ pub(super) fn open(
                 id,
                 pane.root.clone(),
                 pane.save_controller.bound_root_identity(),
+                false,
             );
             panes.insert(id, pane);
             *layout = next_layout;

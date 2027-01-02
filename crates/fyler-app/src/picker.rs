@@ -103,6 +103,7 @@ pub(super) struct SearchCatalog {
     prototype: Option<sqlite_prototype::Coverage>,
     failed: AtomicBool,
     complete: AtomicBool,
+    coverage_complete: AtomicBool,
     cancel: AtomicBool,
 }
 
@@ -118,6 +119,7 @@ impl SearchCatalog {
             prototype: None,
             failed: AtomicBool::new(false),
             complete: AtomicBool::new(false),
+            coverage_complete: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
         }
     }
@@ -196,6 +198,58 @@ impl SearchCatalog {
             return false;
         };
         self.source.get_or_init(|| actual.clone()) == &actual
+    }
+    fn child_snapshot(
+        &self,
+        child_root: &Path,
+        child_identity: &FileIdentity,
+    ) -> Option<Vec<SearchCandidate>> {
+        if !self.coverage_complete.load(Ordering::Acquire) || !self.readable() {
+            return None;
+        }
+        if fyler_fsops::catalog::current_root_identity(child_root).as_ref() != Some(child_identity)
+        {
+            return None;
+        }
+        let child_relative = child_root.strip_prefix(&self.root).ok()?;
+        let child_relative = child_relative
+            .components()
+            .map(|component| component.as_os_str().to_str())
+            .collect::<Option<Vec<_>>>()?
+            .join("/");
+        if child_relative.is_empty() {
+            return None;
+        }
+        let prefix = format!("{child_relative}/");
+        let overlay = self.overlay.lock().ok()?.clone();
+        if !overlay.entries.is_empty() || !overlay.removed_directories.is_empty() {
+            return None;
+        }
+        let chunks = self.chunks();
+        let child = chunks
+            .iter()
+            .flat_map(|chunk| chunk.candidates.iter())
+            .find(|candidate| candidate.display.as_ref() == child_relative)?;
+        if child.kind != EntryKind::Dir
+            || child.hidden
+            || child.meta.as_ref().is_some_and(|meta| meta.is_placeholder)
+            || child.identity.as_ref() != Some(child_identity)
+        {
+            return None;
+        }
+        let mut projected = Vec::new();
+        for chunk in chunks {
+            for candidate in chunk.candidates.iter() {
+                if let Some(relative) = candidate.display.strip_prefix(&prefix) {
+                    let mut item =
+                        SearchCandidate::new(relative.to_owned(), candidate.kind, candidate.hidden);
+                    item.identity = candidate.identity.clone();
+                    item.meta = candidate.meta;
+                    projected.push(item);
+                }
+            }
+        }
+        Arc::ptr_eq(&overlay, &*self.overlay.lock().ok()?).then_some(projected)
     }
 
     fn chunks(&self) -> Vec<Arc<SealedChunk>> {
@@ -284,6 +338,7 @@ struct RootKey {
 pub(super) struct CatalogService {
     catalogs: HashMap<RootKey, Arc<SearchCatalog>>,
     pane_roots: HashMap<PaneId, RootKey>,
+    retained_roots: HashMap<PaneId, RootKey>,
     event_tx: CountingSender<AppEvent>,
 }
 
@@ -292,6 +347,7 @@ impl CatalogService {
         Self {
             catalogs: HashMap::new(),
             pane_roots: HashMap::new(),
+            retained_roots: HashMap::new(),
             event_tx,
         }
     }
@@ -305,17 +361,32 @@ impl CatalogService {
         pane_id: PaneId,
         root: PathBuf,
         identity: Option<FileIdentity>,
+        retain_previous: bool,
     ) {
+        let previous = self.pane_roots.remove(&pane_id);
         if let Some(identity) = identity {
-            self.pane_roots.insert(
-                pane_id,
-                RootKey {
-                    path: root,
-                    identity,
-                },
-            );
+            let key = RootKey {
+                path: root,
+                identity,
+            };
+            let returning_to_retained = self.retained_roots.get(&pane_id) == Some(&key);
+            if returning_to_retained {
+                self.retained_roots.remove(&pane_id);
+            } else if let Some(previous) = previous {
+                if retain_previous
+                    && key.path != previous.path
+                    && key.path.starts_with(&previous.path)
+                {
+                    self.retained_roots.insert(pane_id, previous);
+                } else {
+                    self.retained_roots.remove(&pane_id);
+                }
+            } else {
+                self.retained_roots.remove(&pane_id);
+            }
+            self.pane_roots.insert(pane_id, key);
         } else {
-            self.pane_roots.remove(&pane_id);
+            self.retained_roots.remove(&pane_id);
         }
         self.drop_unreferenced();
         self.ensure_for(pane_id);
@@ -323,12 +394,14 @@ impl CatalogService {
 
     pub(super) fn remove_pane(&mut self, pane_id: PaneId) {
         self.pane_roots.remove(&pane_id);
+        self.retained_roots.remove(&pane_id);
         self.drop_unreferenced();
     }
 
     fn drop_unreferenced(&mut self) {
         self.catalogs.retain(|key, catalog| {
-            let keep = self.pane_roots.values().any(|pane_key| pane_key == key);
+            let keep = self.pane_roots.values().any(|pane_key| pane_key == key)
+                || self.retained_roots.values().any(|pane_key| pane_key == key);
             if !keep {
                 catalog.cancel.store(true, Ordering::Release);
             }
@@ -346,11 +419,21 @@ impl CatalogService {
             }
             catalog.cancel.store(true, Ordering::Release);
         }
+        let parent = self
+            .catalogs
+            .iter()
+            .filter(|(root, catalog)| {
+                key.path != root.path
+                    && key.path.starts_with(&root.path)
+                    && catalog.coverage_complete.load(Ordering::Acquire)
+            })
+            .max_by_key(|(root, _)| root.path.as_os_str().len())
+            .map(|(_, catalog)| Arc::clone(catalog));
         let mut catalog = SearchCatalog::new(&key.path);
         catalog.source = OnceLock::from(key.identity.clone());
         let catalog = Arc::new(catalog);
         self.catalogs.insert(key.clone(), catalog.clone());
-        self.spawn_build(key.path, catalog);
+        self.spawn_build(key.path, catalog, parent, key.identity);
     }
 
     pub(super) fn get_for(&self, owner: PaneId, root: &Path) -> Option<Arc<SearchCatalog>> {
@@ -358,7 +441,13 @@ impl CatalogService {
         self.catalogs.get(key).cloned()
     }
 
-    fn spawn_build(&self, root: PathBuf, catalog: Arc<SearchCatalog>) {
+    fn spawn_build(
+        &self,
+        root: PathBuf,
+        catalog: Arc<SearchCatalog>,
+        parent: Option<Arc<SearchCatalog>>,
+        child_identity: FileIdentity,
+    ) {
         let event_tx = self.event_tx.clone();
         let worker_catalog = Arc::clone(&catalog);
         let worker_root = root.clone();
@@ -375,6 +464,22 @@ impl CatalogService {
                     });
                     return;
                 }
+                if let Some(parent) = parent
+                    && let Some(batch) = parent.child_snapshot(&worker_root, &child_identity)
+                    && worker_catalog.readable()
+                    && !worker_catalog.cancel.load(Ordering::Acquire)
+                {
+                    worker_catalog.append_build_batch(batch);
+                    worker_catalog
+                        .coverage_complete
+                        .store(true, Ordering::Release);
+                    worker_catalog.complete.store(true, Ordering::Release);
+                    let _ = event_tx.send(AppEvent::CatalogChanged {
+                        root: worker_catalog.root.clone(),
+                        error: None,
+                    });
+                    return;
+                }
                 let result = fyler_fsops::catalog::build_catalog(
                     &worker_root,
                     &worker_catalog.cancel,
@@ -388,7 +493,10 @@ impl CatalogService {
                     |_| {},
                 );
                 match result {
-                    Ok(Some(_)) => {
+                    Ok(Some(summary)) => {
+                        worker_catalog
+                            .coverage_complete
+                            .store(summary.skipped_directories == 0, Ordering::Release);
                         worker_catalog.complete.store(true, Ordering::Release);
                         let _ = event_tx.send(AppEvent::CatalogChanged {
                             root: worker_catalog.root.clone(),
@@ -425,19 +533,24 @@ impl CatalogService {
         &self,
         changes: &std::collections::BTreeMap<PaneId, BTreeSet<PathBuf>>,
     ) -> Vec<Arc<Path>> {
-        let mut pending = HashMap::<&RootKey, BTreeSet<PathBuf>>::new();
-        for (pane, paths) in changes {
-            if let Some(key) = self.pane_roots.get(pane) {
-                pending
-                    .entry(key)
-                    .or_default()
-                    .extend(paths.iter().cloned());
-            }
-        }
-        pending
-            .into_iter()
-            .filter_map(|(key, paths)| {
-                let catalog = self.catalogs.get(key)?;
+        let changed = changes
+            .values()
+            .flat_map(|paths| paths.iter())
+            .collect::<BTreeSet<_>>();
+        self.catalogs
+            .iter()
+            .filter_map(|(key, catalog)| {
+                if !catalog.readable() {
+                    return None;
+                }
+                let paths = changed
+                    .iter()
+                    .filter(|path| path.starts_with(&key.path))
+                    .map(|path| (*path).clone())
+                    .collect::<BTreeSet<_>>();
+                if paths.is_empty() {
+                    return None;
+                }
                 catalog.update_overlay(&key.path, &paths);
                 Some(catalog.root.clone())
             })
@@ -445,11 +558,17 @@ impl CatalogService {
     }
 
     pub(super) fn invalidate(&mut self, pane_id: PaneId) {
-        if let Some(key) = self.pane_roots.get(&pane_id)
-            && let Some(catalog) = self.catalogs.remove(key)
-        {
-            catalog.cancel.store(true, Ordering::Release);
+        if let Some(key) = self.pane_roots.get(&pane_id).cloned() {
+            let shared = self
+                .pane_roots
+                .iter()
+                .any(|(other, pane_key)| *other != pane_id && pane_key == &key);
+            if !shared && let Some(catalog) = self.catalogs.remove(&key) {
+                catalog.cancel.store(true, Ordering::Release);
+            }
         }
+        self.retained_roots.remove(&pane_id);
+        self.drop_unreferenced();
     }
 }
 
@@ -1195,6 +1314,7 @@ mod tests {
             prototype: None,
             failed: AtomicBool::new(false),
             complete: AtomicBool::new(true),
+            coverage_complete: AtomicBool::new(true),
             chunks: Mutex::new(vec![SealedChunk::new(candidates)]),
             dir_index: Mutex::new(dir_index),
             overlay: Mutex::new(Arc::new(CatalogOverlay::default())),
@@ -1917,7 +2037,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut service = CatalogService::new(CountingSender::new(tx, Arc::new(QueueGauge::new())));
         let [first, fresh] = [1, 2].map(PaneId::new);
-        service.register_pane(first, root.clone(), Some(opened));
+        service.register_pane(first, root.clone(), Some(opened), false);
         let old = service.get_for(first, &root).unwrap();
         let event = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(matches!(
@@ -1928,12 +2048,12 @@ mod tests {
         assert!(old.chunks().is_empty());
         // A new, explicitly bound pane at the same spelling gets a separate
         // catalog; its rows, size and selection never flow to the first.
-        service.register_pane(fresh, root.clone(), Some(replacement));
+        service.register_pane(fresh, root.clone(), Some(replacement), false);
         let new = service.get_for(fresh, &root).unwrap();
         assert!(!Arc::ptr_eq(&old, &new));
         assert!(!old.owns(&new.root));
         assert!(new.readable());
-        service.register_pane(first, root.clone(), None);
+        service.register_pane(first, root.clone(), None, false);
         assert!(service.get_for(first, &root).is_none());
         assert!(service.get_for(fresh, &root).is_some());
     }
@@ -1961,7 +2081,124 @@ mod tests {
         assert!(service.catalogs.is_empty());
         assert!(catalog.cancel.load(Ordering::Relaxed));
     }
+    #[test]
+    fn parent_catalog_is_retained_for_child_navigation_and_reused_on_return() {
+        let gauge = Arc::new(QueueGauge::new());
+        let (tx, _rx) = mpsc::channel();
+        let mut service = CatalogService::new(CountingSender::new(tx, gauge));
+        let pane = PaneId::new(1);
+        let parent = PathBuf::from("parent");
+        let child = parent.join("child");
+        let parent_key = RootKey {
+            path: parent.clone(),
+            identity: FileIdentity { volume: 2, file: 3 },
+        };
+        let parent_catalog = catalog(Vec::new());
+        service
+            .catalogs
+            .insert(parent_key.clone(), Arc::clone(&parent_catalog));
+        service.pane_roots.insert(pane, parent_key.clone());
 
+        service.register_pane(
+            pane,
+            child.clone(),
+            Some(FileIdentity { volume: 2, file: 4 }),
+            true,
+        );
+        assert!(service.catalogs.contains_key(&parent_key));
+        assert!(!parent_catalog.cancel.load(Ordering::Acquire));
+
+        service.register_pane(
+            pane,
+            parent.clone(),
+            Some(FileIdentity { volume: 2, file: 3 }),
+            false,
+        );
+        assert!(Arc::ptr_eq(
+            &parent_catalog,
+            &service.get_for(pane, &parent).unwrap()
+        ));
+        assert!(service.catalogs.contains_key(&parent_key));
+        assert!(!parent_catalog.cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn replaced_parent_identity_is_not_reused_after_child_navigation() {
+        let gauge = Arc::new(QueueGauge::new());
+        let (tx, _rx) = mpsc::channel();
+        let mut service = CatalogService::new(CountingSender::new(tx, gauge));
+        let pane = PaneId::new(1);
+        let parent = PathBuf::from("parent");
+        let parent_key = RootKey {
+            path: parent.clone(),
+            identity: FileIdentity { volume: 2, file: 3 },
+        };
+        let parent_catalog = catalog(Vec::new());
+        service
+            .catalogs
+            .insert(parent_key.clone(), Arc::clone(&parent_catalog));
+        service.pane_roots.insert(pane, parent_key.clone());
+
+        service.register_pane(
+            pane,
+            parent.join("child"),
+            Some(FileIdentity { volume: 2, file: 4 }),
+            true,
+        );
+        service.register_pane(
+            pane,
+            parent.clone(),
+            Some(FileIdentity { volume: 2, file: 5 }),
+            false,
+        );
+
+        assert!(!service.catalogs.contains_key(&parent_key));
+        assert!(parent_catalog.cancel.load(Ordering::Acquire));
+        assert_ne!(
+            service.pane_roots.get(&pane).unwrap().identity,
+            parent_key.identity
+        );
+    }
+
+    #[test]
+    fn child_projection_rebases_paths_and_preserves_hidden_coverage() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path();
+        let child = parent.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let file_path = child.join("file.txt");
+        std::fs::write(&file_path, "contents").unwrap();
+        let child_identity = fyler_fsops::catalog::current_root_identity(&child).unwrap();
+        let file_identity = fyler_fsops::catalog::current_candidate_identity(
+            parent,
+            "child/file.txt",
+            EntryKind::File,
+            true,
+        )
+        .unwrap();
+        let mut child_candidate = SearchCandidate::new("child".to_owned(), EntryKind::Dir, false);
+        child_candidate.identity = Some(child_identity.clone());
+        let mut file_candidate =
+            SearchCandidate::new("child/file.txt".to_owned(), EntryKind::File, true);
+        file_candidate.identity = Some(file_identity);
+        let mut catalog = SearchCatalog::new(parent);
+        catalog.source =
+            OnceLock::from(fyler_fsops::catalog::current_root_identity(parent).unwrap());
+        catalog.append_build_batch(vec![child_candidate, file_candidate]);
+        catalog.complete.store(true, Ordering::Release);
+
+        assert!(catalog.child_snapshot(&child, &child_identity).is_none());
+        catalog.coverage_complete.store(true, Ordering::Release);
+        let projected = catalog.child_snapshot(&child, &child_identity).unwrap();
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].display.as_ref(), "file.txt");
+        assert!(projected[0].hidden);
+
+        let changed_directory = child.join("nested");
+        std::fs::create_dir(&changed_directory).unwrap();
+        catalog.update_overlay(parent, &BTreeSet::from([changed_directory]));
+        assert!(catalog.child_snapshot(&child, &child_identity).is_none());
+    }
     #[test]
     fn build_batch_directory_is_tombstoned_through_dir_index() {
         let root = tempfile::tempdir().unwrap();

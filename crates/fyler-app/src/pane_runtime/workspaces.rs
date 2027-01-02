@@ -907,6 +907,7 @@ pub(super) fn run(
                 id,
                 pane.root.clone(),
                 pane.save_controller.bound_root_identity(),
+                false,
             );
         }
         panes.insert(id, pane);
