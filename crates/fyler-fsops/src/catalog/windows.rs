@@ -32,6 +32,7 @@ pub(super) fn walk(
     let root_identity =
         crate::identity::capture_handle_identity(HANDLE(root_handle.as_raw_handle()))
             .map_err(std::io::Error::other)?;
+    let mut scan = crate::directory_page::ScanLease::begin(root, root_identity.volume);
     let mut pending = VecDeque::from([(
         root.to_path_buf(),
         String::new(),
@@ -58,8 +59,12 @@ pub(super) fn walk(
                 }
             },
         };
+        let metadata = if relative.is_empty() {
+            root_metadata.clone()
+        } else {
+            handle.metadata()?
+        };
         if !relative.is_empty() {
-            let metadata = handle.metadata()?;
             let identity = crate::identity::capture_handle_identity(HANDLE(handle.as_raw_handle()))
                 .map_err(std::io::Error::other)?;
             if !metadata.is_dir()
@@ -72,10 +77,15 @@ pub(super) fn walk(
             }
         }
 
-        let mut restart = true;
-        loop {
-            let page =
-                crate::directory_page::read_page(&handle, restart, &mut buffer, |name, record| {
+        let result = scan.read_pages(
+            &path,
+            expected_id,
+            metadata.modified().ok(),
+            &handle,
+            &mut buffer,
+            |event| match event {
+                crate::directory_page::PageEvent::End => Ok(true),
+                crate::directory_page::PageEvent::Entry(name, record) => {
                     if cancel.load(Ordering::Relaxed) {
                         return Ok(false);
                     }
@@ -120,22 +130,18 @@ pub(super) fn walk(
                     candidate.meta = Some(meta);
                     emit(candidate)?;
                     Ok(true)
-                });
-            let more = match page {
-                Ok(more) => more,
-                Err(_) if !relative.is_empty() => {
-                    skipped_directories += 1;
-                    break;
                 }
-                Err(error) => return Err(error),
-            };
-            if cancel.load(Ordering::Relaxed) {
-                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            },
+        );
+        if let Err(error) = result {
+            if !relative.is_empty() {
+                skipped_directories += 1;
+                continue;
             }
-            if !more {
-                break;
-            }
-            restart = false;
+            return Err(error);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
         }
     }
     Ok(skipped_directories)
