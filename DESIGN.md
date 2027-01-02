@@ -143,7 +143,9 @@ a thin shared divider replaces an extra thick pane border. The compact 26px
 breadcrumb lets a default-height pane fit one more visible file than the former
 42px path, without altering the 28px row or command/footer height. No empty row
 above the command line when content fits. The final partial row may render only
-when the complete text and caret fit.
+when the complete text and caret fit. Split any smaller leftover strip evenly
+between the space above the breadcrumb and below the grid. Short directories
+stay top-aligned; empty file slots are not padding.
 
 Each pane measures available width, actual grid cell advance, number/icon/Git
 gutters and the trailing inset before reserving detail columns:
