@@ -34,18 +34,15 @@ impl BuildLoad {
     /// Pace after a completed batch, never while a query is waiting.
     pub fn after_batch(&mut self, pending_query: bool, free_bytes: u64) -> anyhow::Result<()> {
         let now = Instant::now();
-        let cpu_busy = sample_cpu_busy(&mut self.cpu_times)?.unwrap_or(0.0);
-        let storage_pressure = if free_bytes < 512 * 1024 * 1024 {
-            1.0
+        let cpu = sample_cpu_busy(&mut self.cpu_times, system_times()?);
+        let pressure = if free_bytes < 512 * 1024 * 1024 {
+            Some(1.0)
         } else {
-            0.0
+            cpu
         };
-        self.delay = adjust_delay(
-            self.delay,
-            &mut self.idle_since,
-            cpu_busy.max(storage_pressure),
-            now,
-        );
+        if let Some(pressure) = pressure {
+            self.delay = adjust_delay(self.delay, &mut self.idle_since, pressure, now);
+        }
 
         if !pending_query && !self.delay.is_zero() {
             let parked = Instant::now();
@@ -113,28 +110,41 @@ fn system_times() -> anyhow::Result<(u64, u64, u64)> {
     Ok((idle.ticks(), kernel.ticks(), user.ticks()))
 }
 
-fn sample_cpu_busy(previous: &mut Option<(u64, u64, u64)>) -> anyhow::Result<Option<f32>> {
-    let current = system_times()?;
-    let Some(old) = previous.replace(current) else {
-        return Ok(None);
-    };
-    let Some(idle) = current.0.checked_sub(old.0) else {
-        anyhow::bail!("system idle CPU counter moved backwards");
-    };
-    let Some(kernel) = current.1.checked_sub(old.1) else {
-        anyhow::bail!("system kernel CPU counter moved backwards");
-    };
-    let Some(user) = current.2.checked_sub(old.2) else {
-        anyhow::bail!("system user CPU counter moved backwards");
-    };
-    let total = kernel.saturating_add(user);
-    Ok((total != 0).then(|| 1.0 - (idle as f32 / total as f32).clamp(0.0, 1.0)))
+fn sample_cpu_busy(
+    previous: &mut Option<(u64, u64, u64)>,
+    current: (u64, u64, u64),
+) -> Option<f32> {
+    // A discontinuity invalidates the interval, not the new baseline.
+    let old = previous.replace(current)?;
+    let idle = current.0.checked_sub(old.0)?;
+    let kernel = current.1.checked_sub(old.1)?;
+    let user = current.2.checked_sub(old.2)?;
+    let total = kernel.checked_add(user)?;
+    (total != 0 && idle <= total).then(|| (total - idle) as f32 / total as f32)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::adjust_delay;
+    use super::{BuildLoad, adjust_delay, sample_cpu_busy};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn cpu_sampling_recovers_on_the_next_interval_after_a_counter_reset() {
+        for old in [(11, 20, 30), (10, 21, 30), (10, 20, 31), (10, 20, 30)] {
+            let mut previous = Some(old);
+            assert_eq!(sample_cpu_busy(&mut previous, (10, 20, 30)), None);
+            assert_eq!(sample_cpu_busy(&mut previous, (12, 24, 34)), Some(0.75));
+        }
+    }
+
+    #[test]
+    fn idle_counter_reset_does_not_abort_a_build_or_disable_storage_pacing() {
+        let mut load = BuildLoad::new();
+        load.cpu_times = Some((u64::MAX, 0, 0));
+        load.after_batch(true, 0).unwrap();
+        assert!(!load.delay.is_zero());
+        assert!(load.parked_duration().is_zero());
+    }
 
     #[test]
     fn high_cpu_pressure_adds_a_bounded_delay() {
