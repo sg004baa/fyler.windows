@@ -328,8 +328,6 @@ pub enum GuiEvent {
     ShowRecycleBin {
         drive: Option<char>,
     },
-    /// The initial recursive catalog completed and filename indexing may start.
-    FilenameIndexReady,
 
     /// 検索workerが返した最新のpicker結果。
     PickerResults {
@@ -1053,8 +1051,7 @@ impl FylerApp {
                 GuiEvent::ActivateWindow(_)
                 | GuiEvent::MoveGroup(..)
                 | GuiEvent::TabDetails { .. }
-                | GuiEvent::ReviewTabs { .. }
-                | GuiEvent::FilenameIndexReady => {}
+                | GuiEvent::ReviewTabs { .. } => {}
                 GuiEvent::PreviewSource { .. } => {}
                 GuiEvent::PaneHealth {
                     pane_id,

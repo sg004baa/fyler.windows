@@ -574,11 +574,6 @@ impl WorkspaceWindow {
                 self.send(initial);
                 cx.notify();
             }
-            GuiEvent::FilenameIndexReady => {
-                if let Some(global) = &self.global {
-                    global.catalog_ready();
-                }
-            }
             GuiEvent::ActivateWindow(_) => window.activate_window(),
             GuiEvent::PreviewSource {
                 request, source, ..

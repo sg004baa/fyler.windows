@@ -287,24 +287,6 @@ pub(super) struct CatalogService {
     event_tx: CountingSender<AppEvent>,
 }
 
-pub(super) struct FilenameIndexStartupGuard {
-    gui_event_tx: CountingSender<GuiEvent>,
-}
-
-impl FilenameIndexStartupGuard {
-    pub(super) fn new(gui_event_tx: CountingSender<GuiEvent>) -> Self {
-        Self { gui_event_tx }
-    }
-}
-
-impl Drop for FilenameIndexStartupGuard {
-    fn drop(&mut self) {
-        let _ = self.gui_event_tx.send(GuiEvent::FilenameIndexReady);
-    }
-}
-
-pub(super) type StartupScanGuard = Arc<FilenameIndexStartupGuard>;
-
 impl CatalogService {
     pub(super) fn new(event_tx: CountingSender<AppEvent>) -> Self {
         Self {
@@ -324,26 +306,6 @@ impl CatalogService {
         root: PathBuf,
         identity: Option<FileIdentity>,
     ) {
-        self.register_pane_with_startup_guard(pane_id, root, identity, None);
-    }
-
-    pub(super) fn register_initial_pane(
-        &mut self,
-        pane_id: PaneId,
-        root: PathBuf,
-        identity: Option<FileIdentity>,
-        startup_guard: StartupScanGuard,
-    ) {
-        self.register_pane_with_startup_guard(pane_id, root, identity, Some(startup_guard));
-    }
-
-    fn register_pane_with_startup_guard(
-        &mut self,
-        pane_id: PaneId,
-        root: PathBuf,
-        identity: Option<FileIdentity>,
-        startup_guard: Option<StartupScanGuard>,
-    ) {
         if let Some(identity) = identity {
             self.pane_roots.insert(
                 pane_id,
@@ -356,7 +318,7 @@ impl CatalogService {
             self.pane_roots.remove(&pane_id);
         }
         self.drop_unreferenced();
-        self.ensure_for_with_startup_guard(pane_id, startup_guard);
+        self.ensure_for(pane_id);
     }
 
     pub(super) fn remove_pane(&mut self, pane_id: PaneId) {
@@ -375,14 +337,6 @@ impl CatalogService {
     }
 
     pub(super) fn ensure_for(&mut self, owner: PaneId) {
-        self.ensure_for_with_startup_guard(owner, None);
-    }
-
-    fn ensure_for_with_startup_guard(
-        &mut self,
-        owner: PaneId,
-        startup_guard: Option<StartupScanGuard>,
-    ) {
         let Some(key) = self.pane_roots.get(&owner).cloned() else {
             return;
         };
@@ -396,7 +350,7 @@ impl CatalogService {
         catalog.source = OnceLock::from(key.identity.clone());
         let catalog = Arc::new(catalog);
         self.catalogs.insert(key.clone(), catalog.clone());
-        self.spawn_build(key.path, catalog, startup_guard);
+        self.spawn_build(key.path, catalog);
     }
 
     pub(super) fn get_for(&self, owner: PaneId, root: &Path) -> Option<Arc<SearchCatalog>> {
@@ -404,12 +358,7 @@ impl CatalogService {
         self.catalogs.get(key).cloned()
     }
 
-    fn spawn_build(
-        &self,
-        root: PathBuf,
-        catalog: Arc<SearchCatalog>,
-        startup_guard: Option<StartupScanGuard>,
-    ) {
+    fn spawn_build(&self, root: PathBuf, catalog: Arc<SearchCatalog>) {
         let event_tx = self.event_tx.clone();
         let worker_catalog = Arc::clone(&catalog);
         let worker_root = root.clone();
@@ -417,7 +366,6 @@ impl CatalogService {
             .name("fyler-catalog-scan".to_owned())
             // filesystem再帰の深さが読めないため既定stackを維持する。
             .spawn(move || {
-                let _startup_guard = startup_guard;
                 if !worker_catalog.readable() {
                     worker_catalog.failed.store(true, Ordering::Release);
                     worker_catalog.complete.store(true, Ordering::Release);
@@ -2514,52 +2462,5 @@ mod tests {
         let hits = receive().1;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].target.root.as_ref(), dirs[0].path());
-    }
-    #[test]
-    fn filename_index_start_gate_waits_for_all_initial_scans() {
-        let (tx, rx) = mpsc::channel();
-        let gui_tx = CountingSender::new(tx, Arc::new(QueueGauge::new()));
-        let guard = Arc::new(FilenameIndexStartupGuard::new(gui_tx));
-        let first_scan = Arc::clone(&guard);
-        let second_scan = Arc::clone(&guard);
-        drop(guard);
-        assert!(rx.try_recv().is_err());
-        drop(first_scan);
-        assert!(rx.try_recv().is_err());
-        drop(second_scan);
-        assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(1)),
-            Ok(GuiEvent::FilenameIndexReady)
-        ));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn filename_index_start_gate_signals_without_initial_scans() {
-        let (tx, rx) = mpsc::channel();
-        drop(FilenameIndexStartupGuard::new(CountingSender::new(
-            tx,
-            Arc::new(QueueGauge::new()),
-        )));
-        assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(1)),
-            Ok(GuiEvent::FilenameIndexReady)
-        ));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn filename_index_start_gate_signals_when_initial_scan_is_canceled() {
-        let (tx, rx) = mpsc::channel();
-        let gui_tx = CountingSender::new(tx, Arc::new(QueueGauge::new()));
-        let guard = Arc::new(FilenameIndexStartupGuard::new(gui_tx));
-        let canceled_scan = Arc::clone(&guard);
-        drop(guard);
-        drop(canceled_scan);
-        assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(1)),
-            Ok(GuiEvent::FilenameIndexReady)
-        ));
-        assert!(rx.try_recv().is_err());
     }
 }

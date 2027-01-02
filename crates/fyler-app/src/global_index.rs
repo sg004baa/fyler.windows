@@ -180,7 +180,6 @@ struct Shared {
     exclusion: Mutex<Option<Enrollment>>,
     policy: Policy,
     resume_requests: AtomicU64,
-    build_allowed: AtomicBool,
 }
 impl Handle {
     pub(super) fn new() -> Self {
@@ -201,7 +200,6 @@ impl Handle {
                 exclusion: Mutex::new(None),
                 policy: Policy::default(),
                 resume_requests: AtomicU64::new(0),
-                build_allowed: AtomicBool::new(false),
             }),
         }
     }
@@ -404,11 +402,6 @@ impl Handle {
     pub(super) fn start_after_display(&mut self) {
         self.displayed = true;
         self.start_worker();
-    }
-    #[cfg(all(windows, target_env = "msvc"))]
-    pub(super) fn catalog_ready(&self) {
-        self.shared.build_allowed.store(true, Ordering::Release);
-        self.wake_worker();
     }
     #[cfg(all(windows, target_env = "msvc"))]
     fn start_worker(&mut self) {
